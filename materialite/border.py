@@ -103,6 +103,7 @@ def find_border(
     first_border=2,
     max_border=32,
     num_windows=4,
+    num_checks=20,
     sides=1,
     compare=None,
     seed_label="seed",
@@ -131,8 +132,10 @@ def find_border(
     first_border, max_border : int
         Smallest and largest border to try, in points.
     num_windows : int, default 4
-        Number of windows, each with its own luck, used to choose the border. The
-        same number of new windows is then used to check it.
+        Number of windows, each with its own luck, used to choose the border.
+    num_checks : int, default 20
+        Number of new windows used to check the border. If any of them has a larger
+        difference than the tolerance, a wider border is checked in new windows.
     sides : int or array-like, default 1
         Relative width of the border on each side, in any form that ``Bordered``
         takes. For example, [1, 1, 0] adds no border along z.
@@ -153,7 +156,7 @@ def find_border(
     -----
     No difference in n windows is not proof that there never is one. It means, with
     95% confidence, that less than about 3 in n such windows have a difference. Use
-    more windows, or a wider border, where that matters.
+    more checks, or a wider border, where that matters.
 
     Examples
     --------
@@ -213,13 +216,13 @@ def find_border(
             window.create_uniform_field(seed_label, next(seeds)),
             label,
             border,
-            num_windows,
+            num_checks,
             sides,
             compare,
             seed_label,
         )
         if check.max() <= tolerance:
-            message = f"A border of {border} points is wide enough. In {num_windows} new windows of {window.num_points} points, the difference from the same window in a larger material is {check.max():.2g} at most."
+            message = f"A border of {border} points is wide enough. In {num_checks} new windows of {window.num_points} points, the difference from the same window in a larger material is {check.max():.2g} at most. Larger differences in fewer than about {1 - 0.05 ** (1 / num_checks):.0%} of windows could have been missed. Use a larger num_checks to find them."
             return BorderSearch(border, errors, check, None, message)
         errors[border] = np.append(errors.get(border, []), check)
         border += max(1, border // 8)
@@ -328,19 +331,14 @@ def _explain_failure(
         message = "No border works, because the model gives different answers for the same material. Key its random numbers to place (see KeyedRandom)."
         return BorderSearch(None, errors, None, None, message)
 
-    between_stand_ins = np.mean(
+    pairs = [
         [
-            compare(
-                *[
-                    _run_stand_in(
-                        model, w, label, border, sides, next(seeds), seed_label
-                    )
-                    for _ in range(2)
-                ]
-            )
-            for w in windows
+            _run_stand_in(model, w, label, border, sides, next(seeds), seed_label)
+            for _ in range(2)
         ]
-    )
+        for w in windows
+    ]
+    between_stand_ins = np.mean([compare(*pair) for pair in pairs])
     limit = between_stand_ins / 2
     message = f"No border up to {border} points is wide enough. The difference is still {error:.2g}, on average, at {border} points"
     rate = _get_rate(errors)
@@ -353,7 +351,21 @@ def _explain_failure(
         message += f", but only {between_stand_ins:.2g} when the size of the box stays the same. The answer depends on the box and not on the material around the window. Look for random numbers that are not keyed to place, and for totals that should be per point."
     else:
         message += f", and a wider border has stopped helping. The model does not forget what is far away. Any method that uses only this much of the surroundings is wrong by at least {limit:.2g} on average."
+    if between_stand_ins >= 0.1 * error and _is_changed_everywhere(pairs):
+        message += f" Changing only the material more than {border} points away changed the whole window, so a step uses the whole volume, such as a mean, a maximum, or a stress solver."
     return BorderSearch(None, errors, None, limit, message)
+
+
+def _is_changed_everywhere(pairs):
+    # A change far away reaches the whole window at once, in at least one of the pairs
+    changed = []
+    for values, reference in pairs:
+        values, reference = [v.reshape(len(v), -1) for v in (values, reference)]
+        change = np.not_equal(values, reference)
+        if np.issubdtype(reference.dtype, np.floating):
+            change = np.abs(values - reference) > 1.0e-10 * np.abs(reference).max()
+        changed.append(change.any(axis=1).mean())
+    return max(changed) > 0.9
 
 
 def _get_rate(errors):

@@ -28,3 +28,5 @@ from .keyed_random import KeyedRandom
 from .get_ipf_colors import get_ipf_colors, get_ipf, add_ipf_colors_field
 from .importers import import_dream3d, import_evpfft, import_spparks, import_vgstudio
 from .models import Crop
+from .mesh import Mesh
+from .part import Part

@@ -480,6 +480,18 @@ def test_from_list(vectors_p, vectors_s, vectors):
     assert vectors_new.dims_str == "ps"
 
 
+def test_from_list_matches_dims(rng):
+    scalars1 = Scalar(rng.random((3, 3)), "st")
+    scalars2 = Scalar(rng.random((3, 3)), "st")
+    combined = Scalar.from_list([scalars1, scalars2.reorder("ts")])
+    assert combined.dims_str == "pst"
+    assert_array_equal(combined[0].components, scalars1.components)
+    assert_array_equal(combined[1].components, scalars2.components)
+
+    with pytest.raises(ValueError, match="must contain the same dimensions"):
+        _ = Scalar.from_list([scalars1[0], scalars1[:, 0]])
+
+
 def test_from_stack(vectors_p, vectors):
     vectors_p_list = [Vector(v) for v in vectors_p]
     vectors_p_stacked = Vector.from_stack(vectors_p_list, new_dim="p")

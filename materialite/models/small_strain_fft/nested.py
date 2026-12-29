@@ -57,7 +57,8 @@ class Nested:
     ----------
     material : Material or list of Materials
         What is inside a point. With a list, each point gets its own Material; they all need the
-        same dimensions. The orientation of a point turns what is inside.
+        same dimensions. Different random grains in each point cost nothing extra, and average out
+        what is special about a few grains. The orientation of a point turns what is inside.
     constitutive_model
         Constitutive model at the points of the small Material.
     orientation_label : str, default "orientation"

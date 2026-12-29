@@ -1,6 +1,13 @@
 import numpy as np
 import pytest
-from materialite import Material, Order4SymmetricTensor, Orientation, Scalar, SlipSystem
+from materialite import (
+    Material,
+    Order2SymmetricTensor,
+    Order4SymmetricTensor,
+    Orientation,
+    Scalar,
+    SlipSystem,
+)
 from materialite.models.small_strain_fft import (
     Elastic,
     ElasticViscoplastic,
@@ -185,11 +192,16 @@ def test_two_runs_equal_one_run():
 
 
 def test_unload_to_zero_stress():
-    big = make_uniform([2, 1, 1])
     stiffness = Order4SymmetricTensor.from_cubic_constants(250e3, 140e3, 120e3)
     nested = Nested(make_grains(), Elastic(stiffness))
-    big = pull(pull(big, nested, remember=True), nested, rate=-1.0)
-    assert_allclose(get(big), 0.0, atol=1.0e-6)
+    big = make_uniform([2, 1, 1])
+    strain = Order2SymmetricTensor([0.0, 0.0, 1.0e-3, 0.0, 3.0e-4, 0.0])
+    zero = Order2SymmetricTensor.zero()
+    for rate in (strain, -strain):
+        schedule = LoadSchedule.from_constant_rates(rate, zero, np.zeros(6))
+        solver = SmallStrainFFT(schedule, constitutive_model=nested)
+        big = big.run(solver, remember=True)
+    assert_allclose(get(big), 0.0, atol=1.0e-9)
 
 
 def test_wrong_input():

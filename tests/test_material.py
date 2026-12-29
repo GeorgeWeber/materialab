@@ -1072,6 +1072,18 @@ def test_getitem_equivalent_to_crop_by_id(material):
     assert_frame_equal(submaterial.fields, expected.fields, check_like=True)
 
 
+@pytest.mark.parametrize(
+    "key",
+    [slice(-2, None), slice(None, -1), slice(-3, -1), slice(-10, 2), slice(1, 10), -1],
+)
+def test_getitem_matches_numpy(key):
+    ids = np.arange(4 * 5 * 6).reshape(4, 5, 6)
+    material = Material(dimensions=[4, 5, 6], fields={"id": ids.ravel()})
+    assert_array_equal(material[key].extract("id"), ids[key].ravel())
+    assert_array_equal(material[:, key].extract("id"), ids[:, key].ravel())
+    assert_array_equal(material[1:3, 2, key].extract("id"), ids[1:3, 2, key].ravel())
+
+
 def test_getitem_too_many_dims(material):
     with pytest.raises(IndexError):
         material[0, 0, 0, 0]

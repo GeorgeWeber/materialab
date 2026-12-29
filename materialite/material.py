@@ -1436,11 +1436,11 @@ class Material:
                     )
                 if idx.start is None and idx.stop is None:
                     return None
-                start = idx.start if idx.start is not None else 0
-                stop = (idx.stop - 1) if idx.stop is not None else max_id
-                return (start, stop)
+                start, stop, _ = idx.indices(int(max_id) + 1)
+                return (start, stop - 1)
             elif isinstance(idx, (int, np.integer)):
-                return (int(idx), int(idx))
+                idx = int(idx) + (int(max_id) + 1 if idx < 0 else 0)
+                return (idx, idx)
             else:
                 raise TypeError(f"Unsupported index type: {type(idx)}")
 

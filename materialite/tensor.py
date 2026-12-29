@@ -1775,7 +1775,8 @@ class Orientation:
     def __getitem__(self, slice_):
 
         self._check_valid_slice(slice_)
-        components = self.rotation_matrix[slice_]
+        integers, others = Tensor._separate_integers(slice_)
+        components = self.rotation_matrix[integers][others]
 
         # Figure out which dimensions remain after slicing
         dims = self._get_remaining_dims(slice_)
@@ -1854,7 +1855,9 @@ class Orientation:
     def __setitem__(self, key, item):
         if not isinstance(item, Orientation):
             raise ValueError(f"tried to set Orientation with {type(item)}")
-        self.rotation_matrix[key] = item.rotation_matrix
+        integers, others = Tensor._separate_integers(key)
+        matrices = self.rotation_matrix[integers] if integers else self.rotation_matrix
+        matrices[others] = item.rotation_matrix
 
     @classmethod
     def identity(cls):

@@ -100,20 +100,30 @@ class SolidificationModel(Model):
 
         (undercooling at V / cos(psi) - undercooling at V) / G,
 
-    with V the speed of the front, G the thermal gradient, and the undercooling that
-    at which the tip grows at the given speed. In laser melting the distance is below
-    a micrometre: 0.27 micrometres for 20 degrees at 2e6 K/m and 0.05 m/s with the
+    with V the speed of the front, G the thermal gradient, and the undercooling the
+    one at which the tip grows at the given speed. In laser melting the distance is
+    below a micrometre: 0.27 micrometres for 20 degrees at 2e6 K/m and 0.05 m/s with the
     tip speed 1.09e-10 * undercooling ** 5.23.
 
     With a grid spacing above this distance, the model decides a boundary by which
     grain leads, and not by how far. Where two grains grow toward each other, the
-    boundary follows the <100> direction of the one that leads. Where they grow
-    apart, the one that leads fills the opening: the boundary lies between the line
-    halfway between their <100> directions and the direction of the other grain. The
-    grain that trails does not widen, whatever the direction of cooling is to the
-    grid. Two limits: the lead of a grain over one that is tilted by 45 degrees is
-    under-predicted, and a boundary can differ by a degree or two from that of the
-    mirror image, since a corner that lies between two points is given to one.
+    boundary follows the <100> direction of the one that leads, to within about a
+    degree. Where they grow apart, the one that leads fills the opening: the
+    boundary lies between the line halfway between their <100> directions and the
+    direction of the other grain. The grain that trails does not widen, whatever the
+    direction of cooling is to the grid. Three limits:
+
+    - Where grains grow apart, the boundary depends on the angle between the
+      direction of cooling and the grid. With cooling at 20 degrees to the grid the
+      leader widens by 3 to 7 degrees less than with cooling along the grid: 7.1 in
+      place of 10.7 degrees for tilts of 0 and 20 degrees.
+    - A grain tilted by 45 degrees has two <100> directions that lead alike, and
+      the lead of a better grain over it is under-predicted: the boundary of grains
+      tilted by 30 and 45 degrees leans by 3 to 19 degrees in place of 30. Between
+      two grains of the same orientation at 45 degrees the boundary can follow
+      either direction.
+    - A boundary can differ by a degree or two from that of the mirror image, since
+      a corner that lies between two points is given to one.
 
     With a spacing below the distance, the grain that leads also grows sideways over
     the front of the one that trails, and the boundary of grains that grow toward
@@ -220,7 +230,7 @@ class SolidificationModel(Model):
         if top is not None:
             num_above = np.sum(capture_undercooling[melted] > top[0])
             if num_above > 0:
-                warnings.warn(
+                _warn_every_run(
                     f"{num_above} of {np.sum(melted)} melted points became solid at "
                     f"an undercooling above {top[0]:.3g} K, where the growth law "
                     "ends. The front there was faster than the law covers."
@@ -293,7 +303,7 @@ class SolidificationModel(Model):
                 if not np.isfinite(aligned)
                 else f"a grain tilted by {np.rad2deg(_TILT):.0f} degrees"
             )
-            warnings.warn(
+            _warn_every_run(
                 f"The median front speed of this melt is {front_speed:.3g} m/s, and "
                 f"the growth law has no undercooling at which {which} keeps up with "
                 "it. Such grains fall behind the liquidus, and whether the grid is "
@@ -310,6 +320,16 @@ class SolidificationModel(Model):
                 f"{spacing:.3g} m. Boundaries are decided by which grain leads and "
                 "not by how far: see the notes of SolidificationModel."
             )
+
+
+def _warn_every_run(message):
+    """
+    Warn, also if the same warning was given before.
+
+    Python shows a warning from one place once by default, so that a second run
+    with the same fault would say nothing.
+    """
+    warnings.warn_explicit(message, UserWarning, __file__, 0, registry={})
 
 
 def _for_trial_steps(tip_speed):
@@ -439,16 +459,17 @@ def grow_grains(
     leading_time = np.full(num_points, -np.inf)
     leading_kind = np.full(num_points, -1)
 
-    def get_tips(points):
+    def get_tips(points, rank=0):
         """
         The corner of each envelope that is furthest ahead, where the liquid cools
         latest: its position, seen from the centre of the envelope in crystal axes,
-        and the liquidus time there.
+        and the liquidus time there. Or the corner that is second (``rank`` 1) or
+        third (2) of the three that point along the direction of cooling.
         """
         slope = slopes[points]
         along_axes = np.einsum("pji, pj -> pi", rotations[crystal[points]], slope)
-        axis = np.argmax(np.abs(along_axes), axis=1)
         rows = np.arange(len(points))
+        axis = np.argsort(-np.abs(along_axes), axis=1, kind="stable")[rows, rank]
         tips = np.zeros((len(points), 3))
         tips[rows, axis] = np.sign(along_axes[rows, axis]) * sizes[points]
         later = np.sum(slope * (centers[points] - grid.get_positions(points)), axis=1)
@@ -556,29 +577,42 @@ def grow_grains(
         # the spacing, and be overgrown by a grain that trails it in truth. Of two
         # tips in one point, the one that is further ahead wins
         tips, tip_times = get_tips(front)
-        tip_positions = centers[front] + np.einsum(
-            "pij, pj -> pi", front_rotations, tips
-        )
-        steps = np.rint(tip_positions / spacing).astype(int) - grid.get_ids(front)
-        # Toward the tip, if it is further than the next point
-        steps = np.clip(steps, -1, 1)
-        entered = np.nonzero(np.any(steps != 0, axis=1) & (slowness[front] > 0))[0]
-        neighbors, exists = grid.get_neighbors(front[entered], steps[entered])
-        entered, neighbors = entered[exists], neighbors[exists]
-        passed = tip_times[entered] - liquidus_time[neighbors]
-        joins = (state[neighbors] == _LIQUID) & (passed >= 0)
-        joins &= liquidus_time[neighbors] <= time
-        entered, neighbors = entered[joins], neighbors[joins]
-        separation = grid.get_positions(neighbors) - centers[front[entered]]
-        captors.append(front[entered])
-        captured.append(neighbors)
-        depth.append(passed[joins] / slowness[front[entered]])
-        local.append(
-            np.einsum("pji, pj -> pi", front_rotations[entered], separation)
-        )
-        cover.append(sizes[front[entered]] - np.sum(np.abs(local[-1]), axis=1))
-        # The point takes over the tip that entered it
-        corners.append(tips[entered])
+        for rank in range(3):
+            # A crystal with two or three corners level, as at 45 degrees to the
+            # direction of cooling, leads with each of them
+            if rank == 0:
+                tied, level_tips, level_times = np.arange(len(front)), tips, tip_times
+            else:
+                level_tips, level_times = get_tips(front, rank)
+                margin = 1.0e-9 * slowness[front] * sizes[front]
+                tied = np.nonzero(level_times >= tip_times - margin)[0]
+                level_tips, level_times = level_tips[tied], level_times[tied]
+                if len(tied) == 0:
+                    break
+            tip_positions = centers[front[tied]] + np.einsum(
+                "pij, pj -> pi", front_rotations[tied], level_tips
+            )
+            steps = np.rint(tip_positions / spacing).astype(int)
+            # Toward the tip, if it is further than the next point
+            steps = np.clip(steps - grid.get_ids(front[tied]), -1, 1)
+            moved = np.any(steps != 0, axis=1) & (slowness[front[tied]] > 0)
+            neighbors, exists = grid.get_neighbors(front[tied[moved]], steps[moved])
+            entered, neighbors = tied[moved][exists], neighbors[exists]
+            entered_tips = level_tips[moved][exists]
+            passed = level_times[moved][exists] - liquidus_time[neighbors]
+            joins = (state[neighbors] == _LIQUID) & (passed >= 0)
+            joins &= liquidus_time[neighbors] <= time
+            entered, neighbors = entered[joins], neighbors[joins]
+            separation = grid.get_positions(neighbors) - centers[front[entered]]
+            captors.append(front[entered])
+            captured.append(neighbors)
+            depth.append(passed[joins] / slowness[front[entered]])
+            local.append(
+                np.einsum("pji, pj -> pi", front_rotations[entered], separation)
+            )
+            cover.append(sizes[front[entered]] - np.sum(np.abs(local[-1]), axis=1))
+            # The point takes over the tip that entered it
+            corners.append(entered_tips[joins])
 
         for offset in _OFFSETS:
             neighbors, exists = grid.get_neighbors(front, offset)
@@ -720,15 +754,22 @@ def _get_liquidus_slope(grid, liquidus_time):
         behind = np.full_like(along, np.nan)
         ahead[:-1] = along[1:] - along[:-1]
         behind[1:] = along[1:] - along[:-1]
-        both = np.isfinite(ahead) & np.isfinite(behind)
-        one = np.where(np.isfinite(ahead), ahead, behind)
-        one = np.where(np.isfinite(one), one, 0.0)
+        # At the edge of the melt there is a difference to one side only. The next
+        # difference to that side stands in for the other
+        further_ahead = np.full_like(along, np.nan)
+        further_behind = np.full_like(along, np.nan)
+        further_ahead[:-1] = ahead[1:]
+        further_behind[1:] = behind[:-1]
+        first = np.where(np.isfinite(ahead), ahead, behind)
+        second = np.where(np.isfinite(behind), behind, further_ahead)
+        second = np.where(np.isfinite(ahead), second, further_behind)
+        second = np.where(np.isfinite(second), second, first)
         # The smaller of the two, or none if they differ in sign: where the melt of
         # a later track starts, the liquidus time jumps, which is not a slope
         with np.errstate(invalid="ignore"):
-            smaller = np.where(np.abs(ahead) < np.abs(behind), ahead, behind)
-            smaller = np.where(ahead * behind > 0, smaller, 0.0)
-        difference = np.where(both, smaller, one)
+            smaller = np.where(np.abs(first) < np.abs(second), first, second)
+            smaller = np.where(first * second > 0, smaller, 0.0)
+        difference = np.where(np.isfinite(first), smaller, 0.0)
         slope[..., axis] = np.moveaxis(difference, 0, axis) / grid.spacing[axis]
     return slope.reshape(-1, 3)
 

@@ -571,6 +571,13 @@ def test_jump_of_the_liquidus_time_is_not_taken_for_a_slope():
     assert_allclose(slope[:, 0], 1.0e-3 / SPACING)
     assert_allclose(slope[:, 1:], 0.0)
 
+    # Nor at the edge of the melt, where there is a difference to one side only
+    at_edge = np.where(np.arange(8) > 0, liquidus_time, np.nan)
+    at_edge[1] -= 1.0
+    slope = _get_liquidus_slope(grid, at_edge)
+    assert_allclose(slope[1:, 0], 1.0e-3 / SPACING)
+    assert_allclose(slope[0], 0.0)
+
     # A point at a turn of the liquidus time, such as the last to freeze, has none
     slope = _get_liquidus_slope(grid, np.abs(np.arange(8.0) - 4))
     assert slope[4, 0] == 0.0
@@ -629,6 +636,19 @@ def test_counts_the_points_that_became_solid_above_the_end_of_the_law():
         f"{num_above} of {np.sum(melted)} melted points" in str(warning.message)
         for warning in caught
     )
+
+
+def test_front_faster_than_the_law_is_reported_on_every_run():
+    # With the filters of Python as they are outside of pytest, where a warning from
+    # one place is shown once
+    material, melted = melted_bar()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("default")
+        for _ in range(2):
+            SolidificationModel(LawWithAnEnd(0.04))(material)
+    messages = [str(warning.message) for warning in caught]
+    assert sum("has no undercooling" in message for message in messages) == 2
+    assert sum("where the growth law ends" in message for message in messages) == 2
 
 
 def test_law_with_an_end_that_covers_the_front_gives_no_warning_of_it():

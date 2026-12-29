@@ -153,16 +153,36 @@ def test_one_crystal_grows_as_an_octahedron_along_its_own_axes(rotation_matrix):
     assert_allclose(volume / (4 / 3 * half_diagonal**3), 1.0, atol=0.12)
 
 
-@pytest.mark.parametrize("tilt", [0, 30])
-def test_front_settles_at_the_undercooling_that_keeps_up_with_the_isotherms(tilt):
-    # A grain tilted from the gradient must grow faster along its <100> to keep up
-    expected = undercooling_for(PULL_SPEED / np.cos(np.deg2rad(tilt)))
-    coarse = get_front_undercooling(tilt, 2.5e-6)
-    fine = get_front_undercooling(tilt, 1.25e-6)
+def test_aligned_front_settles_where_its_tip_keeps_up_with_the_isotherms():
+    # Also on a grid on which the temperature changes by a tenth of the undercooling
+    # from one point to the next
+    expected = undercooling_for(PULL_SPEED)
+    assert_allclose(get_front_undercooling(0, 2.5e-6), expected, rtol=0.01)
+    diagonal = undercooling_for(PULL_SPEED * np.sqrt(2))
+    assert_allclose(get_front_undercooling(45, 2.5e-6), diagonal, rtol=0.01)
 
-    assert_allclose(coarse, expected, rtol=0.08)
-    assert_allclose(fine, expected, rtol=0.04)
-    assert abs(fine - expected) < abs(coarse - expected)
+
+def test_tilted_grain_trails_an_aligned_one():
+    # A grain tilted from the gradient must grow faster along its <100> to keep up.
+    # Its points are captured by the sides of its envelopes, a little after its
+    # corners have passed
+    expected = undercooling_for(PULL_SPEED / np.cos(np.deg2rad(30)))
+    coarse = get_front_undercooling(30, 2.5e-6)
+    fine = get_front_undercooling(30, 1.25e-6)
+
+    assert get_front_undercooling(0, 2.5e-6) < expected < fine < coarse
+    assert_allclose(coarse, expected, rtol=0.06)
+
+
+@pytest.mark.parametrize("tilt", [15, 30])
+def test_tilted_grain_does_not_overgrow_an_aligned_one_on_a_coarse_grid(tilt):
+    # The spacing is over ten times the distance by which the tilted grain trails
+    for pair in ((0, tilt), (0, -tilt)):
+        dimensions, _, grain, _ = grow_columns(
+            pair, spacing=160.0e-6, width=40 * 160.0e-6, height=100 * 160.0e-6
+        )
+        width_of_left = (grain.reshape(dimensions) == 0).sum(axis=0).mean(axis=0)
+        assert np.all(width_of_left >= 20)
 
 
 def test_boundary_between_like_grains_grows_straight_up():
@@ -178,11 +198,17 @@ def test_better_aligned_grain_overgrows_its_neighbor(tilt):
     assert_allclose(get_boundary_angle(-tilt, 0), -angle, atol=0.5)
 
 
-@pytest.mark.parametrize("tilts", [(0, 30), (0, -30)])
-def test_boundary_angle_does_not_depend_on_the_grid(tilts):
-    coarse = get_boundary_angle(*tilts, spacing=2.5e-6)
-    fine = get_boundary_angle(*tilts, spacing=1.25e-6)
+def test_boundary_angle_of_diverging_grains_does_not_depend_on_the_grid():
+    coarse = get_boundary_angle(0, 30, spacing=2.5e-6)
+    fine = get_boundary_angle(0, 30, spacing=1.25e-6)
     assert_allclose(fine, coarse, atol=1.0)
+
+
+def test_converging_grain_is_overgrown_more_on_a_finer_grid():
+    # From no overgrowth on a coarse grid toward that of the diverging grain
+    coarse = get_boundary_angle(0, -30, spacing=2.5e-6)
+    fine = get_boundary_angle(0, -30, spacing=1.25e-6)
+    assert 0.0 < coarse < fine < get_boundary_angle(0, 30, spacing=1.25e-6) + 2.0
 
 
 def test_melt_that_freezes_much_later_next_to_a_track_does_not_stall():
@@ -529,7 +555,7 @@ def test_obeys_the_laws_of_a_model():
         material,
         models={"time": SolidificationModel(tip_speed, step_fraction=0.1)},
         # A refined grid has steps in liquidus time in place of a slope. The finer
-        # grid is checked with test_boundary_angle_does_not_depend_on_the_grid
+        # grid is checked with the tests of the boundary angle at two spacings
         skip=["grid"],
     )
     report.assert_ok()

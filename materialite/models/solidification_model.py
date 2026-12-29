@@ -60,7 +60,9 @@ class SolidificationModel(Model):
 
     The thermal conditions come from ``SolidificationConditions``. After a point has
     cooled to the liquidus, its undercooling is its cooling rate times the time
-    since. The temperature is not changed by the growth.
+    since. An envelope grows at the undercooling of its leading corner, found from
+    the slope of the liquidus time between points. The temperature is not changed by
+    the growth.
 
     Parameters
     ----------
@@ -94,15 +96,16 @@ class SolidificationModel(Model):
 
         (undercooling at V / cos(psi) - undercooling at V) / G,
 
-    with V the speed of the front, G the thermal gradient, and the undercooling the
-    one at which the tip grows at the given speed. Grains compete as they should
-    only if this distance is not below the grid spacing. On a coarser grid the
-    selection of grains is unreliable, and can favor the worse aligned grain: one
-    tilted by 15 degrees overgrows an aligned one at 13 degrees with a spacing of 40
-    micrometres at 1e5 K/m and 0.05 m/s. In laser melting the
-    distance is below a micrometre: 0.27 micrometres for 20 degrees at 2e6 K/m and
-    0.05 m/s with the tip speed 1.09e-10 * undercooling ** 5.23. The model warns
-    when the distance for 20 degrees is below the spacing.
+    with V the speed of the front, G the thermal gradient, and the undercooling that
+    at which the tip grows at the given speed. Two grains compete only if the grid
+    spacing is not above about twice this distance. Then the aligned grain widens
+    where the two grow apart, by about half the angle between them, and the boundary
+    follows the aligned grain where they grow toward each other. On a coarser grid
+    they grow side by side and the selection of well aligned grains is
+    under-predicted. In laser melting the distance is below a micrometre: 0.27
+    micrometres for 20 degrees at 2e6 K/m and 0.05 m/s with the tip speed
+    1.09e-10 * undercooling ** 5.23, so use a spacing of about 0.5 micrometres there.
+    The model warns when the spacing is above twice the distance for 20 degrees.
 
     A point has 26 neighbors: those that share a face, an edge or a corner. A point
     reached by two envelopes in the same time step joins the one it is deeper in.
@@ -256,13 +259,13 @@ class SolidificationModel(Model):
         aligned = _get_undercooling(self.tip_speed, front_speed)
         distance = (tilted - aligned) / gradient
         spacing = np.min(material.spacing)
-        if distance < spacing:
+        if 2 * distance < spacing:
             warnings.warn(
                 f"A grain tilted by {np.rad2deg(_TILT):.0f} degrees trails an aligned "
                 f"one by {distance:.3g} m at the median front speed and thermal "
-                f"gradient of this melt, less than the grid spacing of {spacing:.3g} "
-                "m. The selection of grains on this grid is unreliable, and can "
-                "favor the worse aligned grain."
+                f"gradient of this melt, less than half the grid spacing of "
+                f"{spacing:.3g} m. Grains this close in direction grow side by side, "
+                "and the selection of aligned grains is under-predicted."
             )
 
 
@@ -348,6 +351,20 @@ def grow_grains(
     def undercooling(points, time):
         return np.maximum(cooling_rate[points] * (time - liquidus_time[points]), 0.0)
 
+    slopes = _get_liquidus_slope(grid, liquidus_time)
+
+    def tip_undercooling(points, time):
+        # An envelope grows at the speed of its corner that is furthest ahead, which
+        # is in hotter liquid than the centre of its point. With the undercooling of
+        # the point, the front runs ahead by a part of the grid spacing, which is more
+        # than the distance by which a tilted grain trails an aligned one
+        slope = slopes[points]
+        along_axes = np.einsum("pji, pj -> pi", rotations[crystal[points]], slope)
+        later = np.sum(slope * (centers[points] - grid.get_positions(points)), axis=1)
+        later = later + sizes[points] * np.max(np.abs(along_axes), axis=1)
+        at_corner = liquidus_time[points] + later
+        return np.maximum(cooling_rate[points] * (time - at_corner), 0.0)
+
     # Melted points that start to grow when they reach the liquidus: those next to
     # material that did not melt, which take its crystal, and the seeds
     edge, edge_parents = _find_edge_of_melt(grid, state)
@@ -393,20 +410,21 @@ def grow_grains(
         growing = front[sizes[front] < np.sqrt(3) * (reach + offsets)]
         waiting = starters[num_started:]
         waiting = waiting[state[waiting] == _LIQUID]
+
+        def fastest(time):
+            at_front = tip_undercooling(growing, time)
+            return np.max(tip_speed(np.append(at_front, undercooling(waiting, time))))
+
         if len(growing) + len(waiting) == 0:
             # Nothing happens until the next neighbor cools to the liquidus
             time = max(next_liquidus, np.nextafter(time, np.inf))
             step = np.inf
         else:
             # The longest step in which no envelope grows too far
-            moving = np.concatenate([growing, waiting])
             step = 2 * step if np.isfinite(step) else _first_step(
-                tip_speed, undercooling, moving, time, smallest * step_fraction
+                fastest, time, smallest * step_fraction
             )
-            while (
-                np.max(tip_speed(undercooling(moving, time + step))) * step
-                > step_fraction * smallest
-            ):
+            while fastest(time + step) * step > step_fraction * smallest:
                 step = step / 2
             if num_started < len(starters):
                 # Not far past the next point that starts to grow
@@ -416,8 +434,8 @@ def grow_grains(
                 step = min(step, next_liquidus - time)
 
             speed = 0.5 * (
-                tip_speed(undercooling(growing, time))
-                + tip_speed(undercooling(growing, time + step))
+                tip_speed(tip_undercooling(growing, time))
+                + tip_speed(tip_undercooling(growing, time + step))
             )
             sizes[growing] += speed * step
             time = time + step
@@ -529,10 +547,10 @@ def _get_liquidus_slope(grid, liquidus_time):
     return slope.reshape(-1, 3)
 
 
-def _first_step(tip_speed, undercooling, points, time, distance):
+def _first_step(fastest, time, distance):
     # Long enough for the fastest envelope to grow the distance, to within a factor 2
     step = 1.0e-12
-    while np.max(tip_speed(undercooling(points, time + step))) * step < distance:
+    while fastest(time + step) * step < distance:
         step = 2 * step
         if step > 1.0e6:
             raise ValueError("The tip speed is zero at every undercooling reached.")

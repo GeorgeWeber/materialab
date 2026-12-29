@@ -19,6 +19,7 @@ from tqdm import trange
 
 from materialite import Material
 from materialite.models import Model
+from materialite.models.memory import forget
 
 
 class ConvolutionModel(Model):
@@ -123,6 +124,7 @@ class ConvolutionModel(Model):
             self._temperature.super_set, self.melt_temperature
         )
         self._phase = Field(self.domain, phase_temp)
+        self._has_melted = False
 
         self.dx = material.spacing[0]
         self.time = 0.0
@@ -288,6 +290,7 @@ class ConvolutionModel(Model):
         return None
 
     def _save_fields(self):
+        self._has_melted |= self._temperature.original_set >= self.melt_temperature
         if self.save_history:
             if (self.time_step % self.save_frequency) == 0:
                 self.temperature_history.update(
@@ -301,6 +304,7 @@ class ConvolutionModel(Model):
         return None
 
     def _finalize_material(self, material, temperature_label):
+        material = forget(material, np.ravel(self._has_melted))
         new_material = material.create_fields(
             {"phase": self._phase.original_set.reshape(material.num_points)}
         )

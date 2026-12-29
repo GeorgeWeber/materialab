@@ -6,6 +6,7 @@ from materialite import (
     Material,
     Order2SymmetricTensor,
     Order4SymmetricTensor,
+    Orientation,
     Scalar,
     SlipSystem,
 )
@@ -17,6 +18,7 @@ from materialite.models import (
     TaylorModel,
     forget,
 )
+from materialite.models.convolution_model import ConvolutionModel, LaserBeam
 from materialite.models.small_strain_fft import (
     Elastic,
     ElasticViscoplastic,
@@ -224,12 +226,48 @@ def test_new_crystals_are_new_material(material):
     assert np.max(np.abs(result.extract("stress").components)) < 400.0
 
 
+def get_forgotten_points(material):
+    rotations = material.extract("memory").components[:, 24:33]
+    return np.any(np.isnan(rotations), axis=1)
+
+
 def test_melted_points_are_new_material(material):
     first = material.run(pull(crystal(), 0.004), remember=True)
     path = LaserPath.single_line_scan([0, 3, 5], [5, 3, 5], velocity=1000.0, power=3e5)
     laser = RosenthalSolidificationModel(path)
     with pytest.warns(UserWarning, match="points have a new crystal"):
         first.run(laser, grain_id_label="region").run(pull(crystal(), 0.001))
+
+
+@pytest.mark.parametrize("latent_heat", [0.0, 1.0e9])
+def test_melted_points_are_new_material_in_convolution_model(latent_heat):
+    material = Material([20, 12, 8], spacing=[5.0e-6] * 3)
+    material = material.create_uniform_field("orientation", Orientation.identity())
+    first = material.run(pull(Elastic(STIFFNESS)), remember=True)
+    first = first.create_uniform_field("temperature", 300.0)
+    laser = LaserBeam(first, laser_power=30, z_start=8, time_between_scans=0.0)
+    laser.create_build_path(first, adjust_domain=True)
+    solver = ConvolutionModel(
+        save_frequency=1,
+        time_steps=20,
+        z_range=8,
+        enthalpy_props={
+            "vapor_temperature": 3000.0,
+            "heat_of_fusion": latent_heat,
+            "heat_of_vapor": 0.0,
+            "melt_range": 25.0,
+            "vapor_range": 10.0,
+        },
+        progress_bar=False,
+    )
+    printed = first.run(solver, laser=laser, temperature_label="temperature")
+
+    snapshots = [solver.get_material_from_snapshot(i) for i in solver.time_history]
+    temperatures = np.max([s.extract("temperature") for s in snapshots], axis=0)
+    has_melted = temperatures >= solver.melt_temperature
+    assert np.any(printed.extract("temperature")[has_melted] < solver.melt_temperature)
+    assert not np.all(has_melted)
+    assert_array_equal(get_forgotten_points(printed), has_melted)
 
 
 def test_new_phase_is_new_material(material):

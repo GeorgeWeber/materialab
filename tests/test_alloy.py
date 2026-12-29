@@ -273,8 +273,8 @@ def test_largest_dendrite_speeds_of_a_published_case():
     # with the properties at equilibrium
     V = np.geomspace(0.08, 0.25, 800)
     for options, published in [
-        ({}, 0.120),
-        ({"drag": 24.0 / 35.0}, 0.122),
+        ({"drag": 0.0}, 0.120),
+        ({}, 0.122),
         ({"trapping": False}, 0.173),
     ]:
         tip = tip_kinetics(NI_MO_AL, V, 1.0e4, **options)
@@ -321,7 +321,7 @@ def test_limits_add_up_over_the_solutes():
     assert absolute_stability(NI_MO_AL, trapping=False) == pytest.approx(sum(fastest))
     limit, total = absolute_stability(NI_MO_AL), 0.0
     for s, d in zip(NI_MO_AL.solutes, D):
-        k, slope = trapped(s, limit, d, NI_MO_AL.interface_width, 0.0)
+        k, slope = trapped(s, limit, d, NI_MO_AL.interface_width, 24.0 / 35.0)
         total += d * slope * (k - 1.0) * s.content / k**2.0 / gibbs_thomson
     assert limit == pytest.approx(total)
 
@@ -381,7 +381,7 @@ def test_law_ends_at_the_largest_undercooling():
 def test_end_of_the_law_is_found_between_the_speeds_it_starts_from(gradient):
     for num_speeds in (100, 130):
         law = growth_law(NI_NB, gradient, num_speeds=num_speeds)
-        V = np.linspace(0.15, 0.24, 2001)
+        V = np.linspace(0.2, 0.32, 2001)
         undercooling = tip_kinetics(NI_NB, V, gradient).undercooling
         assert law.top[0] == pytest.approx(np.max(undercooling), rel=1.0e-5)
         assert law.top[1] == pytest.approx(V[np.argmax(undercooling)], rel=6.0e-3)
@@ -394,7 +394,7 @@ def test_law_is_accurate_between_its_points(name, gradient):
     middle = np.sqrt(law.speeds[1:] * law.speeds[:-1])
     tip = tip_kinetics(ALLOYS[name], middle, gradient)
     assert_allclose(law(tip.undercooling), middle, rtol=5.0e-3)
-    assert_allclose(law.undercooling(middle), tip.undercooling, atol=2.0e-3)
+    assert_allclose(law.undercooling(middle), tip.undercooling, atol=4.0e-3)
 
 
 def test_law_knows_whether_its_end_is_that_of_the_tips():
@@ -405,7 +405,7 @@ def test_law_knows_whether_its_end_is_that_of_the_tips():
     with pytest.warns(UserWarning, match="end of its table.*may go on"):
         cut(40.0)
     with pytest.warns(UserWarning, match="largest undercooling of a dendrite tip"):
-        growth_law(NI_NB, 2.0e6)(40.0)
+        growth_law(NI_NB, 2.0e6)(50.0)
 
 
 def test_law_warns_in_every_call_above_its_end():

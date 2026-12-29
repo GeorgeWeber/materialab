@@ -37,11 +37,13 @@ Conventions:
 
 Choices that change the result:
 
-- Solute drag is off by default. For Ni-5Nb at 2e6 K/m, going from ``drag=0`` to full drag
-  (24/35) raises the undercooling at 0.05 m/s from 29.3 to 32.9 K, moves the end of the law from
-  0.193 to 0.263 m/s, and lowers the speed at 30 K from 0.057 to 0.035 m/s.
+- Solute drag is on by default, with the coefficient 24/35 of [1]_ (``SOLUTE_DRAG``). For Ni-5Nb
+  at 2e6 K/m, going from ``drag=0`` to 24/35 raises the undercooling at 0.05 m/s from 29.3 to
+  32.9 K, moves the end of the law from 0.193 to 0.263 m/s, and lowers the speed at 30 K from
+  0.057 to 0.035 m/s.
 - The trapping speed of Nb in Ni-5Nb is the highest of three values in [3]_, 0.62 m/s. With the
-  others, 0.32 and 0.23 m/s, the law at 2e6 K/m ends at 0.144 and 0.128 m/s. See ``ALLOYS``.
+  others, 0.32 and 0.23 m/s, the law at 2e6 K/m ends at 0.182 and 0.149 m/s in place of
+  0.263 m/s. See ``ALLOYS``.
 
 What the model leaves out:
 
@@ -74,6 +76,9 @@ from dataclasses import dataclass, replace
 import numpy as np
 from scipy.constants import R as GAS_CONSTANT
 from scipy.special import exp1
+
+# The solute drag coefficient of Tourret et al. 2023, between 0 (none) and 1
+SOLUTE_DRAG = 24.0 / 35.0
 
 # --------------------------------------------------------------------------------------------
 # The alloy
@@ -298,7 +303,9 @@ class TipCurve:
         return np.isinf(self.radius)
 
 
-def tip_kinetics(alloy, speed, gradient=0.0, free=False, trapping=True, drag=0.0):
+def tip_kinetics(
+    alloy, speed, gradient=0.0, free=False, trapping=True, drag=SOLUTE_DRAG
+):
     """
     Radius and undercooling of dendrite tips that grow at given speeds.
 
@@ -318,10 +325,10 @@ def tip_kinetics(alloy, speed, gradient=0.0, free=False, trapping=True, drag=0.0
         dendrites are not validated: see the Notes.
     trapping : bool, default True
         Whether partition coefficients and slopes depend on the speed of the interface.
-    drag : float, default 0
-        Solute drag coefficient. In [1]_, it is 0 without solute drag and 24/35 with all of it.
-        The default is a choice that matters at high speeds. For Ni-5Nb at 2e6 K/m, 0 and 24/35
-        give undercoolings of 29.3 and 32.9 K at 0.05 m/s.
+    drag : float, default 24/35
+        Solute drag coefficient. In [1]_, it is 0 without solute drag and 24/35 with it. The
+        choice matters at high speeds. For Ni-5Nb at 2e6 K/m, 0 and 24/35 give undercoolings of
+        29.3 and 32.9 K at 0.05 m/s.
 
     Returns
     -------
@@ -394,7 +401,7 @@ def tip_kinetics(alloy, speed, gradient=0.0, free=False, trapping=True, drag=0.0
     return TipCurve(alloy, G, V, R, solutal, curvature, attachment, thermal)
 
 
-def absolute_stability(alloy, trapping=True):
+def absolute_stability(alloy, trapping=True, drag=SOLUTE_DRAG):
     """
     Speed in m/s above which a planar front is stable, so that dendrites end.
 
@@ -406,7 +413,9 @@ def absolute_stability(alloy, trapping=True):
     alloy : DiluteAlloy
     trapping : bool, default True
         Whether to use the partition coefficients and slopes at that speed, instead of those at
-        equilibrium. Without solute drag.
+        equilibrium.
+    drag : float, default 24/35
+        Solute drag coefficient, as in ``tip_kinetics``. It has no effect without trapping.
 
     Returns
     -------
@@ -414,7 +423,7 @@ def absolute_stability(alloy, trapping=True):
     """
 
     def limit(V):
-        parts = _interface(alloy, V, alloy.liquidus, trapping)
+        parts = _interface(alloy, V, alloy.liquidus, trapping, drag)
         total = sum(D * m * s.content * (k - 1.0) / k**2.0 for s, D, k, m in parts)
         return float(total) / alloy.gibbs_thomson
 
@@ -650,9 +659,9 @@ def growth_law(
     num_speeds : int, default 400
         Number of speeds, spaced evenly in the logarithm.
     **options
-        ``free``, ``trapping``, and ``drag`` of ``tip_kinetics``. The default ``drag=0`` matters:
-        for Ni-5Nb at 2e6 K/m, drags of 0 and 24/35 give 0.057 and 0.035 m/s at 30 K, and laws
-        that end at 0.193 and 0.263 m/s. ``free=True`` is not validated.
+        ``free``, ``trapping``, and ``drag`` of ``tip_kinetics``. The solute drag matters: for
+        Ni-5Nb at 2e6 K/m, drags of 0 and the default 24/35 give 0.057 and 0.035 m/s at 30 K,
+        and laws that end at 0.193 and 0.263 m/s. ``free=True`` is not validated.
 
     Returns
     -------
@@ -663,11 +672,11 @@ def growth_law(
     Notes
     -----
     The law can be far from a power law that is used in its place. For Ni-5Nb at 2e6 K/m and an
-    undercooling of 30 K, it gives 0.057 m/s, which is about ten times the 0.0058 m/s of
+    undercooling of 30 K, it gives 0.035 m/s, which is about six times the 0.0058 m/s of
     ``1.09e-10 * undercooling ** 5.23``.
 
     Between its points, the law is off from ``tip_kinetics`` by less than 0.5 % in speed at a given
-    undercooling, and by less than 0.002 K at a given speed. These are the largest errors for the
+    undercooling, and by less than 0.004 K at a given speed. These are the largest errors for the
     two alloys in ``ALLOYS`` with the default speeds, at gradients of 0, 1e5, 2e6, and 1e7 K/m.
     """
     grid = np.geomspace(*speeds, num_speeds)
@@ -848,5 +857,5 @@ _NI_MO_AL = DiluteAlloy(
 #: Inconel 718, and "Ni-22.2Mo-2.8Al". The undercooling of the first doesn't depend on its liquidus.
 #: Its trapping speed of 0.62 m/s is the highest of three values in [3]: 0.62 m/s from simulated
 #: cells in three dimensions, 0.32 m/s in two, and 0.23 m/s for a planar front. At 2e6 K/m, its
-#: law ends at 0.193, 0.144, and 0.128 m/s with them.
+#: law ends at 0.263, 0.182, and 0.149 m/s with them.
 ALLOYS = {alloy.name: alloy for alloy in (_NI_NB, _NI_MO_AL)}

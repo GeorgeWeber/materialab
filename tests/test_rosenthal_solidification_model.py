@@ -381,3 +381,34 @@ def test_nothing_happens_while_the_laser_is_off_and_all_is_solid():
         return np.random.random()
 
     assert next_random_number(150) == next_random_number(200)
+
+
+def test_remelted_voxel_takes_full_time_to_solidify():
+    """Test that growth into a voxel starts over when the voxel melts again."""
+    d = 5.0e-6
+    material = Material(dimensions=[3, 1, 1], spacing=[d, d, d])
+    material = material.create_fields({"grain": np.array([1, 2, 3])})
+    dt = 1.0e-5
+    growth_speed = 0.005  # 100 time steps per voxel
+    start, end = [d, -1e-5, 0], [d, 1e-5, 0]
+    # The first and third scans melt the middle voxel, the others are too far away
+    laser_path = LaserPath.from_list(
+        [
+            LaserPath.single_line_scan(start, end, 1.0, 0.5),
+            LaserPath.single_line_scan([1, 1, 1], [1 + 87e-5, 1, 1], 1.0, 1e-9, 2.5e-5),
+            LaserPath.single_line_scan(start, end, 1.0, 0.5, 90 * dt),
+            LaserPath.single_line_scan([1, 1, 1], [2, 1, 1], 1.0, 1e-9, 92.5 * dt),
+        ]
+    )
+    model = RosenthalSolidificationModel(
+        laser_path=laser_path,
+        solidification_properties={"prefactor": growth_speed / 1200**2, "exponent": 2},
+        time_step_duration=dt,
+        time_steps=250,
+        output_times=np.append((np.arange(250) - 0.5) * dt, 10.0),
+    )
+
+    grain_history = model.run(material).extract("grain_history").components[1, :250]
+
+    first_solid_step = np.flatnonzero(grain_history != 2)[0]
+    assert abs(first_solid_step - 92 - 100) <= 1

@@ -108,39 +108,42 @@ def test_default_random_numbers_are_unchanged():
     assert new_material.extract("grain").sum() == 10000
 
 
-def test_sweeps_set_attempts_per_point():
-    grains = np.random.default_rng(1).integers(0, 20, size=1000)
-    material = Material([10, 10, 10]).create_fields({"grain": grains})
-    by_sweeps = GrainCoarseningModel(sweeps=4, seed=3)(material)
-    by_total = GrainCoarseningModel(num_flip_attempts=4000, seed=3)(material)
-    assert_array_equal(by_sweeps.extract("grain"), by_total.extract("grain"))
+@pytest.mark.parametrize("only_neighbors", [True, False])
+def test_record_frequency_zero_records_nothing(material, only_neighbors):
+    model = GrainCoarseningModel(
+        max_grain_id=2,
+        num_flip_attempts=10,
+        only_neighbors=only_neighbors,
+        record_frequency=0,
+    )
+    new_material = model(material)
+
+    assert len(new_material.recorded_energy) == 0
 
 
 @pytest.mark.parametrize("only_neighbors", [True, False])
-def test_keyed_coarsening_has_same_statistics(only_neighbors):
-    def get_energies(keyed):
-        energies = []
-        for seed in range(20):
-            grains = np.random.default_rng(seed).integers(0, 8, size=1000)
-            material = Material([10, 10, 10]).create_fields({"grain": grains})
-            material = material.create_uniform_field("seed", seed)
-            model = GrainCoarseningModel(
-                sweeps=5,
-                seed=seed,
-                max_grain_id=8,
-                only_neighbors=only_neighbors,
-                kbTs=0.5,
-                keyed=keyed,
-            )
-            energies.append(calculate_potts_energy(model(material), model))
-        return np.array(energies)
+def test_zero_kbTs_accepts_no_flip_that_raises_the_energy(only_neighbors):
+    material = Material(dimensions=[8, 8, 8])
+    neighbors, num_neighbors = _get_neighbors(material, np.sqrt(3))
+    num_points = material.num_points
+    spin_field = np.random.default_rng(0).integers(0, 10, num_points)
+    mobility_field = np.ones(num_points, dtype=np.float32)
+    # The arguments after the neighbor table: num_flip_attempts, [max_spin,]
+    # num_points, seed, record_frequency, kbTs
+    if only_neighbors:
+        flip = GrainCoarseningModel._do_neighbor_flips
+        settings = (1, num_points, None, 0, 0.0)
+    else:
+        flip = GrainCoarseningModel._do_flips
+        settings = (1, 10, num_points, None, 0, 0.0)
 
-    energies, keyed_energies = get_energies(False), get_energies(True)
-    uncertainty = np.sqrt((energies.var() + keyed_energies.var()) / 20)
-    assert not np.array_equal(energies, keyed_energies)
-    assert abs(energies.mean() - keyed_energies.mean()) < 4 * uncertainty
+    # One flip attempt at a time: the energy must never go up
+    first_energy = _get_energy(num_points, neighbors, num_neighbors, spin_field)
+    last_energy = first_energy
+    for _ in range(3000):
+        flip(spin_field, mobility_field, neighbors, num_neighbors, *settings)
+        new_energy = _get_energy(num_points, neighbors, num_neighbors, spin_field)
+        assert new_energy <= last_energy
+        last_energy = new_energy
 
-
-def test_keyed_coarsening_needs_sweeps():
-    with pytest.raises(ValueError, match="sweeps"):
-        GrainCoarseningModel(keyed=True)
+    assert last_energy < first_energy

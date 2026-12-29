@@ -19,4 +19,3 @@ from .memory import forget
 from .rosenthal_solidification_model import RosenthalSolidificationModel
 from .taylor_model import TaylorModel
 from .crop import Crop
-from .voronoi_grains import VoronoiGrains

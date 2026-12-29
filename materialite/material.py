@@ -17,6 +17,7 @@ from copy import deepcopy
 import numpy as np
 import pandas as pd
 import pyvista as pv
+from materialite.luck import reroll
 from materialite.tensor import Order2SymmetricTensor, Orientation, Scalar, Vector
 from materialite.util import cartesian_grid, power_of_two_below, repeat_data
 from matplotlib import pyplot as plt
@@ -396,9 +397,7 @@ class Material:
         material.fields = material.fields.assign(**fields)
         return material
 
-    def create_random_integer_field(
-        self, label, low, high=None, rng=np.random.default_rng()
-    ):
+    def create_random_integer_field(self, label, low, high=None, rng=None):
         """
         Create a field with random integer values.
 
@@ -410,14 +409,21 @@ class Material:
             Lower bound (inclusive).
         high : int, optional
             Upper bound (exclusive).
-        rng : numpy.random.Generator
-            Random number generator.
+        rng : numpy.random.Generator, optional
+            Random number generator. The default is the ``luck`` of the points, if the
+            material is from a ``Part``.
 
         Returns
         -------
         Material
             New material with the random field added.
         """
+        if rng is None and "luck" in self.fields:
+            luck = self.extract("luck")
+            low, high = (0, low) if high is None else (low, high)
+            values = low + (reroll(luck, 1) * (high - low)).astype(np.int64)
+            return self.create_fields({label: values, "luck": reroll(luck, 0)})
+        rng = rng or np.random.default_rng()
         values = rng.integers(
             low=low, high=high, size=self.num_points
         )  # Excludes high value
@@ -509,7 +515,7 @@ class Material:
         self,
         num_regions=None,
         label="region",
-        rng=np.random.default_rng(),
+        rng=None,
         periodic=False,
         seeds=None,
     ):
@@ -522,8 +528,10 @@ class Material:
             Number of Voronoi regions to create (ignored if seeds provided).
         label : str, default "region"
             Name for the region field.
-        rng : numpy.random.Generator
-            Random number generator for seed points.
+        rng : numpy.random.Generator, optional
+            Random number generator for seed points. The default is the ``luck`` of the
+            points, if the material is from a ``Part``. Each point is then a seed with
+            the same chance, so the number of regions is right only on average.
         periodic : bool, default False
             Whether to enforce periodic boundary conditions.
         seeds : array-like, shape (N, 3), optional
@@ -543,6 +551,10 @@ class Material:
         else:
             if num_regions is None:
                 num_regions = 10
+            if rng is None and not periodic and "luck" in self.fields:
+                return self._create_voronoi_from_luck(num_regions, label)
+            rng = rng or np.random.default_rng()
+            num_regions = round(num_regions)
             voronoi_points = rng.random((num_regions, 3)) * self.sizes + self.origin
 
         material_points = self.fields[["x", "y", "z"]].to_numpy()
@@ -566,11 +578,23 @@ class Material:
 
         return self.create_fields({label: point_regions})
 
+    def _create_voronoi_from_luck(self, num_regions, label):
+        points, luck = self.extract(["x", "y", "z"]), self.extract("luck")
+        is_seed = luck < num_regions / self.num_points
+        seed_luck = luck[is_seed]
+        shifts = np.column_stack([reroll(seed_luck, i) for i in (1, 2, 3)]) - 0.5
+        seeds = spatial.cKDTree(points[is_seed] + shifts * self.spacing)
+        # A region is named after the luck of its seed, so it has the same ID in any crop.
+        # It is -1 if there are no seeds
+        ids = np.append((seed_luck * 2.0**53).astype(np.int64), -1)
+        regions = ids[seeds.query(points)[1]]
+        return self.create_fields({label: regions, "luck": reroll(luck, 0)})
+
     def assign_random_orientations(
         self,
         region_label="region",
         orientation_label="orientation",
-        rng=np.random.default_rng(),
+        rng=None,
     ):
         """
         Assign random crystallographic orientations to regions.
@@ -581,8 +605,10 @@ class Material:
             Name of the field containing region IDs.
         orientation_label : str, default "orientation"
             Name for the new orientation field.
-        rng : numpy.random.Generator
-            Random number generator.
+        rng : numpy.random.Generator, optional
+            Random number generator. The default follows from the region IDs if the
+            material is from a ``Part``, so that a region has the same orientation
+            however the part is cropped.
 
         Returns
         -------
@@ -591,9 +617,16 @@ class Material:
         """
         unique_regions = self.fields[region_label].unique()
         num_regions = len(unique_regions)
-        orientations = Orientation.random(num_regions, rng=rng)
-        if num_regions == 1:
-            orientations = Orientation([orientations.rotation_matrix], dims="p")
+        if rng is None and "luck" in self.fields:
+            luck = pd.util.hash_array(unique_regions) * 2.0**-64
+            z1, cos_x2, z3 = [reroll(luck, i) for i in (1, 2, 3)]
+            angles = [2 * np.pi * z1, np.arccos(2 * cos_x2 - 1), 2 * np.pi * z3]
+            orientations = Orientation.from_euler_angles(np.column_stack(angles))
+        else:
+            rng = rng or np.random.default_rng()
+            orientations = Orientation.random(num_regions, rng=rng)
+            if num_regions == 1:
+                orientations = Orientation([orientations.rotation_matrix], dims="p")
         regional_field = {region_label: unique_regions, orientation_label: orientations}
         return self.create_regional_fields(
             region_label,

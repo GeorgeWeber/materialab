@@ -216,6 +216,7 @@ class SolidificationModel(Model):
       whole numbers. Their first point has the undercooling of the site as its
       ``capture_undercooling``. In a table of the grains they get rows, with their
       orientation if the table has orientations, and nothing in its other columns.
+      A column of whole numbers becomes one of floating point numbers by that.
     - The random numbers follow from the ``luck`` of the points if the Material has
       it, and the luck is then renewed, so that a remelt gets other sites. Without
       ``luck`` they follow from ``seed`` alone: the same seed gives the same sites

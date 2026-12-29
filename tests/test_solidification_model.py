@@ -996,6 +996,17 @@ def test_new_grain_does_not_take_the_number_of_a_grain_with_no_points_left():
     assert result.extract("orientation").rotation_matrix.shape[1:] == (3, 3)
 
 
+def test_new_grains_are_numbered_after_the_largest_grain_of_the_points():
+    # Without a table of the grains, and with a gap in the numbers
+    material, melted = melted_bar(num_z=60, num_melted=50)
+    grain = np.asarray(material.extract("grain"))
+    material = material.create_fields({"grain": np.where(grain == 2, 7, grain)})
+    result = run_quietly(nucleating_model(), material)
+    numbers = np.unique(np.asarray(result.extract("grain")))
+    assert_array_equal(numbers[:3], [1, 7, 8])
+    assert_array_equal(numbers[2:], 8 + np.arange(len(numbers) - 2))
+
+
 def test_new_grains_get_rows_in_a_table_of_grains_without_orientations():
     material, melted = melted_bar(num_z=60, num_melted=50)
     material = material.create_regional_fields(
@@ -1006,6 +1017,18 @@ def test_new_grains_get_rows_in_a_table_of_grains_without_orientations():
     assert np.max(grain) > 2
     assert set(result.extract_regional_field("grain")["grain"]) >= set(grain)
     assert len(np.asarray(result.extract("phase"))) == len(grain)
+
+
+def test_column_of_whole_numbers_in_the_table_of_grains_becomes_floats():
+    material, melted = melted_bar(num_z=60, num_melted=50)
+    material = material.create_regional_fields(
+        "grain", {"grain": [1, 2], "twins": [3, 4]}
+    )
+    result = run_quietly(nucleating_model(), material)
+    table = result.extract_regional_field("grain")
+    assert table["twins"].dtype == float
+    assert_array_equal(table["twins"].to_numpy()[:2], [3.0, 4.0])
+    assert np.all(np.isnan(table["twins"].to_numpy()[2:]))
 
 
 def with_grain_labels_of_text(material):

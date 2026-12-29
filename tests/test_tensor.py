@@ -1018,6 +1018,29 @@ def test_matmul_r2_sym(
     check_matmul_cartesian(sym_tensors, vector, Vector, "psj", "psij, j -> psi")
 
 
+@pytest.mark.parametrize("scale", [1e-9, 1e-7, 1.0, 1e9])
+def test_matmul_symmetric_does_not_depend_on_scale(sym_tensors, sym_tensor, scale):
+    product = (scale * sym_tensors) @ (scale * sym_tensor)
+    expected = np.einsum(
+        "psik, kj -> psij", sym_tensors.cartesian, sym_tensor.cartesian
+    )
+    assert isinstance(product, Order2Tensor)
+    assert_allclose(product.components / scale**2, expected)
+
+    # products that are symmetric apart from rounding
+    for factor in [sym_tensors, sym_tensors.inv]:
+        product = (scale * sym_tensors) @ (scale * factor)
+        assert isinstance(product, Order2SymmetricTensor)
+
+
+def test_matmul_symmetric_keeps_small_asymmetry():
+    tensor1 = Order2SymmetricTensor.from_cartesian(np.diag([1.0, 1.0 + 1e-6, 1.0]))
+    tensor2 = Order2SymmetricTensor.from_stress_voigt([1.0, 1.0, 1.0, 0, 0, 0.5])
+    product = tensor1 @ tensor2
+    difference = product.cartesian[1, 0] - product.cartesian[0, 1]
+    assert_allclose(difference, 0.5e-6)
+
+
 def test_scalar_mul_div(
     scalars,
     sym_tensors,

@@ -139,3 +139,21 @@ def test_field_with_reserved_label(tmp_path, label):
     assert_array_equal(loaded_material.extract(label), [3, 4])
     assert_array_equal(loaded_material.extract("a"), [5, 6])
     assert loaded_material.state == material.state
+
+
+def test_labels_and_state_keys_can_be_named_data(tmp_path):
+    fname = tmp_path / "test.txt"
+    material = Material(dimensions=[2, 1, 1]).create_fields(
+        {"grain": [1, 2], "data": [0.5, 1.5]}
+    )
+    write_to_json(material, fname)
+    assert_array_equal(read_from_json(fname).extract("data"), [0.5, 1.5])
+
+    material = material.remove_field("data").create_regional_fields(
+        "grain", {"grain": [1, 2], "data": [3, 4]}
+    )
+    material.state = {"data": [1, 2], "units": "MPa"}
+    write_to_json(material, fname)
+    loaded_material = read_from_json(fname)
+    assert_array_equal(loaded_material.extract("data"), [3, 4])
+    assert loaded_material.state == material.state

@@ -1,6 +1,7 @@
 """Every number, table and figure in this report. Run it through reports/build.py."""
 
 import hashlib
+import logging
 import os
 import pickle
 import subprocess
@@ -122,22 +123,24 @@ SIZES = {
     "eq_plastic_strains": 1,
     "yield_stresses": 1,
 }
+OWN = 35  # the first column of "memory" that belongs to the constitutive model
 
 
 def parts(law, material):
     """Where the field "memory" keeps each quantity: (points, first column, last column)."""
     everywhere = np.arange(material.num_points)
-    found = [(everywhere, 0, 6), (everywhere, 6, 12), (everywhere, 12, 18)]
+    # Strain, stress, thermal strain, and the strain at which a point became new material
+    found = [(everywhere, start, start + 6) for start in (0, 6, 12, 18)]
     numbers = array(material.extract("memory"))
     models = getattr(law, "models", [law])
     indices = getattr(law, "indices", [everywhere])
     for model, points in zip(models, indices):
         points = np.asarray(points)
-        end = 27  # after strain, stress, stress-free strain and rotation
+        end = OWN  # after the rotation, and two numbers that say which law it is
         for name in model.memory:
             found.append((points, end, end + SIZES[name]))
             end += SIZES[name]
-        assert np.all(np.sum(~np.isnan(numbers[points]), axis=1) == end)
+        assert np.all(np.sum(~np.isnan(numbers[points, OWN:]), axis=1) == end - OWN)
     return found
 
 
@@ -326,6 +329,38 @@ def harder():
     }
 
 
+def _split(seed):
+    """Two runs against one for one small polycrystal: the gap in stress, and the time steps."""
+    steps = []
+    handler = logging.Handler()
+    handler.emit = lambda record: steps.append(record.getMessage())
+    logger = logging.getLogger("SmallStrainFFT")
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+
+    def run(material, end, start=0.0):
+        steps.clear()
+        result = material.run(pull(crystal(), end, start), remember=True, **TIGHT)
+        return result, sum(step.startswith("New increment") for step in steps)
+
+    material = block(8, seed=seed, grains=12)
+    one, tried = run(material, 0.004)
+    half, tried_first = run(material, 0.002)
+    two, tried_second = run(half, 0.004, 0.002)
+    logger.removeHandler(handler)
+    a, b = array(one.extract("stress")), array(two.extract("stress"))
+    largest = np.linalg.norm(a, axis=1).max()
+    gap = np.linalg.norm(a - b, axis=1).max() / largest
+    average = abs(mean(two) / mean(one) - 1.0)
+    return [float(gap), float(average), tried, tried_first + tried_second]
+
+
+def steps():
+    """Many polycrystals: how often does the solver take other time steps in two runs?"""
+    with Pool(4) as pool:
+        return {"rows": pool.map(_split, range(100), chunksize=1)}
+
+
 def fingerprint():
     """Hash of results from scripts that never ask to remember. Runs on main too."""
     material = (
@@ -404,7 +439,7 @@ def memory():
         return np.stack([array(s.extract(field)).reshape(n, n) for s in states])
 
     # For this law the last number that a point remembers is its accumulated slip
-    assert array(states[0].extract("memory")).shape[1] == 27 + 6 + 12 + 12 + 1
+    assert array(states[0].extract("memory")).shape[1] == OWN + 6 + 12 + 12 + 1
     memories = np.stack([array(s.extract("memory")) for s in states])
     slip, grain = memories[..., -1].reshape(-1, n, n), maps("grain")
     darkest = float(np.percentile(slip[0], 99.5))
@@ -538,6 +573,7 @@ EXPERIMENTS = {
         curve,
         halves,
         harder,
+        steps,
         unchanged,
         memory,
         strength,
@@ -713,8 +749,16 @@ def draw(results):
     assert results["unchanged"][
         "same"
     ], "scripts that don't ask to remember give other numbers"
+    split = results["steps"]["rows"]
+    apart = [r for r in split if r[2] != r[3]]
+    alike = [r for r in split if r[2] == r[3]]
+    assert max(r[0] for r in alike) < 1.0e-5, "runs differ although their steps don't"
     values = {
         "worst": report.bound(max(r[4] for r in rows)),
+        "apart": f"{len(apart)} of {len(split)}",
+        "apart_worst": f"{100 * max(r[0] for r in apart):.1f}",
+        "apart_average": f"{100 * max(r[1] for r in apart):.1f}",
+        "alike_worst": report.bound(max(r[0] for r in alike)),
         "darkest": f"{100 * results['memory']['darkest']:.0f}",
         "share": f"{100 * g['rows'][-1][0]:.0f}",
         "regrown_stress": f"{g['rows'][-1][1]:.0f}",

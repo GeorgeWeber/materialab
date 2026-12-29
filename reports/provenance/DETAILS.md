@@ -24,7 +24,7 @@ class MyLaw:
 
 ### What is remembered
 
-`memory` is an ordinary field of the `Material`, with one row for each point: strain, stress, stress-free strain (such as thermal strain), the rotation of the crystal, and the state of the constitutive model. Cropping a `Material` crops its memory, and saving it saves the memory.
+`memory` is an ordinary field of the `Material`, with one row for each point: strain, stress, thermal strain, the strain at which the point became new material, the rotation of the crystal, two numbers that identify the constitutive law and its phase, and the state of that law. Cropping a `Material` crops its memory, and saving it saves the memory.
 
 ### What a continued run means
 
@@ -32,7 +32,11 @@ Strains add up over all runs. Prescribed stresses don't: the load schedule of th
 
 ### New material
 
-A point is new where its crystal differs from the remembered one, or where the remembered state does not fit the law. It starts without stress in its present shape, and with the starting values of the law. Melting is one case that the rule can't see, because the same crystal may grow back, so `RosenthalSolidificationModel` calls `forget` for the points that it melts.
+A point is new where its crystal or its constitutive law differs from the remembered one. It starts without stress in its present shape, and with the starting values of the law. A warning says how many points are new, and if all of them are, the run stops with an error.
+
+A law is the same if it is of the same class, starts from the same values, such as the slip resistance, and belongs to the same phase. Its other properties may change between runs, such as the stiffness for a run at another temperature.
+
+Melting is one case that the rule can't see, because the same crystal may grow back, so `RosenthalSolidificationModel` and `ConvolutionModel` call `forget` for the points that they melt.
 
 How much new grains soften the metal:
 
@@ -44,7 +48,7 @@ Published models don't all reset a new grain completely. For example, a full-fie
 
 ## Measurements
 
-All of this compares the software with itself. It shows that a chain of runs behaves like one run, not that the constitutive models agree with experiments. Measured on commit <!--v:feature-->`4e3b0fb`<!--/v-->, compared with `main` at <!--v:main-->`41a99c5`<!--/v--> (Materialite 0.1.4).
+All of this compares the software with itself. It shows that a chain of runs behaves like one run, not that the constitutive models agree with experiments. Measured on commit <!--v:feature-->`0ea2e7d`<!--/v-->, compared with `main` at <!--v:main-->`41a99c5`<!--/v--> (Materialite 0.1.4).
 
 ### Two runs against one
 
@@ -81,18 +85,35 @@ Average stress in MPa along the pull at 0.6 % stretch, 12 × 12 × 12 points, 20
 
 <!-- /auto -->
 
+### When the time steps differ
+
+The solver shortens a time step that does not converge. A second run begins without the solver's first guess from the step before, so it sometimes has to shorten a step that a single run gets through, and the answers then part. We stretched 100 small polycrystals (8 × 8 × 8 points, 12 grains, tight tolerances) by 0.4 %, once in one run and once in two.
+
+- In <!--v:apart-->1 of 100<!--/v-->, the time steps differed. The stress was off by up to <!--v:apart_worst-->1.2<!--/v--> % of its largest value at the worst point, and by <!--v:apart_average-->0.2<!--/v--> % on average.
+- In the others the steps were the same, and so was the stress at every point, within <!--v:alike_worst-->3×10⁻⁶<!--/v-->.
+
+Remembering the first guess too would avoid this, but that guess is wrong for a region cut out of a larger block, whose surroundings are gone. So it is left out.
+
+### Changing the load between runs
+
 Changing which sides are free between runs also works, which a single run cannot do, because its load schedule fixes them. After a 2 % stretch along z, stretching along x gives <!--v:sideways-->441<!--/v--> MPa at 0.5 %, against <!--v:sideways_fresh-->374<!--/v--> MPa for undeformed metal.
 
 ### Nothing changes unless you ask
 
 Ten constitutive setups, run twice in a row without `remember`, give <!--v:fields-->38<!--/v--> stress and strain fields that are identical to `main`, bit for bit.
 
+The branch also contains three fixes that continued runs need. They can change other results:
+
+- A run shorter than its first time step now ends at its end time. It used to take the whole step.
+- A run no longer changes the first time step of its own `SmallStrainFFT`, which made later runs of the same model differ.
+- In `IsotropicElasticPlastic`, a load that ends exactly at the yield limit can now be released. Rounding used to decide whether the point could unload.
+
 <!-- auto:tests -->
 
 | Tests | Result |
 | --- | :-- |
-| `tests/test_memory.py` (new) | 17 passed |
-| Whole suite on the branch | 412 passed, 2 failed, 2 errors, 2 skipped |
+| `tests/test_memory.py` (new) | 28 passed |
+| Whole suite on the branch | 425 passed, 2 failed, 2 errors, 2 skipped |
 | Whole suite on `main` | 394 passed, 2 failed, 2 errors, 2 skipped |
 
 <!-- /auto -->
@@ -122,17 +143,17 @@ Along z, the region cut out with its memory is closer to the whole block than th
 
 | Cost | Measured |
 |---|---|
-| Memory | <!--v:bytes-->464<!--/v--> bytes per point for crystal plasticity, against 96 for stress and strain. For 128 × 128 × 128 points that is <!--v:gigabytes-->1.0<!--/v--> GB. |
-| Run time, 32 × 32 × 32 points | No difference beyond the noise: <!--v:kept_seconds-->6.7<!--/v--> s remembering, <!--v:plain_seconds-->6.6<!--/v--> s without (medians of 7 runs each, single runs from <!--v:fastest-->6.3<!--/v--> to <!--v:slowest-->7.1<!--/v--> s, one machine) |
-| Code | <!--v:added-->202<!--/v--> lines added and <!--v:removed-->2<!--/v--> removed in `materialite/` |
+| Memory | <!--v:bytes-->528<!--/v--> bytes per point for crystal plasticity, against 96 for stress and strain. For 128 × 128 × 128 points that is <!--v:gigabytes-->1.1<!--/v--> GB. |
+| Run time, 32 × 32 × 32 points | No difference beyond the noise: <!--v:kept_seconds-->5.7<!--/v--> s remembering, <!--v:plain_seconds-->5.8<!--/v--> s without (medians of 7 runs each, single runs from <!--v:fastest-->5.0<!--/v--> to <!--v:slowest-->7.2<!--/v--> s, one machine) |
+| Code | <!--v:added-->264<!--/v--> lines added and <!--v:removed-->7<!--/v--> removed in `materialite/`, including the three fixes above |
 
 ## Limits
 
-- Only `SmallStrainFFT` reads and updates the memory. The Taylor model and the decoupled elasticity model warn and ignore it, and the GPU laser model refuses a material that has one.
+- Only `SmallStrainFFT` reads and updates the memory. The Taylor model and the decoupled elasticity model warn and ignore it, and the two GPU laser models refuse a material that has one.
 - A point is either new or unchanged. A crystal turned on purpose counts as new, and hardening cannot be lowered in part.
-- A change between two phases that have the same kind of law and the same orientation goes unnoticed.
-- "Same as one run" assumes the same time steps, and holds to within the solver's tolerances. The length of the step is not remembered: if the solver had to shorten it in the first run, the second run begins with the long one again.
-- Nothing larger than 32 × 32 × 32 points was tried. Memory is counted from array sizes, not measured in a running process.
+- "Same as one run" assumes the same time steps, and holds to within the solver's tolerances. The length of the step is not remembered: if the solver had to shorten it in the first run, the second run begins with the long one again. See [When the time steps differ](#when-the-time-steps-differ).
+- A region cut out of a deformed block is out of balance with its new surroundings, so its stresses change at the start of the next run.
+- The measurements here go up to 32 × 32 × 32 points. Memory is counted from array sizes, not measured in a running process.
 - The rule for new material has not been compared with experiments.
 
 ## How to try it
@@ -140,7 +161,7 @@ Along z, the region cut out with its memory is closer to the whole block than th
 ```bash
 git clone https://github.com/GeorgeWeber/materialab
 cd materialab
-git checkout 4e3b0fb
+git checkout 0ea2e7d
 pip install -e .
 ```
 
@@ -178,7 +199,7 @@ second = first.run(pull(0.003, 0.006))  # continues from the first
 print(second.extract("stress").mean().cartesian[2, 2], "MPa")
 ```
 
-A longer walk through, with grain growth between two runs, is in the demo notebook [`remembering.ipynb`](https://github.com/GeorgeWeber/materialab/blob/4e3b0fb/docs/_sources/demos/remembering.ipynb).
+A longer walk through, with grain growth between two runs, is in the demo notebook [`remembering.ipynb`](https://github.com/GeorgeWeber/materialab/blob/0ea2e7d/docs/_sources/demos/remembering.ipynb).
 
 To rebuild every figure, table and number on this page (about 15 minutes on 4 cores), check out the `reports` branch with `main` and `feature/continue-steps` fetched, and run:
 

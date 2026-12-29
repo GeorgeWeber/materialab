@@ -16,7 +16,7 @@ grown  = rolled.run(grain_growth)            # any model in between
 result = grown.run(pull)                     # starts where the metal left off
 ```
 
-One rule: where the crystal changed, the point is new material, without stress or hardening, and a warning says how many points that is. To make your own constitutive law rememberable, you add one line to it, such as `memory = ["plastic_strains", "yield_stresses"]`.
+One rule: where the crystal or its constitutive law changed, the point is new material, without stress or hardening, and a warning says how many points that is. To make your own constitutive law rememberable, you add one line to it, such as `memory = ["plastic_strains", "yield_stresses"]`.
 
 ## The one equation
 
@@ -32,15 +32,15 @@ It holds because the `Material` carries everything a time step needs from the pa
 
 ![Stress against stretch. A second run that continues follows the single long run. With the memory removed, the metal starts again from zero stress.](curve.svg)
 
-For ten constitutive setups, one run and two agree to <!--v:worst-->3×10⁻⁶<!--/v--> at every point. Scripts that don't ask to remember get results identical to Materialite 0.1.4, bit for bit.
+For ten constitutive setups, one run and two agree to <!--v:worst-->3×10⁻⁶<!--/v--> at every point. Scripts that don't ask to remember get results identical to Materialite 0.1.4, bit for bit, except where [three fixes](DETAILS.md#nothing-changes-unless-you-ask) apply.
 
 ## Limits
 
+- Time steps are not remembered. If the solver has to shorten a step in the second run but not in the single run, the answers differ. That happened in <!--v:apart-->1 of 100<!--/v--> small polycrystals, by <!--v:apart_worst-->1.2<!--/v--> % of the largest stress at the worst point. The others agreed to <!--v:alike_worst-->3×10⁻⁶<!--/v-->.
+- A point is either new or unchanged, a rule not yet compared with experiments. A crystal turned on purpose counts as new, and there is no partial softening.
 - Only the FFT stress solver uses the memory. The Taylor and decoupled elasticity models warn that they ignore it.
-- A point is either new or unchanged. A crystal turned on purpose counts as new, and there is no partial softening.
-- The rule for new material has not been compared with experiments.
 
-A tested prototype at commit [`4e3b0fb`](https://github.com/GeorgeWeber/materialab/tree/4e3b0fb).
+A tested prototype at commit [`0ea2e7d`](https://github.com/GeorgeWeber/materialab/tree/0ea2e7d).
 
 **[Measurements, details and how to try it](DETAILS.md)** · [all reports](../README.md)
 

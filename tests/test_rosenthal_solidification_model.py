@@ -448,3 +448,71 @@ def test_growth_speed_does_not_depend_on_voxel_size(spacing, expected_steps):
 
     first_solid_step = np.flatnonzero(grain_history != 2)[0]
     assert abs(first_solid_step - 2 - expected_steps) <= 1
+
+
+def test_output_times_shared_by_one_time_step(small_material, laser_path):
+    """Test that output times in the same time step give the same output."""
+    model = RosenthalSolidificationModel(
+        laser_path=laser_path,
+        time_step_duration=0.001,
+        output_times=[0.0042, 0.0044, 0.0046, 0.01],
+    )
+    reference_model = RosenthalSolidificationModel(
+        laser_path=laser_path, time_step_duration=0.001, output_times=[0.005, 0.01]
+    )
+
+    temperature = model.run(small_material).extract("temperature").components
+    reference = reference_model.run(small_material).extract("temperature").components
+
+    assert_array_equal(temperature, reference[:, [0, 0, 0, 1, 2]])
+
+
+def test_output_times_with_more_time_steps(small_material, laser_path):
+    """Test that the simulation may go on after the last output time."""
+    model = RosenthalSolidificationModel(
+        laser_path=laser_path,
+        time_step_duration=0.001,
+        time_steps=30,
+        output_times=[0.005],
+    )
+
+    temperature = model.run(small_material).extract("temperature").components
+
+    assert np.all(temperature >= model.initial_temperature)
+
+
+def test_output_times_not_reached(small_material, laser_path):
+    """Test that output times after the last time step give nan."""
+    model = RosenthalSolidificationModel(
+        laser_path=laser_path,
+        time_step_duration=0.001,
+        time_steps=10,
+        output_times=[0.005],
+    )
+
+    new_material = model.run(small_material)
+
+    for field in ["temperature", "grain_history"]:
+        history = new_material.extract(field).components
+        assert np.all(np.isfinite(history[:, 0]))
+        assert np.all(np.isnan(history[:, 1]))
+
+
+@pytest.mark.parametrize("num_voxels", range(1, 100))
+def test_end_of_path_is_output(num_voxels):
+    """Test that the last output is not lost to rounding of the last time step."""
+    velocity = 0.96
+    laser_path = LaserPath.single_line_scan(
+        start=[0, 0, 0], end=[num_voxels * 5.0e-6, 0, 0], velocity=velocity, power=50
+    )
+    model = RosenthalSolidificationModel(
+        laser_path=laser_path,
+        time_step_duration=5.0e-6 / velocity,
+        output_times=[0.0],
+    )
+    material = Material(dimensions=[2, 2, 1], spacing=[5.0e-6] * 3)
+    material = material.create_uniform_field("grain", 1)
+
+    temperature = model.run(material).extract("temperature").components
+
+    assert np.all(temperature[:, -1] >= model.initial_temperature)

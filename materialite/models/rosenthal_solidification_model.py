@@ -119,7 +119,8 @@ class RosenthalSolidificationModel(Model):
         If provided, temperature_history and grain_history fields will be created
         with dimensions "pt" (points x times). If None (default), only the final
         state is saved. The laser_path.total_time is automatically appended if not
-        already included.
+        already included. Each output is taken at the first time step at or after
+        the output time, and is nan if the simulation ends before that.
     smoothing_steps : int, default 3
         Number of Monte Carlo smoothing steps to apply to newly solidified voxels
         for grain structure refinement.
@@ -257,11 +258,12 @@ class RosenthalSolidificationModel(Model):
         ) = self._get_scan_information(time_array)
 
         if self.output_times is not None:
-            temperature_history_array = np.zeros(
-                (material.num_points, len(self.output_times)), dtype=np.float64
+            # Output times that the simulation does not reach stay nan
+            temperature_history_array = np.full(
+                (material.num_points, len(self.output_times)), np.nan
             )
-            grain_history_array = np.zeros(
-                (material.num_points, len(self.output_times)), dtype=np.float64
+            grain_history_array = np.full(
+                (material.num_points, len(self.output_times)), np.nan
             )
         # Time loop
         old_scan_idx = -1
@@ -336,7 +338,12 @@ class RosenthalSolidificationModel(Model):
                 )
 
             if self.output_times is not None:
-                if time_array[time_step] >= self.output_times[output_idx]:
+                # The tolerance allows for rounding in the time and the output times
+                time = time_array[time_step] + 1.0e-6 * self.time_step_duration
+                while (
+                    output_idx < len(self.output_times)
+                    and time >= self.output_times[output_idx]
+                ):
                     temperature_history_array[:, output_idx] = temperature.components
                     grain_history_array[:, output_idx] = grain_ids
                     output_idx += 1

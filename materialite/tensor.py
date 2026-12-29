@@ -559,7 +559,9 @@ class Tensor(ABC):
                 "Cannot create list from tensors that already have a points dimension"
             )
         dims = "p" + tensor[0].dims_str
-        components = np.array([t.components for t in tensor])
+        components = np.array(
+            [t.reorder(tensor[0].dims_str).components for t in tensor]
+        )
         return cls(components, dims)
 
     @classmethod

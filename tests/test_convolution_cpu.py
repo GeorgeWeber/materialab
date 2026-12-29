@@ -136,7 +136,7 @@ def small_block(spacing=5e-6, points=(16, 16, 8), origin=(0.0, 0.0, 0.0)):
     return material.create_uniform_field("temperature", 300.0)
 
 
-def small_laser(material, hatch_spacing=6):
+def small_laser(material, hatch_spacing=6, adjust_domain=True):
     laser = LaserBeam(
         material,
         laser_power=50,
@@ -151,7 +151,7 @@ def small_laser(material, hatch_spacing=6):
         z_start=8,
         time_between_scans=0.0,
     )
-    laser.create_build_path(material, adjust_domain=True, domain_epsilon=5e-6)
+    laser.create_build_path(material, adjust_domain=adjust_domain, domain_epsilon=5e-6)
     return laser
 
 
@@ -208,3 +208,51 @@ def test_a_short_path_does_not_shorten_later_runs():
     model.run(material, small_laser(material), "temperature")
 
     assert max(model.temperature_history) == 40
+
+
+def test_a_run_without_history():
+    material = small_block()
+    laser = small_laser(material)
+    model = ConvolutionModel(
+        time_steps=20, z_range=8, save_history=False, progress_bar=False
+    )
+
+    result = model.run(material, laser, "temperature")
+
+    np.testing.assert_array_equal(
+        result.extract("temperature"), small_run(material, laser)
+    )
+    assert result.state["temperature_history"] == {}
+
+
+def test_a_path_that_was_not_trimmed_can_be_run():
+    material = small_block()
+    laser = small_laser(material, adjust_domain=False)
+    points = laser.x_pos.copy()
+    everything = small_laser(material)
+    everything.create_build_path(material, adjust_domain=True, domain_epsilon=np.inf)
+
+    result = small_run(material, laser)
+
+    # The same as trimming with a margin so wide that nothing is cut
+    assert result.max() > 300.0
+    np.testing.assert_array_equal(result, small_run(material, everything))
+    np.testing.assert_array_equal(laser.x_pos, points)
+
+    # Nothing is left over from a trimmed path built earlier on the same laser
+    rebuilt = small_laser(material)
+    rebuilt.create_build_path(material)
+    np.testing.assert_array_equal(small_run(material, rebuilt), result)
+
+    # An imported path brings its own times
+    imported = small_laser(material, adjust_domain=False)
+    imported.import_beam_path(
+        everything.x_pos,
+        everything.y_pos,
+        everything.z_pos,
+        everything.time,
+        everything.beam_power,
+        everything.scan_number,
+        everything.layer_number,
+    )
+    np.testing.assert_allclose(small_run(material, imported), result, rtol=1e-9)

@@ -108,7 +108,9 @@ def laser(material):
     return laser
 
 
-@pytest.mark.skipif(not cupy_installed, reason="cupy not installed")
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
 def test_laser_create_build_path(material, laser):
     laser.create_build_path(material, adjust_domain=True, domain_epsilon=5e-6)
 
@@ -132,7 +134,9 @@ def test_laser_create_build_path(material, laser):
     assert np.isnan(laser.layer_number).any() == np.False_
 
 
-@pytest.mark.skipif(not cupy_installed, reason="cupy not installed")
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
 def test_laser_adjust_build_path(material):
     laser = LaserBeam(
         material,

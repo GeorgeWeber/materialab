@@ -11,9 +11,10 @@
 # specific language governing permissions and limitations under the License.
 
 import random
+from heapq import heappop, heappush
 
 import numpy as np
-from materialite.luck import reroll, take_turns
+from materialite.luck import reroll
 from materialite.models import Model
 from numba import jit
 from scipy import spatial
@@ -73,17 +74,25 @@ class GrainCoarseningModel(Model):
         except KeyError:
             temperature_field = np.ones(material.num_points, dtype=np.float32)
 
-        neighbors, num_neighbors = _reuse_or_get_neighbors(
-            material, self.neighborhood_distance
-        )
+        if luck is None:
+            neighbors, num_neighbors = _reuse_or_get_neighbors(
+                material, self.neighborhood_distance
+            )
 
         if callable(self.temperature_mobility_relationship):
             mobility_field = self.temperature_mobility_relationship(temperature_field)
 
         if luck is not None:
             new_spin_field, successful_flip_attempts, recorded_energy, luck = (
-                self._do_flips_from_luck(
-                    spin_field, mobility_field, neighbors, num_neighbors, luck
+                _do_flips_from_luck(
+                    spin_field,
+                    mobility_field,
+                    luck,
+                    tuple(int(n) for n in material.dimensions),
+                    _get_offsets(self.neighborhood_distance),
+                    self.num_flip_attempts / material.num_points,
+                    None if self.only_neighbors else self.max_grain_id,
+                    self.kbTs,
                 )
             )
         elif self.only_neighbors:
@@ -126,33 +135,14 @@ class GrainCoarseningModel(Model):
         new_material.state["successful_flip_attempts"] = successful_flip_attempts
 
         # Not a recommended way of attaching data to a Material - should be fields or state instead
-        new_material.neighbors = neighbors
-        new_material.num_neighbors = num_neighbors
-        new_material.neighborhood_distance = self.neighborhood_distance
+        if luck is None:
+            new_material.neighbors = neighbors
+            new_material.num_neighbors = num_neighbors
+            new_material.neighborhood_distance = self.neighborhood_distance
         new_material.recorded_energy = recorded_energy
         new_material.successful_flip_attempts = successful_flip_attempts
 
         return new_material
-
-    def _do_flips_from_luck(
-        self, spin_field, mobility_field, neighbors, num_neighbors, luck
-    ):
-        num_points = len(luck)
-        # Same order of neighbors at every point, however the part is cropped
-        neighbors = np.sort(np.where(neighbors == -1, num_points, neighbors))
-        num_successful, recorded_energy = 0, []
-        flip = self._do_neighbor_flips if self.only_neighbors else self._do_flips
-        max_spin = [] if self.only_neighbors else [self.max_grain_id]
-        settings = [*max_spin, num_points, None, self.record_frequency, self.kbTs]
-        attempts_per_point = self.num_flip_attempts / num_points
-        for start in range(int(np.ceil(attempts_per_point))):
-            turns, chances = take_turns(luck, min(1.0, attempts_per_point - start))
-            luck = reroll(luck, 0)
-            args = [spin_field, mobility_field, neighbors, num_neighbors, len(turns)]
-            spin_field, successful, energies = flip(*args, *settings, turns, chances)
-            num_successful += successful
-            recorded_energy += energies
-        return spin_field, num_successful, recorded_energy, luck
 
     @staticmethod
     @jit(nopython=True)
@@ -167,8 +157,6 @@ class GrainCoarseningModel(Model):
         seed,
         record_frequency,
         kbTs,
-        turns=None,
-        chances=None,
     ):
         if seed is not None:
             random.seed(seed)
@@ -181,24 +169,17 @@ class GrainCoarseningModel(Model):
                     _get_energy(num_points, neighbors, num_neighbors, spin_field)
                 )
 
-            if turns is None:
-                sample_point = random.randrange(0, num_points, 1)
-                probability_check = random.random()
-            else:
-                sample_point = turns[current_flip]
-                probability_check = chances[current_flip, 0]
+            sample_point = random.randrange(0, num_points, 1)
 
             # Check if mobility is greater than random value. If not, will
             # not accept so skip
+            probability_check = random.random()
             if mobility_field[sample_point] < probability_check:
                 continue
 
             # randrange excludes max_spin, matching the 0 to max_grain_id - 1
             # range used when the grain field is generated
-            if chances is None:
-                test_spin = random.randrange(0, max_spin)
-            else:
-                test_spin = int(chances[current_flip, 1] * max_spin)
+            test_spin = random.randrange(0, max_spin)
             neighbor_range = num_neighbors[sample_point]
             current_energy = 0
             test_energy = 0
@@ -233,8 +214,6 @@ class GrainCoarseningModel(Model):
         seed,
         record_frequency,
         kbTs,
-        turns=None,
-        chances=None,
     ):
         if seed is not None:
             random.seed(seed)
@@ -248,15 +227,11 @@ class GrainCoarseningModel(Model):
                     _get_energy(num_points, neighbors, num_neighbors, spin_field)
                 )
 
-            if turns is None:
-                sample_point = random.randrange(0, num_points, 1)
-                probability_check = random.random()
-            else:
-                sample_point = turns[current_flip]
-                probability_check = chances[current_flip, 0]
+            sample_point = random.randrange(0, num_points, 1)
 
             # Check if mobility is greater than random value. If not, will
             # not accept so skip
+            probability_check = random.random()
             if mobility_field[sample_point] < probability_check:
                 continue
 
@@ -264,10 +239,7 @@ class GrainCoarseningModel(Model):
             eligible_spins = [
                 spin_field[neighbors[sample_point, n]] for n in range(neighbor_range)
             ]
-            if chances is None:
-                test_spin_idx = random.randrange(0, neighbor_range)
-            else:
-                test_spin_idx = int(chances[current_flip, 1] * neighbor_range)
+            test_spin_idx = random.randrange(0, neighbor_range)
             test_spin = eligible_spins[test_spin_idx]
 
             # If new spin is previous spin, energy will be the same
@@ -352,3 +324,135 @@ def _get_energy(num_points, neighbors, num_neighbors, spin_field):
             current_energy += spin_to_check != spin_field[sample_point]
 
     return current_energy
+
+
+@jit(nopython=True)
+def _do_flips_from_luck(
+    spin_field,
+    mobility_field,
+    luck,
+    dimensions,
+    offsets,
+    num_sweeps,
+    max_spin,
+    kbTs,
+):
+    """
+    Let each point attempt to flip at random times, once per sweep on average.
+
+    The times and the outcomes follow from the luck of the point. So the turns of a point
+    that can't flip, such as inside a grain, don't have to be calculated. When a neighbor
+    flips, its next turn is still known. The result is the same as with every turn.
+
+    Counts the attempts that changed a spin, and records the energy before each sweep.
+    """
+    neighbors = np.zeros(len(offsets) + 1, dtype=np.int64)
+    # How many more neighbors have the spin of the point than another spin. It is the
+    # least that a flip can add to the energy
+    support = np.zeros(len(spin_field), dtype=np.int64)
+    energy = 0
+    for point in range(len(spin_field)):
+        num_neighbors = _find_neighbors(point, dimensions, offsets, neighbors)
+        for neighbor in neighbors[:num_neighbors]:
+            is_same = spin_field[neighbor] == spin_field[point]
+            support[point] += 1 if is_same else -1
+            energy += not is_same
+    max_support = 1500 * kbTs  # above it, the chance exp(-0.5 * support / kbTs) is 0
+
+    successful_flip_attempts = 0
+    recorded_energy = []
+    has_turn = np.zeros(len(spin_field), dtype=np.bool_)
+    # Heap with the next turn of each point that can flip: time, point, and roll
+    turns = [(0.0, 0, 0)][:0]
+    for sweep in range(int(np.ceil(num_sweeps))):
+        recorded_energy.append(energy)
+        now, end = -1.0, min(1.0, num_sweeps - sweep)
+        changed_points = np.arange(len(spin_field))
+        while True:
+            for point in changed_points:
+                if (
+                    support[point] <= max_support
+                    and mobility_field[point] > 0
+                    and not has_turn[point]
+                ):
+                    time, roll = _get_next_turn(luck[point], now)
+                    if time < end:
+                        heappush(turns, (time, point, roll))
+                        has_turn[point] = True
+            if len(turns) == 0:
+                break
+
+            now, point, roll = heappop(turns)
+            has_turn[point] = False
+            num_neighbors = _find_neighbors(point, dimensions, offsets, neighbors)
+            neighbors[num_neighbors] = point
+            changed_points = neighbors[num_neighbors : num_neighbors + 1]
+            probability_check = reroll(luck[point], roll + 1)
+            if mobility_field[point] < probability_check:
+                continue
+
+            spin, choice = spin_field[point], reroll(luck[point], roll + 2)
+            if max_spin is None:
+                test_spin = spin_field[neighbors[int(choice * num_neighbors)]]
+            else:
+                test_spin = int(choice * max_spin)
+            if test_spin == spin:
+                continue
+
+            num_same, num_test = 0, 0
+            for neighbor in neighbors[:num_neighbors]:
+                num_same += spin_field[neighbor] == spin
+                num_test += spin_field[neighbor] == test_spin
+            energy_change = num_same - num_test
+            if (
+                energy_change <= 0
+                or np.exp(-0.5 * energy_change / kbTs) * mobility_field[point]
+                > probability_check
+            ):
+                spin_field[point] = test_spin
+                successful_flip_attempts += 1
+                energy += 2 * energy_change  # each pair of neighbors counts twice
+                support[point] = 2 * num_test - num_neighbors
+                for neighbor in neighbors[:num_neighbors]:
+                    support[neighbor] += 2 * (spin_field[neighbor] == test_spin)
+                    support[neighbor] -= 2 * (spin_field[neighbor] == spin)
+                changed_points = neighbors[: num_neighbors + 1]
+        luck = reroll(luck, 0)
+
+    return spin_field, successful_flip_attempts, recorded_energy, luck
+
+
+@jit(nopython=True)
+def _get_next_turn(luck, now):
+    # Waiting times between turns, with an average of 1. Each turn uses three rolls
+    roll = 1
+    time = -np.log1p(-reroll(luck, roll))
+    while time <= now:
+        roll += 3
+        time -= np.log1p(-reroll(luck, roll))
+    return time, roll
+
+
+def _get_offsets(neighborhood_distance):
+    max_distance = neighborhood_distance + 1e-8
+    steps = np.arange(-int(max_distance), int(max_distance) + 1)
+    offsets = np.stack(np.meshgrid(steps, steps, steps, indexing="ij"), axis=-1)
+    squares = np.sum(offsets**2, axis=-1)
+    return offsets[(squares > 0) & (squares <= max_distance**2)]
+
+
+@jit(nopython=True)
+def _find_neighbors(point, dimensions, offsets, neighbors):
+    # Fill in the neighbors in order of their number, and return how many there are
+    num_x, num_y, num_z = dimensions
+    point_x, point_yz = divmod(point, num_y * num_z)
+    point_y, point_z = divmod(point_yz, num_z)
+    num_neighbors = 0
+    for n in range(len(offsets)):
+        x = point_x + offsets[n, 0]
+        y = point_y + offsets[n, 1]
+        z = point_z + offsets[n, 2]
+        if 0 <= x < num_x and 0 <= y < num_y and 0 <= z < num_z:
+            neighbors[num_neighbors] = (x * num_y + y) * num_z + z
+            num_neighbors += 1
+    return num_neighbors

@@ -433,7 +433,7 @@ class _Checker:
         if list(material.get_fields().columns) != names:
             return fail("fields were added to or removed from the input")
         for name in names:
-            if not _same(_values(material, name), before[name]):
+            if not _unchanged(_values(material, name), before[name]):
                 return fail(f"the input's {name} was changed")
         if "unused_by_the_model" not in result.get_fields():
             return fail("an unused field was dropped")
@@ -531,10 +531,10 @@ def _boundary(values, spacing):
     return float(sum(faces)) / values[..., 0].size
 
 
-def _same(values, others):
+def _unchanged(values, others):
     # NaN, such as the time of an event that did not happen, equals NaN
-    is_number = np.issubdtype(values.dtype, np.inexact)
-    return np.array_equal(values, others, equal_nan=bool(is_number))
+    are_numbers = all(np.issubdtype(v.dtype, np.inexact) for v in (values, others))
+    return np.array_equal(values, others, equal_nan=are_numbers)
 
 
 def _values(material, name):

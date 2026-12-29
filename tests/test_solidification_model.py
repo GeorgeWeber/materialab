@@ -1,10 +1,17 @@
 """SolidificationModel against growth shapes and speeds with known answers."""
 
+import warnings
+
 import numpy as np
 import pytest
 from materialite import Material
 from materialite.model_laws import check_model
-from materialite.models.solidification_model import SolidificationModel, grow_grains
+from materialite.models.solidification_model import (
+    SolidificationModel,
+    _get_new_envelopes,
+    _get_undercooling,
+    grow_grains,
+)
 from materialite.tensor import Orientation, Scalar
 from numpy.testing import assert_allclose, assert_array_equal
 
@@ -178,6 +185,53 @@ def test_boundary_angle_does_not_depend_on_the_grid(tilts):
     assert_allclose(fine, coarse, atol=1.0)
 
 
+def test_melt_that_freezes_much_later_next_to_a_track_does_not_stall():
+    # Two tracks side by side. The second freezes long after the first, whose points
+    # at the side wait all that time with liquid next to them
+    dimensions = [40, 3, 40]
+    num_points = int(np.prod(dimensions))
+    positions = get_positions(dimensions, SPACING)
+    x, z = positions[:, 0], positions[:, 2]
+    melted = z > 9.5 * SPACING
+    delay = 1000 * 40 * SPACING / PULL_SPEED
+    liquidus_time = z / PULL_SPEED + np.where(x > 19.5 * SPACING, delay, 0.0)
+    calls = []
+
+    def counted_speed(undercooling):
+        calls.append(1)
+        return tip_speed(undercooling)
+
+    crystal, capture_time, undercooling = grow_grains(
+        dimensions,
+        [SPACING] * 3,
+        melted=melted,
+        liquidus_time=liquidus_time,
+        cooling_rate=np.full(num_points, 2.0e6 * PULL_SPEED),
+        rotations=np.tile(np.eye(3), (num_points, 1, 1)),
+        tip_speed=counted_speed,
+    )
+    assert len(calls) < 20000
+    assert np.all(crystal >= 0)
+    # The second track freezes as the first did, and not at the undercooling that
+    # the points of the first would have by then
+    first, second = melted & (x < 13.5 * SPACING), melted & (x > 25.5 * SPACING)
+    assert_allclose(capture_time[second] - delay, capture_time[first], rtol=0.01)
+    assert np.max(undercooling[melted]) < 2 * undercooling_for(PULL_SPEED)
+
+
+def test_cooling_rate_of_zero_is_refused():
+    with pytest.raises(ValueError, match="cooling rate"):
+        grow_grains(
+            [2, 2, 2],
+            [SPACING] * 3,
+            melted=np.arange(8) > 3,
+            liquidus_time=np.zeros(8),
+            cooling_rate=np.zeros(8),
+            rotations=np.tile(np.eye(3), (8, 1, 1)),
+            tip_speed=tip_speed,
+        )
+
+
 def melted_bar(num_z=40, num_melted=30, tilts=(0, 30)):
     """Two grains under a melt that freezes upward: the Material and its melt."""
     dimensions = [16, 3, num_z]
@@ -282,6 +336,68 @@ def test_material_that_did_not_melt_is_returned_as_it_was():
         result.extract("orientation").rotation_matrix,
         material.extract("orientation").rotation_matrix,
     )
+
+
+def test_small_envelope_is_handed_on_whole():
+    # A captured point takes over an envelope that is not larger than it needs
+    local = np.array([[0.3, 0.1, 0.0], [-0.2, 0.0, 0.25], [0.0, -0.4, 0.0]])
+    sizes, centers = _get_new_envelopes(local, np.full(3, 0.5), reach=1.0)
+    assert_allclose(sizes, 0.5)
+    assert_allclose(centers, 0.0, atol=1e-15)
+
+
+def test_large_envelope_is_cut_down_to_its_nearest_corner():
+    # Next to the +x corner of an envelope with half diagonal 10, and to its -y one
+    local = np.array([[9.5, 0.4, 0.0], [0.4, -9.5, 0.0]])
+    sizes, centers = _get_new_envelopes(local, np.full(2, 10.0), reach=1.0)
+    # Along the edge toward y the point lies 0.045 of the edge from the corner: that
+    # part is kept, and no more than the reach of the rest. Toward z it lies nearer,
+    # and the larger of the two counts
+    edge = 10.0 * np.sqrt(2)
+    expected = (0.045 * edge + 1.0) / np.sqrt(2)
+    assert_allclose(sizes, expected)
+    # The new envelope has the corner of the old one
+    assert_allclose(centers, [[10.0 - expected, 0, 0], [0, -(10.0 - expected), 0]])
+
+
+def test_envelope_far_larger_than_the_reach_keeps_only_the_reach():
+    local = np.array([[30.0, 30.0, 30.0]])
+    sizes, _ = _get_new_envelopes(local, np.array([100.0]), reach=1.0)
+    assert_allclose(sizes, np.sqrt(2))
+
+
+def test_undercooling_of_a_speed_inverts_the_tip_speed():
+    assert_allclose(_get_undercooling(tip_speed, 0.05), undercooling_for(0.05))
+
+
+def test_warns_when_the_grid_is_too_coarse_for_grains_to_compete():
+    # A grain tilted by 20 degrees trails by 5.4 micrometres at 1e5 K/m and by 0.27
+    # at 2e6 K/m. The spacing is 2.5
+    material, melted = melted_bar()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        SolidificationModel(tip_speed)(material)
+    steep = material.extract("cooling_rate").components * 20
+    material = material.create_fields({"cooling_rate": Scalar(steep, "pe")})
+    with pytest.warns(UserWarning, match="trails an aligned one by 2.71e-07 m"):
+        SolidificationModel(tip_speed)(material)
+
+
+def test_warns_of_melted_points_without_known_conditions():
+    material, melted = melted_bar()
+    z = get_positions(material.dimensions, SPACING)[:, 2]
+    unknown = z > 35.5 * SPACING
+    liquidus_time = material.extract("liquidus_time").components.copy()
+    liquidus_time[unknown] = np.nan
+    material = material.create_fields(
+        {
+            "liquidus_time": Scalar(liquidus_time, "pe"),
+            "melt_count": melted.astype(int),
+        }
+    )
+    with pytest.warns(UserWarning, match=f"{np.sum(unknown)} points were melted"):
+        result = SolidificationModel(tip_speed)(material)
+    assert np.all(np.isnan(np.asarray(result.extract("capture_time"))[unknown]))
 
 
 def test_needs_the_solidification_conditions():

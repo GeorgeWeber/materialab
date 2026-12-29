@@ -34,6 +34,8 @@ from materialite.models.model import Model
 from materialite.tensor import Orientation
 
 _SOLID, _LIQUID, _FRONT = 0, 1, 2
+# The tilt for which the model warns that the grid is too coarse for competition
+_TILT = np.deg2rad(20.0)
 _OFFSETS = np.array(
     [
         (i, j, k)
@@ -88,6 +90,29 @@ class SolidificationModel(Model):
     NaN where the material did not melt. A high capture undercooling marks a place
     where the front fell behind the liquidus.
 
+    A grain whose <100> direction is tilted by an angle psi from the direction of
+    cooling trails an aligned grain by the distance
+
+        (undercooling at V / cos(psi) - undercooling at V) / G,
+
+    with V the speed of the front, G the thermal gradient, and the undercooling that
+    at which the tip grows at the given speed. Grains compete only if this distance
+    is not below the grid spacing. On a coarser grid they grow side by side and the
+    selection of well aligned grains is under-predicted. In laser melting the
+    distance is below a micrometre: 0.27 micrometres for 20 degrees at 2e6 K/m and
+    0.05 m/s with the tip speed 1.09e-10 * undercooling ** 5.23. The model warns
+    when the distance for 20 degrees is below the spacing.
+
+    A point has 26 neighbors: those that share a face, an edge or a corner. A point
+    reached by two envelopes in the same time step joins the one it is deeper in.
+    Between two grains of the same orientation that is a tie which the nearer
+    neighbor wins, so their boundary does not follow the crystal. The Material is
+    not periodic: nothing grows across its sides.
+
+    If the Material has the field ``melt_count`` of ``SolidificationConditions``, the
+    model warns of points that were melted without known conditions of freezing.
+    They are not grown, and the grains around them grow from them as from solid.
+
     A melted point that no grain can reach, such as melt with no solid around it,
     stays liquid: its grain number is -1 and a warning says how many there are.
     """
@@ -110,6 +135,8 @@ class SolidificationModel(Model):
         liquidus_time = _last_event(material.extract("liquidus_time"))
         cooling_rate = _last_event(material.extract("cooling_rate"))
         melted = np.isfinite(liquidus_time) & np.isfinite(cooling_rate)
+        self._warn_of_unknown_conditions(material)
+        self._warn_of_coarse_grid(material, melted, liquidus_time, cooling_rate)
         grains = np.array(material.extract(self.grain_label))
         rotations = material.extract(self.orientation_label).rotation_matrix
 
@@ -142,6 +169,61 @@ class SolidificationModel(Model):
                 "capture_undercooling": capture_undercooling,
             }
         )
+
+
+    def _warn_of_unknown_conditions(self, material):
+        if "melt_count" not in material.get_fields():
+            return
+        events = material.extract("liquidus_time")
+        events = np.asarray(getattr(events, "components", events), dtype=float)
+        num_known = np.isfinite(events.reshape(len(events), -1)).sum(axis=1)
+        num_unknown = np.sum(np.asarray(material.extract("melt_count")) > num_known)
+        if num_unknown:
+            warnings.warn(
+                f"{num_unknown} points were melted without known conditions of "
+                "freezing, such as those still liquid at the end of a scan. They keep "
+                "their grains, and other grains grow from them as from solid."
+            )
+
+    def _warn_of_coarse_grid(self, material, melted, liquidus_time, cooling_rate):
+        if not np.any(melted):
+            return
+        grid = _Grid(material.dimensions, np.asarray(material.spacing, dtype=float))
+        slope = _get_liquidus_slope(grid, np.where(melted, liquidus_time, np.nan))
+        slowness = np.linalg.norm(slope[melted], axis=1)
+        moving = slowness > 0
+        if not np.any(moving):
+            return
+        front_speed = np.median(1 / slowness[moving])
+        gradient = np.median(cooling_rate[melted][moving] * slowness[moving])
+        tilted = _get_undercooling(self.tip_speed, front_speed / np.cos(_TILT))
+        aligned = _get_undercooling(self.tip_speed, front_speed)
+        distance = (tilted - aligned) / gradient
+        spacing = np.min(material.spacing)
+        if distance < spacing:
+            warnings.warn(
+                f"A grain tilted by {np.rad2deg(_TILT):.0f} degrees trails an aligned "
+                f"one by {distance:.3g} m at the median front speed and thermal "
+                f"gradient of this melt, less than the grid spacing of {spacing:.3g} "
+                "m. Grains this close in direction grow side by side on this grid, "
+                "and the selection of aligned grains is under-predicted."
+            )
+
+
+def _get_undercooling(tip_speed, speed):
+    """The undercooling at which a tip grows at a speed, by bisection."""
+    low, high = 0.0, 1.0
+    while tip_speed(np.array([high]))[0] < speed:
+        low, high = high, 2 * high
+        if high > 1.0e6:
+            return np.inf
+    for _ in range(60):
+        middle = 0.5 * (low + high)
+        if tip_speed(np.array([middle]))[0] < speed:
+            low = middle
+        else:
+            high = middle
+    return 0.5 * (low + high)
 
 
 def grow_grains(
@@ -193,6 +275,8 @@ def grow_grains(
     seeds = np.asarray(seeds, dtype=int)
     liquidus_time = np.where(melted, liquidus_time, np.nan)
     cooling_rate = np.where(melted, cooling_rate, np.nan)
+    if np.any(melted) and not np.all(cooling_rate[melted] > 0):
+        raise ValueError("The cooling rate of every melted point must be above zero.")
     smallest = np.min(spacing)
     # No envelope needs to reach further than the furthest neighbor
     reach = np.linalg.norm(spacing)
@@ -222,6 +306,8 @@ def grow_grains(
     front = np.empty(0, dtype=int)
     time = np.nanmin(liquidus_time) if np.any(melted) else 0.0
     step = np.inf
+    # When the next liquid neighbor of the front cools to the liquidus
+    next_liquidus = np.inf
     while True:
         # Start the points that have reached the liquidus
         end = np.searchsorted(liquidus_time[starters], time, side="right")
@@ -244,39 +330,57 @@ def grow_grains(
             time = liquidus_time[starters[num_started]]
             continue
 
-        # The longest step in which no envelope grows too far
+        # An envelope that covers all neighbors of its point has no need to grow. It
+        # waits for neighbors that are still above the liquidus, such as those that a
+        # later track melted, and its undercooling would otherwise grow without end
+        offsets = np.linalg.norm(centers[front] - grid.get_positions(front), axis=1)
+        growing = front[sizes[front] < np.sqrt(3) * (reach + offsets)]
         waiting = starters[num_started:]
-        growing = np.concatenate([front, waiting[state[waiting] == _LIQUID]])
-        step = 2 * step if np.isfinite(step) else _first_step(
-            tip_speed, undercooling, growing, time, smallest * step_fraction
-        )
-        while (
-            np.max(tip_speed(undercooling(growing, time + step))) * step
-            > step_fraction * smallest
-        ):
-            step = step / 2
-        if num_started < len(starters):
-            # Not far past the next point that starts to grow
-            next_start = liquidus_time[starters[num_started]]
-            step = min(step, max(next_start - time, 0.0) + 0.5 * step)
+        waiting = waiting[state[waiting] == _LIQUID]
+        if len(growing) + len(waiting) == 0:
+            # Nothing happens until the next neighbor cools to the liquidus
+            time = max(next_liquidus, np.nextafter(time, np.inf))
+            step = np.inf
+        else:
+            # The longest step in which no envelope grows too far
+            moving = np.concatenate([growing, waiting])
+            step = 2 * step if np.isfinite(step) else _first_step(
+                tip_speed, undercooling, moving, time, smallest * step_fraction
+            )
+            while (
+                np.max(tip_speed(undercooling(moving, time + step))) * step
+                > step_fraction * smallest
+            ):
+                step = step / 2
+            if num_started < len(starters):
+                # Not far past the next point that starts to grow
+                next_start = liquidus_time[starters[num_started]]
+                step = min(step, max(next_start - time, 0.0) + 0.5 * step)
+            if len(growing) == 0 and next_liquidus > time:
+                step = min(step, next_liquidus - time)
 
-        speed = 0.5 * (
-            tip_speed(undercooling(front, time))
-            + tip_speed(undercooling(front, time + step))
-        )
-        sizes[front] += speed * step
-        time = time + step
+            speed = 0.5 * (
+                tip_speed(undercooling(growing, time))
+                + tip_speed(undercooling(growing, time + step))
+            )
+            sizes[growing] += speed * step
+            time = time + step
 
         # Liquid neighbors below the liquidus whose centre an envelope has reached
         captors, captured, depth, local = [], [], [], []
         has_liquid = np.zeros(len(front), dtype=bool)
+        next_liquidus = np.inf
         front_rotations = rotations[crystal[front]]
         for offset in _OFFSETS:
             neighbors, exists = grid.get_neighbors(front, offset)
             liquid = exists & (state[neighbors] == _LIQUID)
             has_liquid |= liquid
             index = np.nonzero(liquid)[0]
-            index = index[liquidus_time[neighbors[index]] <= time]
+            cooled = liquidus_time[neighbors[index]] <= time
+            if not np.all(cooled):
+                later = liquidus_time[neighbors[index[~cooled]]]
+                next_liquidus = min(next_liquidus, later.min())
+            index = index[cooled]
             if len(index) == 0:
                 continue
             separation = grid.get_positions(neighbors[index]) - centers[front[index]]
@@ -348,6 +452,25 @@ def _get_new_envelopes(local, sizes, reach):
     new_centers = np.zeros_like(local)
     new_centers[rows, nearest] = signs[rows, nearest] * (sizes - new_sizes)
     return new_sizes, new_centers
+
+
+def _get_liquidus_slope(grid, liquidus_time):
+    """Gradient of the liquidus time in s/m, from the neighbors that have one."""
+    shape = tuple(grid.dimensions)
+    values = liquidus_time.reshape(shape)
+    slope = np.zeros((*shape, 3))
+    for axis in range(3):
+        along = np.moveaxis(values, axis, 0)
+        ahead = np.full_like(along, np.nan)
+        behind = np.full_like(along, np.nan)
+        ahead[:-1] = along[1:] - along[:-1]
+        behind[1:] = along[1:] - along[:-1]
+        both = np.isfinite(ahead) & np.isfinite(behind)
+        one = np.where(np.isfinite(ahead), ahead, behind)
+        one = np.where(np.isfinite(one), one, 0.0)
+        difference = np.where(both, 0.5 * (ahead + behind), one)
+        slope[..., axis] = np.moveaxis(difference, 0, axis) / grid.spacing[axis]
+    return slope.reshape(-1, 3)
 
 
 def _first_step(tip_speed, undercooling, points, time, distance):

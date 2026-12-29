@@ -1,14 +1,18 @@
-"""What every report's figures.py shares: results, figure style, and writing into the README."""
+"""What every report's figures.py shares: results, figure style, and writing into its pages."""
 
 import argparse
+import difflib
 import json
 import os
 import re
 import runpy
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+import numpy as np
 
 BLUE, ORANGE, GREY, INK, MUTED = "#257de0", "#f47230", "#c9c9c9", "#191919", "#666666"
 
@@ -49,27 +53,85 @@ def table(head, rows, align="--:"):
     return "\n".join("| " + " | ".join(str(c) for c in row) + " |" for row in lines)
 
 
-def fill(readme, blocks, values):
-    """Replace the generated blocks and numbers of a README. Fails if one has no place."""
-    text = readme.read_text()
-    for name, content in blocks.items():
-        pattern = rf"(<!-- auto:{name} -->\n).*?(\n<!-- /auto -->)"
-        text, count = re.subn(
-            pattern, lambda m: m[1] + "\n" + content + "\n" + m[2], text, flags=re.S
+def bound(value):
+    """An upper bound on a small difference, like 2×10⁻⁶."""
+    if value == 0:
+        return "0"
+    power = int(np.floor(np.log10(value)))
+    lead = int(np.ceil(value / 10.0**power - 1.0e-9))
+    if lead == 10:
+        lead, power = 1, power + 1
+    superscripts = str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹")
+    return f"{lead}×10{str(power).translate(superscripts)}"
+
+
+def test_counts(source, what):
+    """Run pytest on one exported branch and count the outcomes."""
+    environment = dict(os.environ, PYTHONPATH=source)
+    command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", what]
+    output = subprocess.run(
+        command, cwd=source, env=environment, capture_output=True, text=True
+    ).stdout.strip()
+    summary = output.splitlines()[-1]
+    found = re.findall(r"(\d+) (passed|failed|skipped|error)", summary)
+    counts = {word: int(n) for n, word in found}
+    return {k: counts.get(k, 0) for k in ("passed", "failed", "error", "skipped")}
+
+
+def describe(counts):
+    words = {"error": "errors" if counts["error"] > 1 else "error"}
+    return ", ".join(f"{v} {words.get(k, k)}" for k, v in counts.items() if v)
+
+
+def line_changes(before, after):
+    """Lines added and removed in materialite/ between two exported branches."""
+    before, after = Path(before), Path(after)
+    names = {
+        p.relative_to(root)
+        for root in (before, after)
+        for p in root.glob("materialite/**/*.py")
+    }
+    added = removed = 0
+    for name in names:
+        old, new = (
+            (root / name).read_text().splitlines() if (root / name).exists() else []
+            for root in (before, after)
         )
-        if count == 0:
-            raise ValueError(f"{readme} has no block called {name}")
-    for name, value in values.items():
-        pattern = rf"(<!--v:{name}-->).*?(<!--/v-->)"
-        text, count = re.subn(pattern, lambda m: m[1] + str(value) + m[2], text)
-        if count == 0:
-            raise ValueError(f"{readme} has no number called {name}")
-    readme.write_text(text)
+        for line in difflib.unified_diff(old, new, n=0, lineterm=""):
+            added += line.startswith("+") and not line.startswith("+++")
+            removed += line.startswith("-") and not line.startswith("---")
+    return {"added": added, "removed": removed}
 
 
-def run_readme_examples(readme):
-    """Run each Python block that follows <!-- run -->, so that the README can't go stale."""
-    blocks = re.findall(r"<!-- run -->\n```python\n(.*?)```", readme.read_text(), re.S)
+def fill(folder, blocks, values):
+    """Replace the generated blocks and numbers in a report's pages.
+
+    Fails if a block or number has no place on any page.
+    """
+    patterns = {
+        **{
+            (rf"(<!-- auto:{n} -->\n).*?(\n<!-- /auto -->)", n): f"\n{c}\n"
+            for n, c in blocks.items()
+        },
+        **{(rf"(<!--v:{n}-->).*?(<!--/v-->)", n): str(v) for n, v in values.items()},
+    }
+    missing = {name for _, name in patterns}
+    for page in sorted(Path(folder).glob("*.md")):
+        text = page.read_text()
+        for (pattern, name), content in patterns.items():
+            text, count = re.subn(
+                pattern, lambda m: m[1] + content + m[2], text, flags=re.S
+            )
+            if count:
+                missing.discard(name)
+        page.write_text(text)
+    if missing:
+        raise ValueError(f"no place in {folder} for {sorted(missing)}")
+
+
+def run_examples(page):
+    """Run each Python block that follows <!-- run -->, so that a page can't go stale."""
+    blocks = re.findall(r"<!-- run -->\n```python\n(.*?)```", page.read_text(), re.S)
     scope = {}
     for code in blocks:
         with tempfile.NamedTemporaryFile("w", suffix=".py") as file:
@@ -93,6 +155,7 @@ def main(folder, experiments, draw):
             print(f"running {name} ...", flush=True)
             results[name] = {"commits": commits, **experiments[name]()}
             path.write_text(json.dumps(results, indent=1) + "\n")
-        print(f"ran {run_readme_examples(Path(folder, 'README.md'))} README example(s)")
+        pages = sorted(Path(folder).glob("*.md"))
+        print(f"ran {sum(run_examples(p) for p in pages)} example(s)")
     style()
     draw(results)

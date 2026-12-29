@@ -1,10 +1,8 @@
 """Every number, table and figure in this report. Run it through reports/build.py."""
 
-import difflib
 import hashlib
 import os
 import pickle
-import re
 import subprocess
 import sys
 import tempfile
@@ -15,7 +13,7 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.colors import LinearSegmentedColormap, ListedColormap
+from matplotlib.colors import LinearSegmentedColormap
 
 import materialite
 import report
@@ -347,36 +345,36 @@ def unchanged():
     }
 
 
-def grow():
-    """A thin slab: compressed, unloaded, then left to grow."""
-    n, layers = 72, 4
+def memory():
+    """A thin polycrystal, compressed and then left to grow. What does it remember?"""
+    n = 224
     rng = np.random.default_rng(5)
-    slab = (
-        Material([n, n, layers])
-        .create_voronoi(num_regions=170, label="grain", rng=rng, periodic=True)
+    sheet = (
+        Material([n, n, 1])
+        .create_voronoi(num_regions=130, label="grain", rng=rng, periodic=True)
         .assign_random_orientations(region_label="grain", rng=rng)
     )
     squeeze = pull(crystal(), 0.02, step=0.002, axis="y", rate=-1.0)
-    worked = slab.run(squeeze, keep_history=True).run(unload(crystal()))
-    growth = GrainCoarseningModel(num_flip_attempts=150 * n * n * layers, seed=1)
-    grown = worked.run(growth)
-    renewed = grown.run(unload(crystal()), changed_crystals="soft")
+    states = [sheet.run(squeeze, keep_history=True).run(unload(crystal()))]
+    for seed, sweeps in enumerate((60, 220, 700), 1):
+        growth = GrainCoarseningModel(num_flip_attempts=sweeps * n * n, seed=seed)
+        grown = states[-1].run(growth)
+        states.append(grown.run(unload(crystal()), changed_crystals="soft"))
 
-    def middle(values):
-        return values.reshape(n, n, layers)[:, :, 1]
+    def maps(field):
+        return np.stack([array(s.extract(field)).reshape(n, n) for s in states])
 
-    def resistance(material):
-        return middle(array(material.extract("history_slip_resistances")).mean(1))
-
+    slip, grain = maps("history_accumulated_slip"), maps("grain")
+    darkest = float(np.percentile(slip[0], 99.5))
     np.savez_compressed(
-        HERE / "grains.npz",
-        grains_before=middle(array(slab.extract("grain"))).astype(np.int16),
-        grains_after=middle(array(grown.extract("grain"))).astype(np.int16),
-        resistance_before=resistance(worked).astype(np.float32),
-        resistance_after=resistance(renewed).astype(np.float32),
+        HERE / "memory.npz",
+        slip=np.round(255 * np.clip(slip / darkest, 0, 1)).astype(np.uint8),
+        grain=grain.astype(np.int16),
     )
-    changed = array(slab.extract("grain")) != array(grown.extract("grain"))
-    return {"changed": float(changed.mean())}
+    return {
+        "darkest": darkest,
+        "regrown": [float((grain[0] != g).mean()) for g in grain],
+    }
 
 
 def strength():
@@ -493,48 +491,34 @@ def cost():
     }
 
 
-def _pytest(source, what):
-    environment = dict(os.environ, PYTHONPATH=source)
-    command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", what]
-    output = subprocess.run(
-        command, cwd=source, env=environment, capture_output=True, text=True
-    ).stdout.strip()
-    summary = output.splitlines()[-1]
-    counts = {
-        w: int(n)
-        for n, w in re.findall(r"(\d+) (passed|failed|skipped|error)", summary)
-    }
-    return {k: counts.get(k, 0) for k in ("passed", "failed", "error", "skipped")}
-
-
 def tests():
     return {
-        "new": _pytest(os.environ["SOURCE_FEATURE"], "tests/test_history.py"),
-        "branch": _pytest(os.environ["SOURCE_FEATURE"], "tests"),
-        "main": _pytest(os.environ["SOURCE_MAIN"], "tests"),
+        "new": report.test_counts(
+            os.environ["SOURCE_FEATURE"], "tests/test_history.py"
+        ),
+        "branch": report.test_counts(os.environ["SOURCE_FEATURE"], "tests"),
+        "main": report.test_counts(os.environ["SOURCE_MAIN"], "tests"),
     }
 
 
 def size():
-    main, feature = (Path(os.environ[f"SOURCE_{r}"]) for r in ("MAIN", "FEATURE"))
-    names = {
-        p.relative_to(s) for s in (main, feature) for p in s.glob("materialite/**/*.py")
-    }
-    added = removed = 0
-    for name in names:
-        old, new = (
-            (s / name).read_text().splitlines() if (s / name).exists() else []
-            for s in (main, feature)
-        )
-        for line in difflib.unified_diff(old, new, n=0, lineterm=""):
-            added += line.startswith("+") and not line.startswith("+++")
-            removed += line.startswith("-") and not line.startswith("---")
-    return {"added": added, "removed": removed}
+    return report.line_changes(os.environ["SOURCE_MAIN"], os.environ["SOURCE_FEATURE"])
 
 
 EXPERIMENTS = {
     f.__name__: f
-    for f in (curve, halves, harder, unchanged, grow, strength, cut, cost, tests, size)
+    for f in (
+        curve,
+        halves,
+        harder,
+        unchanged,
+        memory,
+        strength,
+        cut,
+        cost,
+        tests,
+        size,
+    )
 }
 
 
@@ -543,7 +527,7 @@ EXPERIMENTS = {
 
 def draw_curve(results):
     data = results["curve"]
-    figure, axes = plt.subplots(figsize=(9.2, 4.4))
+    figure, axes = plt.subplots(figsize=(9.2, 3.5))
     start = [data["first"][0][-1], data["first"][1][-1]]
     one = [[0.0, *data["one"][0]], [0.0, *data["one"][1]]]
     continued = [[start[0], *data["continued"][0]], [start[1], *data["continued"][1]]]
@@ -573,33 +557,27 @@ def draw_curve(results):
     report.save(figure, HERE / "curve.svg")
 
 
-def draw_grains():
-    data = np.load(HERE / "grains.npz")
-    colours = np.random.default_rng(4).uniform(0.45, 0.95, (200, 3))
-    grain_map = ListedColormap(colours)
-    blue = LinearSegmentedColormap.from_list("blue", ["#eaf2fc", "#257de0", "#0c2f57"])
-    low, high = 143.0, float(np.ceil(data["resistance_before"].max()))
-    figure, axes = plt.subplots(1, 4, figsize=(10, 3.2), layout="constrained")
-    for ax, name, title in zip(
-        axes,
-        ["grains_before", "grains_after", "resistance_before", "resistance_after"],
-        [
-            "grains, compressed",
-            "grains, after growth",
-            "hardening, compressed",
-            'after growth, "soft"',
-        ],
-    ):
-        options = {"origin": "lower", "interpolation": "nearest"}
-        if name.startswith("grains"):
-            ax.imshow(data[name].T, cmap=grain_map, vmin=0, vmax=199, **options)
-        else:
-            image = ax.imshow(data[name].T, cmap=blue, vmin=low, vmax=high, **options)
-        ax.set_title(title, fontsize=11)
+def draw_memory(results):
+    data = np.load(HERE / "memory.npz")
+    copper = LinearSegmentedColormap.from_list(
+        "copper",
+        ["#fdf9f4", "#f2d3b4", "#d98e53", "#9c4a1d", "#53200a", "#1d0a03"],
+    )
+    figure, axes = plt.subplots(1, 4, figsize=(12, 3.25), layout="constrained")
+    for i, (ax, slip, grain) in enumerate(zip(axes, data["slip"], data["grain"])):
+        ax.imshow(slip.T, origin="lower", cmap=copper, vmin=0, vmax=255)
+        edge = np.zeros(grain.shape, bool)
+        edge[1:] |= grain[1:] != grain[:-1]
+        edge[:, 1:] |= grain[:, 1:] != grain[:, :-1]
+        lines = np.zeros(grain.shape + (4,))
+        lines[edge] = (0.1, 0.05, 0.02, 0.45)
+        ax.imshow(lines.transpose(1, 0, 2), origin="lower", interpolation="nearest")
+        share = 100 * results["memory"]["regrown"][i]
+        ax.set_title(
+            f"{share:.0f} % regrown" if i else "compressed", color=report.MUTED
+        )
         ax.set_axis_off()
-    bar = figure.colorbar(image, ax=axes[2:], orientation="horizontal", shrink=0.8)
-    bar.set_label("slip resistance, mean of 12 slip systems (MPa)")
-    figure.savefig(HERE / "grains.png", dpi=180, metadata={"Software": None})
+    figure.savefig(HERE / "memory.png", dpi=160, metadata={"Software": None})
     plt.close(figure)
 
 
@@ -628,21 +606,9 @@ def draw_strength(results):
     report.save(figure, HERE / "strength.svg")
 
 
-def exponent(value):
-    """An upper bound on a small difference, like 2×10⁻⁶."""
-    if value == 0:
-        return "0"
-    power = int(np.floor(np.log10(value)))
-    lead = int(np.ceil(value / 10.0**power - 1.0e-9))
-    if lead == 10:
-        lead, power = 1, power + 1
-    superscripts = str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹")
-    return f"{lead}×10{str(power).translate(superscripts)}"
-
-
 def draw(results):
     draw_curve(results)
-    draw_grains()
+    draw_memory(results)
     draw_strength(results)
 
     rows = results["halves"]["rows"]
@@ -655,7 +621,7 @@ def draw(results):
             "Largest difference",
         ],
         [
-            [n, f"{a:.1f}", f"{b:.1f}", f"{c:.1f}", exponent(w)]
+            [n, f"{a:.1f}", f"{b:.1f}", f"{c:.1f}", report.bound(w)]
             for n, a, b, c, w in rows
         ],
     )
@@ -665,26 +631,26 @@ def draw(results):
         [
             [
                 "Stretch direction turns from z to x halfway",
-                f"same as one run, within {exponent(h['turn'])}",
+                f"same as one run, within {report.bound(h['turn'])}",
             ],
             [
                 "Stress-controlled load, in 2 runs",
-                f"same as one run, within {exponent(h['stressed'])}",
+                f"same as one run, within {report.bound(h['stressed'])}",
             ],
             [
                 "Strain cycle, in 4 runs",
-                f"same as one run, within {exponent(h['cycled'])}",
+                f"same as one run, within {report.bound(h['cycled'])}",
             ],
             [
                 "Solver's default tolerances instead of tight ones",
-                f"same as one run, within {exponent(h['default'])}",
+                f"same as one run, within {report.bound(h['default'])}",
             ],
             [
                 "Material pickled and loaded between runs",
                 (
                     "identical"
                     if h["saved"] == 0
-                    else f"differs by {exponent(h['saved'])}"
+                    else f"differs by {report.bound(h['saved'])}"
                 ),
             ],
         ],
@@ -705,16 +671,12 @@ def draw(results):
     )
     t = results["tests"]
 
-    def counts(c):
-        words = {"error": "errors" if c["error"] > 1 else "error"}
-        return ", ".join(f"{v} {words.get(k, k)}" for k, v in c.items() if v)
-
     tests_table = report.table(
         ["Tests", "Result"],
         [
-            ["`tests/test_history.py` (new)", counts(t["new"])],
-            ["Whole suite on the branch", counts(t["branch"])],
-            ["Whole suite on `main`", counts(t["main"])],
+            ["`tests/test_history.py` (new)", report.describe(t["new"])],
+            ["Whole suite on the branch", report.describe(t["branch"])],
+            ["Whole suite on `main`", report.describe(t["main"])],
         ],
         align=":--",
     )
@@ -724,10 +686,8 @@ def draw(results):
     assert all(x == commits for x in everything), "results come from different commits"
     assert results["unchanged"]["same"], "scripts without a history give other numbers"
     values = {
-        "continued": f"{results['curve']['continued'][1][-1]:.0f}",
-        "one": f"{results['curve']['one'][1][-1]:.0f}",
-        "without": f"{results['curve']['without'][1][-1]:.0f}",
-        "changed": f"{100 * results['grow']['changed']:.0f}",
+        "worst": report.bound(max(r[4] for r in rows)),
+        "darkest": f"{100 * results['memory']['darkest']:.0f}",
         "swing": f"{g['rows'][-1][2] - g['rows'][-1][1]:.0f}",
         "share": f"{100 * g['rows'][-1][0]:.0f}",
         "sideways": f"{h['sideways']:.0f}",
@@ -748,7 +708,7 @@ def draw(results):
         "cut": cut_table,
         "tests": tests_table,
     }
-    report.fill(HERE / "README.md", blocks, values)
+    report.fill(HERE, blocks, values)
 
 
 if __name__ == "__main__":

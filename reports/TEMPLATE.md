@@ -1,44 +1,38 @@
-# Name: what it does, in a few words
+# Name: the idea in three words
 
-One line on Materialite, the independent fork, and that this is not part of Materialite or endorsed by NASA.
+*One line: an experimental feature, the fork, not part of Materialite or endorsed by NASA.*
 
-**Status:** prototype, fix or proposal · branch · [all reports](../README.md)
+**The one idea, in one sentence.**
 
-![What the figure shows, for readers who cannot see it.](lead.svg)
+![What the picture shows, for readers who cannot see it.](lead.png)
 
-*One lead figure. The caption says what was run and what to notice.*
-
-## Summary
-
-Three or four sentences: the problem, what the feature does, what was shown.
-
-## The problem
-
-For a materials scientist who has not seen this code. What goes wrong or cannot be done today.
+*Two sentences: what was run, and what to notice.*
 
 ## What you write
 
-The shortest code that uses it, then what its arguments mean.
+The few lines a user types.
 
-## How it works
+## The one equation
 
-The idea in words, with the equations that matter.
+The one that matters, and a sentence saying why it holds.
 
 ## Evidence
 
-What was measured, on what sizes, against what reference. Generated tables go between
-`<!-- auto:name -->` and `<!-- /auto -->`. Generated numbers go between `<!--v:name-->` and
-`<!--/v-->`, never at the start of a line.
+One figure or one table, and a sentence.
 
 ## Limits
 
-What was not measured, what fails, what the results do not show.
+Three short, honest bullets.
 
-## Status and how to try it
-
-Commits measured, how to install, a complete example marked `<!-- run -->` (build.py runs it),
-and the command that rebuilds the page.
+Status and commit. **[Measurements, details and how to try it](DETAILS.md)** · [all reports](../README.md)
 
 ## References
 
-Only sources that were opened and read, with what each one supports.
+Only sources that were opened and read.
+
+## Writing one
+
+Aim for a screen and a half before the references; everything longer goes in `DETAILS.md`.
+Generated tables sit between `<!-- auto:name -->` and `<!-- /auto -->`, generated numbers between
+`<!--v:name-->` and `<!--/v-->` (never at the start of a line), and `build.py` runs each Python
+block that follows `<!-- run -->`.

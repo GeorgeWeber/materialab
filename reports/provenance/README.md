@@ -20,7 +20,7 @@ One rule: where the crystal changed, the point is new material, without stress o
 
 ## The one equation
 
-A run stopped halfway and picked up again is the same run:
+A run stopped halfway and picked up again is the same run, if both take the same time steps:
 
 ```math
 \mathrm{run}_{t \to T} \circ \mathrm{run}_{0 \to t} \;=\; \mathrm{run}_{0 \to T}
@@ -40,7 +40,7 @@ For ten constitutive setups, one run and two agree to <!--v:worst-->3×10⁻⁶<
 - A point is either new or unchanged. A crystal turned on purpose counts as new, and there is no partial softening.
 - The rule for new material has not been compared with experiments.
 
-A tested prototype at commit [`4a08783`](https://github.com/GeorgeWeber/materialab/tree/4a08783).
+A tested prototype at commit [`4e3b0fb`](https://github.com/GeorgeWeber/materialab/tree/4e3b0fb).
 
 **[Measurements, details and how to try it](DETAILS.md)** · [all reports](../README.md)
 

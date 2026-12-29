@@ -1,7 +1,7 @@
 {
  "curve": {
   "commits": {
-   "feature": "4a08783",
+   "feature": "4e3b0fb",
    "main": "41a99c5"
   },
   "one": [
@@ -91,7 +91,7 @@
  },
  "halves": {
   "commits": {
-   "feature": "4a08783",
+   "feature": "4e3b0fb",
    "main": "41a99c5"
   },
   "rows": [
@@ -169,7 +169,7 @@
  },
  "harder": {
   "commits": {
-   "feature": "4a08783",
+   "feature": "4e3b0fb",
    "main": "41a99c5"
   },
   "turn": 1.0206707677820465e-05,
@@ -182,7 +182,7 @@
  },
  "unchanged": {
   "commits": {
-   "feature": "4a08783",
+   "feature": "4e3b0fb",
    "main": "41a99c5"
   },
   "same": true,
@@ -190,7 +190,7 @@
  },
  "strength": {
   "commits": {
-   "feature": "4a08783",
+   "feature": "4e3b0fb",
    "main": "41a99c5"
   },
   "never_worked": 378.2407723373583,
@@ -212,7 +212,7 @@
  },
  "cut": {
   "commits": {
-   "feature": "4a08783",
+   "feature": "4e3b0fb",
    "main": "41a99c5"
   },
   "rows": [
@@ -262,20 +262,20 @@
  },
  "cost": {
   "commits": {
-   "feature": "4a08783",
+   "feature": "4e3b0fb",
    "main": "41a99c5"
   },
   "bytes": 464.0,
-  "plain": 6.5569033789997775,
-  "kept": 6.599219504999837,
+  "plain": 6.621648716999971,
+  "kept": 6.744093535000047,
   "range": [
-   5.666248429000007,
-   6.948355716999686
+   6.283290908000026,
+   7.125808359999837
   ]
  },
  "tests": {
   "commits": {
-   "feature": "4a08783",
+   "feature": "4e3b0fb",
    "main": "41a99c5"
   },
   "new": {
@@ -285,7 +285,7 @@
    "skipped": 0
   },
   "branch": {
-   "passed": 411,
+   "passed": 412,
    "failed": 2,
    "error": 2,
    "skipped": 2
@@ -299,15 +299,15 @@
  },
  "size": {
   "commits": {
-   "feature": "4a08783",
+   "feature": "4e3b0fb",
    "main": "41a99c5"
   },
-  "added": 199,
-  "removed": 1
+  "added": 202,
+  "removed": 2
  },
  "memory": {
   "commits": {
-   "feature": "4a08783",
+   "feature": "4e3b0fb",
    "main": "41a99c5"
   },
   "darkest": 0.09594482116256788,

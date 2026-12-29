@@ -44,7 +44,7 @@ Published models don't all reset a new grain completely. For example, a full-fie
 
 ## Measurements
 
-All of this compares the software with itself. It shows that a chain of runs behaves like one run, not that the constitutive models agree with experiments. Measured on commit <!--v:feature-->`4a08783`<!--/v-->, compared with `main` at <!--v:main-->`41a99c5`<!--/v--> (Materialite 0.1.4).
+All of this compares the software with itself. It shows that a chain of runs behaves like one run, not that the constitutive models agree with experiments. Measured on commit <!--v:feature-->`4e3b0fb`<!--/v-->, compared with `main` at <!--v:main-->`41a99c5`<!--/v--> (Materialite 0.1.4).
 
 ### Two runs against one
 
@@ -92,7 +92,7 @@ Ten constitutive setups, run twice in a row without `remember`, give <!--v:field
 | Tests | Result |
 | --- | :-- |
 | `tests/test_memory.py` (new) | 17 passed |
-| Whole suite on the branch | 411 passed, 2 failed, 2 errors, 2 skipped |
+| Whole suite on the branch | 412 passed, 2 failed, 2 errors, 2 skipped |
 | Whole suite on `main` | 394 passed, 2 failed, 2 errors, 2 skipped |
 
 <!-- /auto -->
@@ -123,15 +123,15 @@ Along z, the region cut out with its memory is closer to the whole block than th
 | Cost | Measured |
 |---|---|
 | Memory | <!--v:bytes-->464<!--/v--> bytes per point for crystal plasticity, against 96 for stress and strain. For 128 × 128 × 128 points that is <!--v:gigabytes-->1.0<!--/v--> GB. |
-| Run time, 32 × 32 × 32 points | No difference beyond the noise: <!--v:kept_seconds-->6.6<!--/v--> s remembering, <!--v:plain_seconds-->6.6<!--/v--> s without (medians of 7 runs each, single runs from <!--v:fastest-->5.7<!--/v--> to <!--v:slowest-->6.9<!--/v--> s, one machine) |
-| Code | <!--v:added-->199<!--/v--> lines added and <!--v:removed-->1<!--/v--> removed in `materialite/` |
+| Run time, 32 × 32 × 32 points | No difference beyond the noise: <!--v:kept_seconds-->6.7<!--/v--> s remembering, <!--v:plain_seconds-->6.6<!--/v--> s without (medians of 7 runs each, single runs from <!--v:fastest-->6.3<!--/v--> to <!--v:slowest-->7.1<!--/v--> s, one machine) |
+| Code | <!--v:added-->202<!--/v--> lines added and <!--v:removed-->2<!--/v--> removed in `materialite/` |
 
 ## Limits
 
 - Only `SmallStrainFFT` reads and updates the memory. The Taylor model and the decoupled elasticity model warn and ignore it, and the GPU laser model refuses a material that has one.
 - A point is either new or unchanged. A crystal turned on purpose counts as new, and hardening cannot be lowered in part.
 - A change between two phases that have the same kind of law and the same orientation goes unnoticed.
-- "Same as one run" assumes the same time steps, and holds to within the solver's tolerances.
+- "Same as one run" assumes the same time steps, and holds to within the solver's tolerances. The length of the step is not remembered: if the solver had to shorten it in the first run, the second run begins with the long one again.
 - Nothing larger than 32 × 32 × 32 points was tried. Memory is counted from array sizes, not measured in a running process.
 - The rule for new material has not been compared with experiments.
 
@@ -140,7 +140,7 @@ Along z, the region cut out with its memory is closer to the whole block than th
 ```bash
 git clone https://github.com/GeorgeWeber/materialab
 cd materialab
-git checkout 4a08783
+git checkout 4e3b0fb
 pip install -e .
 ```
 
@@ -178,7 +178,7 @@ second = first.run(pull(0.003, 0.006))  # continues from the first
 print(second.extract("stress").mean().cartesian[2, 2], "MPa")
 ```
 
-A longer walk through, with grain growth between two runs, is in the demo notebook [`remembering.ipynb`](https://github.com/GeorgeWeber/materialab/blob/4a08783/docs/_sources/demos/remembering.ipynb).
+A longer walk through, with grain growth between two runs, is in the demo notebook [`remembering.ipynb`](https://github.com/GeorgeWeber/materialab/blob/4e3b0fb/docs/_sources/demos/remembering.ipynb).
 
 To rebuild every figure, table and number on this page (about 15 minutes on 4 cores), check out the `reports` branch with `main` and `feature/continue-steps` fetched, and run:
 

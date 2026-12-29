@@ -97,6 +97,24 @@ def test_ipf_corners_map_to_rgb_hcp(rotation_matrices_hcp):
     assert_allclose(blue, expected_blue, atol=1.0e-7)
 
 
+def test_ipf_colors_on_hcp_triangle_edge():
+    # every multiple of 30 degrees from [2 -1 -1 0] is on an edge of the triangle
+    azimuths = np.arange(12) * np.pi / 6
+    tilts = np.arange(1, 18) * np.pi / 36
+    euler_angles = [[0, tilt, azimuth] for tilt in tilts for azimuth in azimuths]
+    orientations = Orientation.from_euler_angles(euler_angles)
+    u = np.repeat(np.cos(tilts), 6)
+    vw = np.repeat(np.sin(tilts), 6)
+    zeros = np.zeros_like(u)
+    expected = np.sqrt(np.c_[u, zeros, vw] / np.maximum(u, vw)[:, np.newaxis])
+    expected_2110 = np.sqrt(np.c_[u, vw, zeros] / np.maximum(u, vw)[:, np.newaxis])
+
+    colors = get_ipf_colors([0, 0, 1], orientations, "hcp")
+    # the specimen z direction is at 90 degrees - azimuth in the crystal
+    assert_allclose(colors[0::2], expected, atol=1.0e-7)
+    assert_allclose(colors[1::2], expected_2110, atol=1.0e-7)
+
+
 def test_ipf_corners_stereographic_projection_cubic(rotation_matrices_cubic):
     direction = Vector(np.array([0, 0, 1]))
     orientations = Orientation(rotation_matrices_cubic)

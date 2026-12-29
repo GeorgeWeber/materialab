@@ -10,6 +10,8 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+import warnings
+
 import numpy as np
 from numba import njit
 from tqdm import trange
@@ -108,6 +110,11 @@ class RosenthalSolidificationModel(Model):
         - "Q" (float, default 285000): Activation energy for grain boundary mobility
         - "K_0" (float, default 0.2994): Reference mobility constant
         - "K_MC" (float, default 0.27695): Monte Carlo mobility constant
+
+        With these defaults coarsening is nearly off: a solid voxel gets about
+        5 flip attempts per second at the melt temperature (one Monte Carlo sweep
+        takes 0.19 s), and fewer where it is colder, so a scan that lasts
+        milliseconds changes few voxels. A lower Q or a higher K_0 gives more.
     time_step_duration : float, default 0.001
         Duration of each time step in seconds.
     time_steps : int, optional
@@ -214,6 +221,7 @@ class RosenthalSolidificationModel(Model):
         self.smoothing_steps = smoothing_steps
         self.potts_properties = potts_properties
         self.z_scale_factor = z_scale_factor
+        self._flip_attempts_carried = 0.0
 
         if time_steps is None:
             self.time_steps = (
@@ -239,10 +247,14 @@ class RosenthalSolidificationModel(Model):
 
         neighbors, distances = _get_neighbors(material)
         capture_distances = np.zeros(material.num_points)
+        # Coarsening flip attempts that did not make a whole one yet
+        self._flip_attempts_carried = 0.0
 
         # Initialize indices for liquid and mushy zone sites
         voxel_status = np.ones(material.num_points, dtype=np.int8) * 3
         melted = np.zeros(material.num_points, dtype=bool)
+        solid = self.get_solid(material)
+        voxel_status[solid == 0] = 0  # powder
 
         time_array = np.arange(self.time_steps) * self.time_step_duration
 
@@ -263,81 +275,107 @@ class RosenthalSolidificationModel(Model):
             )
         # Time loop
         old_scan_idx = -1
+        old_laser_z = None
+        full_mobility = np.ones(material.num_points)
         output_idx = 0
         for time_step in trange(self.time_steps):
             scan_idx = scan_indices[time_step]
 
-            if scan_idx < 0:
-                # Laser is not active at this time - use ambient temperature
-                temperature = Scalar(
-                    self.initial_temperature * np.ones(material.num_points), dims="p"
-                )
-                active_mask = np.zeros(material.num_points, dtype=bool)
-            else:
+            if scan_idx >= 0:
                 laser_position = laser_positions_array[time_step]
-
                 laser_z = laser_position.components[2]
-                active_mask = positions.components[:, 2] <= laser_z + 1.0e-9
 
-                if scan_idx != old_scan_idx:
-                    scan_direction = scan_directions[scan_idx]
-                    perp_direction = Vector([0, 0, 1]).cross(scan_direction)
-                    velocity = scan_velocities[scan_idx]
+                laser = (
+                    laser_position,
+                    scan_directions[scan_idx],
+                    powers[scan_idx],
+                    scan_velocities[scan_idx],
+                )
+
+                if scan_idx != old_scan_idx or laser_z != old_laser_z:
+                    active_mask = positions.components[:, 2] <= laser_z + 1.0e-9
+                    eligible_mask = active_mask.copy()
+                    # Layers that are not deposited yet have no grains to pass on
+                    deposited_status = np.where(active_mask, voxel_status, 0)
+                    # Only these voxels can melt or solidify before the next scan
+                    track_mask = self._find_track(positions, *laser)
+                    track_mask |= voxel_status != 3
+                    track_indices = np.where(track_mask & active_mask)[0]
+                    # Keeping the memory layout of positions makes calculations faster
+                    track_positions = Vector(
+                        np.asfortranarray(positions.components[track_indices]),
+                        dims="p",
+                    )
                     old_scan_idx = scan_idx
+                    old_laser_z = laser_z
 
-                # Calculate signed distance along travel direction
-                displacement = (positions - laser_position).components
-                displacement[:, -1] = displacement[:, -1] * self.z_scale_factor
-                displacement = Vector(displacement, dims="p")
+                track_temperature = self._get_temperature(track_positions, *laser)
+                temperature = _LazyTemperature(self, positions, laser)
+                update_voxels = True
+            else:
+                # While the laser is off, metal that is still liquid or mushy goes on
+                # freezing. Such metal is all in the track of the last scan
+                update_voxels = np.any((voxel_status == 1) | (voxel_status == 2))
+                if update_voxels:
+                    track_temperature, temperature = (
+                        Scalar(self.initial_temperature * np.ones(n), dims="p")
+                        for n in (len(track_indices), material.num_points)
+                    )
 
-                x_prime = displacement * scan_direction
-                distance = displacement.norm
-
-                temperature = self.rosenthal_temperature(
-                    x_prime=x_prime,
-                    R=distance,
-                    Qp=powers[scan_idx],
-                    v=velocity,
-                )
-
-                temperature[~active_mask] = self.initial_temperature
-
+            if update_voxels:
                 voxel_status = self._update_liquid_and_mushy_voxels(
-                    voxel_status, temperature, active_mask
+                    voxel_status, track_temperature, track_indices
                 )
-                melted |= voxel_status == 2
+                liquid_indices = track_indices[voxel_status[track_indices] == 2]
+                melted[liquid_indices] = True
+                # Growth into a voxel starts over when it melts again
+                capture_distances[liquid_indices] = 0.0
                 voxel_status, grain_ids, capture_distances, new_solid_indices = (
                     self._solidify_voxels(
                         voxel_status,
                         grain_ids,
-                        temperature,
+                        track_temperature,
                         capture_distances,
                         neighbors,
                         distances,
                         active_mask,
+                        track_indices,
                     )
                 )
-                # Layers that are not deposited yet have no grains to pass on
-                deposited_status = np.where(active_mask, voxel_status, 0)
+                deposited_status[track_indices] = voxel_status[track_indices]
                 for _ in range(self.smoothing_steps):
                     grain_ids = _potts_monte_carlo_flips(
                         grain_ids,
                         deposited_status,
                         neighbors,
-                        np.ones(len(grain_ids)),
+                        full_mobility,
                         new_solid_indices,
                     )
 
-                eligible_mask = (voxel_status == 3) & active_mask
+                eligible_mask[track_indices] = voxel_status[track_indices] == 3
+
                 grain_ids = self._coarsen_microstructure(
                     deposited_status, grain_ids, temperature, neighbors, eligible_mask
                 )
 
-            if self.output_times is not None:
-                if time_array[time_step] >= self.output_times[output_idx]:
-                    temperature_history_array[:, output_idx] = temperature.components
-                    grain_history_array[:, output_idx] = grain_ids
-                    output_idx += 1
+            is_output_time = (
+                self.output_times is not None
+                and time_array[time_step] >= self.output_times[output_idx]
+            )
+            if is_output_time or time_step == self.time_steps - 1:
+                if scan_idx < 0:
+                    # Laser is not active at this time - use ambient temperature
+                    temperature_field = Scalar(
+                        self.initial_temperature * np.ones(material.num_points),
+                        dims="p",
+                    )
+                else:
+                    temperature_field = self._get_temperature(positions, *laser)
+                    temperature_field[~active_mask] = self.initial_temperature
+            if is_output_time:
+                temperature_history_array[:, output_idx] = temperature_field.components
+                grain_history_array[:, output_idx] = grain_ids
+                output_idx += 1
 
         if self.output_times is not None:
             temperature_field = Scalar(temperature_history_array, dims="pt")
@@ -348,12 +386,20 @@ class RosenthalSolidificationModel(Model):
                 grain_id_label + "_history": grain_field,
             }
         else:
-            temperature_field = temperature
             new_fields = {
                 "temperature": temperature_field,
                 grain_id_label: grain_ids,
             }
 
+        if "solid" in material.get_fields():
+            solid[solid == 0] = 1.0  # powder that melted, unless it is still liquid
+            solid[voxel_status != 3] = 0.0
+            num_liquid = np.sum((voxel_status == 1) | (voxel_status == 2))
+            if num_liquid > 0:
+                warnings.warn(
+                    f"{num_liquid} points were still liquid at the end, so they are zero in the field solid. Give them time with a longer laser path (end_offset). A layer thicker than the depth of the melt pool never becomes solid."
+                )
+            new_fields["solid"] = solid
         new_material = forget(material, melted).create_fields(new_fields)
 
         if self.output_times is not None:
@@ -368,31 +414,83 @@ class RosenthalSolidificationModel(Model):
         K_0 = self.potts_properties["K_0"]
         K_MC = self.potts_properties["K_MC"]
 
-        mobility = (
+        get_mobility = lambda temperature: (
             Q
             * (temperature - self.melt_temperature)
             / (8.314 * temperature * self.melt_temperature)
         ).apply(np.exp)
-        num_flips = int(
-            (5.0e-6) ** 2
-            * K_MC
-            / K_0
-            * np.exp(Q / 8.314 / self.melt_temperature)
-            / self.time_step_duration
-        )
-
         active_indices = np.where(active_mask)[0]
         if len(active_indices) == 0:
             return grain_ids
+
+        # Monte Carlo sweeps per second at the melt temperature; one sweep is one
+        # flip attempt per solid voxel. The time of one sweep is
+        # dx^2 * K_MC / K_0 * exp(Q / (R * T))
+        sweeps_per_second = (
+            K_0 / ((5.0e-6) ** 2 * K_MC) * np.exp(-Q / 8.314 / self.melt_temperature)
+        )
+        # Attempts for this time step; the fraction left over goes to the next step
+        attempts = (
+            len(active_indices) * self.time_step_duration * sweeps_per_second
+            + self._flip_attempts_carried
+        )
+        num_flips = int(attempts)
+        self._flip_attempts_carried = attempts - num_flips
         selected_voxels = active_indices[
             np.random.randint(0, len(active_indices), size=num_flips)
         ]
 
+        # The mobility is only used where voxels are selected
+        needed_voxels = min(selected_voxels, active_indices, key=len)
+        mobility = np.empty(len(grain_ids))
+        mobility[needed_voxels] = get_mobility(temperature[needed_voxels]).components
+
         grain_ids = _potts_monte_carlo_flips(
-            grain_ids, voxel_status, neighbors, mobility.components, selected_voxels
+            grain_ids, voxel_status, neighbors, mobility, selected_voxels
         )
 
         return grain_ids
+
+    def _get_distances(self, positions, laser_position, scan_direction):
+        displacement = positions.components - laser_position.components
+        displacement[:, -1] = displacement[:, -1] * self.z_scale_factor
+        displacement = Vector(displacement, dims="p")
+
+        # Signed distance along travel direction, and distance from the laser
+        return displacement * scan_direction, displacement.norm
+
+    def _get_temperature(self, positions, laser_position, scan_direction, Qp, v):
+        x_prime, distance = self._get_distances(
+            positions, laser_position, scan_direction
+        )
+        return self.rosenthal_temperature(x_prime=x_prime, R=distance, Qp=Qp, v=v)
+
+    def _find_track(self, positions, laser_position, scan_direction, Qp, v):
+        """
+        Find all voxels that can melt while the laser moves along scan_direction.
+
+        Where the Rosenthal temperature is above the melt temperature,
+        exp(-v * (x' + R) / (2 * alpha)) > R / R_max, with
+        R_max = eta * Q / (2 * pi * k * (T_melt - T_0)). As x' + R >= 0, this needs
+        R < R_max, and the distance r from the line of the laser follows from
+        r^2 = R^2 - x'^2 <= 2 * R * (x' + R) < 2 * R * ln(R_max / R) * 2 * alpha / v,
+        which is never more than 4 * alpha * R_max / (e * v).
+        """
+        if self.initial_temperature >= self.melt_temperature:
+            return np.ones(len(positions), dtype=bool)
+        max_distance = (self.absorptivity * Qp) / (
+            2
+            * np.pi
+            * self.conductivity
+            * (self.melt_temperature - self.initial_temperature)
+        )
+        max_r_squared = 4 * self.diffusivity * max_distance / (np.e * v.components)
+        x_prime, distance = self._get_distances(
+            positions, laser_position, scan_direction
+        )
+        r_squared = distance.components**2 - x_prime.components**2
+        # The factor allows for rounding
+        return r_squared <= 1.001 * min(max_distance**2, max_r_squared)
 
     def rosenthal_temperature(
         self,
@@ -450,9 +548,7 @@ class RosenthalSolidificationModel(Model):
             / (self.absorptivity * Qp)
         )
 
-        idx = np.argmin(R.components)
-        if R.components[idx] == 0:
-            R[idx] = 1.0e-15
+        R[R.components == 0] = 1.0e-15
         R_inv = R ** (-1)
 
         temperature_norm = R_inv / N * (-M * (x_prime + R)).apply(np.exp)
@@ -467,17 +563,15 @@ class RosenthalSolidificationModel(Model):
 
         return temperature
 
-    def _update_liquid_and_mushy_voxels(self, voxel_status, temperature, active_mask):
+    def _update_liquid_and_mushy_voxels(self, voxel_status, temperature, voxels):
         # mushy: 1, liquid: 2, solid: 3
-        # Only update voxels within the active mask
-        liquid_idx = (temperature.components >= self.melt_temperature) & active_mask
-        new_mushy_idx = (
-            (temperature.components < self.melt_temperature)
-            & (voxel_status == 2)
-            & active_mask
+        # The temperature is only given for these voxels
+        liquid_idx = temperature.components >= self.melt_temperature
+        new_mushy_idx = (temperature.components < self.melt_temperature) & (
+            voxel_status[voxels] == 2
         )
-        voxel_status[liquid_idx] = 2
-        voxel_status[new_mushy_idx] = 1
+        voxel_status[voxels[liquid_idx]] = 2
+        voxel_status[voxels[new_mushy_idx]] = 1
         return voxel_status
 
     def _solidify_voxels(
@@ -489,10 +583,11 @@ class RosenthalSolidificationModel(Model):
         neighbors,
         distances,
         active_mask,
+        voxels,
     ):
-        # Find voxels in mushy zone that are also in active region
-        mushy_mask = (voxel_status == 1) & active_mask
-        mushy_indices = np.where(mushy_mask)[0]
+        # Find voxels in mushy zone
+        mushy_mask = voxel_status[voxels] == 1
+        mushy_indices = voxels[mushy_mask]
 
         if len(mushy_indices) == 0:
             return voxel_status, grain_ids, capture_distances, mushy_indices
@@ -502,7 +597,7 @@ class RosenthalSolidificationModel(Model):
         delta_capture = (
             self.a * (undercooling**self.b) * self.time_step_duration / 5.0e-6
         )
-        capture_distances[mushy_mask] += delta_capture
+        capture_distances[mushy_indices] += delta_capture
         mushy_neighbors = neighbors[mushy_indices]  # (num_mushy, 27)
         mushy_distances = distances[mushy_indices]  # (num_mushy, 27)
 
@@ -549,7 +644,7 @@ class RosenthalSolidificationModel(Model):
         )
         scan_velocities = scan_vectors.norm / durations
         scan_directions = scan_vectors.unit
-        powers = self.laser_path.powers[scan_indices]
+        powers = self.laser_path.powers
         return (
             laser_positions_array,
             scan_indices,
@@ -573,3 +668,15 @@ def _get_neighbors(material, neighborhood_distance=np.sqrt(3)):
     neighbors = np.roll(neighbors, -1)
     distances = np.roll(distances, -1)
     return neighbors, distances
+
+
+class _LazyTemperature:
+    """Temperature field that is calculated only for the voxels asked for."""
+
+    def __init__(self, model, positions, laser):
+        self.model = model
+        self.positions = positions
+        self.laser = laser
+
+    def __getitem__(self, voxels):
+        return self.model._get_temperature(self.positions[voxels], *self.laser)

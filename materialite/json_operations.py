@@ -29,7 +29,11 @@ class MaterialEncoder(json.JSONEncoder):
                 "dims": obj.dims_str,
             }
         elif isinstance(obj, Orientation):
-            return {"data": obj.rotation_matrix.tolist(), "type": type(obj).__name__}
+            return {
+                "data": obj.rotation_matrix.tolist(),
+                "type": type(obj).__name__,
+                "dims": obj.dims_str,
+            }
         elif isinstance(obj, (np.number, np.ndarray)):
             return {"data": obj.tolist()}
         return super().default(obj)
@@ -37,7 +41,8 @@ class MaterialEncoder(json.JSONEncoder):
 
 def decoder_object_hook(dct):
     data = dct.get("data", None)
-    if data is None:
+    if data is None or not dct.keys() <= {"data", "type", "dims"}:
+        # not written by MaterialEncoder
         return dct
     data_type = dct.get("type", None)
     dims = dct.get("dims", None)
@@ -69,7 +74,7 @@ def read_from_json(filename, decompress=False):
             origin = v["origin"]
             dimensions = v["dimensions"]
             spacing = v["spacing"]
-            continue
+            fields.update(v.get("fields", {}))
         elif k == "state":
             state = v
         elif k == "regional_fields":
@@ -111,7 +116,11 @@ def write_to_json(material, filename, compress=False):
                     material.extract_regional_field(k, l)
                 )
     for l in labels:
-        material_dict[l] = material.extract(l)
+        if l in ["metadata", "state", "regional_fields"]:
+            # these keys have another meaning at the top level of the file
+            material_dict["metadata"].setdefault("fields", {})[l] = material.extract(l)
+        else:
+            material_dict[l] = material.extract(l)
     json_material = json.dumps(material_dict, cls=MaterialEncoder)
     if compress:
         json_material = gzip.compress(json_material.encode("utf-8"))

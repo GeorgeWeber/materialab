@@ -25,7 +25,7 @@ from materialite.models import Model
 from materialite.models.memory import read_memory, write_memory
 from materialite.models.small_strain_fft.minres import minres
 from materialite.models.small_strain_fft.step_control import StepErrorControl
-from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor
+from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor, Scalar
 from scipy.fft import fftfreq, rfftfreq, rfftn, irfftn
 
 
@@ -59,9 +59,12 @@ class SmallStrainFFT(Model):
 
         self._sizes = None
         self._dimensions = None
+        self._spacing = None
         self._num_points = None
         self._projection = None
         self._G_type = None
+        self._solid = None
+        self._empty = None
 
     def run(
         self,
@@ -84,8 +87,9 @@ class SmallStrainFFT(Model):
         ----------
         remember : bool, default False
             If True, the Material remembers how it was deformed: later simulations start where
-            this one ended, so that two runs equal one run. They remember too. The load schedule
-            adds to the average strain, and its stresses replace the earlier ones.
+            this one ended, so that two runs equal one run, if they take the same time steps.
+            They remember too. The load schedule adds to the average strain, and its stresses
+            replace the earlier ones. For limits, see ``materialite.models.memory``.
         stress_error_tolerance : float, optional
             The error accepted in stress, as a fraction of the stress (e.g., 0.01). The solver
             then chooses its load steps from an estimate of their error. It is a goal calibrated
@@ -94,6 +98,7 @@ class SmallStrainFFT(Model):
         self._G_type = G_type
         self._sizes = material.sizes
         self._dimensions = material.dimensions
+        self._spacing = material.spacing
         self._num_points = material.num_points
         time = self.start_time
         time_tolerance = self.min_time_increment / 2.0
@@ -110,11 +115,14 @@ class SmallStrainFFT(Model):
 
         # Values that stay constant
         orientations = material.extract(orientation_label)
+        solid = self.get_solid(material)
+        self._solid = Scalar(solid, "p")
+        self._empty = Scalar(np.where(solid > 0, 0.0, 1.0), "p")
         self._projection = self._get_projection_operator()
         ndof = self._num_points * 6
 
         # Initialize
-        tangent = self._constitutive_model.initialize(orientations)
+        tangent = self._constitutive_model.initialize(orientations) * self._solid
         ref_stress = (
             tangent.mean("p") @ Order2SymmetricTensor([1.0e-10, 0, 0, 0, 0, 0])
         ).components[0]
@@ -122,6 +130,7 @@ class SmallStrainFFT(Model):
         strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         thermal_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         stiffness = tangent.copy()
+        birth_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         old_tangent = tangent.copy()
         old_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         old_stress = Order2SymmetricTensor.zero().repeat(self._num_points)
@@ -130,11 +139,13 @@ class SmallStrainFFT(Model):
         old_max_strain_increment = 0.0
         summed_von_mises_stress = 0.0
         time_step_id = 0
-        last = read_memory(material, self._constitutive_model, orientations, remember)
+        last, identities = read_memory(
+            material, self._constitutive_model, orientations, solid, remember
+        )
         if last is not None:
             # The last simulation counts as the first time step
-            strain, stress, thermal_strain = last
-            old_strain, old_stress, old_thermal_strain = (t.copy() for t in last)
+            strain, stress, thermal_strain, birth_strain = last
+            old_strain, old_stress, old_thermal_strain, _ = (t.copy() for t in last)
             summed_von_mises_stress = stress.dev.norm.mean().components * np.sqrt(1.5)
             time_step_id = 1
         control = None
@@ -196,6 +207,10 @@ class SmallStrainFFT(Model):
                 # left out if there is too little stiffness to make it
                 try:
                     estimate = tangent.mean().inv @ stress_increment
+                    # The iterations cannot correct strain-controlled components of the mean
+                    estimate = Order2SymmetricTensor(
+                        estimate.components * self.load_schedule.stress_mask
+                    )
                     if np.linalg.norm(estimate.components) <= largest_correction:
                         strain += estimate
                 except np.linalg.LinAlgError:
@@ -223,8 +238,10 @@ class SmallStrainFFT(Model):
                 self._logger.debug(f"global iteration {iteration}")
                 if iteration == 1:
                     stress, tangent, constit_iters = (
-                        self._constitutive_model.calculate_stress_and_tangent(
-                            strain - thermal_strain, guess_stress, time_increment
+                        self._calculate_stress_and_tangent(
+                            strain - thermal_strain - birth_strain,
+                            guess_stress,
+                            time_increment,
                         )
                     )
                     if not constit_iters:
@@ -266,8 +283,10 @@ class SmallStrainFFT(Model):
                 old_fluctuation_strain += fluctuation_strain
 
                 stress, tangent, constit_iters = (
-                    self._constitutive_model.calculate_stress_and_tangent(
-                        strain - thermal_strain, guess_stress, time_increment
+                    self._calculate_stress_and_tangent(
+                        strain - thermal_strain - birth_strain,
+                        guess_stress,
+                        time_increment,
                     )
                 )
                 if not constit_iters:
@@ -288,6 +307,11 @@ class SmallStrainFFT(Model):
                     time_step_id,
                 )
                 equilibrium_error = np.max(np.abs(b)) / stress_normalizer
+                # The linear solver leaves a b that is only rounding error as it is,
+                # so it counts as balanced, however tight the tolerance is
+                balanced = equilibrium_error < global_tolerance or np.linalg.norm(
+                    b
+                ) <= self._get_rounding_error(stress, stiffness, strain)
 
                 # Strain correction (mapped to stress to filter out zero-stiffness points)
                 max_stress_increment = np.max(
@@ -303,7 +327,7 @@ class SmallStrainFFT(Model):
                     scaled_strain_error * equilibrium_error / old_equilibrium_error
                 )
 
-                if equilibrium_error < global_tolerance and (
+                if balanced and (
                     scaled_strain_error < strain_correction_tolerance
                     or projected_scaled_strain_error < strain_correction_tolerance
                     or time_step_id == 0
@@ -395,13 +419,18 @@ class SmallStrainFFT(Model):
                     )
 
         if remember or last is not None:
+            # Metal that fills an empty point later has no stress in its present shape
+            empty = self._empty
             material = write_memory(
                 material,
                 self._constitutive_model,
+                identities,
                 orientations,
+                solid,
                 strain,
                 stress,
                 thermal_strain,
+                birth_strain * (1.0 - empty) + (strain - thermal_strain) * empty,
             )
         outputs = self._constitutive_model.postprocess(output_variables)
         outputs.update({"stress": stress, "strain": strain})
@@ -428,6 +457,20 @@ class SmallStrainFFT(Model):
     def _get_point_norm(self, tensor):
         # Root mean square over the points of the norm at each point
         return np.linalg.norm(tensor.components) / np.sqrt(self._num_points)
+
+    def _calculate_stress_and_tangent(self, strain, guess_stress, time_increment):
+        # Stresses are averages over each point, but the constitutive model needs the
+        # stress in its solid. The strain of an empty point has no meaning, so use zero.
+        stress, tangent, iterations = (
+            self._constitutive_model.calculate_stress_and_tangent(
+                strain * (1.0 - self._empty),
+                guess_stress / (self._solid + self._empty),
+                time_increment,
+            )
+        )
+        if iterations:
+            stress, tangent = stress * self._solid, tangent * self._solid
+        return stress, tangent, iterations
 
     def _get_stress_normalizer(self, mean_von_mises_stress, summed_von_mises_stress, ref_stress, time_step_id):
         time_avg_von_mises_stress = (
@@ -463,7 +506,9 @@ class SmallStrainFFT(Model):
         scale = np.linalg.norm(stress.components) + np.linalg.norm(
             (stiffness @ strain).components
         )
-        return np.finfo(float).eps * max(10.0 * scale, 1.0)
+        # The smallest number stands for zero stress, where the linear solver needs
+        # a limit above zero
+        return max(10.0 * np.finfo(float).eps * scale, np.finfo(float).tiny)
 
     def _get_fluctuation_strain(
         self, tangent, ndof, b, linear_solver_tolerance, rounding_error
@@ -554,6 +599,12 @@ class SmallStrainFFT(Model):
             qz[-1] = -qz[-1]
         frequencies = np.array(np.meshgrid(qx, qy, qz, indexing="ij")) * 2 * np.pi
         new_frequencies = np.zeros_like(frequencies)
+        # Derivatives scale with 1 / spacing, but only the ratios of the spacings matter
+        spacing = np.ones((3, 1, 1, 1))
+        active = self._dimensions > 1
+        if np.any(active):
+            active_spacing = self._spacing[active]
+            spacing[active, 0, 0, 0] = active_spacing / np.max(active_spacing)
         q0 = frequencies[0, ...]
         q1 = frequencies[1, ...]
         q2 = frequencies[2, ...]
@@ -575,9 +626,10 @@ class SmallStrainFFT(Model):
             new_frequencies[0, ...] = np.exp(1j * q0) - 1
             new_frequencies[1, ...] = np.exp(1j * q1) - 1
             new_frequencies[2, ...] = np.exp(1j * q2) - 1
-            return new_frequencies
+            return new_frequencies / spacing
         else:
             raise ValueError(f"invalid G_type: {self._G_type}")
+        new_frequencies = new_frequencies / spacing
         new_frequency_norms = np.linalg.norm(new_frequencies, axis=0)
         normalized_new_frequencies = np.divide(
             new_frequencies,

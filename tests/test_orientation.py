@@ -67,6 +67,23 @@ def test_rotation_vector_with_singleton_dimension():
     assert_allclose(rotation_vector.components, np.array([[0, 0, pi / 2]]))
 
 
+@pytest.mark.parametrize(
+    "axis",
+    [[0, 1, -1], [0, -1, 2], [1, 0, -1], [1, -1, 0], [1, -2, 3], [1, 0, 0], [0, 0, 1]],
+)
+def test_rotation_vector_half_turn(axis):
+    axis = np.array(axis) / np.linalg.norm(axis)
+    orientation = Orientation(2 * np.outer(axis, axis) - np.eye(3))
+    assert_allclose(orientation.rotation_vector.components, pi * axis, atol=1e-7)
+
+
+@pytest.mark.parametrize("angle", [1e-9, 1e-8, 1e-3, pi - 1e-5, pi - 2e-6])
+def test_rotation_vector_near_zero_and_half_turn(angle):
+    rotation_vector = angle * np.array([1, -2, 2]) / 3
+    orientation = Orientation.from_rotation_vector(rotation_vector)
+    assert_allclose(orientation.rotation_vector.components, rotation_vector, rtol=1e-8)
+
+
 def test_euler_angles_R22_equals_one():
     euler_angles = [pi / 6, 0, pi / 4]
     expected_euler_angles = [5 * pi / 12, 0, 0]
@@ -91,6 +108,30 @@ def test_euler_angles_R22_equals_minus_one():
     )
 
 
+def test_euler_angles_of_rotations_about_z():
+    angles = np.arange(-175, 180, 5) * pi / 180
+    rotation_vectors = np.c_[np.zeros((len(angles), 2)), angles]
+    orientations = Orientation.from_rotation_vector(rotation_vectors)
+    expected_euler_angles = np.c_[angles, np.zeros((len(angles), 2))]
+    assert_allclose(orientations.euler_angles, expected_euler_angles, atol=1e-14)
+
+
+@pytest.mark.parametrize("phi", [0, 1e-9, 1e-8, 2e-8, 1e-7, pi - 1e-7, pi])
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_euler_angles_with_rounding_near_gimbal_lock(seeded_rng, phi, dtype):
+    n = 1000
+    orientations = Orientation.random(n, rng=seeded_rng)
+    orientations = Orientation(orientations.rotation_matrix.astype(dtype))
+    euler_angles = np.c_[np.linspace(-3, 3, n), np.full(n, phi), np.ones(n)]
+    rotations = Orientation.from_euler_angles(euler_angles)
+    composed = orientations.inv @ (orientations @ rotations)
+    assert_allclose(
+        Orientation.from_euler_angles(composed.euler_angles).rotation_matrix,
+        composed.rotation_matrix,
+        atol=5e-8 if dtype == np.float64 else 1e-3,
+    )
+
+
 @pytest.mark.parametrize(
     "euler_angles", [[pi / 3, pi / 6, pi / 2], [pi / 2, pi / 3, pi / 6], [0, 0, 0]]
 )
@@ -105,6 +146,15 @@ def test_get_orientation_from_euler_angles_in_degrees():
     assert_allclose(euler_angles, orientation.euler_angles_in_degrees)
 
 
+def test_euler_angles_in_degrees_do_not_change_input():
+    euler_angles = np.array([[90.0, 60.0, 30.0], [10.0, 20.0, 30.0]])
+    original = euler_angles.copy()
+    first = Orientation.from_euler_angles(euler_angles, in_degrees=True)
+    second = Orientation.from_euler_angles(euler_angles, in_degrees=True)
+    assert_array_equal(euler_angles, original)
+    assert_array_equal(second.rotation_matrix, first.rotation_matrix)
+
+
 def test_get_orientations_from_euler_angles():
     euler_angles = [[pi / 3, pi / 6, pi / 2], [pi / 2, pi / 3, pi / 6], [0, 0, 0]]
     orientations = Orientation.from_euler_angles(euler_angles)
@@ -117,6 +167,45 @@ def test_initialize_with_orientations():
     orientations2 = Orientation(orientations)
     assert_allclose(orientations2.euler_angles, euler_angles)
     assert orientations2.dims_str == "p"
+
+
+def test_index_with_integer_and_list_keeps_order_of_dims(seeded_rng):
+    orientations = Orientation.random((2, 3, 3), rng=seeded_rng)
+    selected = orientations[0, :, [0, 2, 1]]
+    expected = orientations.rotation_matrix[0][:, [0, 2, 1]]
+    assert selected.dims_str == "st"
+    assert_array_equal(selected.rotation_matrix, expected)
+
+    orientations[1, :, [0, 2, 1]] = selected
+    assert_array_equal(orientations[1].rotation_matrix, orientations[0].rotation_matrix)
+
+
+def test_initialize_with_orientations_and_new_dims(seeded_rng):
+    orientations = Orientation.random(3, rng=seeded_rng)
+    orientations2 = Orientation(orientations, dims="s")
+    vectors = Vector([[1, 0, 0], [0, 1, 0], [0, 0, 1]])
+    assert orientations2.dims_str == "s"
+    assert vectors.rotate(orientations2).shape == (3, 3)
+    assert_array_equal(orientations2.rotation_matrix, orientations.rotation_matrix)
+
+
+def test_iteration_keeps_dims(seeded_rng):
+    orientations = Orientation.random((2, 3), rng=seeded_rng)
+    vectors = Vector([[1, 0, 0], [0, 1, 0], [0, 0, 1]], "s")
+    for i, orientation in enumerate(orientations):
+        assert orientation.dims_str == "s"
+        assert_array_equal(
+            vectors.rotate(orientation).components,
+            vectors.rotate(orientations[i]).components,
+        )
+
+
+def test_set_item_of_orientations_from_integer_matrices(seeded_rng):
+    orientations = Orientation([[[1, 0, 0], [0, 1, 0], [0, 0, 1]]] * 2)
+    orientation = Orientation.random(rng=seeded_rng)
+    orientations[1] = orientation
+    assert_array_equal(orientations[0].rotation_matrix, np.eye(3))
+    assert_array_equal(orientations[1].rotation_matrix, orientation.rotation_matrix)
 
 
 def test_get_random_orientation(seeded_rng):
@@ -271,9 +360,7 @@ def test_compose_orientations_with_burgers_orientation_relationship_s_dimension(
     cubic_symmetry,
 ):
     euler_angles = [[135.0, 90.0, 324.74]] * 2
-    orientation = Orientation.from_euler_angles(
-        euler_angles, in_degrees=True, dims="s"
-    )
+    orientation = Orientation.from_euler_angles(euler_angles, in_degrees=True, dims="s")
     variants = (cubic_symmetry[:3] @ orientation).reorder("ps")
     alpha_plane = Vector([0, 0, 1])
     beta_planes = np.array(

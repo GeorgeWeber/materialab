@@ -4,6 +4,16 @@ from materialite.models.laser_path import LaserPath
 from numpy.testing import assert_allclose, assert_array_equal
 
 
+def test_docstring_examples_run():
+    import doctest
+
+    import materialite.models.laser_path as laser_path
+
+    results = doctest.testmod(laser_path)
+    assert results.attempted > 0
+    assert results.failed == 0
+
+
 def test_single_line_scan():
     """Test creating a single line scan."""
     path = LaserPath.single_line_scan(
@@ -109,6 +119,39 @@ def test_from_segments():
     # Check second segment
     assert_array_equal(path.start_positions[1], [0.01, 0.001, 0])
     assert_array_equal(path.end_positions[1], [0, 0.001, 0])
+
+
+@pytest.mark.parametrize("key", ["time_delay", "delay"])
+def test_from_segments_delay_before_a_segment(key):
+    segments = [
+        {"start": [0, 0, 0], "end": [0.01, 0, 0], "velocity": 0.5, "power": 100},
+        {
+            "start": [0.01, 0.001, 0],
+            "end": [0, 0.001, 0],
+            "velocity": 0.5,
+            "power": 100,
+            key: 1.0,
+        },
+    ]
+    path = LaserPath.from_segments(segments)
+
+    assert_allclose(path.start_times, [0.0, 1.02])
+    assert_allclose(path.end_times, [0.02, 1.04])
+
+
+def test_from_segments_rejects_both_delay_keys():
+    segments = [
+        {
+            "start": [0, 0, 0],
+            "end": [0.01, 0, 0],
+            "velocity": 0.5,
+            "power": 100,
+            "time_delay": 1.0,
+            "delay": 1.0,
+        },
+    ]
+    with pytest.raises(ValueError, match="time_delay"):
+        LaserPath.from_segments(segments)
 
 
 def test_get_position_multi_segment():

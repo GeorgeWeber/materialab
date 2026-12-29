@@ -18,10 +18,24 @@ After ``material.run(model, remember=True)``, the Material has one more field, `
 later run of ``SmallStrainFFT`` starts from it and updates it. If the Material is cropped, so is
 its memory. Remove the field to start from undeformed material.
 
-There is one rule. Where the crystal changed since the last run, the point is new material: it
-has no stress in its present shape, and the starting values of its constitutive model, such as
-its yield stress. Elsewhere, starting values don't count. A model that makes new material without
-changing the crystal, such as one that melts it, says so with ``forget``.
+There is one rule. Where the crystal or its constitutive model changed since the last run, the
+point is new material: it has no stress in its present shape, and the starting values of its
+constitutive model, such as its yield stress. A model that makes new material without changing the
+crystal, such as one that melts it, says so with ``forget``.
+
+The same rule holds for metal that the field ``solid`` adds to a point, such as when a pore is
+filled: the metal that was there keeps its stress and hardening, and the new metal has none. A point
+has one state, so it is the average of the old and new metal, by their shares. That is exact for
+elasticity and approximate for hardening.
+
+A constitutive model is the same if it is of the same class, starts from the same values and
+belongs to the same phase. Its other properties may change, such as the stiffness if the next run
+is at another temperature.
+
+Two runs equal one run within the tolerances of the solver, if they take the same time steps. The
+solver may need shorter steps in the second run, because it starts without the last step as a
+first guess. A cropped Material is out of balance with its new surroundings, so its stresses
+change in the next run. Changing the fields ``strain`` and ``stress`` has no effect.
 
 A constitutive model needs one line to be remembered: ``memory = [...]``, with the names of the
 state variables that a time step starts from. ``update_state_variables`` must set all others that
@@ -29,34 +43,42 @@ change, such as old values.
 """
 
 import warnings
+import zlib
 
 import numpy as np
 from materialite.tensor import Order2SymmetricTensor, Scalar
 
-# The memory of a point: strain, stress, stress-free strain (e.g., thermal strain), rotation
-# matrix, and the state variables of its constitutive model, followed by NaN if others have more
-_ENDS = [6, 12, 18, 27]
-_ROTATION = slice(18, 27)
+# The memory of a point: strain, stress, thermal strain, birth strain (the strain, without the
+# thermal strain, at which the point became new material), rotation matrix, constitutive model
+# (see ``identify``), solid share, and the state variables of that model, followed by NaN if
+# others have more
+_ENDS = [6, 12, 18, 24, 33, 35, 36]
+_ROTATION = slice(24, 33)
 
 
 def write_memory(
-    material, constitutive_model, orientations, strain, stress, stress_free_strain
+    material,
+    constitutive_model,
+    identities,
+    orientations,
+    solid,
+    strain,
+    stress,
+    thermal_strain,
+    birth_strain,
 ):
-    parts = _get_parts(constitutive_model, material.num_points)
-    states = [_get_state(model, len(points)) for model, points in parts]
-    state = np.full((material.num_points, max(s.shape[1] for s in states)), np.nan)
-    for (_, points), s in zip(parts, states):
-        state[points, : s.shape[1]] = s
-    tensors = [t.components for t in (strain, stress, stress_free_strain)]
+    state = get_state(constitutive_model, material.num_points)
+    tensors = [t.components for t in (strain, stress, thermal_strain, birth_strain)]
     rotations = orientations.rotation_matrix.reshape(-1, 9)
-    memory = np.hstack([*tensors, rotations, state])
+    memory = np.hstack([*tensors, rotations, identities, solid[:, np.newaxis], state])
     return material.create_fields({"memory": Scalar(memory, "ps")})
 
 
-def read_memory(material, constitutive_model, orientations, remember):
+def read_memory(material, constitutive_model, orientations, solid, remember):
     """
     Give an initialized constitutive model the state that the Material remembers. Returns the last
-    strain, stress and stress-free strain, or None if the Material has no memory.
+    strain, stress, thermal strain and birth strain, or None if the Material has no memory, and
+    what ``identify`` says about the model, or None if there is nothing to remember.
     """
     if "memory" not in material.get_fields():
         if "strain" in material.get_fields():
@@ -64,29 +86,36 @@ def read_memory(material, constitutive_model, orientations, remember):
                 "This Material was deformed before, but doesn't remember it, so this simulation starts from "
                 "undeformed material. To start where the earlier one ended, run that one with remember=True."
             )
-        if remember:
-            # An error now, not after the simulation, if there is nothing to remember
-            _get_parts(constitutive_model, material.num_points)
-        return None
+        num_points = material.num_points
+        return None, identify(constitutive_model, num_points) if remember else None
+    identities = identify(constitutive_model, material.num_points)
     memory = material.extract("memory").components
-    strain, stress, stress_free_strain, rotations, state = np.split(
+    *last, rotations, last_identities, last_solid, state = np.split(
         memory, _ENDS, axis=1
     )
+    last_solid = last_solid[:, 0]
     changes = np.abs(rotations - orientations.rotation_matrix.reshape(-1, 9))
     is_same = np.all(changes < 1.0e-6, axis=1)
-    num_values = np.sum(~np.isnan(state), axis=1)
+    # NaN fits everything: a model without phases can become one of several phases
+    changes = np.abs(identities / last_identities - 1.0)
+    is_same &= ~np.any(changes > 1.0e-9, axis=1)
+    # The metal that is still there, as a share of each point, and of the metal in it now
+    kept = np.where(is_same, np.minimum(solid, last_solid), 0.0)
+    old = (kept / np.where(solid > 0, solid, 1.0))[:, np.newaxis]
     for model, points in _get_parts(constitutive_model, material.num_points):
         new_state = _get_state(model, len(points))
-        is_same[points] &= num_values[points] == new_state.shape[1]
-        same = is_same[points]
-        if np.any(same):
-            new_state[same] = state[points[same], : new_state.shape[1]]
+        share = old[points]
+        stored = state[points, : new_state.shape[1]]
+        all_old, partly = share[:, 0] == 1, (share[:, 0] > 0) & (share[:, 0] < 1)
+        new_state[all_old] = stored[all_old]
+        new_state[partly] = (share * stored + (1.0 - share) * new_state)[partly]
         _set_state(model, new_state)
 
     if not np.any(is_same):
         raise ValueError(
             "The Material remembers other crystals or another constitutive model at every point. "
-            "Remove its field 'memory' to start from undeformed material."
+            "Remove its field 'memory' to start from undeformed material. A constitutive model is the same if "
+            "it is of the same class, starts from the same values and belongs to the same phase."
         )
     if not np.all(is_same):
         warnings.warn(
@@ -94,9 +123,30 @@ def read_memory(material, constitutive_model, orientations, remember):
             "They start as new material, without stress or hardening. If they are the same crystals, give them "
             "the orientations of the last simulation."
         )
-    stress[~is_same] = 0.0
-    stress_free_strain[~is_same] = strain[~is_same]
-    return [Order2SymmetricTensor(t, "p") for t in (strain, stress, stress_free_strain)]
+    strain, stress, thermal_strain, birth_strain = last
+    # Stress is an average over the point, so it only drops if metal was removed
+    stress *= (kept / np.where(last_solid > 0, last_solid, 1.0))[:, np.newaxis]
+    birth_strain[:] = old * birth_strain + (1.0 - old) * (strain - thermal_strain)
+    return [Order2SymmetricTensor(t, "p") for t in last], identities
+
+
+def identify(constitutive_model, num_points):
+    """
+    Two numbers for the constitutive model of each point, which must be initialized: one for its
+    class and the values that it starts from, and one for its phase, or NaN if there are no phases.
+    """
+    identities = np.full((num_points, 2), np.nan)
+    phases = getattr(constitutive_model, "phases", [None])
+    parts = _get_parts(constitutive_model, num_points)
+    for (model, points), phase in zip(parts, phases):
+        state = _get_state(model, len(points))
+        num_values = state.shape[1]
+        seed = zlib.crc32(f"{type(model).__name__} {num_values}".encode())
+        weights = np.random.default_rng(seed).random(num_values + 1)
+        identities[points, 0] = weights[0] + np.nansum(state * weights[1:], axis=1)
+        if phase is not None:
+            identities[points, 1] = zlib.crc32(str(phase).encode())
+    return identities
 
 
 def forget(material, points):
@@ -115,6 +165,21 @@ def warn_if_unused(model, material):
         )
 
 
+def get_state(constitutive_model, num_points):
+    """What a constitutive model remembers at each point, followed by NaN if others have more."""
+    parts = _get_parts(constitutive_model, num_points)
+    states = [_get_state(model, len(points)) for model, points in parts]
+    all_states = np.full((num_points, max(s.shape[1] for s in states)), np.nan)
+    for (_, points), state in zip(parts, states):
+        all_states[points, : state.shape[1]] = state
+    return all_states
+
+
+def set_state(constitutive_model, state):
+    for model, points in _get_parts(constitutive_model, len(state)):
+        _set_state(model, state[points])
+
+
 def _get_parts(constitutive_model, num_points):
     """Constitutive models with their points. Multiphase has one for each phase."""
     models = getattr(constitutive_model, "models", [constitutive_model])
@@ -124,23 +189,24 @@ def _get_parts(constitutive_model, num_points):
             raise ValueError(
                 f"{type(model).__name__} can't be remembered: it has no list 'memory' of state variables."
             )
-        for name in model.memory:
-            variable = model.state_variables[name]
-            if "p" not in variable.dims_str:
-                model.state_variables[name] = variable.repeat(len(points))
     return [(m, np.asarray(i)) for m, i in zip(models, indices)]
 
 
+def _get_variables(model, num_points):
+    """What a constitutive model remembers, with a value at each point."""
+    variables = [model.state_variables[name] for name in model.memory]
+    return [v if "p" in v.dims_str else v.repeat(num_points) for v in variables]
+
+
 def _get_state(model, num_points):
-    variables = [model.state_variables[name].components for name in model.memory]
-    values = [v.reshape(num_points, -1) for v in variables]
+    variables = _get_variables(model, num_points)
+    values = [v.components.reshape(num_points, -1) for v in variables]
     return np.hstack([np.empty((num_points, 0)), *values])
 
 
 def _set_state(model, state):
     end = 0
-    for name in model.memory:
-        variable = model.state_variables[name]
+    for name, variable in zip(model.memory, _get_variables(model, len(state))):
         start, end = end, end + variable.components[0].size
         values = state[:, start:end].reshape(variable.components.shape)
         model.state_variables[name] = type(variable)(values, variable.dims_str)

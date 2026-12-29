@@ -6,7 +6,13 @@ from materialite.models.small_strain_fft import Elastic, LoadSchedule, SmallStra
 from materialite.models.small_strain_fft.temperature_history import TemperatureHistory
 from numpy.testing import assert_allclose
 
-from materialite import Material, Order2SymmetricTensor, Order4SymmetricTensor, Scalar
+from materialite import (
+    Material,
+    Order2SymmetricTensor,
+    Order4SymmetricTensor,
+    Orientation,
+    Scalar,
+)
 
 STIFFNESS = Order4SymmetricTensor.from_cubic_constants(168e3, 121e3, 75e3)
 
@@ -75,3 +81,32 @@ def test_free_thermal_expansion_does_not_iterate_on_rounding_error(polycrystal, 
     iterations = linear_solver_iterations(caplog)
     assert len(iterations) >= 10
     assert max(iterations) < 30
+    model(polycrystal, global_tolerance=1.0e-10)
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_hydrostatic_stress_meets_a_tight_tolerance(seed):
+    # Cubic crystals strain equally in all directions under a hydrostatic stress, so
+    # the first guess is exact. With no von Mises stress the error is measured against
+    # a tiny stress that rounding cannot get below
+    orientations = Orientation.random(6, rng=np.random.default_rng(seed))
+    material = Material(dimensions=[6, 1, 1]).create_fields(
+        {"orientation": orientations}
+    )
+    pressure = Order2SymmetricTensor([1.0, 1.0, 1.0, 0, 0, 0])
+    model = SmallStrainFFT(
+        load_schedule=LoadSchedule.from_constant_rates(
+            Order2SymmetricTensor.zero(), pressure, np.ones(6)
+        ),
+        constitutive_model=Elastic(
+            Order4SymmetricTensor.from_cubic_constants(243.3, 156.7, 117.8)
+        ),
+    )
+    for global_tolerance in (1.0e-8, 1.0e-10):
+        stress = model(material, global_tolerance=global_tolerance).extract("stress")
+        assert_allclose(
+            stress.components,
+            np.tile(pressure.components, (6, 1)),
+            rtol=0,
+            atol=1.0e-12,
+        )

@@ -278,3 +278,84 @@ def test_periodicity(elastic_model):
         double_data = np.sort(stress_double[indices_double[i]])
         assert_allclose(half_data, data)
         assert_allclose(double_data, data)
+
+
+@pytest.mark.parametrize("axial_stress", [100.0, -100.0])
+@pytest.mark.parametrize("initial_time_increment", [1.0, 0.25])
+def test_applied_strain_and_nonzero_stress(axial_stress, initial_time_increment):
+    # Strain applied in x, stress applied in z, zero stress otherwise
+    modulus = 200.0e3
+    poisson = 0.3
+    applied_strain = 0.001
+    stiffness = Order4SymmetricTensor.from_isotropic_constants(
+        modulus=modulus, shear_modulus=modulus / (2 * (1 + poisson))
+    )
+    load_schedule = LoadSchedule.from_constant_rates(
+        Order2SymmetricTensor([applied_strain, 0, 0, 0, 0, 0]),
+        Order2SymmetricTensor([0, 0, axial_stress, 0, 0, 0]),
+        np.array([0, 1, 1, 1, 1, 1]),
+    )
+    model = SmallStrainFFT(
+        load_schedule=load_schedule,
+        initial_time_increment=initial_time_increment,
+        constitutive_model=Elastic(stiffness),
+    )
+    material = Material(dimensions=[2, 3, 4]).create_uniform_field(
+        "orientation", Orientation.identity()
+    )
+    material = model(material, linear_solver_tolerance=1.0e-10)
+    stress_x = modulus * applied_strain + poisson * axial_stress
+    expected_stress = [stress_x, 0, axial_stress, 0, 0, 0]
+    expected_strain = [
+        applied_strain,
+        -poisson * (stress_x + axial_stress) / modulus,
+        (axial_stress - poisson * stress_x) / modulus,
+        0,
+        0,
+        0,
+    ]
+    stress = material.extract("stress").mean().components
+    strain = material.extract("strain").mean().components
+    assert_allclose(stress, expected_stress, atol=1.0e-6)
+    assert_allclose(strain, expected_strain, atol=1.0e-11)
+
+
+@pytest.mark.parametrize("G_type", ["staggered", "rotated", "continuum", "centered"])
+def test_unequal_spacing(G_type):
+    # A stiff square in the center of a square domain responds equally in x and y,
+    # also if there are more points in y than in x
+    dimensions = np.array([16, 32, 1])
+    spacing = 32 / dimensions
+    material = (
+        Material(dimensions=dimensions, spacing=spacing, origin=spacing / 2)
+        .create_uniform_field("orientation", Orientation.identity())
+        .create_uniform_field("phase", 1)
+        .insert_feature(
+            Box(min_corner=[8, 8, None], max_corner=[24, 24, None]),
+            fields={"phase": 2},
+        )
+    )
+    stiffness = Order4SymmetricTensor.from_isotropic_constants(
+        modulus=1.0, shear_modulus=0.4
+    )
+    constitutive_model = Multiphase.from_material(
+        material,
+        phase_label="phase",
+        phases=[1, 2],
+        constitutive_models=[Elastic(stiffness), Elastic(stiffness * 100.0)],
+    )
+    axial_stresses = []
+    for i in range(2):
+        strain_rate = np.zeros(6)
+        strain_rate[i] = 1.0
+        load_schedule = LoadSchedule.from_constant_rates(
+            Order2SymmetricTensor(strain_rate),
+            Order2SymmetricTensor.zero(),
+            np.zeros(6),
+        )
+        model = SmallStrainFFT(
+            load_schedule=load_schedule, constitutive_model=constitutive_model
+        )
+        stress = model(material, G_type=G_type).extract("stress")
+        axial_stresses.append(stress.mean().components[i])
+    assert_allclose(axial_stresses[0], axial_stresses[1], rtol=0.02)

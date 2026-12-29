@@ -54,6 +54,27 @@ class ConvolutionMicrostructureGPUModel(Model):
     - A warning is issued at the start of a run if the window is shallower than
       about twice the depth heat penetrates while the beam passes, because the
       reflection then affects the melt pool itself.
+
+    The solidification front moves by capture: a mushy voxel beside a solid one
+    gathers a capture distance of ``a_dendrite * undercooling**b_dendrite`` [m/s]
+    times the time step, and turns solid when that reaches its neighbor.
+
+    - The front takes a whole number of time steps to cross a voxel, because what
+      is left of the distance after a capture is not carried to the next voxel.
+      Its speed is ``dx / (n * dt)``, with ``n`` the number of steps the growth
+      law needs for one voxel, rounded up. That is at or below the speed of the
+      law: at 80 K, 5 um voxels and a 4.5 us step the default law gives 0.98 m/s
+      and the front moves at 0.56 m/s (two steps a voxel).
+    - The front never moves faster than one voxel per time step, ``dx / dt``
+      (1.11 m/s in that example), however large the undercooling. Where the
+      front has to keep up with a faster isotherm, use a shorter path step.
+
+    Nucleation is off unless ``nucleation_density`` [sites per m^3] is above
+    zero. Each voxel is then a nucleation site with probability
+    ``nucleation_density * dx**3``, which must not be above 1, and each site
+    nucleates at its own undercooling, drawn from a normal distribution with mean
+    ``nucleation_undercooling`` and standard deviation
+    ``nucleation_undercooling_std`` [K].
     """
 
     def __init__(
@@ -267,7 +288,8 @@ class ConvolutionMicrostructureGPUModel(Model):
         # own undercooling at which it nucleates
         self._all_orientations = self.orientations
         self._num_nucleation_sites = 0
-        if self.nucleation_density <= 0:
+        self._check_nucleation_settings()
+        if self.nucleation_density == 0:
             return None
 
         # Not the random numbers that filled the spins outside the original domain
@@ -297,6 +319,38 @@ class ConvolutionMicrostructureGPUModel(Model):
             np.concatenate([supplied, supplied[self._nucleus_supplied_spin]]),
             self.orientations.dims_str,
         )
+        return None
+
+    def _check_nucleation_settings(self):
+        density = self.nucleation_density
+        if not np.isfinite(density) or density < 0:
+            raise ValueError(
+                f"nucleation_density is {density}, but it is a number of sites per "
+                "m^3: zero for no nucleation, or above zero."
+            )
+        site_probability = density * self.dx**3
+        # One site in every voxel is allowed, also when round-off puts it just above
+        if site_probability > 1 + 1e-9:
+            # The highest density, rounded down so that the number shown is allowed
+            highest = 1 / self.dx**3
+            digit = 10.0 ** (np.floor(np.log10(highest)) - 2)
+            highest = np.floor(highest / digit) * digit
+            raise ValueError(
+                f"nucleation_density is {density} per m^3, which is "
+                f"{site_probability:.3g} sites per voxel of {self.dx} m. A voxel is "
+                f"one site at most, so use {highest:.3g} per m^3 or less."
+            )
+        if not np.isfinite(self.nucleation_undercooling):
+            raise ValueError(
+                f"nucleation_undercooling is {self.nucleation_undercooling}, but it "
+                "is a temperature difference in K."
+            )
+        spread = self.nucleation_undercooling_std
+        if not np.isfinite(spread) or spread < 0:
+            raise ValueError(
+                f"nucleation_undercooling_std is {spread}, but a standard deviation "
+                "is zero or above."
+            )
         return None
 
     def _split_nucleated_spins(self, spins):
@@ -1208,20 +1262,22 @@ class ConvolutionMicrostructureGPUModel(Model):
 
     def _warn_if_z_range_is_shallow(self, material, laser):
         dx = material.spacing[0]
-        # The window is the z_range voxels below the current layer, cut off at
-        # the bottom of the domain. Use the highest layer in the path.
+        # The window is the z_range voxels below the current layer, cut off at the
+        # top and at the bottom of the material. Use the highest layer in the path.
         top_layer = int(np.round((np.max(laser.z_pos) - material.origin[2]) / dx))
-        top_layer = min(top_layer, material.dimensions[2])
         if self.z_range >= top_layer:
-            return None  # the window reaches the bottom of the domain
+            return None  # the window reaches the bottom of the material
 
-        window_depth = self.z_range * dx
+        # A layer above the material leaves that much less of the window inside it
+        voxels_above = max(top_layer - material.dimensions[2], 0)
+        window_depth = max(self.z_range - voxels_above, 0) * dx
         beam_diameter = 2 * max(laser.beam_x_radius, laser.beam_y_radius)
-        transit_time = beam_diameter / laser.laser_velocity
+        transit_time = beam_diameter / _scan_speed(laser)
         required_depth = 2 * np.sqrt(4 * self.thermal_diffusivity * transit_time)
 
         if window_depth < required_depth:
-            suggested = min(int(np.ceil(required_depth / dx)), top_layer)
+            suggested = int(np.ceil(required_depth / dx)) + voxels_above
+            suggested = min(suggested, top_layer)
             warnings.warn(
                 f"z_range={self.z_range} voxels gives a thermal window "
                 f"{window_depth * 1e6:.0f} um deep, but heat penetrates about "
@@ -1361,6 +1417,36 @@ def indices_3d_to_1d(input_array, domain_shape):
     Nz = domain_shape[2]
 
     return i * (Ny * Nz) + j * Nz + k
+
+
+def _scan_speed(laser):
+    """The speed of the beam along its path while it is on [m/s].
+
+    Taken from the path itself, because an imported path need not move at the
+    laser_velocity the LaserBeam was made with.
+    """
+    # An imported path may be held on the GPU
+    x, y, time, power = (
+        _on_cpu(values)
+        for values in (laser.x_pos, laser.y_pos, laser.time, laser.beam_power)
+    )
+    distance = np.hypot(np.diff(x), np.diff(y))
+    duration = np.diff(time)
+    # The steps that end with the beam on, also those where it stays in place
+    beam_on = (power[1:] > 0) & (duration > 0)
+    if not np.any(beam_on) or distance[beam_on].sum() == 0:
+        return laser.laser_velocity
+    # The usual speed of a step. Jumps between scan lines do not move it
+    speed = float(np.median(distance[beam_on] / duration[beam_on]))
+    if speed == 0:
+        # The beam mostly stays in place and hops on: take its speed overall
+        speed = float(distance[beam_on].sum() / duration[beam_on].sum())
+    return speed
+
+
+def _on_cpu(values):
+    """A NumPy array of values that may be a CuPy array."""
+    return cp.asnumpy(values)
 
 
 class Domain:
@@ -1888,6 +1974,14 @@ class LaserBeam:
         )
 
     def heat_input(self, x, y, z, voxel_volume=None):
+        """The heat the beam puts into each point of a grid [W/m^3].
+
+        x, y and z must be the coordinates of a regular 3D grid, as np.meshgrid
+        gives with indexing="ij": three arrays of one shape, where x changes only
+        along the first axis, y along the second and z along the third. The beam
+        is worked out along each axis on its own, so a grid in another axis order
+        gives a wrong result, and 1D lists of points are not accepted.
+        """
         # The volume of one point of the grid that x, y and z belong to. The
         # spacing the laser was built with is only right for that grid.
         if voxel_volume is None:

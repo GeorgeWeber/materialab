@@ -10,6 +10,8 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+import copy
+
 import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor
@@ -18,7 +20,11 @@ from materialite import Order2SymmetricTensor, Order4SymmetricTensor
 class Multiphase:
     def __init__(self, phases, models, indices, num_points):
         self.phases = phases
-        self.models = models
+        # A model holds the state of its own points, so phases cannot share one
+        self.models = [
+            copy.deepcopy(m) if any(m is n for n in models[:i]) else m
+            for i, m in enumerate(models)
+        ]
         self.indices = indices
         self.num_points = num_points
         self.available_state_variables = []
@@ -104,9 +110,9 @@ class Multiphase:
                 data_vm = m.state_variables.get(v, None)
                 if data_vm is None:
                     continue
-                try:
-                    data_v[i] = data_vm
-                except ValueError:
+                if isinstance(shape_v, list):
                     data_v[i, : data_vm.shape[-1]] = data_vm
+                else:
+                    data_v[i] = data_vm
             outputs[v] = data_v
         return outputs

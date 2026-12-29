@@ -6,6 +6,7 @@ from materialite.models.rosenthal_solidification_model import (
     _potts_monte_carlo_flips,
 )
 from materialite.tensor import Scalar
+from numba import njit
 from numpy.testing import assert_allclose, assert_array_equal
 
 
@@ -257,6 +258,34 @@ def test_laser_movement(small_material):
     assert not np.allclose(temp_1, temp_2)
 
 
+def test_each_scan_uses_its_own_power(small_material):
+    def run(powers):
+        laser_path = LaserPath.from_segments(
+            [
+                {
+                    "start": [0, y, 0.009],
+                    "end": [0.01, y, 0.009],
+                    "velocity": 1.0,
+                    "power": power,
+                }
+                for y, power in zip([0, 0.005], powers)
+            ]
+        )
+        # One output time during each scan
+        model = RosenthalSolidificationModel(
+            laser_path, time_step_duration=0.0005, output_times=[0.005, 0.015]
+        )
+        return model.run(small_material).extract("temperature").components
+
+    temperature = run([75, 25])
+    high_power = run([75, 75])
+    low_power = run([25, 25])
+
+    assert np.any(high_power[:, 1] != low_power[:, 1])
+    assert_array_equal(temperature[:, 0], high_power[:, 0])
+    assert_array_equal(temperature[:, 1], low_power[:, 1])
+
+
 def test_model_with_raster_scan(small_material):
     """Test model with a raster scan pattern."""
     laser_path = LaserPath.raster_scan(
@@ -285,6 +314,65 @@ def test_model_with_raster_scan(small_material):
     assert_array_equal(
         output_times + [laser_path.total_time], new_material.state["time_history"]
     )
+
+
+@njit
+def seed_numba(seed):
+    np.random.seed(seed)
+
+
+@pytest.mark.parametrize("initial_temperature", [300.0, 1300.0, 1700.0])
+@pytest.mark.parametrize("velocity, power", [(0.05, 10.0), (0.96, 40.0), (5.0, 100.0)])
+@pytest.mark.parametrize("height_change", [0, 10.0])
+def test_calculating_only_the_track_changes_nothing(
+    initial_temperature, velocity, power, height_change, mocker
+):
+    material = Material(
+        dimensions=[20, 20, 12], spacing=[5.0e-6] * 3
+    ).create_random_integer_field("grain", 1, 10000)
+    # The second scan starts while the first track is still liquid, and leaves the block
+    points = [
+        [[-50, 20, 40], [150, 80, 40 + height_change], power],
+        [[120, 50, 55], [-500, 20, 55], 2 * power],
+    ]
+    path = LaserPath.from_segments(
+        [
+            {
+                "start": np.array(start) * 1.0e-6,
+                "end": np.array(end) * 1.0e-6,
+                "velocity": velocity,
+                "power": scan_power,
+            }
+            for start, end, scan_power in points
+        ]
+    )
+    model = RosenthalSolidificationModel(
+        path,
+        initial_temperature=initial_temperature,
+        thermophysical_properties={
+            "conductivity": 29.6,
+            "diffusivity": 4.79e-6,
+            "absorptivity": 0.46,
+            "melt_temperature": 1609.0,
+        },
+        solidification_properties={"prefactor": 1.2e-5, "exponent": 2.6},
+        time_step_duration=5.0e-6 / velocity,
+    )
+
+    def run():
+        np.random.seed(0)
+        seed_numba(0)
+        new_material = model.run(material)
+        return [new_material.extract("grain"), new_material.extract("temperature")]
+
+    grains, temperature = run()
+    mocker.patch.object(model, "_find_track", lambda x, *_: np.ones(len(x), bool))
+    expected_grains, expected_temperature = run()
+
+    if initial_temperature < 1609.0:  # The hottest block stays liquid
+        assert np.any(grains != material.extract("grain"))
+    assert_array_equal(grains, expected_grains)
+    assert_array_equal(temperature.components, expected_temperature.components)
 
 
 def test_model_with_multi_segment_path(small_material):
@@ -316,6 +404,56 @@ def test_model_with_multi_segment_path(small_material):
 
     assert isinstance(temperature, Scalar)
     assert np.all(temperature.components >= model.initial_temperature)
+
+
+def count_coarsening_attempts(model, mocker, num_solid, num_steps):
+    import materialite.models.rosenthal_solidification_model as module
+
+    counts = []
+
+    def counting_flips(grain_ids, voxel_status, neighbors, mobility, selected):
+        counts.append(len(selected))
+        return grain_ids
+
+    mocker.patch.object(module, "_potts_monte_carlo_flips", counting_flips)
+    num_points = 2 * num_solid
+    solid = np.arange(num_points) < num_solid
+    model._flip_attempts_carried = 0.0
+    for _ in range(num_steps):
+        model._coarsen_microstructure(
+            np.where(solid, 3, 1),
+            np.arange(num_points),
+            Scalar(np.full(num_points, 1000.0), dims="p"),
+            np.full((num_points, 1), -1),
+            solid,
+        )
+    return counts
+
+
+def test_coarsening_attempts_follow_the_time_step_and_the_solid_voxels(model, mocker):
+    # One sweep, an attempt for every solid voxel, takes
+    # dx^2 * K_MC / K_0 * exp(Q / (R * T_melt)) of real time, with dx = 5 um
+    sweeps_per_second = (
+        0.2994 / (5.0e-6**2 * 0.27695) * np.exp(-285000 / 8.314 / 1500.0)
+    )
+    for time_step_duration in [0.001, 0.004]:
+        model.time_step_duration = time_step_duration
+        counts = count_coarsening_attempts(model, mocker, num_solid=500, num_steps=40)
+        expected = 500 * 40 * time_step_duration * sweeps_per_second
+        assert expected > 40  # enough for the count to mean something
+        assert sum(counts) == pytest.approx(expected, abs=1.0)
+        # No step is more than one attempt away from its share
+        assert max(counts) - min(counts) <= 1
+
+    # Twice the solid voxels get twice the attempts
+    counts = count_coarsening_attempts(model, mocker, num_solid=1000, num_steps=40)
+    assert sum(counts) == pytest.approx(2 * expected, abs=1.0)
+
+
+def test_coarsening_is_off_when_K_0_is_zero(model, mocker):
+    model.potts_properties = {"Q": 285000, "K_0": 0.0, "K_MC": 0.27695}
+    counts = count_coarsening_attempts(model, mocker, num_solid=500, num_steps=5)
+    assert counts == [0] * 5
 
 
 def test_laser_off_time_handling(small_material):
@@ -394,3 +532,81 @@ def test_layers_not_yet_deposited_pass_on_no_grains():
     result = model.run(material)
 
     assert_array_equal(result.extract("grain")[z_id <= 6], 1)
+
+
+def test_liquid_solidifies_while_laser_is_off():
+    """Test that melted voxels solidify after the end of the scan."""
+    d = 5.0e-6
+    material = Material(dimensions=[3, 1, 1], spacing=[d, d, d])
+    material = material.create_fields({"grain": np.array([1, 2, 3])})
+    dt = 1.0e-5
+    growth_speed = 0.005  # 100 time steps per voxel
+    # The scan melts the middle voxel
+    laser_path = LaserPath.single_line_scan([d, -1e-5, 0], [d, 1e-5, 0], 1.0, 0.5)
+
+    def run(time_steps):
+        model = RosenthalSolidificationModel(
+            laser_path=laser_path,
+            solidification_properties={
+                "prefactor": growth_speed / 1200**2,
+                "exponent": 2,
+            },
+            time_step_duration=dt,
+            time_steps=time_steps,
+        )
+        return model.run(material).extract("grain")
+
+    assert_array_equal(run(100), [1, 2, 3])
+    assert run(105)[1] in [1, 3]
+
+
+def test_nothing_happens_while_the_laser_is_off_and_all_is_solid():
+    """Test that time steps without laser and liquid don't even use random numbers."""
+    d = 5.0e-6
+    material = Material(dimensions=[3, 1, 1], spacing=[d, d, d])
+    material = material.create_fields({"grain": np.array([1, 2, 3])})
+    laser_path = LaserPath.single_line_scan([d, -1e-5, 0], [d, 1e-5, 0], 1.0, 0.5)
+
+    def next_random_number(time_steps):
+        model = RosenthalSolidificationModel(
+            laser_path=laser_path,
+            solidification_properties={"prefactor": 0.005 / 1200**2, "exponent": 2},
+            time_step_duration=1.0e-5,
+            time_steps=time_steps,
+        )
+        np.random.seed(0)
+        model.run(material)
+        return np.random.random()
+
+    assert next_random_number(150) == next_random_number(200)
+
+
+def test_remelted_voxel_takes_full_time_to_solidify():
+    """Test that growth into a voxel starts over when the voxel melts again."""
+    d = 5.0e-6
+    material = Material(dimensions=[3, 1, 1], spacing=[d, d, d])
+    material = material.create_fields({"grain": np.array([1, 2, 3])})
+    dt = 1.0e-5
+    growth_speed = 0.005  # 100 time steps per voxel
+    start, end = [d, -1e-5, 0], [d, 1e-5, 0]
+    # The first and third scans melt the middle voxel, the others are too far away
+    laser_path = LaserPath.from_list(
+        [
+            LaserPath.single_line_scan(start, end, 1.0, 0.5),
+            LaserPath.single_line_scan([1, 1, 1], [1 + 87e-5, 1, 1], 1.0, 1e-9, 2.5e-5),
+            LaserPath.single_line_scan(start, end, 1.0, 0.5, 90 * dt),
+            LaserPath.single_line_scan([1, 1, 1], [2, 1, 1], 1.0, 1e-9, 92.5 * dt),
+        ]
+    )
+    model = RosenthalSolidificationModel(
+        laser_path=laser_path,
+        solidification_properties={"prefactor": growth_speed / 1200**2, "exponent": 2},
+        time_step_duration=dt,
+        time_steps=250,
+        output_times=np.append((np.arange(250) - 0.5) * dt, 10.0),
+    )
+
+    grain_history = model.run(material).extract("grain_history").components[1, :250]
+
+    first_solid_step = np.flatnonzero(grain_history != 2)[0]
+    assert abs(first_solid_step - 92 - 100) <= 1

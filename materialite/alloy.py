@@ -37,7 +37,7 @@ Conventions:
 
 Choices that change the result:
 
-- Solute drag is on by default, with the coefficient 24/35 of [1]_ (``SOLUTE_DRAG``). For Ni-5Nb
+- Solute drag is on in full by default: the coefficient is the 24/35 of [1]_ (``SOLUTE_DRAG``). For Ni-5Nb
   at 2e6 K/m, going from ``drag=0`` to 24/35 raises the undercooling at 0.05 m/s from 29.3 to
   32.9 K, moves the end of the law from 0.193 to 0.263 m/s, and lowers the speed at 30 K from
   0.057 to 0.035 m/s.
@@ -77,7 +77,7 @@ import numpy as np
 from scipy.constants import R as GAS_CONSTANT
 from scipy.special import exp1
 
-# The solute drag coefficient of Tourret et al. 2023, between 0 (none) and 1
+# The solute drag coefficient of Tourret et al. 2023 goes from 0 (no drag) to 24/35 (full drag)
 SOLUTE_DRAG = 24.0 / 35.0
 
 # --------------------------------------------------------------------------------------------
@@ -326,7 +326,7 @@ def tip_kinetics(
     trapping : bool, default True
         Whether partition coefficients and slopes depend on the speed of the interface.
     drag : float, default 24/35
-        Solute drag coefficient. In [1]_, it is 0 without solute drag and 24/35 with it. The
+        Solute drag coefficient, from 0 for no solute drag to 24/35 for full drag [1]_. The
         choice matters at high speeds. For Ni-5Nb at 2e6 K/m, 0 and 24/35 give undercoolings of
         29.3 and 32.9 K at 0.05 m/s.
 
@@ -366,9 +366,9 @@ def tip_kinetics(
     if not np.all(V > 0) or not G >= 0:
         raise ValueError("Speeds should be above 0, and the gradient 0 or more")
     heat = (alloy.latent_heat, alloy.heat_capacity, alloy.thermal_diffusivity)
-    if free and None in heat:
+    if free and (None in heat or not (heat[0] >= 0 and heat[1] > 0 and heat[2] > 0)):
         raise ValueError(
-            f"A free dendrite needs the latent heat, heat capacity, and thermal diffusivity of {alloy.name}"
+            f"A free dendrite needs the latent heat, heat capacity, and thermal diffusivity of {alloy.name}, none of them negative"
         )
     T, planar = np.full(V.shape, alloy.liquidus), np.zeros(V.shape, dtype=bool)
     for _ in range(100):
@@ -594,6 +594,8 @@ class TabulatedLaw:
         """
         speed = np.asarray(speed, dtype=float)
         found = _read(speed, self.speeds, self.undercoolings)
+        # Not above the last point by a rounding error, which a call would take as above the law
+        found = np.minimum(found, self.undercoolings[-1])
         return np.where(speed > self.speeds[-1], np.inf, found)[()]
 
     def fit(self, slowest, fastest=None):
@@ -673,7 +675,8 @@ def growth_law(
     -----
     The law can be far from a power law that is used in its place. For Ni-5Nb at 2e6 K/m and an
     undercooling of 30 K, it gives 0.035 m/s, which is about six times the 0.0058 m/s of
-    ``1.09e-10 * undercooling ** 5.23``.
+    ``1.09e-10 * undercooling ** 5.23``. The ratio changes with undercooling: it is 39 at 10 K,
+    12 at 20 K, and 4.4 at 40 K. Neither law has been validated for Inconel 718.
 
     Between its points, the law is off from ``tip_kinetics`` by less than 0.5 % in speed at a given
     undercooling, and by less than 0.004 K at a given speed. These are the largest errors for the
@@ -737,6 +740,8 @@ def _read(x, known, wanted):
 def _interface(alloy, V, T, trapping=True, drag=0.0):
     """Each solute with its D, k, and slope at a front of speed V and temperature T."""
     V = np.asarray(V, dtype=float)
+    if not 0.0 <= drag <= SOLUTE_DRAG:
+        raise ValueError("The solute drag coefficient should be from 0 to 24/35")
     parts = []
     for s in alloy.solutes:
         D = s.get_diffusivity(T) * np.ones_like(V)

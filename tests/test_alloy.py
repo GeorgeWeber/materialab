@@ -524,3 +524,24 @@ def test_undercooling_of_a_speed_can_be_found_by_bisection():
         else:
             high = middle
     assert high == pytest.approx(law.undercooling(0.05), rel=1.0e-6)
+
+
+@pytest.mark.parametrize("drag", [np.nan, -5.0, 3.0])
+def test_solute_drag_outside_its_range_is_refused(drag):
+    with pytest.raises(ValueError, match="from 0 to 24/35"):
+        tip_kinetics(NI_NB, 0.05, 2.0e6, drag=drag)
+    with pytest.raises(ValueError, match="from 0 to 24/35"):
+        absolute_stability(NI_NB, drag=drag)
+
+
+@pytest.mark.parametrize("name", ["latent_heat", "thermal_diffusivity"])
+def test_free_dendrite_refuses_negative_heat_properties(name):
+    with pytest.raises(ValueError, match="none of them negative"):
+        tip_kinetics(replace(NI_NB, **{name: -1.0}), 0.05, free=True)
+
+
+def test_undercooling_of_the_last_speed_is_not_above_the_law():
+    for gradient in np.geomspace(1.0e5, 1.0e7, 25):
+        law = growth_law(NI_NB, gradient, above="raise", num_speeds=150)
+        assert law.undercooling(law.top[1]) <= law.top[0]
+        assert law(law.undercooling(law.top[1])) == pytest.approx(law.top[1])

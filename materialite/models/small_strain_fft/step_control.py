@@ -25,7 +25,8 @@ The estimate is the larger of two numbers, relative to the stress:
    half, where the first number can be zero although the error is not.
 
 It cannot see a load or temperature that turns around and comes back between the
-quarter points of a step. Use max_time_increment to rule that out.
+quarter points of a step. To rule that out, limit both initial_time_increment and
+max_time_increment: the second alone does not shorten the first step.
 """
 
 import numpy as np

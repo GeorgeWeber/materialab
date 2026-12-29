@@ -47,7 +47,7 @@ fitted
 assumed
     Chosen without a source. The note says why.
 placeholder
-    Stands in until a real value is found. It warns whenever it is read.
+    Stands in until a real value is found. It warns the first time it is read.
 
 A sheet records where a number came from. It cannot show that the number is right.
 """
@@ -126,7 +126,7 @@ class Record:
 
 class Curve:
     """
-    A record as a function of its argument, for NumPy or CuPy arrays or one number.
+    A record as a function of its argument, for arrays, lists or one number.
 
     ``num_asked`` and ``num_outside`` count the values it was asked for and how many
     of them were outside the valid range.
@@ -142,22 +142,20 @@ class Curve:
         is_array = hasattr(argument, "clip") and hasattr(argument, "shape")
         x = argument if is_array else np.asarray(argument, dtype=float)
         limits = self.record.range
-        self.num_asked += int(x.size)
         outside = None
         if limits is not None:
             low, high = limits
             outside = (x < low) | (x > high)
             num_outside = int(outside.sum())
-            if num_outside:
-                self._meet_outside(num_outside, int(x.size))
-                x = x.clip(low, high)
-            else:
-                outside = None
-        result = self.evaluate(x)
-        if outside is not None and self.record.outside == "nan":
-            result = result * 1.0
-            result[outside] = np.nan
-        return result if is_array else float(result)
+        self.num_asked += int(x.size)
+        if outside is None or not num_outside:
+            result = self.evaluate(x)
+        else:
+            self._meet_outside(num_outside, int(x.size))
+            result = self.evaluate(x.clip(low, high))
+            if self.record.outside == "nan":
+                result = _module(x).where(outside, np.nan, result)
+        return float(result) if np.isscalar(argument) else result
 
     def evaluate(self, x):
         """The value at x, without looking at the valid range."""
@@ -174,6 +172,12 @@ class Curve:
         for coefficient in reversed(record.coefficients):
             result = result * x + coefficient
         return result
+
+    def is_outside(self, low, high=None):
+        """Whether an argument, or any part of a span of it, is outside the range."""
+        limits = self.record.range
+        high = low if high is None else high
+        return limits is not None and bool(low < limits[0] or high > limits[1])
 
     def _meet_outside(self, num_outside, num_asked):
         record = self.record
@@ -232,42 +236,47 @@ class Sheet:
         return self._records[name]
 
     def at(self, name, argument):
-        """The value at a temperature (or other argument) or an array of them."""
+        """The value at a temperature (or other argument), or at an array of them."""
         record = self.record(name)
-        result = self._curve(record)(argument)
-        if np.isscalar(argument):
-            how = f"at {argument:g} {record.argument_units}"
-        else:
-            how = "at an array"
-        return self._finish(record, result, how)
+        curve = self._curve(record)
+        result = curve(argument)
+        if not np.isscalar(argument):
+            self._read(record, None, "at an array")
+            return result
+        how = f"at {argument:g} {record.argument_units}"
+        return self._read(record, result, how + _mark(curve, argument))
 
     def mean(self, name, low, high):
         """The mean value between two temperatures (or other arguments), as a float."""
         record = self.record(name)
         curve = self._curve(record)
-        limits = record.range
-        edges = {float(low), float(high)}
-        if limits is not None:
-            if low < limits[0] or high > limits[1]:
-                curve._meet_outside(1, 1)
-            edges |= {e for e in limits if low < e < high}
-        if record.kind == "table":
-            edges |= {t for t in record.temperatures if low < t < high}
+        low, high = float(low), float(high)
+        if high < low:
+            raise ValueError(
+                f"The mean of {name} was asked from {low:g} to {high:g}. Give the "
+                "lower end first."
+            )
+        how = f"mean {low:g} to {high:g} {record.argument_units}"
+        how += _mark(curve, low, high)
+        curve.num_asked += 1
+        if curve.is_outside(low, high):
+            curve._meet_outside(1, 1)
+            if record.outside == "nan":
+                return self._read(record, float("nan"), how)
+        if high == low:
+            return self._read(record, float(curve.evaluate(_hold(record, low))), how)
+        edges = {low, high}
+        edges |= {e for e in record.range or () if low < e < high}
+        edges |= {t for t in record.temperatures or () if low < t < high}
         edges = sorted(edges)
-        if len(edges) == 1:
-            return self._finish(record, float(curve(edges[0])), f"at {low:g}")
         # Exact for each piece, which is a polynomial
         order = len(record.coefficients or (0, 0)) // 2 + 1
         nodes, weights = np.polynomial.legendre.leggauss(order)
         total = 0.0
         for start, end in zip(edges[:-1], edges[1:]):
-            x = 0.5 * (end - start) * nodes + 0.5 * (end + start)
-            if limits is not None:
-                x = x.clip(*limits)
+            x = _hold(record, 0.5 * (end - start) * nodes + 0.5 * (end + start))
             total += 0.5 * (end - start) * np.sum(weights * curve.evaluate(x))
-        mean = float(total / (edges[-1] - edges[0]))
-        how = f"mean {low:g} to {high:g} {record.argument_units}"
-        return self._finish(record, mean, how)
+        return self._read(record, float(total / (high - low)), how)
 
     def law(self, name):
         """The record as a function, such as a growth speed for undercoolings."""
@@ -276,26 +285,48 @@ class Sheet:
         self._read(record, curve, "function")
         return curve
 
-    def replace(self, name, value, note, origin="assumed", units=None):
-        """A new sheet with one constant set by you. This sheet is not changed."""
+    def replace(
+        self, name, value, note="", origin="assumed", units=None, citation=None
+    ):
+        """
+        A new sheet with one constant set by you. This sheet is not changed.
+
+        Give a note for a value that is assumed or a placeholder, and the citation
+        for any other origin.
+        """
         old = self._records.get(name)
         units = units or (old.units if old else UNITS.get(name))
+        sources = {}
+        if citation is not None:
+            sources = {"yours": {"citation": citation, "opened": True}}
         record = Record(
-            name, self.material, units, origin, value=float(value), note=note
+            name,
+            self.material,
+            units,
+            origin,
+            value=value,
+            note=note,
+            source="yours" if citation is not None else None,
+            citation=citation,
+            opened=True if citation is not None else None,
         )
-        _check(record, {})
+        _check(record, sources)
         return Sheet(self.material, self._records | {name: record})
 
     def report(self, *models):
         """
         What was read from this sheet so far, with units, origin, range and source.
 
-        Give the models that were built with the values, and the report also says
-        which of their settings each value went to, and lists their other numbers as
-        having no record. Values are traced by comparing numbers. A value that was
-        changed before it reached a model, such as one multiplied by a factor, is not
-        traced, and a setting that equals a value of the sheet by chance is taken for
-        it.
+        Give the models that were built with the values, and the report also names
+        the settings of the models that are equal to each value, and lists their
+        other numbers as having no record.
+
+        The report compares numbers. It does not know what a model did with them. A
+        value that was changed before it reached a model, such as one multiplied by
+        a factor, is not found. A setting that equals a value of the sheet by chance
+        is listed as equal to it; a setting equal to more than one value read is
+        flagged. Settings that are not plain numbers, such as arrays, other objects
+        and functions that are not from the sheet, are listed as not checked.
         """
         return Report(self, models)
 
@@ -304,52 +335,51 @@ class Sheet:
             self._curves[record.name] = Curve(record)
         return self._curves[record.name]
 
-    def _finish(self, record, result, how):
-        self._read(record, result if isinstance(result, float) else None, how)
-        return result
-
     def _read(self, record, value, how):
         if record.origin == "placeholder" and record.name not in self._warned:
             self._warned.add(record.name)
             warnings.warn(
                 f"{record.name} of {self.material} is a placeholder, not a real "
                 f"value. {record.note}",
-                stacklevel=4,
+                stacklevel=3,
             )
-        if (record.name, value, how) not in self._reads:
+        if not any(r[0] == record.name and r[2] == how for r in self._reads):
             self._reads.append((record.name, value, how))
         return value
 
 
 class Report:
     """
-    The values read from a sheet. ``rows`` has one dict for each, ``no_record`` the
-    settings of the models that did not come from the sheet, and ``notes`` what a
-    reader should know. Printing it gives a table.
+    The values read from a sheet. Printing it gives a table.
+
+    ``rows`` has one dict for each value read, with the settings of the models that
+    are ``equal_to`` it. ``no_record`` has the numbers of the models that equal no
+    value read, ``not_checked`` the settings that could not be compared, and
+    ``notes`` what a reader should know.
     """
 
     def __init__(self, sheet, models):
         self.material = sheet.material
-        settings = [s for model in models for s in _get_settings(model)]
-        used = set()
+        settings, self.not_checked = [], []
+        for model in models:
+            _collect(type(model).__name__, model, settings, self.not_checked)
+        matches = {}
         self.rows = []
         self.notes = []
         for name, value, how in sheet._reads:
             record = sheet.record(name)
+            is_law = isinstance(value, Curve)
             places = [
-                (i, label, owner)
-                for i, (label, owner, setting) in enumerate(settings)
-                if (
-                    setting is value
-                    if callable(value)
-                    else value is not None and setting == value
-                )
+                (i, label)
+                for i, (label, setting) in enumerate(settings)
+                if (setting is value if is_law else _equals(setting, value))
             ]
-            used |= {i for i, _, _ in places}
+            for i, _ in places:
+                matches.setdefault(i, []).append(name)
             self.rows.append(
                 {
                     "name": name,
-                    "value": value if not callable(value) else record.kind,
+                    "value": record.kind if is_law else value,
                     "how": how,
                     "units": record.units,
                     "origin": record.origin,
@@ -357,14 +387,15 @@ class Report:
                     "uncertainty": _describe_uncertainty(record),
                     "source": _describe_source(record),
                     "source_key": record.source or "none",
-                    "used_as": [label for _, label, _ in places],
+                    "equal_to": [label for _, label in places],
                 }
             )
-            wrong = sorted({o for _, _, o in places if o not in _owners(record)})
+            owners = {label.split(".")[0] for _, label in places}
+            wrong = sorted(owners - {a.split(".")[0] for a in record.applies_to})
             if record.applies_to and wrong:
                 self.notes.append(
-                    f"{name} is for {', '.join(record.applies_to)}, and is used "
-                    f"in {', '.join(wrong)}."
+                    f"{name} is for {', '.join(record.applies_to)}, and a setting "
+                    f"of {', '.join(wrong)} is equal to it."
                 )
             if record.origin in _NEED_NOTE:
                 self.notes.append(f"{name} is {record.origin}. {record.note}")
@@ -375,15 +406,22 @@ class Report:
                     f"{name} was asked at {curve.num_outside} of {curve.num_asked} "
                     f"values outside {low:g} to {high:g} {record.argument_units}."
                 )
+        for i, names in matches.items():
+            names = list(dict.fromkeys(names))
+            if len(names) > 1:
+                self.notes.append(
+                    f"{settings[i][0]} is equal to more than one value read: "
+                    f"{', '.join(names)}. The report cannot tell which it is."
+                )
         self.notes = list(dict.fromkeys(self.notes))
         self.no_record = [
             (label, setting)
-            for i, (label, _, setting) in enumerate(settings)
-            if i not in used and not callable(setting)
+            for i, (label, setting) in enumerate(settings)
+            if i not in matches and not isinstance(setting, Curve)
         ]
 
     def __str__(self):
-        header = ["name", "value", "units", "origin", "valid", "source", "used as"]
+        header = ["name", "value", "units", "origin", "valid", "source", "equal to"]
         table = [header]
         for row in self.rows:
             value = row["value"]
@@ -397,17 +435,19 @@ class Report:
                     row["origin"],
                     "-" if valid is None else f"{valid[0]:g} to {valid[1]:g}",
                     row["source_key"],
-                    ", ".join(row["used_as"]) or "-",
+                    ", ".join(row["equal_to"]) or "-",
                 ]
             )
         widths = [max(len(line[i]) for line in table) for i in range(len(header))]
         lines = [f"Values read from the sheet of {self.material}", ""]
-        lines += [
-            "  ".join(c.ljust(w) for c, w in zip(l, widths)).rstrip() for l in table
-        ]
+        for line in table:
+            lines.append("  ".join(c.ljust(w) for c, w in zip(line, widths)).rstrip())
         if self.no_record:
-            lines += ["", "No record (not from the sheet, or changed on the way)"]
+            lines += ["", "No record (equal to no value read from the sheet)"]
             lines += [f"  {label} = {setting:g}" for label, setting in self.no_record]
+        if self.not_checked:
+            lines += ["", "Not checked (not plain numbers)"]
+            lines += [f"  {label}: {kind}" for label, kind in self.not_checked]
         if self.notes:
             lines += ["", "Notes"] + [f"  {note}" for note in self.notes]
         sources = {
@@ -443,12 +483,25 @@ def load_sheet(name_or_path):
         )
     with open(path) as file:
         contents = json.load(file)
+    if not isinstance(contents, dict) or not isinstance(contents.get("material"), str):
+        raise ValueError(f"The sheet {path} needs a 'material' with its name.")
     material = contents["material"]
+    properties = contents.get("properties")
     sources = contents.get("sources", {})
+    if not isinstance(properties, dict) or not isinstance(sources, dict):
+        raise ValueError(
+            f"The sheet of {material} needs 'properties', and its 'sources' must "
+            "be listed by name."
+        )
+    for key, source in sources.items():
+        if not isinstance(source, dict) or not isinstance(source.get("citation"), str):
+            raise ValueError(f"The source '{key}' of {material} needs a citation.")
     records = {}
-    for name, entry in contents["properties"].items():
+    for name, entry in properties.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"{name} of {material} must be a record with entries.")
         entry = {k: tuple(v) if isinstance(v, list) else v for k, v in entry.items()}
-        unknown = set(entry) - set(Record.__dataclass_fields__)
+        unknown = set(entry) - set(_ENTRIES)
         if unknown:
             raise ValueError(
                 f"{name} of {material} has unknown entries: {sorted(unknown)}."
@@ -460,6 +513,28 @@ def load_sheet(name_or_path):
             record, citation=source.get("citation"), opened=source.get("opened")
         )
     return Sheet(material, records)
+
+
+# What a record in a file may have
+_ENTRIES = (
+    "units",
+    "origin",
+    "value",
+    "temperatures",
+    "values",
+    "coefficients",
+    "argument",
+    "argument_units",
+    "valid",
+    "uncertainty",
+    "relative_uncertainty",
+    "source",
+    "where",
+    "applies_to",
+    "outside",
+    "note",
+)
+_TEXTS = ("units", "argument", "argument_units", "note")
 
 
 def _check(record, sources):
@@ -476,24 +551,45 @@ def _check(record, sources):
         raise ValueError(
             f"{name} has outside '{record.outside}'. It must be one of {_OUTSIDE}."
         )
+    for entry in _TEXTS:
+        if not isinstance(getattr(record, entry), str):
+            raise ValueError(f"{name} needs text for {entry}.")
     if not record.units:
         raise ValueError(f"{name} has no units. Write '-' for a pure number.")
     if record.units != UNITS.get(record.name, record.units):
         raise ValueError(
             f"{name} is in '{record.units}', but must be in '{UNITS[record.name]}'."
         )
-    if record.origin in _NEED_SOURCE and record.source not in sources:
-        raise ValueError(
-            f"{name} is {record.origin}, so it needs a source that the sheet lists."
-        )
+    if record.value is not None and not _is_number(record.value):
+        raise ValueError(f"{name} needs a number as its value.")
+    for entry in ("temperatures", "values", "coefficients", "valid"):
+        numbers = getattr(record, entry)
+        if numbers is None:
+            continue
+        is_list = isinstance(numbers, (tuple, list)) and len(numbers) > 0
+        if not is_list or not all(_is_number(n) for n in numbers):
+            raise ValueError(f"{name} needs a list of numbers for {entry}.")
+    for entry in ("uncertainty", "relative_uncertainty"):
+        number = getattr(record, entry)
+        if number is not None and not (_is_number(number) and number >= 0.0):
+            raise ValueError(f"{name} needs a number that is not negative for {entry}.")
     if record.source is not None and record.source not in sources:
         raise ValueError(
             f"{name} names the source '{record.source}', which the sheet does not list."
+        )
+    if record.origin in _NEED_SOURCE and record.source is None:
+        raise ValueError(
+            f"{name} is {record.origin}, so it needs a source that the sheet lists."
         )
     if record.origin in _NEED_NOTE and not record.note:
         raise ValueError(
             f"{name} is {record.origin}, so it needs a note that says why."
         )
+    is_names = isinstance(record.applies_to, (tuple, list)) and all(
+        isinstance(a, str) and a for a in record.applies_to
+    )
+    if not is_names:
+        raise ValueError(f"{name} needs a list of names for applies_to.")
     if record.origin == "fitted" and not record.applies_to:
         raise ValueError(
             f"{name} is fitted, so applies_to must name the model it was fitted with."
@@ -510,6 +606,14 @@ def _check(record, sources):
             )
         if np.any(np.diff(temperatures) <= 0.0):
             raise ValueError(f"{name} needs temperatures that increase.")
+    elif record.temperatures is not None:
+        raise ValueError(f"{name} has temperatures, so it needs values for them.")
+
+
+def _is_number(value):
+    """A real, finite number. True, "1609" and NaN are not."""
+    is_real = isinstance(value, (int, float)) and not isinstance(value, bool)
+    return is_real and bool(np.isfinite(value))
 
 
 def _module(x):
@@ -520,22 +624,55 @@ def _module(x):
     return np
 
 
-def _get_settings(model):
-    """Numbers and functions that a model keeps, also those in its dicts."""
-    owner = type(model).__name__
-    for attribute, setting in vars(model).items():
-        entries = setting.items() if isinstance(setting, dict) else [(None, setting)]
-        for key, entry in entries:
-            is_number = isinstance(entry, (int, float, np.number)) and not isinstance(
-                entry, bool
-            )
-            if is_number or callable(entry):
-                label = f"{owner}.{attribute}" + ("" if key is None else f"[{key!r}]")
-                yield label, owner, entry
+def _hold(record, x):
+    """x, or the edge of the valid range where it is outside."""
+    return x if record.range is None else np.clip(x, *record.range)
 
 
-def _owners(record):
-    return {place.split(".")[0] for place in record.applies_to}
+def _mark(curve, low, high=None):
+    """Words for the report about a value that was asked outside the range."""
+    if not curve.is_outside(low, high):
+        return ""
+    return ", NaN" if curve.record.outside == "nan" else ", held at the edge"
+
+
+def _equals(setting, value):
+    is_number = isinstance(value, float) and not isinstance(setting, Curve)
+    return is_number and float(setting) == value
+
+
+def _collect(label, setting, settings, not_checked, is_model=True):
+    """
+    Sort what a model keeps into numbers and sheet functions, which can be compared
+    with the sheet, and everything else, which cannot. Looks into dicts, lists and
+    tuples.
+    """
+    is_number = isinstance(setting, (int, float, np.number))
+    if isinstance(setting, (bool, np.bool_, str, bytes, type(None))):
+        return
+    if isinstance(setting, Curve) or is_number:
+        settings.append((label, setting))
+    elif isinstance(setting, dict):
+        for key, entry in setting.items():
+            _collect(f"{label}[{key!r}]", entry, settings, not_checked, False)
+    elif isinstance(setting, (list, tuple)):
+        for i, entry in enumerate(setting):
+            _collect(f"{label}[{i}]", entry, settings, not_checked, False)
+    elif is_model and _attributes(setting) is not None:
+        for attribute, entry in _attributes(setting).items():
+            _collect(f"{label}.{attribute}", entry, settings, not_checked, False)
+    else:
+        not_checked.append((label, type(setting).__name__))
+
+
+def _attributes(model):
+    """What an object keeps, by name, or None if that cannot be seen."""
+    if hasattr(model, "__dict__"):
+        return dict(vars(model))
+    slots = [s for c in type(model).__mro__ for s in getattr(c, "__slots__", ())]
+    if not slots:
+        return None
+    return {s: getattr(model, s) for s in slots if hasattr(model, s)}
 
 
 def _describe_source(record):

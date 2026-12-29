@@ -100,7 +100,10 @@ def test_in718_has_its_melting_range_and_growth_law():
         + 2.29e-6 * undercoolings**3
     )
     np.testing.assert_allclose(speed(undercoolings), expected)
-    assert np.all(np.diff(speed(np.linspace(0.0, 200.0, 50))) > 0.0)
+    assert np.all(np.diff(speed(np.linspace(0.0, 33.0, 50))) > 0.0)
+    # Beyond the range that the paper plots, the speed is held and a warning says so
+    with pytest.warns(UserWarning, match="outside 0 to 33 K"):
+        assert speed(200.0) == speed(33.0)
     assert in718.record("coarsening_K_0").origin == "assumed"
     assert in718.record("coarsening_K_0").citation is None
     activation_energy = in718.record("coarsening_activation_energy")
@@ -206,7 +209,7 @@ def test_replace_gives_a_new_sheet(sheet):
         sheet.replace("liquidus_temperature", 990.0, note="")
 
 
-def test_report_says_what_was_read_and_where_it_went(sheet):
+def test_report_says_what_was_read_and_what_equals_it(sheet):
     assert sheet.report().rows == []
     speed = sheet.law("dendrite_growth_speed")
     conductivity = sheet.mean("thermal_conductivity", 300.0, 900.0)
@@ -216,29 +219,85 @@ def test_report_says_what_was_read_and_where_it_went(sheet):
         tip_speed=speed,
         scaled=1.1 * sheet["liquidus_temperature"],
         progress_bar=True,
+        label="grain",
     )
     report = sheet.report(model)
     rows = {row["name"]: row for row in report.rows}
-    assert rows["liquidus_temperature"]["used_as"] == ["Model.liquidus_temperature"]
+    assert rows["liquidus_temperature"]["equal_to"] == ["Model.liquidus_temperature"]
     assert rows["liquidus_temperature"]["uncertainty"] == "5 K"
-    assert rows["thermal_conductivity"]["used_as"] == [
+    assert rows["thermal_conductivity"]["equal_to"] == [
         "Model.properties['conductivity']"
     ]
     assert rows["thermal_conductivity"]["how"] == "mean 300 to 900 K"
-    assert rows["dendrite_growth_speed"]["used_as"] == ["Model.tip_speed"]
+    assert rows["dendrite_growth_speed"]["equal_to"] == ["Model.tip_speed"]
     assert rows["dendrite_growth_speed"]["source"] == "A. Author, A Book (2000)"
     # Numbers that did not come from the sheet, or were changed on the way
     assert report.no_record == [
         ("Model.properties['diffusivity']", 5.0e-6),
         ("Model.scaled", pytest.approx(1100.0)),
     ]
-    assert any(
-        "is for SolidificationModel.tip_speed, and is used in Model" in n
-        for n in report.notes
-    )
+    assert report.not_checked == []
+    note = "is for SolidificationModel.tip_speed, and a setting of Model is equal to it"
+    assert any(note in n for n in report.notes)
     text = str(report)
     assert "Values read from the sheet of Testium" in text
+    assert "equal to" in text and "used as" not in text
     assert "book: A. Author, A Book (2000)" in text
+
+
+def test_report_lists_what_it_cannot_check(sheet):
+    liquidus = sheet["liquidus_temperature"]
+
+    class Slotted:
+        __slots__ = ("liquidus_temperature", "unset")
+
+        def __init__(self):
+            self.liquidus_temperature = liquidus
+
+    model = Model(
+        in_list=[liquidus, 3.0],
+        in_nested_dict={"thermal": {"liquidus": liquidus}},
+        in_tuple=(2.0,),
+        array=np.array([liquidus]),
+        sub_model=Model(liquidus_temperature=liquidus),
+        function=lambda undercooling: liquidus * undercooling,
+        nothing=None,
+    )
+    report = sheet.report(model, Slotted())
+    assert report.rows[0]["equal_to"] == [
+        "Model.in_list[0]",
+        "Model.in_nested_dict['thermal']['liquidus']",
+        "Slotted.liquidus_temperature",
+    ]
+    assert report.no_record == [("Model.in_list[1]", 3.0), ("Model.in_tuple[0]", 2.0)]
+    assert report.not_checked == [
+        ("Model.array", "ndarray"),
+        ("Model.sub_model", "Model"),
+        ("Model.function", "function"),
+    ]
+    text = str(report)
+    assert "Not checked (not plain numbers)" in text
+    assert "Model.sub_model: Model" in text
+
+
+def test_report_flags_a_setting_equal_to_two_values_and_does_not_claim_use(tmp_path):
+    properties = {
+        name: {"value": 435.0, "units": units, "origin": "measured", "source": "book"}
+        for name, units in [("specific_heat", "J/(kg K)"), ("laser_power", "W")]
+    }
+    sheet = load_sheet(write_sheet(tmp_path, properties))
+    sheet["specific_heat"]
+    report = sheet.report(Model(power=435.0))
+    # Equal by chance: the report says equal, not used
+    assert report.rows[0]["equal_to"] == ["Model.power"]
+    assert not any("more than one" in n for n in report.notes)
+    sheet["laser_power"]
+    report = sheet.report(Model(power=435.0))
+    assert any(
+        "Model.power is equal to more than one value read: specific_heat, laser_power"
+        in n
+        for n in report.notes
+    )
 
 
 def test_report_marks_a_source_that_was_not_opened(tmp_path):
@@ -263,7 +322,8 @@ def test_report_marks_a_source_that_was_not_opened(tmp_path):
         ({"units": ""}, "has no units"),
         ({"origin": "guessed"}, "must be one of"),
         ({"source": None}, "needs a source"),
-        ({"source": "paper"}, "needs a source"),
+        ({"source": "paper"}, "does not list"),
+        ({"origin": "assumed", "note": "Why.", "source": "paper"}, "does not list"),
         ({"origin": "assumed", "source": None}, "needs a note"),
         ({"origin": "fitted"}, "applies_to must name the model"),
         ({"values": [1.0, 2.0]}, "exactly one of"),
@@ -297,3 +357,226 @@ def test_curve_takes_cupy_arrays(sheet):
     )
     # A constant is a plain float, which CuPy takes where it refuses a float subclass
     assert float((temperatures * sheet["liquidus_temperature"])[0]) == 4.0e5
+
+
+def test_every_value_of_the_in718_sheet_is_pinned():
+    in718 = load_sheet("IN718")
+    constants = {
+        "liquidus_temperature": (1609.0, "K"),
+        "solidus_temperature": (1533.0, "K"),
+        "heat_of_fusion": (210000.0, "J/kg"),
+        "density": (8190.0, "kg/m3"),
+        "specific_heat": (435.0, "J/(kg K)"),
+        "liquid_specific_heat": (720.0, "J/(kg K)"),
+        "liquid_thermal_conductivity": (29.6, "W/(m K)"),
+        "coarsening_activation_energy": (285000.0, "J/mol"),
+        "coarsening_K_0": (0.2994, "m2/s"),
+        "coarsening_K_MC": (0.27695, "-"),
+    }
+    assert set(in718) == set(constants) | {"dendrite_growth_speed"}
+    for name, (value, units) in constants.items():
+        record = in718.record(name)
+        assert (record.value, record.units) == (value, units), name
+    growth = in718.record("dendrite_growth_speed")
+    assert growth.coefficients == (0.0, 1.77e-5, 1.58e-5, 2.29e-6)
+    assert (growth.valid, growth.units, growth.argument) == (
+        (0.0, 33.0),
+        "m/s",
+        "undercooling",
+    )
+    assert in718.record("liquid_thermal_conductivity").valid == (1609.0, 1873.0)
+    origins = {name: in718.record(name).origin for name in in718}
+    assert origins.pop("dendrite_growth_speed") == "calculated"
+    assert {n for n, o in origins.items() if o == "assumed"} == {
+        "coarsening_activation_energy",
+        "coarsening_K_0",
+        "coarsening_K_MC",
+    }
+    assert set(origins.values()) == {"assumed", "recommended"}
+    sources = {name: in718.record(name).source for name in in718}
+    assert sources["coarsening_activation_energy"] == "wei2019"
+    assert sources["coarsening_K_0"] is None and sources["coarsening_K_MC"] is None
+    assert sources["dendrite_growth_speed"] == "lian2019"
+    assert {
+        s for n, s in sources.items() if not n.startswith(("coarsening", "dendrite"))
+    } == {"valencia2008"}
+
+
+def test_edges_of_the_range_are_inside(sheet):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        speed = sheet.law("dendrite_growth_speed")
+        np.testing.assert_allclose(speed(np.array([0.0, 20.0])), [0.0, 4.0e-2])
+        assert sheet.at("thermal_conductivity", 300.0) == 10.0
+        assert sheet.at("thermal_conductivity", 900.0) == 24.0
+        assert sheet.mean("thermal_conductivity", 300.0, 900.0) > 0.0
+    assert speed.num_outside == 0
+
+
+def test_mean_refuses_reversed_limits(sheet):
+    with pytest.raises(ValueError, match="Give the lower end first"):
+        sheet.mean("thermal_conductivity", 900.0, 300.0)
+
+
+def test_mean_inside_part_of_a_table(sheet):
+    # From 400 to 700 K: 15 to 20 over 100 K, then 20 to 22 over 200 K
+    expected = (17.5 * 100.0 + 21.0 * 200.0) / 300.0
+    assert sheet.mean("thermal_conductivity", 400.0, 700.0) == pytest.approx(expected)
+
+
+def test_at_takes_lists_and_gives_arrays(sheet):
+    result = sheet.at("thermal_conductivity", [400.0, 700.0])
+    assert isinstance(result, np.ndarray)
+    np.testing.assert_allclose(result, [15.0, 22.0])
+
+
+def make_nan_sheet(tmp_path, outside):
+    properties = {
+        "k": {
+            "temperatures": [300.0, 500.0],
+            "values": [10.0, 20.0],
+            "units": "W/(m K)",
+            "origin": "measured",
+            "source": "book",
+            "outside": outside,
+        }
+    }
+    return load_sheet(write_sheet(tmp_path, properties))
+
+
+def test_outside_nan_gives_nan_for_one_number_arrays_and_means(tmp_path):
+    sheet = make_nan_sheet(tmp_path, "nan")
+    with pytest.warns(UserWarning, match="They are NaN"):
+        assert np.isnan(sheet.at("k", 3.0))
+    np.testing.assert_allclose(sheet.at("k", [400.0, 600.0]), [15.0, np.nan])
+    assert np.isnan(sheet.mean("k", 400.0, 600.0))
+    assert np.isnan(sheet.mean("k", 600.0, 600.0))
+    assert sheet.mean("k", 300.0, 500.0) == pytest.approx(15.0)
+    text = str(sheet.report())
+    assert "at 3 K, NaN" in text and "mean 400 to 600 K, NaN" in text
+    # Never more outside than asked
+    curve = sheet._curves["k"]
+    assert (curve.num_outside, curve.num_asked) == (4, 6)
+
+
+def test_outside_error_stops_at_and_mean(tmp_path):
+    sheet = make_nan_sheet(tmp_path, "error")
+    with pytest.raises(ValueError, match="1 of 1 values outside 300 to 500 K"):
+        sheet.at("k", 600.0)
+    with pytest.raises(ValueError, match="outside 300 to 500 K"):
+        sheet.mean("k", 400.0, 600.0)
+
+
+def test_report_marks_values_held_at_the_edge(sheet):
+    with pytest.warns(UserWarning):
+        sheet.at("thermal_conductivity", 1000.0)
+        sheet.mean("thermal_conductivity", 800.0, 1000.0)
+    sheet.at("thermal_conductivity", 400.0)
+    hows = [row["how"] for row in sheet.report().rows]
+    assert hows == [
+        "at 1000 K, held at the edge",
+        "mean 800 to 1000 K, held at the edge",
+        "at 400 K",
+    ]
+    assert "2 of 3 values outside 300 to 900 K" in str(sheet.report())
+
+
+def test_replace_takes_a_citation_and_units(sheet):
+    changed = sheet.replace(
+        "liquidus_temperature",
+        995.0,
+        origin="measured",
+        citation="Our lab, heat 7 (2026)",
+    )
+    record = changed.record("liquidus_temperature")
+    assert (record.origin, record.citation, record.opened) == (
+        "measured",
+        "Our lab, heat 7 (2026)",
+        True,
+    )
+    changed["liquidus_temperature"]
+    assert "Our lab, heat 7 (2026)" in str(changed.report())
+    with pytest.raises(ValueError, match="needs a source"):
+        sheet.replace("liquidus_temperature", 995.0, origin="measured")
+    new = sheet.replace("viscosity", 5.0e-3, note="A guess.", units="Pa s")
+    assert new.record("viscosity").units == "Pa s"
+    with pytest.raises(ValueError, match="must be in 'K'"):
+        sheet.replace("liquidus_temperature", 995.0, note="A guess.", units="C")
+    with pytest.raises(ValueError, match="needs a number"):
+        sheet.replace("liquidus_temperature", "995", note="A guess.")
+
+
+def test_relative_uncertainty_is_shown_in_percent(tmp_path):
+    properties = {
+        "density": {
+            "value": 8000.0,
+            "units": "kg/m3",
+            "origin": "measured",
+            "source": "book",
+            "relative_uncertainty": 0.02,
+        }
+    }
+    sheet = load_sheet(write_sheet(tmp_path, properties))
+    sheet["density"]
+    assert sheet.report().rows[0]["uncertainty"] == "2 %"
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ({"value": float("nan")}, "needs a number as its value"),
+        ({"value": "1609"}, "needs a number as its value"),
+        ({"value": True}, "needs a number as its value"),
+        ({"value": None, "coefficients": []}, "list of numbers for coefficients"),
+        (
+            {"value": None, "coefficients": [1.0, "a"]},
+            "list of numbers for coefficients",
+        ),
+        ({"valid": ["a", "b"]}, "list of numbers for valid"),
+        ({"valid": 5.0}, "list of numbers for valid"),
+        ({"uncertainty": -1.0}, "not negative for uncertainty"),
+        ({"relative_uncertainty": "5 %"}, "not negative for relative_uncertainty"),
+        ({"note": 5}, "needs text for note"),
+        ({"applies_to": "SolidificationModel"}, "list of names for applies_to"),
+        ({"temperatures": [1.0, 2.0]}, "needs values for them"),
+        (
+            {"value": None, "temperatures": [1.0, float("inf")], "values": [1.0, 2.0]},
+            "list of numbers for temperatures",
+        ),
+    ],
+)
+def test_bad_numbers_are_refused(tmp_path, change, message):
+    entry = {"value": 1000.0, "units": "K", "origin": "measured", "source": "book"}
+    entry = {k: v for k, v in (entry | change).items() if v is not None or k == "value"}
+    if entry["value"] is None:
+        del entry["value"]
+    with pytest.raises(ValueError, match=message):
+        load_sheet(write_sheet(tmp_path, {"liquidus_temperature": entry}))
+
+
+@pytest.mark.parametrize(
+    "contents, message",
+    [
+        ({"properties": {}}, "needs a 'material'"),
+        ({"material": "Testium"}, "needs 'properties'"),
+        ({"material": "Testium", "properties": []}, "needs 'properties'"),
+        (
+            {"material": "Testium", "properties": {"density": 8000.0}},
+            "must be a record",
+        ),
+        (
+            {
+                "material": "Testium",
+                "properties": {},
+                "sources": {"book": {"opened": True}},
+            },
+            "needs a citation",
+        ),
+        ([1, 2], "needs a 'material'"),
+    ],
+)
+def test_incomplete_sheet_is_refused(tmp_path, contents, message):
+    path = tmp_path / "testium.json"
+    path.write_text(json.dumps(contents))
+    with pytest.raises(ValueError, match=message):
+        load_sheet(path)

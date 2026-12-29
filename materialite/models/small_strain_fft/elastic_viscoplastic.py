@@ -241,18 +241,12 @@ class ElasticViscoplastic:
         )
 
         # Derivative for N-R Jacobian
-        jacobians = Order4SymmetricTensor.identity() + time_increment * stiffnesses @ (
-            self.rate_exponent * prefactor * schmid_outer_schmid
-        ).sum("s")
-        try:
-            jacobians_inv = jacobians.inv
-        except np.linalg.LinAlgError as error:
-            # For a positive definite stiffness these matrices are invertible in
-            # exact arithmetic. They only come out singular when the entries are
-            # so large that the identity is lost to rounding, or overflow.
-            if np.all(np.abs(jacobians.components) < 1 / np.finfo(float).eps):
-                raise
-            raise _StepTooLarge from error
+        jacobians_inv = self._invert_jacobians(
+            Order4SymmetricTensor.identity()
+            + time_increment
+            * stiffnesses
+            @ (self.rate_exponent * prefactor * schmid_outer_schmid).sum("s")
+        )
 
         # Stress update
         stresses = prev_stresses - jacobians_inv @ (
@@ -276,6 +270,17 @@ class ElasticViscoplastic:
             slip_increments,
             jacobians_inv,
         )
+
+    def _invert_jacobians(self, jacobians):
+        try:
+            return jacobians.inv
+        except np.linalg.LinAlgError as error:
+            # For a positive definite stiffness these matrices are invertible in
+            # exact arithmetic. They only come out singular when the entries are
+            # so large that the identity is lost to rounding, or overflow.
+            if np.all(np.abs(jacobians.components) < 1 / np.finfo(float).eps):
+                raise
+            raise _StepTooLarge from error
 
     def update_state_variables(self):
         reference_plastic_strains = self.state_variables["_plastic_strains"]

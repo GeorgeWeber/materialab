@@ -91,6 +91,30 @@ def test_euler_angles_R22_equals_minus_one():
     )
 
 
+def test_euler_angles_of_rotations_about_z():
+    angles = np.arange(-175, 180, 5) * pi / 180
+    rotation_vectors = np.c_[np.zeros((len(angles), 2)), angles]
+    orientations = Orientation.from_rotation_vector(rotation_vectors)
+    expected_euler_angles = np.c_[angles, np.zeros((len(angles), 2))]
+    assert_allclose(orientations.euler_angles, expected_euler_angles, atol=1e-14)
+
+
+@pytest.mark.parametrize("phi", [0, 1e-9, 1e-8, 2e-8, 1e-7, pi - 1e-7, pi])
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_euler_angles_with_rounding_near_gimbal_lock(seeded_rng, phi, dtype):
+    n = 1000
+    orientations = Orientation.random(n, rng=seeded_rng)
+    orientations = Orientation(orientations.rotation_matrix.astype(dtype))
+    euler_angles = np.c_[np.linspace(-3, 3, n), np.full(n, phi), np.ones(n)]
+    rotations = Orientation.from_euler_angles(euler_angles)
+    composed = orientations.inv @ (orientations @ rotations)
+    assert_allclose(
+        Orientation.from_euler_angles(composed.euler_angles).rotation_matrix,
+        composed.rotation_matrix,
+        atol=5e-8 if dtype == np.float64 else 1e-3,
+    )
+
+
 @pytest.mark.parametrize(
     "euler_angles", [[pi / 3, pi / 6, pi / 2], [pi / 2, pi / 3, pi / 6], [0, 0, 0]]
 )

@@ -1970,16 +1970,19 @@ class Orientation:
         Q = self.rotation_matrix
         n = self.shape
 
-        Q22_less_than_one = Q[..., 2, 2] < 1.0
-        Q22_equals_one = np.logical_not(Q22_less_than_one)
+        # Rounding can leave Q22 slightly above or below +/-1, so use sin(x2) to decide
+        # whether z1 and z3 can be told apart
+        Q22_default = np.hypot(Q[..., 0, 2], Q[..., 1, 2]) > 1e-8
+        Q22_equals_one = np.logical_and(~Q22_default, Q[..., 2, 2] > 0.0)
+        Q22_equals_negative_one = np.logical_and(~Q22_default, Q[..., 2, 2] <= 0.0)
 
-        Q22_greater_than_negative_one = Q[..., 2, 2] > -1.0
-        Q22_equals_negative_one = np.logical_not(Q22_greater_than_negative_one)
-
-        Q22_default = np.logical_and(Q22_less_than_one, Q22_greater_than_negative_one)
         z1 = np.arctan2(Q[..., 0, 2], -Q[..., 1, 2])
-        x2 = np.arccos(Q[..., 2, 2])
-        z3 = np.arctan2(Q[..., 2, 0], Q[..., 2, 1])
+        x2 = np.arccos(np.clip(Q[..., 2, 2], -1.0, 1.0))
+        # z3 from the first two rows and z1 is accurate even when sin(x2) is tiny
+        z3 = np.arctan2(
+            -np.cos(z1) * Q[..., 0, 1] - np.sin(z1) * Q[..., 1, 1],
+            np.cos(z1) * Q[..., 0, 0] + np.sin(z1) * Q[..., 1, 0],
+        )
         eulers_default = np.moveaxis(np.array([z1, x2, z3]), 0, -1)
 
         if np.all(Q22_default):

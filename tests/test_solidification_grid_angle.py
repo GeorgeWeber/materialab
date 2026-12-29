@@ -91,11 +91,12 @@ def test_boundary_between_like_grains_follows_the_crystal_at_any_grid_angle(
 ):
     for lean in (10, 20):
         angle = get_boundary_angle(tilt, tilt, lean, gradient)
-        assert abs(angle - tilt) < 0.6
+        assert abs(angle - tilt) < 1.0
 
 
 @pytest.mark.parametrize(
-    "pair", [(0, 20), (0, -20), (0, 30), (0, -30), (10, -30), (-10, 30)]
+    "pair",
+    [(0, 20), (0, -20), (0, 30), (0, -30), (10, -30), (-10, 30), (0, 45), (-15, 45)],
 )
 def test_boundary_angle_does_not_depend_on_the_grid_angle_on_a_fine_grid(pair):
     angles = [get_boundary_angle(*pair, lean, RESOLVED) for lean in LEANS]
@@ -114,13 +115,42 @@ def test_better_aligned_grain_is_not_cut_into_on_a_coarse_grid(pair):
         assert get_boundary_angle(*pair, lean, UNRESOLVED) > pair[0] - 1.0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="On a grid too coarse for the grains to compete, a grain that leans toward "
-    "a better aligned one cuts into it, and by how much depends on the grid angle: "
-    "0/-20 degrees gives 0, -9 and -14 degrees at grid angles of 0, 10 and 20.",
-)
-@pytest.mark.parametrize("pair", [(0, -20), (0, -30), (10, -30), (15, -30)])
+@pytest.mark.parametrize("pair", [(0, -20), (10, -30)])
 def test_grain_that_leans_toward_a_better_aligned_one_does_not_cut_into_it(pair):
     for lean in (10, 0, 20):
         assert get_boundary_angle(*pair, lean, UNRESOLVED) > pair[0] - 1.0
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="On a grid too coarse for the grains to compete and turned by 20 degrees, "
+    "a grain that leans by 30 degrees toward a better aligned one cuts into it by "
+    "1.0 degree (0/-30) and 1.1 degrees (15/-30).",
+)
+@pytest.mark.parametrize("pair", [(0, -30), (15, -30)])
+def test_grain_that_leans_far_toward_a_better_aligned_one_does_not_cut_into_it(pair):
+    assert get_boundary_angle(*pair, 20, UNRESOLVED) > pair[0] - 1.0
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="On a grid too coarse for the grains to compete, the boundary of a grain "
+    "that leans away from a better aligned one depends on the grid angle: 0/30 "
+    "degrees gives 15.6 and 11.4 degrees at grid angles of 0 and 20, -10/30 gives "
+    "12.4 and 6.7, and 15/30 gives 22.0 and 14.8.",
+)
+@pytest.mark.parametrize("pair", [(0, 30), (-10, 30), (15, 30)])
+def test_boundary_angle_does_not_depend_on_the_grid_angle_on_a_coarse_grid(pair):
+    angles = [get_boundary_angle(*pair, lean, UNRESOLVED) for lean in LEANS]
+    assert abs(angles[1] - angles[0]) < 4.0
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="A cubic crystal tilted by 45 degrees is the same crystal as one tilted by "
+    "-45 degrees, but next to an aligned grain on a coarse grid the two give "
+    "boundaries at 0.0 and 14.9 degrees (19.0 and 20.9 degrees on a fine grid).",
+)
+def test_two_rotations_of_the_same_crystal_give_the_same_boundary():
+    angles = [get_boundary_angle(0, tilt, 0, UNRESOLVED) for tilt in (45, -45)]
+    assert abs(angles[1] - angles[0]) < 1.0

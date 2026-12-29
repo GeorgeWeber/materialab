@@ -130,6 +130,9 @@ class ConvolutionModel(Model):
         self.time_step = 0
         self.dt = 0
 
+        # A laser may have been run before, so start at the beginning of its path
+        laser.time_step = 0
+
         # Updating the z-domain details
         conditions = laser.get_current_beam_conditions()
         self.current_layer = conditions["layer_number"]

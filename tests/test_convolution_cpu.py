@@ -129,3 +129,41 @@ def test_run_model(model, material, laser):
 
     assert np.isnan(new_material.state["temperature_history"][0]).any() == np.False_
     assert np.isnan(new_material.state["temperature_history"][50]).any() == np.False_
+
+
+def small_block(spacing=5e-6, points=(16, 16, 8), origin=(0.0, 0.0, 0.0)):
+    material = Material(list(points), origin=list(origin), spacing=[spacing] * 3)
+    return material.create_uniform_field("temperature", 300.0)
+
+
+def small_laser(material, hatch_spacing=6):
+    laser = LaserBeam(
+        material,
+        laser_power=50,
+        hatch_spacing=hatch_spacing,
+        beam_x_radius=20e-6,
+        beam_y_radius=20e-6,
+        beam_z_radius=15e-6,
+        num_layers=1,
+        scan_offset_start=0,
+        hatch_offset_start=2,
+        hatch_offset_end=-2,
+        z_start=8,
+        time_between_scans=0.0,
+    )
+    laser.create_build_path(material, adjust_domain=True, domain_epsilon=5e-6)
+    return laser
+
+
+def small_run(material, laser, z_range=8):
+    model = ConvolutionModel(time_steps=20, z_range=z_range, progress_bar=False)
+    return model.run(material, laser, "temperature").extract("temperature")
+
+
+def test_a_reused_laser_starts_again_at_the_beginning():
+    material = small_block()
+    laser = small_laser(material)
+    first = small_run(material, laser)
+    # It used to carry on along the path, and then run off its end
+    for _ in range(3):
+        np.testing.assert_array_equal(small_run(material, laser), first)

@@ -959,10 +959,29 @@ def test_create_voronoi_periodic():
         num_regions=3, rng=np.random.default_rng(12345), periodic=True
     )
     expected_point_regions = np.array(
-        [0, 1, 2, 0, 0, 1, 0, 0, 0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 0, 0, 0, 1, 2, 0]
+        [1, 1, 2, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 1, 1, 2, 0, 1, 1, 2, 0]
     )
 
     assert_array_equal(material.fields.region.to_numpy(), expected_point_regions)
+
+
+def test_create_voronoi_periodic_is_unchanged_by_shift():
+    # moving the seeds by n points moves the regions by n points around the domain
+    dimensions = [5, 4, 6]
+    spacing = np.array([0.5, 1.0, 2.0])
+    material = Material(dimensions=dimensions, spacing=spacing, origin=[1, 2, 3])
+    seeds = material.origin + material.sizes * np.random.default_rng(1).random((6, 3))
+    shift = np.array([1, 2, 3])
+    periods = spacing * dimensions
+    shifted_seeds = (seeds - material.origin + shift * spacing) % periods
+    regions = material.create_voronoi(seeds=seeds, periodic=True).extract("region")
+    shifted_regions = material.create_voronoi(
+        seeds=shifted_seeds + material.origin, periodic=True
+    ).extract("region")
+    assert_array_equal(
+        shifted_regions.reshape(dimensions),
+        np.roll(regions.reshape(dimensions), shift, axis=(0, 1, 2)),
+    )
 
 
 def test_assign_random_orientations(small_material, seeded_rng):

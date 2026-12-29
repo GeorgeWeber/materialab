@@ -558,8 +558,10 @@ class Material:
             voronoi_ref = np.tile(np.arange(num_regions), 27)
             voronoi_all = np.arange(num_regions * 27)
             voronoi_dict = dict(zip(voronoi_all, voronoi_ref))
-            voronoi_points_periodic = repeat_data(voronoi_points, *self.sizes)
-            material_points_periodic = repeat_data(material_points, *self.sizes)
+            # The first point repeats one spacing after the last point
+            periods = self.sizes + self.spacing
+            voronoi_points_periodic = repeat_data(voronoi_points, *periods)
+            material_points_periodic = repeat_data(material_points, *periods)
             _, point_regions_periodic = spatial.cKDTree(voronoi_points_periodic).query(
                 material_points_periodic, k=1
             )

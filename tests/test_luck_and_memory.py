@@ -1,6 +1,7 @@
 """Luck cuts a simulation in space, memory cuts it in time. Here they do both at once."""
 
 import numpy as np
+import pytest
 from materialite import Order4SymmetricTensor, Part, SlipSystem
 from materialite.models import GrainCoarseningModel
 from materialite.models.small_strain_fft import (
@@ -52,7 +53,7 @@ def assert_same(material1, material2, labels):
 
 def test_crop_then_roll_then_pull():
     part = Part().run(make_grains)
-    region = part.crop(*REGION, border=0)
+    region = part.crop(*REGION)
     rolled = region.run(roll, remember=True)
     pulled = rolled.run(pull)
 
@@ -63,9 +64,9 @@ def test_crop_then_roll_then_pull():
     assert stress > 1.01 * fresh_stress
     assert_same(pulled, region, ["luck", "grain"])
 
-    # The same steps as part of the Part
-    steps = part.run(roll, remember=True).run(pull).crop(*REGION, border=0)
-    assert_same(steps, pulled, ["luck", "grain", "memory", "strain", "stress"])
+    # A Part takes no loads, because they would come from the box around the region
+    with pytest.raises(ValueError, match="Crop first, then run it"):
+        part.run(roll, remember=True).crop(*REGION)
 
 
 def test_luck_and_memory_stay_with_their_points():

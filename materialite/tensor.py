@@ -1522,7 +1522,7 @@ class Order4SymmetricTensor(Tensor):
 
     def __truediv__(self, scalar):
         if isinstance(scalar, Number):
-            return Order4SymmetricTensor(self.components / scalar)
+            return Order4SymmetricTensor(self.components / scalar, self.dims_str)
         return NotImplemented
 
     def __mul__(self, tensor):

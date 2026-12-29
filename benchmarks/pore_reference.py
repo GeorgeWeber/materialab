@@ -9,8 +9,10 @@ pore centre the normal displacement is zero; on each outer face it is one
 unknown constant, and the force on that face is the mean stress times its area.
 """
 
+import json
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
 from scipy import sparse
@@ -344,3 +346,6 @@ if __name__ == "__main__":
             f"check against classical max {check.max():.2e} mean {check.mean():.2e}, "
             f"periodic equator {peak:.6f}, mean strain {fem.mean_strain}, {time.time() - t0:.1f} s"
         )
+    stored = Path(__file__).parents[1] / "materialite" / "benchmarks" / "pore.json"
+    stored = json.loads(stored.read_text())["reference"]["szz"]
+    print(f"largest difference from pore.json: {np.abs(szz - stored).max():.1e}")

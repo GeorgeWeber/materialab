@@ -41,6 +41,9 @@ dev = [
     "jupyter-book",
 ]
 
+[tool.setuptools.package-data]
+"materialite.benchmarks" = ["*.json"]
+
 [project.urls]
 Homepage = "https://nasa.github.io/materialite"
 Repository = "https://github.com/nasa/materialite"

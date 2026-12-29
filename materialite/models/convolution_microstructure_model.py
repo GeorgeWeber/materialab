@@ -67,7 +67,8 @@ class ConvolutionMicrostructureGPUModel(Model):
       beside the beam radius: about 10 % high at 0.2 of the radius, 25 % at a
       third, 60 % at a half, and 3 times at the radius. Away from the beam the
       temperature is not affected. A warning is issued above a third; a shorter
-      step along the path brings the peak down.
+      step along the path (``laser_step_voxel_fraction`` of the LaserBeam)
+      brings the peak down.
 
     The solidification front moves by capture: a mushy voxel beside a solid one
     gathers a capture distance of ``a_dendrite * undercooling**b_dendrite`` [m/s]
@@ -1316,17 +1317,18 @@ class ConvolutionMicrostructureGPUModel(Model):
         radius = min(laser.beam_x_radius, laser.beam_y_radius)
         if spread > radius / 3:
             # Rounded down, so that the time step it names does not warn
-            suggested = radius**2 / (18 * self.thermal_diffusivity)
-            suggested = np.floor(suggested * 1e8) / 1e8
+            suggested = _round_down(radius**2 / (18 * self.thermal_diffusivity), 3)
+            fraction = _round_down(suggested * _scan_speed(laser) / laser.dx, 2)
             warnings.warn(
-                f"Heat spreads {spread * 1e6:.1f} um in one time step of "
-                f"{time_step * 1e6:.2f} us, which is more than a third of the beam "
-                f"radius of {radius * 1e6:.0f} um. The heat of a step is put in at "
+                f"Heat spreads {spread * 1e6:.3g} um in one time step of "
+                f"{time_step * 1e6:.3g} us, which is more than a third of the beam "
+                f"radius of {radius * 1e6:.3g} um. The heat of a step is put in at "
                 "its end, so the peak temperature under the beam will read more "
                 "than about a quarter too high (three times too high when the "
                 "spread equals the radius). Away from the beam the temperature is "
-                f"not affected. Use a time step of {suggested * 1e6:.2f} us or less "
-                "along the path.",
+                f"not affected. Use a time step of {suggested * 1e6:.3g} us or less "
+                "along the path. For a path built by LaserBeam at this speed that "
+                f"is a laser_step_voxel_fraction of {fraction:.2g} or less.",
                 UserWarning,
             )
         return None
@@ -1462,14 +1464,27 @@ def indices_3d_to_1d(input_array, domain_shape):
     return i * (Ny * Nz) + j * Nz + k
 
 
+def _round_down(value, digits):
+    """The value rounded down to that many significant digits."""
+    if not value > 0:
+        return value
+    digit = 10.0 ** (np.floor(np.log10(value)) - digits + 1)
+    return np.floor(value / digit) * digit
+
+
 def _beam_on_time_step(laser):
-    """The usual time step along the path while the beam is on [s], or None."""
+    """A time step that 9 in 10 of the steps with the beam on do not exceed [s].
+
+    None for a path on which the beam is never on.
+    """
     # An imported path may be held on the GPU
     duration = np.diff(_on_cpu(laser.time))
     beam_on = (_on_cpu(laser.beam_power)[1:] > 0) & (duration > 0)
     if not np.any(beam_on):
         return None
-    return float(np.median(duration[beam_on]))
+    # Not the mean, which a few long waits would raise, and not the median,
+    # which would miss a path where a fifth of the steps are long
+    return float(np.percentile(duration[beam_on], 90))
 
 
 def _scan_speed(laser):
@@ -1715,6 +1730,7 @@ class LaserBeam:
         time_between_scans=0.01,
         time_between_layers=0.0,
         minimum_time_step=20e-6,
+        laser_step_voxel_fraction=0.9,  # of the spacing, between points of the path
     ):
         self.beam_x_radius = beam_x_radius
         self.beam_y_radius = beam_y_radius
@@ -1745,6 +1761,12 @@ class LaserBeam:
         self.time_between_scans = time_between_scans
         self.time_between_layers = time_between_layers
         self.minimum_time_step = minimum_time_step
+        if not 0 < laser_step_voxel_fraction <= 1:
+            raise ValueError(
+                f"laser_step_voxel_fraction is {laser_step_voxel_fraction}, but the "
+                "path steps by more than 0 and at most 1 voxel."
+            )
+        self.laser_step_voxel_fraction = laser_step_voxel_fraction
 
         self.dx = material.spacing[0]
         self.origin = material.origin
@@ -1754,7 +1776,7 @@ class LaserBeam:
 
         self.voxel_velocity = self.laser_velocity / self.dx
 
-        self.dt = self.dx / self.laser_velocity * 0.9
+        self.dt = self.dx / self.laser_velocity * self.laser_step_voxel_fraction
         self.dt_between_lines = self.dt * 0
         self.dt_short = self.dt_between_lines
 

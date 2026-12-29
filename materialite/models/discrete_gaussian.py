@@ -52,6 +52,13 @@ def discrete_gaussian_weights(variance, tail=1e-12):
         radius = int(np.ceil(4 * np.sqrt(variance))) + 1
         while True:
             weights = ive(np.abs(np.arange(-radius, radius + 1)), variance)
+            if not np.all(np.isfinite(weights)):
+                # ive gives no number above a variance of about 1e9
+                raise ValueError(
+                    f"The variance of the kernel is {variance:.3g} grid points "
+                    "squared, which is too large to work out its weights. Heat "
+                    "would spread over thousands of grid points in one time step."
+                )
             if 1.0 - weights.sum() < tail:
                 break
             radius *= 2

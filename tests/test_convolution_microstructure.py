@@ -1285,7 +1285,7 @@ def test_a_time_step_that_is_long_for_the_beam_warns(
     assert len(messages) == (1 if warns else 0)
     if warns:
         # The time step it names, 4.5 us * (2.9 / 3)**2 rounded down, does not warn
-        assert "4.20 us or less" in messages[0]
+        assert "4.2 us or less" in messages[0]
 
 
 @pytest.mark.skipif(
@@ -1336,3 +1336,114 @@ def test_z_range_warning_reads_a_path_given_as_pandas_series(model, material, la
     model.z_range = 5
     with pytest.warns(UserWarning, match="z_range=5.*about 139 um"):
         model._warn_if_z_range_is_shallow(material, imported)
+
+
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
+def test_starting_a_run_warns_of_a_long_time_step(model, material):
+    # The LaserBeam as it comes: 10 um radius, and 10.4 um of spread in a step
+    laser = LaserBeam(material, z_start=30)
+    laser.create_build_path(material)
+    with pytest.warns(UserWarning, match="more than a third of the beam radius"):
+        model._initiate_temperature_simulation(material, laser, "temperature")
+
+
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
+@pytest.mark.parametrize("long_steps, warns", [(8, True), (2, False)])
+def test_the_time_step_warning_goes_by_nine_steps_in_ten(
+    model, material, long_steps, warns
+):
+    # 40 steps of 1 us, some of them 1000 us. Two long ones are a wait, which
+    # the mean would take for the time step; eight are a fifth of the path,
+    # which the median would not see
+    duration = np.full(40, 1e-6)
+    duration[5 : 5 + long_steps] = 1000e-6
+    ones = np.ones(41)
+    laser = LaserBeam(material, beam_x_radius=50e-6, beam_y_radius=50e-6, z_start=30)
+    laser.import_beam_path(
+        np.arange(41) * 1e-6,
+        0 * ones,
+        0 * ones,
+        np.concatenate([[0.0], np.cumsum(duration)]),
+        100 * ones,
+        0 * ones,
+        0 * ones,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model._warn_if_time_step_is_long(laser)
+    assert len(caught) == (1 if warns else 0)
+
+
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
+def test_the_step_of_the_path_the_warning_names_does_not_warn(model, material):
+    spread = np.sqrt(2 * model.thermal_diffusivity * 4.5e-6)
+    radii = dict(beam_x_radius=10 * spread, beam_y_radius=2.9 * spread)
+    laser = LaserBeam(material, z_start=30, **radii)
+    laser.create_build_path(material)
+    with pytest.warns(UserWarning, match="laser_step_voxel_fraction of 0.8[34] or"):
+        model._warn_if_time_step_is_long(laser)
+    laser = LaserBeam(material, z_start=30, laser_step_voxel_fraction=0.83, **radii)
+    laser.create_build_path(material)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        model._warn_if_time_step_is_long(laser)
+
+
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
+def test_a_very_small_beam_is_not_told_to_use_no_time_step(model, material):
+    laser = LaserBeam(material, beam_x_radius=0.1e-6, beam_y_radius=0.1e-6, z_start=30)
+    laser.create_build_path(material)
+    with pytest.warns(UserWarning, match="time step of 4.62e-05 us or less"):
+        model._warn_if_time_step_is_long(laser)
+
+
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
+@pytest.mark.parametrize("fraction", [0.25, 0.9])
+def test_the_path_steps_by_the_fraction_of_a_voxel_asked_for(material, fraction):
+    laser = LaserBeam(material, z_start=30, laser_step_voxel_fraction=fraction)
+    laser.create_build_path(material)
+    assert laser.dt == pytest.approx(fraction * 5e-6 / 1.0)
+    duration = np.diff(laser.time)
+    beam_on = (laser.beam_power[1:] > 0) & (laser.beam_power[:-1] > 0)
+    in_one_line = (np.diff(laser.scan_number) == 0) & beam_on
+    np.testing.assert_allclose(duration[in_one_line], laser.dt, rtol=1e-6)
+
+
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
+@pytest.mark.parametrize("fraction", [0.0, -0.5, 1.5])
+def test_a_path_step_that_makes_no_sense_raises(material, fraction):
+    with pytest.raises(ValueError, match="laser_step_voxel_fraction"):
+        LaserBeam(material, laser_step_voxel_fraction=fraction)
+
+
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
+@pytest.mark.parametrize("time_step", [0.25e-6, 4.5e-6, 20e-6])
+def test_heat_is_conducted_as_in_the_cpu_model(model, time_step):
+    from materialite.models.convolution_model import ConvolutionModel
+
+    cpu_model = ConvolutionModel()
+    for each in (model, cpu_model):
+        each.thermal_diffusivity = 12e-6
+        each.initial_temperature = 300.0
+        each.dx = 5e-6
+        each.dt = time_step
+    # Hot at the sides, the top and the bottom too, where the boundaries act
+    field = np.random.default_rng(3).uniform(300.0, 3000.0, size=(12, 9, 7))
+    on_gpu = model._conduct(cupy.asarray(field))
+    np.testing.assert_allclose(
+        cupy.asnumpy(on_gpu), cpu_model._conduct(field), rtol=1e-12
+    )

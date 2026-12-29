@@ -59,3 +59,8 @@ def test_the_same_weights_are_not_changed_by_their_user():
     first = discrete_gaussian_weights(0.7)
     with pytest.raises(ValueError):
         first[0] = 5.0
+
+
+def test_a_variance_too_large_for_the_weights_raises():
+    with pytest.raises(ValueError, match="too large"):
+        discrete_gaussian_weights(1e12)

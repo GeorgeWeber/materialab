@@ -105,6 +105,15 @@ def test_get_orientation_from_euler_angles_in_degrees():
     assert_allclose(euler_angles, orientation.euler_angles_in_degrees)
 
 
+def test_euler_angles_in_degrees_do_not_change_input():
+    euler_angles = np.array([[90.0, 60.0, 30.0], [10.0, 20.0, 30.0]])
+    original = euler_angles.copy()
+    first = Orientation.from_euler_angles(euler_angles, in_degrees=True)
+    second = Orientation.from_euler_angles(euler_angles, in_degrees=True)
+    assert_array_equal(euler_angles, original)
+    assert_array_equal(second.rotation_matrix, first.rotation_matrix)
+
+
 def test_get_orientations_from_euler_angles():
     euler_angles = [[pi / 3, pi / 6, pi / 2], [pi / 2, pi / 3, pi / 6], [0, 0, 0]]
     orientations = Orientation.from_euler_angles(euler_angles)

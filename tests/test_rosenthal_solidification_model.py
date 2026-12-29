@@ -6,6 +6,7 @@ from materialite.models.rosenthal_solidification_model import (
     _potts_monte_carlo_flips,
 )
 from materialite.tensor import Scalar
+from numba import njit
 from numpy.testing import assert_allclose, assert_array_equal
 
 
@@ -285,6 +286,65 @@ def test_model_with_raster_scan(small_material):
     assert_array_equal(
         output_times + [laser_path.total_time], new_material.state["time_history"]
     )
+
+
+@njit
+def seed_numba(seed):
+    np.random.seed(seed)
+
+
+@pytest.mark.parametrize("initial_temperature", [300.0, 1300.0, 1700.0])
+@pytest.mark.parametrize("velocity, power", [(0.05, 10.0), (0.96, 40.0), (5.0, 100.0)])
+@pytest.mark.parametrize("height_change", [0, 10.0])
+def test_calculating_only_the_track_changes_nothing(
+    initial_temperature, velocity, power, height_change, mocker
+):
+    material = Material(
+        dimensions=[20, 20, 12], spacing=[5.0e-6] * 3
+    ).create_random_integer_field("grain", 1, 10000)
+    # The second scan starts while the first track is still liquid, and leaves the block
+    points = [
+        [[-50, 20, 40], [150, 80, 40 + height_change]],
+        [[120, 50, 55], [-500, 20, 55]],
+    ]
+    path = LaserPath.from_segments(
+        [
+            {
+                "start": np.array(start) * 1.0e-6,
+                "end": np.array(end) * 1.0e-6,
+                "velocity": velocity,
+                "power": power,
+            }
+            for start, end in points
+        ]
+    )
+    model = RosenthalSolidificationModel(
+        path,
+        initial_temperature=initial_temperature,
+        thermophysical_properties={
+            "conductivity": 29.6,
+            "diffusivity": 4.79e-6,
+            "absorptivity": 0.46,
+            "melt_temperature": 1609.0,
+        },
+        solidification_properties={"prefactor": 1.2e-5, "exponent": 2.6},
+        time_step_duration=5.0e-6 / velocity,
+    )
+
+    def run():
+        np.random.seed(0)
+        seed_numba(0)
+        new_material = model.run(material)
+        return [new_material.extract("grain"), new_material.extract("temperature")]
+
+    grains, temperature = run()
+    mocker.patch.object(model, "_find_track", lambda x, *_: np.ones(len(x), bool))
+    expected_grains, expected_temperature = run()
+
+    if initial_temperature < 1609.0:  # The hottest block stays liquid
+        assert np.any(grains != material.extract("grain"))
+    assert_array_equal(grains, expected_grains)
+    assert_array_equal(temperature.components, expected_temperature.components)
 
 
 def test_model_with_multi_segment_path(small_material):

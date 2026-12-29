@@ -328,3 +328,23 @@ def test_saved_temperatures_carry_the_time_of_their_last_step(material):
             times[step] - laser.time[0], heat / (0.5 * 20), rtol=1e-3, atol=1e-15
         )
         np.testing.assert_allclose(times[step], laser.time[step - 1])
+
+
+@pytest.mark.parametrize("wait", [5e-6, 29e-6, 50e-6, 100e-6])
+def test_the_waits_in_the_path_last_as_long_as_asked(material, wait):
+    laser = LaserBeam(
+        material,
+        hatch_spacing=20,
+        num_layers=2,
+        z_start=20,
+        time_between_scans=wait,
+        time_between_layers=3 * wait,
+        minimum_time_step=20e-6,
+    )
+    laser.create_build_path(material, adjust_domain=True)
+
+    laser_off = laser.beam_power == 0
+    num_scans = np.unique(laser.scan_number).size
+    expected = num_scans * wait + 3 * wait
+    np.testing.assert_allclose(laser.dt_step[laser_off].sum(), expected)
+    np.testing.assert_allclose(laser.time[-1], np.sum(laser.dt_step))

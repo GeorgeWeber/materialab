@@ -13,31 +13,12 @@
 import random
 
 import numpy as np
-from materialite.keyed_random import KeyedRandom
 from materialite.models import Model
 from numba import jit
 from scipy import spatial
 
 
 class GrainCoarseningModel(Model):
-    """
-    Grain coarsening by the Potts Monte Carlo method.
-
-    Only the options that are not described by their names are listed here.
-
-    Parameters
-    ----------
-    sweeps : int, optional
-        Number of flip attempts per point. Overrides num_flip_attempts, which is a
-        total for the whole material.
-    keyed : bool, default False
-        If True, take the random numbers from the place and sweep of each attempt
-        (see ``KeyedRandom``). The rules of coarsening are the same, but any part of
-        a larger material can then be calculated on its own (see ``find_border``).
-        This needs sweeps, and a field of seeds in the material. Give two runs on
-        the same material a different `seed` so that they do not share their luck.
-    """
-
     def __init__(
         self,
         max_grain_id=20,
@@ -49,8 +30,6 @@ class GrainCoarseningModel(Model):
         temperature_mobility_relationship=None,
         record_frequency=100000,
         kbTs=0.00000001,
-        sweeps=None,
-        keyed=False,
     ):
         self.max_grain_id = max_grain_id
         self.num_flip_attempts = num_flip_attempts
@@ -61,12 +40,6 @@ class GrainCoarseningModel(Model):
         self.kbTs = kbTs
         self.temperature_mobility_relationship = temperature_mobility_relationship
         self.auto_assign_fields = auto_assign_fields
-        self.sweeps = sweeps
-        self.keyed = keyed
-        if keyed and sweeps is None:
-            raise ValueError(
-                "Set sweeps to use keyed random numbers. num_flip_attempts is a total for the whole material, so the result would depend on where the material is cut."
-            )
 
     def run(
         self,
@@ -74,22 +47,11 @@ class GrainCoarseningModel(Model):
         grain_label="grain",
         mobility_label="mobility",
         temperature_label="temperature",
-        seed_label="seed",
     ):
-        keyed_rng = None
-        if self.keyed:
-            stream = ("grain coarsening", self.seed)
-            keyed_rng = KeyedRandom.from_material(
-                material, stream, step=-1, seed_label=seed_label
-            )
-        num_flip_attempts = self.num_flip_attempts
-        if self.sweeps is not None:
-            num_flip_attempts = round(self.sweeps * material.num_points)
-
         try:
             spin_field = material.extract(grain_label).astype(int)
         except KeyError:
-            rng = keyed_rng or np.random.default_rng(self.seed)
+            rng = np.random.default_rng(self.seed)
             spin_field = rng.integers(0, self.max_grain_id, size=material.num_points)
         try:
             mobility_field = material.extract(mobility_label).astype(np.float32)
@@ -111,20 +73,14 @@ class GrainCoarseningModel(Model):
         if callable(self.temperature_mobility_relationship):
             mobility_field = self.temperature_mobility_relationship(temperature_field)
 
-        if keyed_rng is not None:
-            new_spin_field, successful_flip_attempts, recorded_energy = (
-                self._do_keyed_flips(
-                    spin_field, mobility_field, neighbors, num_neighbors, keyed_rng
-                )
-            )
-        elif self.only_neighbors:
+        if self.only_neighbors:
             new_spin_field, successful_flip_attempts, recorded_energy = (
                 self._do_neighbor_flips(
                     spin_field,
                     mobility_field,
                     neighbors,
                     num_neighbors,
-                    num_flip_attempts,
+                    self.num_flip_attempts,
                     material.num_points,
                     self.seed,
                     self.record_frequency,
@@ -137,7 +93,7 @@ class GrainCoarseningModel(Model):
                 mobility_field,
                 neighbors,
                 num_neighbors,
-                num_flip_attempts,
+                self.num_flip_attempts,
                 self.max_grain_id,
                 material.num_points,
                 self.seed,
@@ -162,34 +118,6 @@ class GrainCoarseningModel(Model):
         new_material.successful_flip_attempts = successful_flip_attempts
 
         return new_material
-
-    def _do_keyed_flips(
-        self, spin_field, mobility_field, neighbors, num_neighbors, rng
-    ):
-        # Put the neighbors of every point in the same order, wherever it is cut
-        neighbors = np.sort(np.where(neighbors == -1, len(neighbors), neighbors))
-        num_attempts = 0
-        successful_flip_attempts = 0
-        recorded_energy = []
-        for sweep in range(self.sweeps):
-            points, chances = rng.at(sweep).events(rate=1.0)
-            successes, energies = _do_sweep(
-                spin_field,
-                mobility_field,
-                neighbors,
-                num_neighbors,
-                points,
-                chances,
-                num_attempts,
-                0 if self.only_neighbors else self.max_grain_id,
-                self.record_frequency,
-                self.kbTs,
-            )
-            num_attempts += len(points)
-            successful_flip_attempts += successes
-            recorded_energy.extend(energies)
-
-        return spin_field, successful_flip_attempts, recorded_energy
 
     @staticmethod
     @jit(nopython=True)
@@ -227,16 +155,25 @@ class GrainCoarseningModel(Model):
             # randrange excludes max_spin, matching the 0 to max_grain_id - 1
             # range used when the grain field is generated
             test_spin = random.randrange(0, max_spin)
-            successful_flip_attempts += _try_flip(
-                spin_field,
-                mobility_field,
-                neighbors,
-                num_neighbors,
-                sample_point,
-                test_spin,
-                probability_check,
-                kbTs,
-            )
+            neighbor_range = num_neighbors[sample_point]
+            current_energy = 0
+            test_energy = 0
+            for n in range(neighbor_range):
+                spin_to_check = spin_field[neighbors[sample_point, n]]
+                current_energy += spin_to_check != spin_field[sample_point]
+                test_energy += spin_to_check != test_spin
+
+            if test_energy <= current_energy:
+                spin_field[sample_point] = test_spin
+                successful_flip_attempts += 1
+            else:
+                dE = 0.5 * (test_energy - current_energy)
+                if (
+                    np.exp(-dE / kbTs) * mobility_field[sample_point]
+                    > probability_check
+                ):
+                    spin_field[sample_point] = test_spin
+                    successful_flip_attempts += 1
 
         return spin_field, successful_flip_attempts, recorded_energy
 
@@ -285,91 +222,26 @@ class GrainCoarseningModel(Model):
                 successful_flip_attempts += 1  # Not clear if this should count
                 continue
 
-            successful_flip_attempts += _try_flip(
-                spin_field,
-                mobility_field,
-                neighbors,
-                num_neighbors,
-                sample_point,
-                test_spin,
-                probability_check,
-                kbTs,
-            )
+            current_energy = 0
+            test_energy = 0
+            for n in range(neighbor_range):
+                spin_to_check = spin_field[neighbors[sample_point, n]]
+                current_energy += spin_to_check != spin_field[sample_point]
+                test_energy += spin_to_check != test_spin
+
+            if test_energy <= current_energy:
+                spin_field[sample_point] = test_spin
+                successful_flip_attempts += 1
+            else:
+                dE = 0.5 * (test_energy - current_energy)
+                if (
+                    np.exp(-dE / kbTs) * mobility_field[sample_point]
+                    > probability_check
+                ):
+                    spin_field[sample_point] = test_spin
+                    successful_flip_attempts += 1
 
         return spin_field, successful_flip_attempts, recorded_energy
-
-
-@jit(nopython=True)
-def _do_sweep(
-    spin_field,
-    mobility_field,
-    neighbors,
-    num_neighbors,
-    points,
-    chances,
-    num_previous_attempts,
-    max_spin,
-    record_frequency,
-    kbTs,
-):
-    # max_spin = 0 means that a point can only take the spin of a neighbor
-    successful_flip_attempts = 0
-    recorded_energy = [0 for _ in range(0)]
-
-    for i, sample_point in enumerate(points):
-        if (num_previous_attempts + i) % record_frequency == 0:
-            recorded_energy.append(
-                _get_energy(len(spin_field), neighbors, num_neighbors, spin_field)
-            )
-        spin_choice, probability_check = chances[i]
-        if mobility_field[sample_point] < probability_check:
-            continue
-        if max_spin:
-            test_spin = int(spin_choice * max_spin)
-        elif num_neighbors[sample_point]:
-            neighbor = int(spin_choice * num_neighbors[sample_point])
-            test_spin = spin_field[neighbors[sample_point, neighbor]]
-        else:
-            continue
-        successful_flip_attempts += _try_flip(
-            spin_field,
-            mobility_field,
-            neighbors,
-            num_neighbors,
-            sample_point,
-            test_spin,
-            probability_check,
-            kbTs,
-        )
-
-    return successful_flip_attempts, recorded_energy
-
-
-@jit(nopython=True)
-def _try_flip(
-    spin_field,
-    mobility_field,
-    neighbors,
-    num_neighbors,
-    sample_point,
-    test_spin,
-    probability_check,
-    kbTs,
-):
-    current_energy = 0
-    test_energy = 0
-    for n in range(num_neighbors[sample_point]):
-        spin_to_check = spin_field[neighbors[sample_point, n]]
-        current_energy += spin_to_check != spin_field[sample_point]
-        test_energy += spin_to_check != test_spin
-
-    if test_energy > current_energy:
-        dE = 0.5 * (test_energy - current_energy)
-        if np.exp(-dE / kbTs) * mobility_field[sample_point] <= probability_check:
-            return False
-
-    spin_field[sample_point] = test_spin
-    return True
 
 
 def _get_neighbors(material, neighborhood_distance):

@@ -1,7 +1,9 @@
 import importlib.util
+import warnings
 
 import numpy as np
 import pytest  # Includes: tmp_path, mocker
+from cupy_stand_in import load_gpu_model
 from materialite import Material
 
 cupy_installed = importlib.util.find_spec("cupy") is not None
@@ -153,3 +155,196 @@ def test_run_model(model, material, laser):
 
     assert np.isnan(new_material.state["temperature_history"][0]).any() == np.False_
     assert np.isnan(new_material.state["temperature_history"][50]).any() == np.False_
+
+
+# The tests from here on also run on a machine without a GPU, where NumPy stands in
+# for CuPy (see cupy_stand_in.py). With a GPU these are the real classes
+gpu_module = load_gpu_model("convolution_gpu_model")
+ConvolutionGPUModel, LaserBeam = gpu_module.ConvolutionGPUModel, gpu_module.LaserBeam
+to_numpy = gpu_module.cp.asnumpy
+
+
+def small_block(origin=(0.0, 0.0, 0.0)):
+    material = Material([16, 16, 8], origin=list(origin), spacing=[5e-6] * 3)
+    return material.create_uniform_field("temperature", 300.0)
+
+
+def small_laser(material, adjust_domain=True):
+    laser = LaserBeam(
+        material,
+        laser_power=50,
+        hatch_spacing=6,
+        beam_x_radius=20e-6,
+        beam_y_radius=20e-6,
+        beam_z_radius=15e-6,
+        num_layers=1,
+        scan_offset_start=0,
+        hatch_offset_start=2,
+        hatch_offset_end=-2,
+        z_start=8,
+        time_between_scans=0.0,
+    )
+    laser.create_build_path(material, adjust_domain=adjust_domain, domain_epsilon=5e-6)
+    return laser
+
+
+def small_run(material, laser, **settings):
+    model = ConvolutionGPUModel(time_steps=20, z_range=8, **settings)
+    return model.run(material, laser, "temperature")
+
+
+def test_a_run_without_history():
+    material = small_block()
+    laser = small_laser(material)
+
+    result = small_run(material, laser, save_history=False)
+
+    np.testing.assert_allclose(
+        result.extract("temperature"),
+        small_run(material, laser).extract("temperature"),
+        rtol=1e-9,
+    )
+    assert result.state["temperature_history"] == {}
+
+
+def test_a_path_that_was_not_trimmed_can_be_run():
+    material = small_block()
+    laser = small_laser(material, adjust_domain=False)
+    points = laser.x_pos.copy()
+    everything = small_laser(material)
+    everything.create_build_path(material, adjust_domain=True, domain_epsilon=np.inf)
+
+    result = small_run(material, laser).extract("temperature")
+
+    # The same as trimming with a margin so wide that nothing is cut
+    assert result.max() > 300.0
+    np.testing.assert_allclose(
+        result, small_run(material, everything).extract("temperature"), rtol=1e-9
+    )
+    np.testing.assert_array_equal(laser.x_pos, points)
+
+    # Nothing is left over from a trimmed path built earlier on the same laser
+    rebuilt = small_laser(material)
+    rebuilt.create_build_path(material)
+    np.testing.assert_allclose(
+        small_run(material, rebuilt).extract("temperature"), result, rtol=1e-9
+    )
+
+    # An imported path brings its own times
+    imported = small_laser(material, adjust_domain=False)
+    imported.import_beam_path(
+        everything.x_pos,
+        everything.y_pos,
+        everything.z_pos,
+        everything.time,
+        everything.beam_power,
+        everything.scan_number,
+        everything.layer_number,
+    )
+    np.testing.assert_allclose(
+        small_run(material, imported).extract("temperature"), result, rtol=1e-9
+    )
+
+
+def test_z_range_warning_follows_the_origin_of_the_material(model):
+    # The layer is 20 voxels above the bottom of the material, wherever that is
+    material = Material(
+        dimensions=[50, 50, 30],
+        origin=[200e-6, -100e-6, 500e-6],
+        spacing=[5e-6, 5e-6, 5e-6],
+    ).create_uniform_field("temperature", 300.0)
+    laser = LaserBeam(
+        material,
+        beam_x_radius=50.0e-6,
+        beam_y_radius=50.0e-6,
+        beam_z_radius=30.0e-6,
+        z_start=20,
+    )
+    laser.create_build_path(material, adjust_domain=True, domain_epsilon=5e-6)
+    model.z_range = 25
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*z_range.*")
+        model._initiate_temperature_simulation(material, laser, "temperature")
+
+    model.z_range = 5
+    with pytest.warns(UserWarning, match="z_range"):
+        model._initiate_temperature_simulation(material, laser, "temperature")
+
+
+def test_shallow_z_range_warns(model, material, laser):
+    model.z_range = 5
+    with pytest.warns(UserWarning, match="z_range"):
+        model._initiate_temperature_simulation(material, laser, "temperature")
+
+
+@pytest.mark.parametrize("z_range", [28, 35])
+def test_adequate_z_range_does_not_warn(model, material, laser, z_range):
+    model.z_range = z_range
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*z_range.*")
+        model._initiate_temperature_simulation(material, laser, "temperature")
+
+
+def test_z_range_reaching_domain_bottom_does_not_warn(model, material):
+    laser = LaserBeam(
+        material,
+        beam_x_radius=50.0e-6,
+        beam_y_radius=50.0e-6,
+        beam_z_radius=30.0e-6,
+        z_start=20,
+    )
+    laser.create_build_path(material, adjust_domain=True, domain_epsilon=5e-6)
+    model.z_range = 25  # more than the 20 voxels below the layer
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*z_range.*")
+        model._initiate_temperature_simulation(material, laser, "temperature")
+
+
+def test_non_cubic_voxels_raise(model, laser):
+    material = Material(dimensions=[50, 50, 30], spacing=[5e-6, 5e-6, 2.5e-6])
+    material = material.create_uniform_field("temperature", 300.0)
+    with pytest.raises(ValueError, match="cubic"):
+        model._initiate_temperature_simulation(material, laser, "temperature")
+
+
+def test_heat_input_follows_the_beam_formula(model, material, laser):
+    model._initiate_temperature_simulation(material, laser, "temperature")
+    # Different radii in x, y and z, so that mixing up the axes would show
+    laser.beam_x_radius, laser.beam_y_radius, laser.beam_z_radius = 60e-6, 40e-6, 30e-6
+    laser.time_step = step = 20
+
+    heat_input = to_numpy(
+        laser.heat_input(model._x.sub_set, model._y.sub_set, model._z.sub_set)
+    )
+    x = to_numpy(model._x.sub_set)
+    y = to_numpy(model._y.sub_set)
+    z = to_numpy(model._z.sub_set)
+    model._clear_gpu_fields()
+
+    # The beam written out at every point of the grid, scaled to the beam power
+    shape = np.exp(
+        -2 * (x - laser.x_pos[step]) ** 2 / laser.beam_x_radius**2
+        - 2 * (y - laser.y_pos[step]) ** 2 / laser.beam_y_radius**2
+        - 2 * (z - laser.z_pos[step]) ** 2 / laser.beam_z_radius**2
+    )
+    expected = shape * laser.beam_power[step] / (shape.sum() * laser.dx**3)
+
+    assert laser.beam_power[step] > 0
+    assert heat_input.shape == x.shape
+    assert np.allclose(heat_input, expected, rtol=1e-8, atol=0.0)
+    assert np.isclose(heat_input.sum() * laser.dx**3, laser.beam_power[step])
+
+
+@pytest.mark.parametrize("x_size", [28, 37, 46])
+def test_build_path_gives_every_line_one_point_count(x_size):
+    # The scan lines here are a whole number of path steps long (18, 27 and 36 voxels
+    # at 0.9 voxel per step). Rounding then gave the x and y points of a line a
+    # different count from its other arrays, and the path could not be built
+    material = Material(dimensions=[x_size, 30, 10], spacing=[5e-6, 5e-6, 5e-6])
+    laser = LaserBeam(material, z_start=10, laser_velocity=1.0)
+
+    laser.create_build_path(material)
+
+    assert laser.x_pos.size > 0
+    assert laser.x_pos.size == laser.y_pos.size == laser.z_pos.size
+    assert laser.x_pos.size == laser.time.size == laser.beam_power.size

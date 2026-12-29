@@ -219,7 +219,7 @@ def find_border(
             seed_label,
         )
         if check.max() <= tolerance:
-            message = f"A border of {border} points is wide enough. In {num_windows} new windows of {window.num_points} points, the difference from the same window in a larger material is {check.max():.2g} at most."
+            message = f"A border of {border} points is wide enough. In {num_windows} new windows of {window.num_points} points, the difference from the same window in a larger material is {check.max():.2g} at most. Larger differences in fewer than about {1 - 0.05 ** (1 / num_windows):.0%} of windows could have been missed. Use a larger num_windows to find them."
             return BorderSearch(border, errors, check, None, message)
         errors[border] = np.append(errors.get(border, []), check)
         border += max(1, border // 8)

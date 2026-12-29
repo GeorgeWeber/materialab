@@ -1466,9 +1466,13 @@ class LaserBeam:
 
         time_between_tracks = self.time_between_scans
         extra_scan_steps = int(np.round(time_between_tracks / self.minimum_time_step))
+        if time_between_tracks > 0:
+            extra_scan_steps = max(extra_scan_steps, 1)
 
         time_between_layers = self.time_between_layers
         extra_layer_steps = int(np.round(time_between_layers / self.minimum_time_step))
+        if time_between_layers > 0:
+            extra_layer_steps = max(extra_layer_steps, 1)
 
         for i in range(scan_list.size):
 
@@ -1485,15 +1489,18 @@ class LaserBeam:
             z_between_scans = np.ones(extra_scan_steps) * z_scan[-1]
             power_between_scans = np.ones(extra_scan_steps) * 0.0
             layer_between_scans = np.ones(extra_scan_steps) * layer_scan[-1]
-            time_step_between_scans = np.ones(extra_scan_steps) * self.minimum_time_step
+            # Equal steps that add up to the whole wait
+            time_step_between_scans = np.ones(extra_scan_steps) * (
+                time_between_tracks / max(extra_scan_steps, 1)
+            )
 
             x_between_layers = np.ones(extra_layer_steps) * x_scan[-1]
             y_between_layers = np.ones(extra_layer_steps) * y_scan[-1]
             z_between_layers = np.ones(extra_layer_steps) * z_scan[-1]
             power_between_layers = np.ones(extra_layer_steps) * 0.0
             layer_between_layers = np.ones(extra_layer_steps) * layer_scan[-1]
-            time_step_between_layers = (
-                np.ones(extra_layer_steps) * self.minimum_time_step
+            time_step_between_layers = np.ones(extra_layer_steps) * (
+                time_between_layers / max(extra_layer_steps, 1)
             )
 
             next_point = np.max(np.where(scan_adjust == scan_list[i])) + 1

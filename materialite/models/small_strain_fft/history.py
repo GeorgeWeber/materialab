@@ -115,6 +115,10 @@ def get_state(constitutive_model, num_points):
         return constitutive_model.get_state()
     state = dict()
     for name in get_history_variables(constitutive_model):
+        if name not in constitutive_model.state_variables:
+            raise ValueError(
+                f"{type(constitutive_model).__name__} lists {name} in history_variables, but it has no such state variable."
+            )
         value = constitutive_model.state_variables[name]
         state[name] = (
             value.copy() if "p" in value.dims_str else value.repeat(num_points)

@@ -25,6 +25,7 @@ from scipy.sparse.linalg import LinearOperator
 from materialite.models import Model
 from materialite.models.small_strain_fft.history import (
     forget_history,
+    get_state,
     has_history,
     initialize_from_history,
     read_history,
@@ -140,6 +141,9 @@ class SmallStrainFFT(Model):
             if keep_history is not False and "strain" in material.get_fields():
                 warnings.warn(NO_HISTORY_WARNING)
             tangent = self._constitutive_model.initialize(orientations)
+            if keep_history:
+                # An error now, not after the simulation, if there's no state to keep
+                get_state(self._constitutive_model, self._num_points)
         ref_stress = (
             tangent.mean("p") @ Order2SymmetricTensor([1.0e-10, 0, 0, 0, 0, 0])
         ).components[0]

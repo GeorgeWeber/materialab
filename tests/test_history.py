@@ -308,22 +308,41 @@ def test_change_phase_after_deformation(material):
         kept.run(pull(two_phases(kept, crystal(), Elastic(STIFFNESS))))
 
 
+class ElasticWithoutHistory:
+    def __init__(self):
+        self.model = Elastic(STIFFNESS)
+        self.num_calls = 0
+        self.available_state_variables = None
+        self.state_variables = self.model.state_variables
+        self.update_state_variables = self.model.update_state_variables
+        self.postprocess = self.model.postprocess
+
+    def initialize(self, orientations):
+        return self.model.initialize(orientations)
+
+    def calculate_stress_and_tangent(self, *args):
+        self.num_calls += 1
+        return self.model.calculate_stress_and_tangent(*args)
+
+
 def test_models_without_history_variables(material):
-    class SimpleElastic:
-        def __init__(self):
-            self.model = Elastic(STIFFNESS)
-            self.calculate_stress_and_tangent = self.model.calculate_stress_and_tangent
-            self.update_state_variables = self.model.update_state_variables
-            self.postprocess = self.model.postprocess
-
-        def initialize(self, orientations):
-            return self.model.initialize(orientations)
-
-    model = SimpleElastic()
+    model = ElasticWithoutHistory()
     result = material.run(pull(model, step=0.004))
     expected = material.run(pull(Elastic(STIFFNESS), step=0.004))
     assert_array_equal(
         result.extract("stress").components, expected.extract("stress").components
     )
-    with pytest.raises(ValueError, match="it has no history_variables"):
-        material.run(pull(model, step=0.004), keep_history=True)
+
+
+@pytest.mark.parametrize("in_phase", [False, True])
+def test_error_before_simulation_if_history_cannot_be_kept(material, in_phase):
+    model = ElasticWithoutHistory()
+    used_model = two_phases(material, crystal(), model) if in_phase else model
+    with pytest.raises(ValueError, match="ElasticWithoutHistory .* no history_variab"):
+        material.run(pull(used_model), keep_history=True)
+
+    model.history_variables = {"damage": "hardening"}
+    with pytest.raises(ValueError, match="lists damage in history_variables, but"):
+        material.run(pull(used_model), keep_history=True)
+
+    assert model.num_calls == 0

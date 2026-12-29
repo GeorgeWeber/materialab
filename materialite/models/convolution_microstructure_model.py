@@ -765,7 +765,7 @@ class ConvolutionMicrostructureGPUModel(Model):
         texture_selection_exponent=0.0,
     ):
 
-        max_size = 27
+        max_size = sub_neighbors.shape[1]
 
         new_spins = np.zeros(current_mushy_1D_sites.size, dtype=numba.int32)
         new_grab_distances = np.zeros(current_mushy_1D_sites.size)
@@ -1312,10 +1312,16 @@ class ConvolutionMicrostructureGPUModel(Model):
 def _get_neighbors(material, neighborhood_distance):
     points = material.extract(["x_id", "y_id", "z_id"])
     epsilon = 10 ** (-8)
+    max_distance = neighborhood_distance + epsilon
+    # Number of points within this distance on an endless grid, with the point itself
+    squares = np.arange(-int(max_distance), int(max_distance) + 1) ** 2
+    num_within = np.sum(
+        squares + squares[:, None] + squares[:, None, None] <= max_distance**2
+    )
     distances, neighbors = spatial.KDTree(points).query(
         points,
-        k=27,
-        distance_upper_bound=(neighborhood_distance + epsilon),
+        k=max(27, num_within),
+        distance_upper_bound=max_distance,
         workers=-1,
     )
     neighbors[distances == 0] = -1

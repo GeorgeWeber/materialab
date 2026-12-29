@@ -61,6 +61,23 @@ def test_assign_neighbors():
     assert_array_equal(np.sort(neighbors[5])[::-1], expected_neighbors[5])
 
 
+@pytest.mark.parametrize(
+    "distance, expected",
+    [(0.5, 0), (1, 6), (np.sqrt(2), 18), (np.sqrt(3), 26), (2, 32), (3, 122)],
+)
+def test_neighborhood_distance_sets_number_of_neighbors(distance, expected):
+    material = Material(dimensions=[7, 7, 7])
+    neighbors, num_neighbors = _get_neighbors(material, distance)
+    ids = material.extract(["x_id", "y_id", "z_id"])
+    center = np.flatnonzero(np.all(ids == 3, axis=1))[0]
+    distances = np.linalg.norm(ids - 3, axis=1)
+    assert num_neighbors[center] == expected
+    assert_array_equal(
+        np.sort(neighbors[center, :expected]),
+        np.flatnonzero((distances > 0) & (distances < distance + 1e-6)),
+    )
+
+
 def test_run_model(model, material):
     expected_spins = np.ones(8, dtype=int)
     expected_successful_attempts = 300
@@ -147,3 +164,30 @@ def test_zero_kbTs_accepts_no_flip_that_raises_the_energy(only_neighbors):
         last_energy = new_energy
 
     assert last_energy < first_energy
+
+
+def test_neighborhood_distance_changes_between_runs():
+    material = Material(dimensions=[6, 6, 6])
+    grains = np.random.default_rng(0).integers(0, 5, material.num_points)
+    material = material.create_fields({"grain": grains})
+    wide = GrainCoarseningModel(num_flip_attempts=0, neighborhood_distance=np.sqrt(3))
+    narrow = GrainCoarseningModel(
+        num_flip_attempts=2000, neighborhood_distance=1, seed=1
+    )
+    after_wide = wide(material)
+    assert calculate_potts_energy(after_wide, narrow) == calculate_potts_energy(
+        material, narrow
+    )
+    result = narrow(after_wide)
+    assert result.num_neighbors.max() == 6
+    assert_array_equal(result.extract("grain"), narrow(material).extract("grain"))
+
+
+def test_neighbors_are_kept_for_the_next_run(model, material, monkeypatch):
+    material = model(material)
+    # Looking for them again would raise an error
+    monkeypatch.setattr(
+        "materialite.models.grain_coarsening_model._get_neighbors", None
+    )
+    model(material)
+    calculate_potts_energy(material, model)

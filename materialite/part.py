@@ -71,7 +71,8 @@ class Part:
         more growth has to confirm that.
 
         A step that feels the whole box, such as a simulation of stress, raises an
-        error. Crop first, then run it on the Material.
+        error. Crop first, then run it on the Material. Do the same with a step that uses
+        the maximum of a field in the whole box, because that isn't always noticed.
 
         Parameters
         ----------

@@ -243,6 +243,15 @@ def test_init_material_no_xyz(expected_default_fields):
     assert_frame_equal(material.fields, expected_fields, check_dtype=False)
 
 
+def test_init_material_ignores_index_of_fields():
+    # rows of a filtered DataFrame keep their old labels
+    fields = pd.DataFrame({"a": np.arange(16), "region": np.tile([1, 2], 8)})
+    material = Material(dimensions=[2, 2, 2], fields=fields[fields["a"] >= 8])
+    assert_array_equal(material.fields.index, np.arange(8))
+    assert_array_equal(material.extract("a"), np.arange(8, 16))
+    assert material.get_region_indices() == {1: [0, 2, 4, 6], 2: [1, 3, 5, 7]}
+
+
 def test_init_material_missing_field():
     dimensions = np.array([2, 2, 2])
     fields = {"x": np.tile(np.arange(2), 4)}

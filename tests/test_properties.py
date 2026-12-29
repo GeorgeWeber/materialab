@@ -29,6 +29,13 @@ from materialite.properties import (
     stamp_sheet,
 )
 
+try:
+    import cupy
+
+    cupy_available = cupy.is_available()
+except Exception:
+    cupy_available = False
+
 DATA = Path(__file__).parent.parent / "materialite" / "data"
 SHIPPED = sorted(p.stem for p in DATA.glob("*.json"))
 
@@ -356,8 +363,10 @@ def test_incomplete_record_is_refused(tmp_path, change, message):
         load_sheet(write_sheet(tmp_path, {"liquidus_temperature": entry}))
 
 
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
 def test_curve_takes_cupy_arrays(sheet):
-    cupy = pytest.importorskip("cupy")
     undercoolings = cupy.asarray([5.0, 10.0, 30.0])
     with pytest.warns(UserWarning, match="1 of 3 values outside"):
         speeds = sheet.law("dendrite_growth_speed")(undercoolings)

@@ -94,10 +94,12 @@ class SolidificationModel(Model):
 
         (undercooling at V / cos(psi) - undercooling at V) / G,
 
-    with V the speed of the front, G the thermal gradient, and the undercooling that
-    at which the tip grows at the given speed. Grains compete only if this distance
-    is not below the grid spacing. On a coarser grid they grow side by side and the
-    selection of well aligned grains is under-predicted. In laser melting the
+    with V the speed of the front, G the thermal gradient, and the undercooling the
+    one at which the tip grows at the given speed. Grains compete as they should
+    only if this distance is not below the grid spacing. On a coarser grid the
+    selection of grains is unreliable, and can favor the worse aligned grain: one
+    tilted by 15 degrees overgrows an aligned one at 13 degrees with a spacing of 40
+    micrometres at 1e5 K/m and 0.05 m/s. In laser melting the
     distance is below a micrometre: 0.27 micrometres for 20 degrees at 2e6 K/m and
     0.05 m/s with the tip speed 1.09e-10 * undercooling ** 5.23. The model warns
     when the distance for 20 degrees is below the spacing.
@@ -119,6 +121,13 @@ class SolidificationModel(Model):
     If the orientations of the Material are those of its grains, as after
     ``assign_random_orientations(region_label="grain")``, only the grain numbers of
     the melted points change, and each point has the orientation of its new grain.
+    The table of the grains keeps the rows of grains that have no points left.
+    Orientations that belong to other regions than the grains, such as phases, are
+    refused.
+
+    ``capture_time`` and ``capture_undercooling`` are those of this run only. A
+    second run, such as for the next layer, sets them to NaN outside of its own
+    melt, so keep the fields of the first run under another name if they are needed.
 
     Examples
     --------
@@ -167,6 +176,7 @@ class SolidificationModel(Model):
         liquidus_time = _last_event(material.extract("liquidus_time"))
         cooling_rate = _last_event(material.extract("cooling_rate"))
         melted = np.isfinite(liquidus_time) & np.isfinite(cooling_rate)
+        has_orientations_of_grains = self._has_orientations_of_grains(material)
         self._warn_of_unknown_conditions(material)
         self._warn_of_coarse_grid(material, melted, liquidus_time, cooling_rate)
         grains = np.array(material.extract(self.grain_label))
@@ -195,16 +205,24 @@ class SolidificationModel(Model):
             "capture_time": capture_time,
             "capture_undercooling": capture_undercooling,
         }
-        if not self._has_orientations_of_grains(material):
+        if not has_orientations_of_grains:
             fields[self.orientation_label] = Orientation(rotations[source], "p")
         return forget(material, melted).create_fields(fields)
 
     def _has_orientations_of_grains(self, material):
-        try:
-            of_grains = material.extract_regional_field(self.grain_label)
-        except KeyError:
-            return False
-        return self.orientation_label in of_grains.columns
+        owners = [
+            region
+            for region, table in material._regional_fields.items()
+            if self.orientation_label in table.columns
+        ]
+        if owners and owners != [self.grain_label]:
+            raise ValueError(
+                f"The field '{self.orientation_label}' belongs to the regions "
+                f"'{owners[0]}' and not to the grains '{self.grain_label}'. Grains "
+                "that grow into the melt carry their orientation with them, so give "
+                "the orientations by point or by grain."
+            )
+        return bool(owners)
 
 
     def _warn_of_unknown_conditions(self, material):
@@ -213,7 +231,9 @@ class SolidificationModel(Model):
         events = material.extract("liquidus_time")
         events = np.asarray(getattr(events, "components", events), dtype=float)
         num_known = np.isfinite(events.reshape(len(events), -1)).sum(axis=1)
-        num_unknown = np.sum(np.asarray(material.extract("melt_count")) > num_known)
+        # A point with an earlier known event is regrown from that event
+        melt_count = np.asarray(material.extract("melt_count"))
+        num_unknown = np.sum((melt_count > 0) & (num_known == 0))
         if num_unknown:
             warnings.warn(
                 f"{num_unknown} points were melted without known conditions of "
@@ -241,8 +261,8 @@ class SolidificationModel(Model):
                 f"A grain tilted by {np.rad2deg(_TILT):.0f} degrees trails an aligned "
                 f"one by {distance:.3g} m at the median front speed and thermal "
                 f"gradient of this melt, less than the grid spacing of {spacing:.3g} "
-                "m. Grains this close in direction grow side by side on this grid, "
-                "and the selection of aligned grains is under-predicted."
+                "m. The selection of grains on this grid is unreliable, and can "
+                "favor the worse aligned grain."
             )
 
 

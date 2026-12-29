@@ -199,6 +199,8 @@ def test_melt_that_freezes_much_later_next_to_a_track_does_not_stall():
 
     def counted_speed(undercooling):
         calls.append(1)
+        if len(calls) > 20000:
+            raise AssertionError("The time step has stalled")
         return tip_speed(undercooling)
 
     crystal, capture_time, undercooling = grow_grains(
@@ -314,6 +316,44 @@ def test_only_the_last_solidification_is_grown():
     assert_allclose(
         result.extract("capture_time"), once.extract("capture_time"), equal_nan=True
     )
+
+
+def test_waiting_front_is_not_stepped_past_the_cooling_of_its_neighbors():
+    # A column that freezes upward. Its first layer freezes at once, the rest 1 s
+    # later, and a seed at the top starts another 0.5 s after that. While the first
+    # layer waits, the seed is the only point that sets the time step
+    dimensions = [3, 3, 12]
+    num_points = int(np.prod(dimensions))
+    z = np.unravel_index(np.arange(num_points), dimensions)[2]
+    melted = z > 1
+    liquidus_time = np.where(z > 2, 1.0 + (z - 3) * SPACING / PULL_SPEED, 0.0)
+    seed = np.ravel_multi_index([1, 1, 11], dimensions)
+    liquidus_time[seed] = 1.5
+    crystal, capture_time, undercooling = grow_grains(
+        dimensions,
+        [SPACING] * 3,
+        melted=melted,
+        liquidus_time=liquidus_time,
+        cooling_rate=np.full(num_points, 2.0e6 * PULL_SPEED),
+        rotations=np.tile(np.eye(3), (num_points, 1, 1)),
+        tip_speed=tip_speed,
+        seeds=[seed],
+    )
+    second_layer = z == 3
+    assert np.all(capture_time[second_layer] - 1.0 < 2.0e-3)
+    assert np.all(undercooling[second_layer] < 2 * undercooling_for(PULL_SPEED))
+
+
+def test_orientations_of_other_regions_than_the_grains_are_refused():
+    material, _ = melted_bar()
+    rotations = material.extract("orientation").rotation_matrix[[0, -1]]
+    material = material.remove_field("orientation").create_fields(
+        {"phase": np.asarray(material.extract("grain"))}
+    )
+    of_phases = {"phase": [1, 2], "orientation": Orientation(rotations, "p")}
+    material = material.create_regional_fields("phase", of_phases)
+    with pytest.raises(ValueError, match="belongs to the regions 'phase'"):
+        SolidificationModel(tip_speed)(material)
 
 
 def test_melt_with_no_solid_around_it_keeps_its_grains_and_warns():
@@ -465,6 +505,15 @@ def test_warns_of_melted_points_without_known_conditions():
     with pytest.warns(UserWarning, match=f"{np.sum(unknown)} points were melted"):
         result = SolidificationModel(tip_speed)(material)
     assert np.all(np.isnan(np.asarray(result.extract("capture_time"))[unknown]))
+
+
+def test_point_melted_twice_with_one_known_event_is_regrown_without_a_warning():
+    material, melted = melted_bar()
+    material = material.create_fields({"melt_count": 2 * melted.astype(int)})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = SolidificationModel(tip_speed)(material)
+    assert np.all(np.isfinite(np.asarray(result.extract("capture_time"))[melted]))
 
 
 def test_needs_the_solidification_conditions():

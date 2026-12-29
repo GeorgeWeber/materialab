@@ -106,6 +106,7 @@ def find_border(
     sides=1,
     compare=None,
     seed_label="seed",
+    verbose=False,
 ):
     """
     Find how much of the surrounding material a window needs.
@@ -141,6 +142,8 @@ def find_border(
         otherwise the average size of the difference relative to that of the values.
     seed_label : str, default "seed"
         Name of the field of seeds.
+    verbose : bool, default False
+        If True, print the average difference for each border when it is known.
 
     Returns
     -------
@@ -176,20 +179,25 @@ def find_border(
         window.create_uniform_field(seed_label, next(seeds)) for _ in range(num_windows)
     ]
     errors = {}
+
+    def record(border, answers, references):
+        errors[border] = np.array([compare(*a) for a in zip(answers, references)])
+        if verbose:
+            print(f"border {border}: difference {errors[border].mean():.2g}")
+
     border, answers = first_border, [run(w, first_border) for w in windows]
     while True:
         wider = [run(w, 2 * border) for w in windows]
-        errors[border] = np.array([compare(a, b) for a, b in zip(answers, wider)])
+        record(border, answers, wider)
         if errors[border].max() <= tolerance or 2 * border > max_border:
             break
         border, answers = 2 * border, wider
 
     # Narrow: every smaller border can be compared with the same answers
-    low, high = border // 2 if border > first_border else 0, border
+    low, high = border // 2 if border > first_border else -1, border
     while errors[border].max() <= tolerance and high - low > 1:
         middle = (low + high) // 2
-        answers = [run(w, middle) for w in windows]
-        errors[middle] = np.array([compare(a, b) for a, b in zip(answers, wider)])
+        record(middle, [run(w, middle) for w in windows], wider)
         if errors[middle].max() <= tolerance:
             high = middle
         else:
@@ -237,7 +245,8 @@ def check_border(
     Each window is calculated alone and inside a stand-in for the whole material,
     which has the same luck within the border and other luck beyond it. The average
     difference is an unbiased estimate of the average error compared with a whole
-    material of the size of the stand-in, which has twice the border.
+    material of the size of the stand-in, which has twice the border (and at least one
+    more point than the border).
 
     The parameters are those of ``find_border``.
 
@@ -247,13 +256,15 @@ def check_border(
         The difference in each window.
     """
     compare = compare or _compare
-    border = border * _get_sides(sides)
+    sides = _get_sides(sides)
     seeds = _new_seeds(window, seed_label)
     errors = []
     for _ in range(num_windows):
         window = window.create_uniform_field(seed_label, next(seeds))
-        alone = _get_values(window.run(Bordered(model, border)), label)
-        stand_in = _run_stand_in(model, window, label, border, next(seeds), seed_label)
+        alone = _get_values(window.run(Bordered(model, border * sides)), label)
+        stand_in = _run_stand_in(
+            model, window, label, border, sides, next(seeds), seed_label
+        )
         errors.append(compare(alone, stand_in))
     return np.array(errors)
 
@@ -289,29 +300,31 @@ def add_border(material, border):
     return result
 
 
-def _run_stand_in(model, window, label, border, outer_seed, seed_label):
+def _run_stand_in(model, window, label, border, sides, outer_seed, seed_label):
+    extra = max(border, 1) * sides
+
     def run_with_other_luck_outside(material):
         ids = material.extract(["x_id", "y_id", "z_id"])
-        last = material.dimensions - 1 - border[:, 1]
-        is_inside = np.all((ids >= border[:, 0]) & (ids <= last), axis=1)
+        last = material.dimensions - 1 - extra[:, 1]
+        is_inside = np.all((ids >= extra[:, 0]) & (ids <= last), axis=1)
         seeds = np.where(is_inside, material.extract(seed_label), outer_seed)
         return model(material.create_fields({seed_label: seeds}))
 
-    return _get_values(
-        window.run(Bordered(run_with_other_luck_outside, 2 * border)), label
-    )
+    whole = Bordered(run_with_other_luck_outside, border * sides + extra)
+    return _get_values(window.run(whole), label)
 
 
 def _explain_failure(
     model, windows, label, tolerance, errors, sides, compare, seeds, seed_label
 ):
     border = max(errors)
+    error = errors[border].mean()
     window = windows[0]
     alone = [
         _get_values(window.run(Bordered(model, border * sides)), label)
         for _ in range(2)
     ]
-    if compare(*alone) > 0:
+    if compare(*alone) > 0.1 * error:
         message = "No border works, because the model gives different answers for the same material. Key its random numbers to place (see KeyedRandom)."
         return BorderSearch(None, errors, None, None, message)
 
@@ -320,7 +333,7 @@ def _explain_failure(
             compare(
                 *[
                     _run_stand_in(
-                        model, w, label, border * sides, next(seeds), seed_label
+                        model, w, label, border, sides, next(seeds), seed_label
                     )
                     for _ in range(2)
                 ]
@@ -329,18 +342,17 @@ def _explain_failure(
         ]
     )
     limit = between_stand_ins / 2
-    error = errors[border].mean()
     message = f"No border up to {border} points is wide enough. The difference is still {error:.2g}, on average, at {border} points"
     rate = _get_rate(errors)
-    if between_stand_ins < 0.1 * error:
-        message += f", but only {between_stand_ins:.2g} when the size of the box stays the same. The answer depends on the box and not on the material around the window. Look for random numbers that are not keyed to place, and for totals that should be per point."
-    elif rate < 0.25:
-        message += f", and a wider border has stopped helping. The model does not forget what is far away. Any method that uses only this much of the surroundings is wrong by at least {limit:.2g} on average."
-    elif tolerance > 0:
+    if rate > 0.25 and tolerance > 0:
         needed = border * (errors[border].max() / tolerance) ** (1 / rate)
         message += f" and is falling. If it keeps falling at this rate, a border of about {needed:.2g} points would reach {tolerance:.2g}."
-    else:
+    elif rate > 0.25:
         message += " and is falling. Try a larger max_border, or accept a small difference with tolerance."
+    elif between_stand_ins < 0.1 * error:
+        message += f", but only {between_stand_ins:.2g} when the size of the box stays the same. The answer depends on the box and not on the material around the window. Look for random numbers that are not keyed to place, and for totals that should be per point."
+    else:
+        message += f", and a wider border has stopped helping. The model does not forget what is far away. Any method that uses only this much of the surroundings is wrong by at least {limit:.2g} on average."
     return BorderSearch(None, errors, None, limit, message)
 
 

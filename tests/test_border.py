@@ -55,7 +55,7 @@ def test_bordered_returns_window(window, border):
     assert_array_equal(result.extract("double"), 2 * window.extract("x"))
 
 
-@pytest.mark.parametrize("reach", [1, 3, 5, 8])
+@pytest.mark.parametrize("reach", [0, 1, 3, 8])
 def test_find_known_border(window, reach):
     def largest_nearby(material):
         numbers = (10**6 * luck(material)).astype(int)

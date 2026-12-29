@@ -180,3 +180,29 @@ def test_run_model(model, material, laser):
 
     assert np.isnan(new_material.state["temperature_history"][0]).any() == np.False_
     assert np.isnan(new_material.state["temperature_history"][50]).any() == np.False_
+
+
+@pytest.mark.parametrize(
+    "distance, expected", [(1, 6), (np.sqrt(3), 26), (2, 32), (3, 122)]
+)
+def test_neighborhood_distance_sets_the_number_of_neighbors(distance, expected, mocker):
+    # Finding neighbors needs no GPU, so stand in for CuPy to import the model
+    modules = ["cupy", "cupyx", "cupyx.scipy", "cupyx.scipy.ndimage"]
+    mocker.patch.dict("sys.modules", {name: mocker.MagicMock() for name in modules})
+    name = "materialite.models.convolution_microstructure_model"
+    spec = importlib.util.find_spec(name)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    material = Material([7, 7, 7])
+    neighbors, num_neighbors, distances = module._get_neighbors(material, distance)
+
+    center = 3 * 49 + 3 * 7 + 3
+    found = neighbors[center][: num_neighbors[center]]
+    points = material.extract(["x_id", "y_id", "z_id"])
+    offsets = np.linalg.norm(points - points[center], axis=1)
+    assert num_neighbors[center] == expected
+    assert set(found) == set(
+        np.flatnonzero((offsets > 0) & (offsets < distance + 1e-6))
+    )
+    np.testing.assert_allclose(distances[center][:expected], offsets[found])

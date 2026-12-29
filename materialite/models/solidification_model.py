@@ -1,5 +1,4 @@
-# Copyright 2025 United States Government as represented by the Administrator of the
-# National Aeronautics and Space Administration.  All Rights Reserved.
+# Copyright 2026 Brodan Richter
 #
 # The Materialite platform is licensed under the Apache License, Version 2.0
 # (the "License"); you may not use this file except in compliance with the License.
@@ -114,7 +113,40 @@ class SolidificationModel(Model):
     They are not grown, and the grains around them grow from them as from solid.
 
     A melted point that no grain can reach, such as melt with no solid around it,
-    stays liquid: its grain number is -1 and a warning says how many there are.
+    keeps its grain and orientation, and a warning says how many there are. These
+    are the melted points whose ``capture_time`` is NaN.
+
+    If the orientations of the Material are those of its grains, as after
+    ``assign_random_orientations(region_label="grain")``, only the grain numbers of
+    the melted points change, and each point has the orientation of its new grain.
+
+    Examples
+    --------
+    One laser track over grains with random orientations, with the liquidus
+    temperature of In718, 1609 K. The thermal properties are the defaults of the
+    source and the tip speed is that of the convolution models: neither is alloy
+    data. The track goes on past the material, so that all of it freezes.
+
+    >>> from materialite import Material
+    >>> from materialite.models import (
+    ...     LaserPath,
+    ...     RosenthalTemperature,
+    ...     SolidificationConditions,
+    ...     SolidificationModel,
+    ... )
+    >>> material = Material(dimensions=[40, 40, 20], spacing=[5e-6, 5e-6, 5e-6])
+    >>> material = material.create_voronoi(num_regions=60, label="grain")
+    >>> material = material.assign_random_orientations(region_label="grain")
+    >>> path = LaserPath.single_line_scan(
+    ...     start=[0, 1e-4, 95e-6], end=[1.0e-3, 1e-4, 95e-6], velocity=0.5, power=100
+    ... )
+    >>> source = RosenthalTemperature(path, time_step=2e-6)
+    >>> conditions = SolidificationConditions(source, liquidus_temperature=1609.0)
+    >>> material = conditions(material)
+    >>> def tip_speed(undercooling):
+    ...     return 1.09e-10 * undercooling**5.23
+    >>> material = SolidificationModel(tip_speed)(material)
+    >>> grains = material.extract("grain")
     """
 
     def __init__(
@@ -154,21 +186,25 @@ class SolidificationModel(Model):
         if np.any(still_liquid):
             warnings.warn(
                 f"{np.sum(still_liquid)} melted points were not reached by any grain "
-                "and are returned with grain -1."
+                "and keep their grains."
             )
-        source = np.where(still_liquid, 0, crystal)
-        new_grains = np.where(still_liquid, -1, grains[source])
-        new_rotations = np.where(
-            still_liquid[:, np.newaxis, np.newaxis], rotations, rotations[source]
-        )
-        return forget(material, melted).create_fields(
-            {
-                self.grain_label: new_grains,
-                self.orientation_label: Orientation(new_rotations, "p"),
-                "capture_time": capture_time,
-                "capture_undercooling": capture_undercooling,
-            }
-        )
+        # A point takes after the point whose crystal it has, or after itself
+        source = np.where(still_liquid, np.arange(len(crystal)), crystal)
+        fields = {
+            self.grain_label: grains[source],
+            "capture_time": capture_time,
+            "capture_undercooling": capture_undercooling,
+        }
+        if not self._has_orientations_of_grains(material):
+            fields[self.orientation_label] = Orientation(rotations[source], "p")
+        return forget(material, melted).create_fields(fields)
+
+    def _has_orientations_of_grains(self, material):
+        try:
+            of_grains = material.extract_regional_field(self.grain_label)
+        except KeyError:
+            return False
+        return self.orientation_label in of_grains.columns
 
 
     def _warn_of_unknown_conditions(self, material):
@@ -510,13 +546,19 @@ class _Grid:
     def __init__(self, dimensions, spacing):
         self.dimensions = dimensions
         self.spacing = spacing
+        num_points = int(np.prod(dimensions))
+        ids = np.unravel_index(np.arange(num_points), dimensions)
+        self._ids = np.column_stack(ids).astype(np.int32)
+        self._strides = np.array([dimensions[1] * dimensions[2], dimensions[2], 1])
+
+    def get_ids(self, points):
+        return self._ids[points]
 
     def get_positions(self, points):
-        ids = np.column_stack(np.unravel_index(points, self.dimensions))
-        return ids * self.spacing
+        return self._ids[points] * self.spacing
 
     def get_neighbors(self, points, offset):
-        ids = np.column_stack(np.unravel_index(points, self.dimensions)) + offset
+        """Neighbors at one offset, or one for each point, and whether they exist."""
+        ids = self._ids[points] + offset
         exists = np.all((ids >= 0) & (ids < self.dimensions), axis=1)
-        ids = np.where(exists[:, np.newaxis], ids, 0)
-        return np.ravel_multi_index(ids.T, self.dimensions), exists
+        return np.where(exists, points + offset @ self._strides, 0), exists

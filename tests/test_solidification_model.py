@@ -316,12 +316,79 @@ def test_only_the_last_solidification_is_grown():
     )
 
 
-def test_melt_with_no_solid_around_it_stays_liquid_and_warns():
+def test_melt_with_no_solid_around_it_keeps_its_grains_and_warns():
     material, melted = melted_bar(num_z=10, num_melted=10)
     assert np.all(melted)
     with pytest.warns(UserWarning, match="not reached by any grain"):
         result = SolidificationModel(tip_speed)(material)
-    assert_array_equal(result.extract("grain"), -1)
+    assert_array_equal(result.extract("grain"), material.extract("grain"))
+    assert np.all(np.isnan(result.extract("capture_time")))
+    assert_allclose(
+        result.extract("orientation").rotation_matrix,
+        material.extract("orientation").rotation_matrix,
+    )
+
+
+def with_orientations_of_grains(material):
+    rotations = material.extract("orientation").rotation_matrix[[0, -1]]
+    material = material.remove_field("orientation")
+    of_grains = {"grain": [1, 2], "orientation": Orientation(rotations, "p")}
+    return material.create_regional_fields("grain", of_grains)
+
+
+def test_orientations_of_grains_follow_the_new_grain_numbers():
+    by_point, melted = melted_bar()
+    by_grain = with_orientations_of_grains(by_point)
+    expected = SolidificationModel(tip_speed)(by_point)
+    result = SolidificationModel(tip_speed)(by_grain)
+
+    assert_array_equal(result.extract("grain"), expected.extract("grain"))
+    assert_allclose(
+        result.extract("orientation").rotation_matrix,
+        expected.extract("orientation").rotation_matrix,
+        atol=1e-12,
+    )
+    # Still those of the grains
+    assert "orientation" in result.extract_regional_field("grain").columns
+    assert_allclose(result.extract("capture_time"), expected.extract("capture_time"))
+
+
+def test_unreached_melt_with_orientations_of_grains_can_be_read():
+    material, _ = melted_bar(num_z=10, num_melted=10)
+    material = with_orientations_of_grains(material)
+    with pytest.warns(UserWarning, match="not reached by any grain"):
+        result = SolidificationModel(tip_speed)(material)
+    assert_array_equal(result.extract("grain"), material.extract("grain"))
+
+
+def test_docstring_example_runs_and_regrows_the_track():
+    from materialite.models import (
+        LaserPath,
+        RosenthalTemperature,
+        SolidificationConditions,
+    )
+
+    material = Material(dimensions=[40, 40, 20], spacing=[5e-6, 5e-6, 5e-6])
+    material = material.create_voronoi(num_regions=60, label="grain")
+    material = material.assign_random_orientations(region_label="grain")
+    path = LaserPath.single_line_scan(
+        start=[0, 1e-4, 95e-6], end=[1.0e-3, 1e-4, 95e-6], velocity=0.5, power=100
+    )
+    source = RosenthalTemperature(path, time_step=2e-6)
+    before = SolidificationConditions(source, liquidus_temperature=1609.0)(material)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        after = SolidificationModel(tip_speed)(before)
+
+    melted = np.asarray(before.extract("melt_count")) > 0
+    assert np.sum(melted) > 1000
+    assert np.all(np.isfinite(np.asarray(after.extract("capture_time"))[melted]))
+    grains = np.asarray(after.extract("grain"))
+    old = np.asarray(before.extract("grain"))
+    assert_array_equal(grains[~melted], old[~melted])
+    assert set(grains[melted]) <= set(old)
+    assert np.any(grains[melted] != old[melted])
+    assert after.extract("orientation").rotation_matrix.shape == (len(grains), 3, 3)
 
 
 def test_material_that_did_not_melt_is_returned_as_it_was():

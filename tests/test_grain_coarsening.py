@@ -106,3 +106,44 @@ def test_default_random_numbers_are_unchanged():
     assert new_material.successful_flip_attempts == 15215
     assert new_material.recorded_energy == [19918]
     assert new_material.extract("grain").sum() == 10000
+
+
+@pytest.mark.parametrize("only_neighbors", [True, False])
+def test_record_frequency_zero_records_nothing(material, only_neighbors):
+    model = GrainCoarseningModel(
+        max_grain_id=2,
+        num_flip_attempts=10,
+        only_neighbors=only_neighbors,
+        record_frequency=0,
+    )
+    new_material = model(material)
+
+    assert len(new_material.recorded_energy) == 0
+
+
+@pytest.mark.parametrize("only_neighbors", [True, False])
+def test_zero_kbTs_accepts_no_flip_that_raises_the_energy(only_neighbors):
+    material = Material(dimensions=[8, 8, 8])
+    neighbors, num_neighbors = _get_neighbors(material, np.sqrt(3))
+    num_points = material.num_points
+    spin_field = np.random.default_rng(0).integers(0, 10, num_points)
+    mobility_field = np.ones(num_points, dtype=np.float32)
+    # The arguments after the neighbor table: num_flip_attempts, [max_spin,]
+    # num_points, seed, record_frequency, kbTs
+    if only_neighbors:
+        flip = GrainCoarseningModel._do_neighbor_flips
+        settings = (1, num_points, None, 0, 0.0)
+    else:
+        flip = GrainCoarseningModel._do_flips
+        settings = (1, 10, num_points, None, 0, 0.0)
+
+    # One flip attempt at a time: the energy must never go up
+    first_energy = _get_energy(num_points, neighbors, num_neighbors, spin_field)
+    last_energy = first_energy
+    for _ in range(3000):
+        flip(spin_field, mobility_field, neighbors, num_neighbors, *settings)
+        new_energy = _get_energy(num_points, neighbors, num_neighbors, spin_field)
+        assert new_energy <= last_energy
+        last_energy = new_energy
+
+    assert last_energy < first_energy

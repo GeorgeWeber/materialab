@@ -39,22 +39,3 @@ def reroll(luck, roll):
     z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
     z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
     return ((z ^ (z >> np.uint64(31))) >> np.uint64(11)) * 2.0**-53
-
-
-def take_turns(luck, duration=1.0):
-    """
-    Let each point act at random times, once per unit of time on average.
-
-    Returns the points in the order of their turns, and two random numbers for each turn.
-    """
-    points, times, roll = np.arange(len(luck)), np.zeros(len(luck)), 1
-    turns = []
-    while len(points):
-        times = times - np.log1p(-reroll(luck[points], roll))
-        points, times = points[times < duration], times[times < duration]
-        chances = [reroll(luck[points], roll + i) for i in (1, 2)]
-        turns.append(np.column_stack([times, points, *chances]))
-        roll += 3
-    turns = np.concatenate(turns)
-    turns = turns[np.argsort(turns[:, 0])]
-    return turns[:, 1].astype(np.int64), turns[:, 2:]

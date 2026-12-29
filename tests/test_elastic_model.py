@@ -278,3 +278,43 @@ def test_periodicity(elastic_model):
         double_data = np.sort(stress_double[indices_double[i]])
         assert_allclose(half_data, data)
         assert_allclose(double_data, data)
+
+
+@pytest.mark.parametrize("axial_stress", [100.0, -100.0])
+@pytest.mark.parametrize("initial_time_increment", [1.0, 0.25])
+def test_applied_strain_and_nonzero_stress(axial_stress, initial_time_increment):
+    # Strain applied in x, stress applied in z, zero stress otherwise
+    modulus = 200.0e3
+    poisson = 0.3
+    applied_strain = 0.001
+    stiffness = Order4SymmetricTensor.from_isotropic_constants(
+        modulus=modulus, shear_modulus=modulus / (2 * (1 + poisson))
+    )
+    load_schedule = LoadSchedule.from_constant_rates(
+        Order2SymmetricTensor([applied_strain, 0, 0, 0, 0, 0]),
+        Order2SymmetricTensor([0, 0, axial_stress, 0, 0, 0]),
+        np.array([0, 1, 1, 1, 1, 1]),
+    )
+    model = SmallStrainFFT(
+        load_schedule=load_schedule,
+        initial_time_increment=initial_time_increment,
+        constitutive_model=Elastic(stiffness),
+    )
+    material = Material(dimensions=[2, 3, 4]).create_uniform_field(
+        "orientation", Orientation.identity()
+    )
+    material = model(material, linear_solver_tolerance=1.0e-10)
+    stress_x = modulus * applied_strain + poisson * axial_stress
+    expected_stress = [stress_x, 0, axial_stress, 0, 0, 0]
+    expected_strain = [
+        applied_strain,
+        -poisson * (stress_x + axial_stress) / modulus,
+        (axial_stress - poisson * stress_x) / modulus,
+        0,
+        0,
+        0,
+    ]
+    stress = material.extract("stress").mean().components
+    strain = material.extract("strain").mean().components
+    assert_allclose(stress, expected_stress, atol=1.0e-6)
+    assert_allclose(strain, expected_strain, atol=1.0e-11)

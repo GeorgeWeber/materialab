@@ -268,7 +268,7 @@ class Material:
 
     def _initialize_fields_from_user_input(self, fields, grid):
         """Process user-provided fields and validate against grid dimensions."""
-        fields = pd.DataFrame(fields)
+        fields = pd.DataFrame(fields).reset_index(drop=True)
         if len(fields) != self.num_points:
             raise ValueError(
                 "length of fields does not match number of points from dimensions"

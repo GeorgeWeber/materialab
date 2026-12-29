@@ -629,6 +629,13 @@ class Tensor(ABC):
             raise ValueError(
                 f"Dimension '{new_dim}' already exists in tensor dimensions '{base_dims}'"
             )
+        if axis < 0:
+            # Count from the last dimension instead of the last component
+            axis += len(base_dims) + 1
+        if axis < 0:
+            raise ValueError(
+                f"Negative axis is out of range for tensor dimensions `{base_dims}`"
+            )
         if axis > len(base_dims):
             raise ValueError(
                 f"Axis {axis} is greater than the number of tensor dimensions `{base_dims}`"

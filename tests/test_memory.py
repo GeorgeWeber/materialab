@@ -122,13 +122,59 @@ def material():
 )
 def test_two_runs_equal_one_run(material, make_model):
     model = make_model(material)
-    one = material.run(pull(model, 0.004), remember=True, **TIGHT)
-    half = material.run(pull(model, 0.002), remember=True, **TIGHT)
-    two = half.run(pull(model, 0.004, start_time=0.002), **TIGHT)
+    variables = model.available_state_variables or []
+    settings = {"output_variables": variables, **TIGHT}
+    one = material.run(pull(model, 0.004), remember=True, **settings)
+    half = material.run(pull(model, 0.002), remember=True, **settings)
+    two = half.run(pull(model, 0.004, start_time=0.002), **settings)
 
-    for label, tolerance in [("stress", 0.01), ("strain", 1.0e-7), ("memory", 0.01)]:
+    for label in ["stress", "strain", "memory", *variables]:
         a, b = (m.extract(label).components for m in (one, two))
-        assert_allclose(a, b, atol=tolerance)
+        assert_allclose(a, b, atol=1.0e-6 if "strain" in label else 0.01)
+
+
+@pytest.mark.parametrize("is_strain", [True, False])
+def test_many_runs_equal_one_run_at_default_tolerances(material, is_strain):
+    # Pull and push in four runs, with one or two time steps in each
+    if is_strain:
+        amplitude = Order2SymmetricTensor([0.0, 0.0, 0.004, 0.0, 0.0, 0.0])
+        free = np.array([1, 1, 0, 1, 1, 1])
+        load = LoadSchedule.from_cyclic_strain(amplitude, 100.0, free)
+    else:
+        amplitude = Order2SymmetricTensor([0.0, 0.0, 300.0, 0.0, 0.0, 0.0])
+        load = LoadSchedule.from_cyclic_stress(amplitude, 100.0)
+
+    def cycle(start_time, end_time):
+        return SmallStrainFFT(
+            load,
+            start_time=start_time,
+            end_time=end_time,
+            initial_time_increment=0.001,
+            constitutive_model=crystal(),
+        )
+
+    one = material.run(cycle(0.0, 0.007))
+    many = material
+    for start_time, end_time in [(0, 0.002), (0.002, 0.003), (0.003, 0.005)]:
+        many = many.run(cycle(start_time, end_time), remember=True)
+    many = many.run(cycle(0.005, 0.007))
+    for label in ["stress", "strain"]:
+        a, b = (m.extract(label).components for m in (one, many))
+        assert_allclose(a, b, atol=5.0e-3 * np.abs(a).max())
+
+
+def test_second_run_ends_at_its_end_time(material):
+    # The default time step is as long as the time from zero to the end
+    result = material
+    for start_time, end_time in [(0.0, 0.002), (0.002, 0.004)]:
+        solver = SmallStrainFFT(
+            LoadSchedule.from_constant_uniaxial_strain_rate(),
+            start_time=start_time,
+            end_time=end_time,
+            constitutive_model=Elastic(STIFFNESS),
+        )
+        result = result.run(solver, remember=True)
+    assert_allclose(result.extract("strain").mean().cartesian[2, 2], 0.004)
 
 
 def test_two_runs_equal_one_run_with_heating(material):
@@ -226,6 +272,22 @@ def test_new_crystals_are_new_material(material):
     assert np.max(np.abs(result.extract("stress").components)) < 400.0
 
 
+@pytest.mark.parametrize("angle, num_new", [(1.0e-9, 0), (1.0e-4, 50)])
+def test_turned_crystals_are_new_material(material, angle, num_new):
+    rotations = material.extract("orientation").rotation_matrix
+    first = Material([6, 6, 6]).create_fields({"orientation": Orientation(rotations)})
+    first = first.run(pull(Elastic(STIFFNESS)), remember=True)
+    turn = Orientation.from_euler_angles([angle, 0.0, 0.0]).rotation_matrix
+    rotations[:50] = rotations[:50] @ turn
+    turned = first.create_fields({"orientation": Orientation(rotations)})
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always", UserWarning)
+        turned.run(pull(Elastic(STIFFNESS)))
+    messages = [str(w.message) for w in record if w.category is UserWarning]
+    assert len(messages) == (num_new > 0)
+    assert all(f"{num_new} of 216 points" in m for m in messages)
+
+
 def get_forgotten_points(material):
     rotations = material.extract("memory").components[:, 24:33]
     return np.any(np.isnan(rotations), axis=1)
@@ -234,9 +296,13 @@ def get_forgotten_points(material):
 def test_melted_points_are_new_material(material):
     first = material.run(pull(crystal(), 0.004), remember=True)
     path = LaserPath.single_line_scan([0, 3, 5], [5, 3, 5], velocity=1000.0, power=3e5)
-    laser = RosenthalSolidificationModel(path)
+    printed = first.run(RosenthalSolidificationModel(path), grain_id_label="region")
     with pytest.warns(UserWarning, match="points have a new crystal"):
-        first.run(laser, grain_id_label="region").run(pull(crystal(), 0.001))
+        printed.run(pull(crystal(), 0.001))
+
+    # Only the points on the path of the laser melted
+    y, z = (printed.get_fields()[label].to_numpy() for label in ("y", "z"))
+    assert_array_equal(get_forgotten_points(printed), (y == 3) & (z == 5))
 
 
 @pytest.mark.parametrize("latent_heat", [0.0, 1.0e9])

@@ -2,6 +2,7 @@ import importlib.util
 import warnings
 
 import numpy as np
+import pandas as pd
 import pytest  # Includes: tmp_path, mocker
 from cupy_stand_in import load_gpu_model
 from materialite import Material
@@ -348,3 +349,190 @@ def test_build_path_gives_every_line_one_point_count(x_size):
     assert laser.x_pos.size > 0
     assert laser.x_pos.size == laser.y_pos.size == laser.z_pos.size
     assert laser.x_pos.size == laser.time.size == laser.beam_power.size
+
+
+def test_z_range_one_voxel_short_of_the_needed_depth_warns(model, material, laser):
+    # Heat penetrates 2 * sqrt(4 * 12e-6 m2/s * 100 um / 1 m/s) = 139 um while the
+    # beam passes, which is 27.7 voxels: 28 are enough (tested above), 27 are not
+    model.z_range = 27
+    with pytest.warns(UserWarning, match="135 um deep.*about 139 um.*z_range >= 28"):
+        model._initiate_temperature_simulation(material, laser, "temperature")
+
+
+@pytest.mark.parametrize("z_range, warns", [(19, True), (20, False)])
+def test_z_range_warning_stops_exactly_at_the_bottom(model, material, z_range, warns):
+    laser = LaserBeam(
+        material,
+        beam_x_radius=50.0e-6,
+        beam_y_radius=50.0e-6,
+        beam_z_radius=30.0e-6,
+        z_start=20,
+    )
+    laser.create_build_path(material, adjust_domain=True, domain_epsilon=5e-6)
+    model.z_range = z_range  # the layer has 20 voxels below it
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model._initiate_temperature_simulation(material, laser, "temperature")
+    assert any("z_range" in str(warning.message) for warning in caught) == warns
+
+
+@pytest.mark.parametrize("z_range, warns", [(30, True), (32, True), (33, False)])
+def test_a_window_that_starts_above_the_material_warns(model, material, z_range, warns):
+    # The layer is 5 voxels above the 30 voxel material, so those 5 voxels of the
+    # window are not in it: z_range=30 leaves 25 voxels, 125 um, of the 139 needed
+    laser = LaserBeam(
+        material,
+        beam_x_radius=50.0e-6,
+        beam_y_radius=50.0e-6,
+        beam_z_radius=30.0e-6,
+        z_start=35,
+    )
+    laser.create_build_path(material, adjust_domain=True, domain_epsilon=5e-6)
+    model.z_range = z_range
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model._initiate_temperature_simulation(material, laser, "temperature")
+    messages = [str(w.message) for w in caught if "z_range" in str(w.message)]
+    assert (len(messages) > 0) == warns
+    if warns:
+        assert f"{(z_range - 5) * 5} um deep" in messages[0]
+        assert "z_range >= 33" in messages[0]
+
+
+@pytest.mark.parametrize("z_range, warns", [(8, True), (9, False)])
+def test_z_range_warning_uses_the_speed_of_an_imported_path(
+    model, material, laser, z_range, warns
+):
+    # The same path ten times faster than the laser_velocity the beam was made
+    # with: heat penetrates 2 * sqrt(4 * 12e-6 * 100 um / 10 m/s) = 44 um, 8.8 voxels
+    imported = LaserBeam(
+        material,
+        beam_x_radius=50.0e-6,
+        beam_y_radius=50.0e-6,
+        beam_z_radius=30.0e-6,
+        z_start=30,
+    )
+    imported.import_beam_path(
+        laser.x_pos,
+        laser.y_pos,
+        laser.z_pos,
+        laser.time / 10,
+        laser.beam_power,
+        laser.scan_number,
+        laser.layer_number,
+    )
+    np.testing.assert_allclose(
+        imported.dt_step, np.diff(laser.time / 10, prepend=0.0), rtol=1e-12
+    )
+    model.z_range = z_range
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model._initiate_temperature_simulation(material, imported, "temperature")
+    assert any("z_range" in str(warning.message) for warning in caught) == warns
+
+
+def test_voxels_that_are_cubic_to_rounding_are_accepted(model, laser):
+    def block(z_spacing):
+        material = Material(dimensions=[50, 50, 30], spacing=[5e-6, 5e-6, z_spacing])
+        return material.create_uniform_field("temperature", 300.0)
+
+    # A spacing that comes out of arithmetic differs in the last digits
+    model._initiate_temperature_simulation(
+        block(5e-6 * (1 + 1e-12)), laser, "temperature"
+    )
+    with pytest.raises(ValueError, match="cubic"):
+        model._initiate_temperature_simulation(
+            block(5e-6 * (1 + 1e-6)), laser, "temperature"
+        )
+
+
+def test_scan_line_points_are_nine_tenths_of_a_voxel_apart():
+    material = Material(dimensions=[28, 30, 10], spacing=[5e-6, 5e-6, 5e-6])
+    laser = LaserBeam(material, z_start=10, laser_velocity=1.0)
+
+    laser.create_build_path(material)
+
+    steps = np.hypot(np.diff(laser.x_pos), np.diff(laser.y_pos))
+    # Steps of one scan line: the beam is on at both ends
+    beam_on = laser.beam_power > 0
+    in_one_line = (np.diff(laser.scan_number) == 0) & beam_on[1:] & beam_on[:-1]
+    assert np.count_nonzero(in_one_line) > 0
+    np.testing.assert_allclose(steps[in_one_line], 0.9 * 5e-6, rtol=1e-9)
+
+
+def test_scan_speed_is_taken_where_the_beam_is_on():
+    material = Material(dimensions=[50, 50, 30], spacing=[5e-6, 5e-6, 5e-6])
+    laser = LaserBeam(material, z_start=30)
+    ones = np.ones(9)
+
+    def speed(x, time, power):
+        laser.import_beam_path(x, 0 * ones, 0 * ones, time, power, 0 * ones, 0 * ones)
+        return gpu_module._scan_speed(laser)
+
+    # 2 m/s with the beam on; the fast moves with the beam off do not count,
+    # though there are more of them
+    x = np.array([0, 2, 4, 44, 84, 124, 164, 204, 206]) * 1e-6
+    power = np.array([0, 100, 100, 0, 0, 0, 0, 0, 100])
+    assert speed(x, np.arange(9) * 1e-6, power) == pytest.approx(2.0)
+
+    # A beam that hops 2 um in 1 us and then stays for 3 us moves at 0.5 m/s
+    x = np.array([0, 2, 2, 2, 2, 4, 4, 4, 4]) * 1e-6
+    time = np.array([0, 1, 2, 3, 4, 5, 6, 7, 8]) * 1e-6
+    assert speed(x, time, 100 * ones) == pytest.approx(0.5)
+
+    # A beam that never moves has no speed of its own
+    assert speed(0 * ones, np.arange(9) * 1e-6, 100 * ones) == laser.laser_velocity
+
+
+def test_z_range_warning_reads_a_path_held_on_the_gpu(model, material, laser):
+    imported = LaserBeam(
+        material,
+        beam_x_radius=50.0e-6,
+        beam_y_radius=50.0e-6,
+        beam_z_radius=30.0e-6,
+        z_start=30,
+    )
+    imported.import_beam_path(
+        *(
+            gpu_module.cp.asarray(values)
+            for values in (
+                laser.x_pos,
+                laser.y_pos,
+                laser.z_pos,
+                laser.time,
+                laser.beam_power,
+                laser.scan_number,
+                laser.layer_number,
+            )
+        )
+    )
+    model.z_range = 5
+    with pytest.warns(UserWarning, match="z_range=5.*about 139 um"):
+        model._warn_if_z_range_is_shallow(material, imported)
+
+
+def test_z_range_warning_reads_a_path_given_as_pandas_series(model, material, laser):
+    imported = LaserBeam(
+        material,
+        beam_x_radius=50.0e-6,
+        beam_y_radius=50.0e-6,
+        beam_z_radius=30.0e-6,
+        z_start=30,
+    )
+    imported.import_beam_path(
+        *(
+            pd.Series(values)
+            for values in (
+                laser.x_pos,
+                laser.y_pos,
+                laser.z_pos,
+                laser.time,
+                laser.beam_power,
+                laser.scan_number,
+                laser.layer_number,
+            )
+        )
+    )
+    model.z_range = 5
+    with pytest.warns(UserWarning, match="z_range=5.*about 139 um"):
+        model._warn_if_z_range_is_shallow(material, imported)

@@ -1540,6 +1540,9 @@ class Material:
             spacing=self.spacing,
             fields=fields.drop(columns=["x", "y", "z", "x_id", "y_id", "z_id"]),
         )
+        # Carry the fields by region over, as crop and crop_by_id do
+        for k, v in self._regional_fields.items():
+            material = material.create_regional_fields(k, v)
         return material
 
     def translate(self, offset):

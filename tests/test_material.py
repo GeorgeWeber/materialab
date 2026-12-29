@@ -1039,6 +1039,18 @@ def test_material_is_unchanged_when_chopped_by_point_count_is_used_with_no_input
     assert_frame_equal(material.fields, submaterial.fields, check_like=True)
 
 
+def test_chop_by_point_count_keeps_regional_fields(small_material):
+    material = small_material.create_regional_fields(
+        "y", {"y": [0, 1, 2], "new": [5, 6, 7]}
+    )
+    chopped = material.chop_by_point_count(y=(1, 0), z=(1, 2))
+    cropped = material.crop_by_id(y=(1, 2), z=(1, 1))
+    assert_array_equal(chopped.extract("new"), [6, 7, 6, 7])
+    assert_frame_equal(
+        chopped.get_fields(), cropped.get_fields(), check_like=True, check_dtype=False
+    )
+
+
 @pytest.mark.parametrize(
     "key, expected_dims",
     [

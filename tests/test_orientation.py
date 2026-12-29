@@ -119,6 +119,17 @@ def test_initialize_with_orientations():
     assert orientations2.dims_str == "p"
 
 
+def test_index_with_integer_and_list_keeps_order_of_dims(seeded_rng):
+    orientations = Orientation.random((2, 3, 3), rng=seeded_rng)
+    selected = orientations[0, :, [0, 2, 1]]
+    expected = orientations.rotation_matrix[0][:, [0, 2, 1]]
+    assert selected.dims_str == "st"
+    assert_array_equal(selected.rotation_matrix, expected)
+
+    orientations[1, :, [0, 2, 1]] = selected
+    assert_array_equal(orientations[1].rotation_matrix, orientations[0].rotation_matrix)
+
+
 def test_get_random_orientation(seeded_rng):
     orientation = Orientation.random(1, rng=seeded_rng)
     expected_euler_angles = np.array([1.42839436, 1.94602287, 5.00999493 - 2 * np.pi])

@@ -45,3 +45,6 @@ dev = [
 Homepage = "https://nasa.github.io/materialite"
 Repository = "https://github.com/nasa/materialite"
 Issues = "https://github.com/nasa/materialite/issues"
+
+[tool.setuptools.package-data]
+materialite = ["data/*.json"]

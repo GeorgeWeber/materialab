@@ -249,6 +249,16 @@ def test_import_spparks(tmp_path, spparks_file_contents):
     assert_array_equal(fields, expected_fields)
 
 
+def test_import_spparks_origin_matches_coordinates(tmp_path, spparks_file_contents):
+    filename = tmp_path / "spparks.txt"
+    contents = np.array(spparks_file_contents) + [0, 0, 4, 5, 6]
+    write_to_file(filename, contents)
+    material = import_spparks(filename, skiprows=0, voxel_size=0.5)
+    assert_array_equal(material.origin, [2, 2.5, 3])
+    assert_array_equal(material.fields[["x", "y", "z"]].min(), material.min_corner)
+    assert_array_equal(material.fields[["x", "y", "z"]].max(), material.max_corner)
+
+
 def test_import_evpfft(tmp_path, evpfft_file_contents):
     filename = tmp_path / "fields.txt"
     write_to_file(filename, evpfft_file_contents)

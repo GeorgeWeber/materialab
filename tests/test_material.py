@@ -1064,6 +1064,25 @@ def test_getitem_shorthand(material):
     assert_array_equal(submaterial.dimensions, [16, 1, 1])
 
 
+def test_chop_by_point_count_keeps_fields_by_region():
+    rng = np.random.default_rng(0)
+    material = Material(dimensions=[6, 6, 6]).create_voronoi(5, rng=rng)
+    material = material.assign_random_orientations(rng=rng)
+
+    cropped = material.crop_by_id(x=(1, 4), z=(0, 3))
+    chopped = material.chop_by_point_count(x=(1, 1), z=(0, 2))  # the same points
+
+    assert_array_equal(chopped.extract("region"), cropped.extract("region"))
+    assert "orientation" in chopped.get_fields()
+    assert_allclose(
+        chopped.extract("orientation").rotation_matrix,
+        cropped.extract("orientation").rotation_matrix,
+    )
+    assert_frame_equal(
+        chopped.get_fields(), cropped.get_fields(), check_like=True
+    )
+
+
 def test_getitem_equivalent_to_crop_by_id(material):
     submaterial = material[:, 1:3, 0:8]
     expected = material.crop_by_id(y=(1, 2), z=(0, 7))

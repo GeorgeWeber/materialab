@@ -14,9 +14,10 @@
 import numpy as np
 import pytest
 import pyvista as pv
-from materialite import Material, Order4SymmetricTensor, Part, reroll
+from materialite import Material, Order4SymmetricTensor, Part, Sphere, reroll
 from materialite.models import GrainCoarseningModel
 from materialite.models.small_strain_fft import Elastic, LoadSchedule, SmallStrainFFT
+from scipy import ndimage
 
 REGION = [[0, 9], [-5, 4], [20, 29]]
 
@@ -40,7 +41,9 @@ def grow(material, sweeps=5):
 def crop_whole(part, border=25):
     # Calculate much more than the region, and crop the result
     low, high = np.transpose(REGION)
-    return part._calculate(low - border, high + border).crop(*REGION)
+    return (
+        part._calculate(low - border, high + border).crop(*REGION).remove_field("known")
+    )
 
 
 def assert_equal(material1, material2):
@@ -114,25 +117,154 @@ def test_grains_almost_as_large_as_the_region_or_larger(size, seed):
     )
 
 
+@pytest.mark.parametrize(
+    "size, seed, first",
+    [(11.499370228903587, 660, [-565, -3200, 777]), (28.2, 734, [687, -2941, 1191])],
+)
+def test_grain_growth_that_settles_and_changes_again(size, seed, first):
+    part = Part(seed=seed).run(make_grains, size=size).run(grow)
+    first = np.array(first)
+    region = np.transpose([first, first + 11])
+    whole = part._calculate(first - 43, first + 54).crop(*region)
+    np.testing.assert_array_equal(
+        part.crop(*region).extract("grain"), whole.extract("grain")
+    )
+
+
+@pytest.mark.parametrize("sweeps", [0, 0.5, 2])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"kbTs": 1.0},
+        {"only_neighbors": False},
+        {"neighborhood_distance": 2},
+    ],
+)
+def test_known_points_are_the_same_in_a_larger_box(sweeps, options):
+    def grow(material):
+        attempts = sweeps * material.num_points
+        model = GrainCoarseningModel(num_flip_attempts=attempts, **options)
+        return material.run(model, mobility_label="mobility")
+
+    part = Part(seed=4).run(make_grains, size=7)
+    part = part.run(lambda m: m.create_fields({"mobility": m.extract("luck") ** 0.2}))
+    part = part.run(grow)
+    if sweeps:
+        part = part.run(grow)
+    whole = part._calculate(np.full(3, -28), np.full(3, 28))
+    for border in (9, 14):
+        box = part._calculate(np.full(3, -border), np.full(3, border))
+        known = box.extract("known")
+        assert 0.005 < np.mean(known) < 0.9
+        same = whole.crop(*[[-border, border]] * 3).extract("grain")
+        np.testing.assert_array_equal(box.extract("grain")[known], same[known])
+
+
+def test_steps_that_look_at_each_point_and_a_filter_from_the_user():
+    def smooth(material):
+        field = material.extract("luck").reshape(material.dimensions)
+        field = ndimage.uniform_filter(field, 5).ravel().round(9)
+        return material.create_fields({"smooth": field, "low": field < 0.45})
+
+    for part in (
+        Part().run(lambda m: m.create_fields({"low": m.extract("luck") < 0.3})),
+        Part().run(make_grains).run(smooth),
+    ):
+        region = part.crop(*REGION)
+        assert_equal(region, crop_whole(part))
+        assert 0 < np.mean(region.extract("low")) < 1
+
+
 def test_seed_and_place_change_luck():
     luck = Part().crop(*REGION).extract("luck")
     assert np.all(luck != Part(seed=1).crop(*REGION).extract("luck"))
     assert np.all(luck != Part().crop([1, 10], *REGION[1:]).extract("luck"))
 
 
-def test_error_if_grains_depend_on_the_size_of_the_box():
-    for step in (
-        lambda m: m.create_voronoi(50),
-        lambda m: m.create_voronoi(50, rng=np.random.default_rng(0)),
+def test_error_if_a_number_does_not_follow_from_the_number_of_points():
+    attempts = GrainCoarseningModel(num_flip_attempts=1000)
+    for part in (
+        Part().run(lambda m: m.create_voronoi(50)),
+        Part().run(make_grains).run(attempts),
     ):
-        with pytest.raises(ValueError, match="still changes"):
-            Part().run(step).crop([0, 5], [0, 5], [0, 5])
+        with pytest.raises(ValueError, match="fixed number"):
+            part.crop([0, 5], [0, 5], [0, 5])
+    # Rounding is no problem
+    Part().run(lambda m: m.create_voronoi(m.num_points // 125)).crop(*REGION)
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        lambda m: m.insert_feature(Sphere(radius=3, centroid=m.center), {"pore": 1}),
+        lambda m: m.create_fields({"a": m.extract("z") > m.center[2]}),
+        lambda m: m.create_fields({"a": m.extract("z_id") % 2}),
+        lambda m: m.create_fields({"a": m.extract("z_id") % 3}),
+        lambda m: m.create_fields({"a": np.full(m.num_points, m.dimensions[2] % 2)}),
+    ],
+)
+def test_error_if_a_step_depends_on_the_place_of_the_box(step):
+    with pytest.raises(ValueError, match="number that depends on the box"):
+        Part().run(step).crop(*REGION)
+
+
+def test_error_if_grains_are_much_larger_than_the_region():
+    for seed in range(3):
+        with pytest.raises(ValueError, match="much larger than the region"):
+            Part(seed=seed).run(make_grains, size=150).crop([0, 5], [0, 5], [0, 5])
+
+
+def test_each_step_uses_up_its_luck():
+    material = Part().crop(*REGION)
+    for step in (
+        make_grains,
+        grow,
+        lambda m: m.create_random_integer_field("a", 5),
+    ):
+        luck = step(material).extract("luck")
+        assert np.all(luck != material.extract("luck"))
+
+
+def test_grains_from_luck_are_like_other_grains():
+    # As many grains, and the walls between them get smaller at the same speed
+    def get_walls(material):
+        grain = material.extract("grain").reshape(material.dimensions)
+        return np.mean([np.mean(np.diff(grain, axis=i) != 0) for i in range(3)])
+
+    speeds = []
+    for material, options in (
+        (Material(dimensions=[48, 48, 48]), {"rng": np.random.default_rng(0)}),
+        (Part().crop(*[[0, 47]] * 3), {}),
+    ):
+        num_grains = material.num_points / 125
+        material = material.create_voronoi(num_grains, label="grain", **options)
+        assert abs(len(np.unique(material.extract("grain"))) / num_grains - 1) < 0.1
+        speeds.append(1 - get_walls(grow(material, sweeps=4)) / get_walls(material))
+    np.testing.assert_allclose(speeds, 0.038, atol=0.006)
+
+
+def test_orientations_depend_on_the_seed_of_the_part():
+    grain = lambda m: m.create_random_integer_field("grain", 3)
+    orientations = [
+        Part(seed=seed)
+        .run(grain)
+        .run(lambda m: m.assign_random_orientations("grain"))
+        .crop(*REGION)
+        .extract("orientation")
+        .rotation_matrix
+        for seed in (0, 1)
+    ]
+    first, second = [np.unique(o.round(9), axis=0) for o in orientations]
+    assert len(first) == len(second) == 3
+    assert np.all(np.abs(first[:, None] - second).max(axis=(2, 3)) > 0.01)
 
 
 def test_error_if_a_step_has_its_own_random_numbers():
     rng = np.random.default_rng(0)
     for step in (
-        lambda m: m.create_voronoi(50, rng=rng, periodic=True),
+        lambda m: m.create_voronoi(m.num_points / 125, rng=rng),
+        lambda m: m.create_voronoi(m.num_points / 125, periodic=True),
         lambda m: m.create_fields({"new_grain": rng.random(m.num_points) < 0.0005}),
     ):
         with pytest.raises(ValueError, match="luck of the points"):
@@ -144,7 +276,9 @@ def test_stress_raises_error_before_the_box_gets_large(size, monkeypatch):
     boxes = []
     calculate = Part._calculate
     monkeypatch.setattr(
-        Part, "_calculate", lambda *args: boxes.append(args) or calculate(*args)
+        Part,
+        "_calculate",
+        lambda *args, **kwargs: boxes.append(args) or calculate(*args, **kwargs),
     )
     part = Part(seed=1).run(make_grains, size=size).run(pull)
     with pytest.raises(ValueError, match="Crop first, then run it"):

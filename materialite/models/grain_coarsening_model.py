@@ -19,6 +19,8 @@ from materialite.models import Model
 from numba import jit
 from scipy import spatial
 
+UNKNOWN = np.iinfo(np.int64).min
+
 
 class GrainCoarseningModel(Model):
     def __init__(
@@ -83,18 +85,30 @@ class GrainCoarseningModel(Model):
             mobility_field = self.temperature_mobility_relationship(temperature_field)
 
         if luck is not None:
+            is_box = "known" in material.fields
+            spins = spin_field
+            if is_box:
+                spins = np.where(material.extract("known"), spin_field, UNKNOWN)
+            attempts_per_point = self.num_flip_attempts / material.num_points
             new_spin_field, successful_flip_attempts, recorded_energy, luck = (
                 _do_flips_from_luck(
-                    spin_field,
+                    spins,
                     mobility_field,
                     luck,
                     tuple(int(n) for n in material.dimensions),
                     _get_offsets(self.neighborhood_distance),
-                    self.num_flip_attempts / material.num_points,
+                    attempts_per_point,
                     None if self.only_neighbors else self.max_grain_id,
                     self.kbTs,
+                    is_box,
                 )
             )
+            luck_fields = {"luck": luck}
+            if is_box:
+                known = new_spin_field != UNKNOWN
+                new_spin_field = np.where(known, new_spin_field, spin_field)
+                luck_fields["known"] = known
+                material.state["rates"].append(attempts_per_point)
         elif self.only_neighbors:
             new_spin_field, successful_flip_attempts, recorded_energy = (
                 self._do_neighbor_flips(
@@ -129,7 +143,7 @@ class GrainCoarseningModel(Model):
                 mobility_label: mobility_field,
                 temperature_label: temperature_field,
             }
-            | ({} if luck is None else {"luck": luck})
+            | ({} if luck is None else luck_fields)
         )
 
         new_material.state["successful_flip_attempts"] = successful_flip_attempts
@@ -336,6 +350,7 @@ def _do_flips_from_luck(
     num_sweeps,
     max_spin,
     kbTs,
+    is_box,
 ):
     """
     Let each point attempt to flip at random times, once per sweep on average.
@@ -343,6 +358,9 @@ def _do_flips_from_luck(
     The times and the outcomes follow from the luck of the point. So the turns of a point
     that can't flip, such as inside a grain, don't have to be calculated. When a neighbor
     flips, its next turn is still known. The result is the same as with every turn.
+
+    In a box cut from a larger part (``is_box``), the spins outside are unknown. A spin
+    becomes unknown when its flip depends on an unknown one.
 
     Counts the attempts that changed a spin, and records the energy before each sweep.
     """
@@ -357,6 +375,7 @@ def _do_flips_from_luck(
             is_same = spin_field[neighbor] == spin_field[point]
             support[point] += 1 if is_same else -1
             energy += not is_same
+        support[point] -= is_box * (len(offsets) - num_neighbors)
     max_support = 1500 * kbTs  # above it, the chance exp(-0.5 * support / kbTs) is 0
 
     successful_flip_attempts = 0
@@ -373,6 +392,7 @@ def _do_flips_from_luck(
                 if (
                     support[point] <= max_support
                     and mobility_field[point] > 0
+                    and spin_field[point] != UNKNOWN
                     and not has_turn[point]
                 ):
                     time, roll = _get_next_turn(luck[point], now)
@@ -392,28 +412,40 @@ def _do_flips_from_luck(
                 continue
 
             spin, choice = spin_field[point], reroll(luck[point], roll + 2)
-            if max_spin is None:
-                test_spin = spin_field[neighbors[int(choice * num_neighbors)]]
-            else:
+            num_outside = is_box * (len(offsets) - num_neighbors)
+            if max_spin is not None:
                 test_spin = int(choice * max_spin)
+            elif num_outside > 0:
+                test_spin = UNKNOWN
+            else:
+                test_spin = spin_field[neighbors[int(choice * num_neighbors)]]
             if test_spin == spin:
                 continue
 
-            num_same, num_test = 0, 0
+            num_same, num_test, num_unknown = 0, 0, num_outside
             for neighbor in neighbors[:num_neighbors]:
                 num_same += spin_field[neighbor] == spin
                 num_test += spin_field[neighbor] == test_spin
-            energy_change = num_same - num_test
-            if (
-                energy_change <= 0
+                num_unknown += spin_field[neighbor] == UNKNOWN
+            # The unknown neighbors can have the old spin or the new one. If the new spin is
+            # unknown, it can also be that of any other neighbor
+            most_test = num_test + num_unknown
+            if test_spin == UNKNOWN:
+                most_test = num_neighbors + num_outside - num_same
+            can_flip, will_flip = [
+                change <= 0
                 or kbTs > 0
-                and np.exp(-0.5 * energy_change / kbTs) * mobility_field[point]
+                and np.exp(-0.5 * change / kbTs) * mobility_field[point]
                 > probability_check
-            ):
+                for change in (num_same - most_test, num_same + num_unknown - num_test)
+            ]
+            if can_flip:
+                if not will_flip or test_spin == UNKNOWN:
+                    test_spin, num_test = UNKNOWN, num_unknown - num_outside
                 spin_field[point] = test_spin
                 successful_flip_attempts += 1
-                energy += 2 * energy_change  # each pair of neighbors counts twice
-                support[point] = 2 * num_test - num_neighbors
+                energy += 2 * (num_same - num_test)  # each pair counts twice
+                support[point] = 2 * num_test - num_neighbors - num_outside
                 for neighbor in neighbors[:num_neighbors]:
                     support[neighbor] += 2 * (spin_field[neighbor] == test_spin)
                     support[neighbor] -= 2 * (spin_field[neighbor] == spin)

@@ -25,7 +25,7 @@ class Part:
     A material too big to calculate, calculated only where it is cropped.
 
     Cropping the part gives the same Material as calculating all of it and then cropping
-    the result.
+    the result, or an error. See ``crop`` for the steps that this holds for.
 
     Parameters
     ----------
@@ -66,13 +66,16 @@ class Part:
         """
         Calculate the points in these ranges, including both ends.
 
-        The region is calculated with more and more of its surroundings, until what is
-        added acts on every side of the calculated box, but no longer on the region. One
-        more growth has to confirm that.
+        The region is calculated with more and more of its surroundings. In the field
+        ``known``, steps such as create_voronoi and GrainCoarseningModel mark which points
+        nothing outside the box can change. The region is ready when all of it is known,
+        so it is exact. The same goes for steps that only look at each point by itself.
 
-        A step that feels the whole box, such as a simulation of stress, raises an
-        error. Crop first, then run it on the Material. Do the same with a step that uses
-        the maximum of a field in the whole box, because that isn't always noticed.
+        Any other step, such as a filter that you wrote, is only checked: the region must
+        stay the same in three larger boxes in a row. A step that feels the whole box
+        raises an error this way, for example a simulation of stress. But the check can
+        miss a step that uses one number from the whole box, such as the mean or the
+        maximum of a field. Crop first, then run such a step on the Material.
 
         Parameters
         ----------
@@ -94,35 +97,44 @@ class Part:
                 f"Only {share:.0%} of the region is inside the shape. The field 'inside' shows where."
             )
         if not self._steps:
-            return self._calculate(first, last)
+            return self._calculate(first, last).remove_field("known")
 
-        border, times_same, settled = 4, 0, False
-        box = self._calculate(first - border, last + border)
-        for new_border in (6, 6, 9, 13, 19, 28, 42, 60):
-            new_box = self._calculate(first - new_border, last + new_border)
-            changes = _get_changes(box, _trim(new_box, new_border - border))
-            changed = sum(changes.values())
-            _check_that_steps_are_local(changes)
-            if new_border == border:
-                if np.any(changed):
+        old, num_quiet = None, 0
+        for i, border in enumerate((4, 9, 16, 27, 40, 59)):
+            # Each box has another center and other point numbers, also if these are
+            # divided by 2, 3 or 4, so that a step that uses them doesn't go unnoticed
+            extra = 3 * (i % 2)
+            low, high = first - border, last + border + extra
+            box = self._calculate(low, high)
+            new = box.crop_by_id(
+                *[(border, n - 1 - border - extra) for n in box.dimensions]
+            )
+            new.state["seed"] = self.seed
+            if old is not None:
+                if not np.allclose(
+                    box.state["rates"],
+                    old_box.state["rates"],
+                    0,
+                    1 / old_box.num_points,
+                ):
+                    raise ValueError(
+                        "A step uses a fixed number of grains or flip attempts. It has to follow from the number of points, such as material.num_points / 125."
+                    )
+                changes = _get_changes(old, new)
+                _check_that_steps_are_local(changes)
+                if i == 1 and _get_changes(box, self._calculate(low, high)):
                     raise ValueError(
                         "A step gives another result each time it runs. Its random numbers have to come from the luck of the points (see reroll)."
                     )
-                continue
-            is_same = not np.any(changed[(slice(border, -border),) * 3])
-            times_same = times_same + 1 if is_same else 0
-            box, border = new_box, new_border
-            if settled and is_same:
-                break
-            settled = is_same and all(
-                changed.take(side, axis).any() for axis in range(3) for side in (0, -1)
-            )
-        else:
-            if times_same < 2:  # steps that don't look around never reach the sides
-                raise ValueError(
-                    f"The region still changes with a border of {border} points. Its grains may be much larger than the region. Or a step may depend on the size of the box, such as with a fixed number of grains, or use the same random numbers in any box."
-                )
-        return _trim(box, border)
+                known = old.extract("known")
+                is_quiet = not any(np.any(c[known]) for c in changes.values())
+                num_quiet = num_quiet + 1 if is_quiet else 0
+                if np.all(known) and num_quiet >= 3:
+                    return new.remove_field("known")
+            old_box, old = box, new
+        raise ValueError(
+            f"The region still depends on points more than {border} points away. Its grains may be much larger than the region, or grow for a long time. Or a step uses a number that depends on the box."
+        )
 
     def sample(self, num_regions, size, seed=0):
         """
@@ -168,14 +180,22 @@ class Part:
         luck = reroll(0.0, self.seed)
         for axis, start in zip("xyz", first):
             luck = reroll(luck, material.extract(f"{axis}_id") + start)
+        # Steps that look at other points mark what may depend on points outside the box
         material = material.create_fields(
-            {"luck": luck, "inside": self._check_inside(first, last)}
+            {
+                "luck": luck,
+                "inside": self._check_inside(first, last),
+                "known": np.ones(material.num_points, dtype=bool),
+            }
         )
+        material.state = {"seed": self.seed, "rates": []}
         points = material.extract(["x", "y", "z"])
         for model, kwargs in self._steps:
             material = material.run(model, **kwargs)
         if not np.array_equal(material.extract(["x", "y", "z"]), points):
             raise ValueError("A step changed the points. Do that after cropping.")
+        if "known" not in material.get_fields():
+            raise ValueError("A step removed the field 'known'. Part needs it.")
         return material
 
     def _check_inside(self, first, last):
@@ -190,12 +210,6 @@ class Part:
         return mask.reshape(last[::-1] - first[::-1] + 1).T.ravel().astype(bool)
 
 
-def _trim(material, num_layers):
-    return material.crop_by_id(
-        *[(num_layers, n - 1 - num_layers) for n in material.dimensions]
-    )
-
-
 def _check_that_steps_are_local(changes):
     for label, change in changes.items():
         # The points of a new grain change together. With stress, each changes on its own
@@ -206,9 +220,9 @@ def _check_that_steps_are_local(changes):
 
 
 def _get_changes(old, new):
-    # Change of each field at each point, relative to the size of the field
+    # Change at each point of each field that changes, relative to the size of the field
     changes = {}
-    for label in new.get_fields().columns:
+    for label in new.get_fields().columns.drop("known"):
         a, b = [_get_array(m, label).reshape(m.num_points, -1) for m in (old, new)]
         if b.dtype.kind == "f":
             a, b = [np.nan_to_num(v, posinf=0.0, neginf=0.0) for v in (a, b)]
@@ -217,7 +231,8 @@ def _get_changes(old, new):
             change[change < 1e-9] = 0.0  # rounding errors
         else:
             change = np.any(a != b, axis=1).astype(float)
-        changes[label] = change.reshape(old.dimensions)
+        if np.any(change):
+            changes[label] = change
     return changes
 
 

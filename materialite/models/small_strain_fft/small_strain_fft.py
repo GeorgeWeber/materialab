@@ -129,7 +129,11 @@ class SmallStrainFFT(Model):
 
             # Stress and thermal strain increments
             if not np.all(stress_increment.components < 1.0e-14):
-                strain += tangent.mean().inv @ stress_increment
+                strain_guess = tangent.mean().inv @ stress_increment
+                # The iterations cannot correct strain-controlled components of the mean
+                strain += Order2SymmetricTensor(
+                    strain_guess.components * self.load_schedule.stress_mask
+                )
             if self.temperature_history is not None:
                 delta_temperature = self.temperature_history.temperature_increment(
                     time, time_increment

@@ -30,3 +30,4 @@ from .importers import import_dream3d, import_evpfft, import_spparks, import_vgs
 from .models import Crop
 from .mesh import Mesh
 from .part import Part
+from .part_stress import RegionStress, ShapeStress

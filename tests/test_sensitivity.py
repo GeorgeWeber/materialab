@@ -151,3 +151,13 @@ def test_custom_direction_changes_several_inputs_together(single_point):
 def test_unknown_parameter_is_rejected(single_point):
     with pytest.raises(ValueError, match="unknown material parameter"):
         simulate(single_point, "perfect", PARAMETERS, Sensitivity(["yield_stress"]))
+
+
+def test_parameter_with_almost_no_effect_yet(polycrystal):
+    """A nearly elastic step barely depends on hardening."""
+    values = {**PARAMETERS, **LAWS["voce"][1], "slip_resistance": 1000.0}
+    sensitivity = Sensitivity(["theta_0"], linear_solver_tolerance=1.0e-12)
+
+    simulate(polycrystal, "voce", values, sensitivity)
+
+    assert np.all(np.isfinite(sensitivity.d_stress))

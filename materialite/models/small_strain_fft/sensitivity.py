@@ -95,16 +95,25 @@ class Sensitivity:
     """
 
     def __init__(self, parameters, linear_solver_tolerance=1.0e-8):
-        if not isinstance(parameters, dict):
-            parameters = {name: _named_direction(name) for name in parameters}
         self.parameters = parameters
         self.names = list(parameters)
         self.linear_solver_tolerance = linear_solver_tolerance
 
     def initialize(self, model):
+        num_parameters = len(self.names)
+        self._history = {
+            k: [] for k in ["times", "stress", "strain", "d_stress", "d_strain"]
+        }
+        # A constitutive model can bring its own pointwise linearization. See
+        # _linearize_viscoplastic for what the returned function has to do.
+        if hasattr(model, "linearizer"):
+            self._linearize, num_points = model.linearizer(self.parameters)
+            self.stress_field = np.zeros((num_parameters, num_points, 6))
+            self.strain_field = np.zeros((num_parameters, num_points, 6))
+            return
         if not isinstance(model, ElasticViscoplastic):
             raise NotImplementedError(
-                "Sensitivity only supports the ElasticViscoplastic constitutive model"
+                f"no linearization for constitutive model {type(model).__name__}"
             )
         if model.hardening_function not in _HARDENING_DERIVATIVES:
             raise NotImplementedError(
@@ -114,23 +123,23 @@ class Sensitivity:
         state = model.state_variables
         num_points, num_slip_systems = state["slip_resistances"].components.shape
         self._rotation = state["orientations"].rotation_matrix_mandel
+        directions = self.parameters
+        if not isinstance(directions, dict):
+            directions = {name: _named_direction(name) for name in directions}
         self._directions = [
-            _complete_direction(self.parameters[name], model, num_slip_systems)
+            _complete_direction(directions[name], model, num_slip_systems)
             for name in self.names
         ]
 
-        num_parameters = len(self.names)
         self._d_plastic_strain = np.zeros((num_parameters, num_points, 6))
         self._d_accumulated_slip = np.zeros((num_parameters, num_points))
         self._d_resistance = np.zeros((num_parameters, num_points, num_slip_systems))
         for k, direction in enumerate(self._directions):
             self._d_resistance[k] = direction["slip_resistance"]
 
-        self._history = {
-            k: [] for k in ["times", "stress", "strain", "d_stress", "d_strain"]
-        }
         self.stress_field = np.zeros((num_parameters, num_points, 6))
         self.strain_field = np.zeros((num_parameters, num_points, 6))
+        self._linearize = self._linearize_viscoplastic
 
     def advance(self, stress, strain, time, time_increment, project, record=True):
         """Differentiate one converged time step.
@@ -147,21 +156,27 @@ class Sensitivity:
 
         operator = LinearOperator(shape=(size, size), matvec=matvec, dtype=float)
         for k, name in enumerate(self.names):
-            solution, info = bicgstab(
-                operator,
-                -project(explicit[k]),
-                rtol=self.linear_solver_tolerance,
-                atol=0.0,
-                maxiter=1000,
-            )
+            right_hand_side = -project(explicit[k])
+            # BiCGSTAB has absolute breakdown thresholds, and a parameter can have
+            # almost no effect yet, so solve for a right-hand side of unit size
+            norm = np.linalg.norm(right_hand_side)
+            solution, info = np.zeros(size), 0
+            if norm > 0.0:
+                solution, info = bicgstab(
+                    operator,
+                    right_hand_side / norm,
+                    rtol=self.linear_solver_tolerance,
+                    atol=0.0,
+                    maxiter=1000,
+                )
             if info != 0:
                 raise ValueError(f"sensitivity solve for {name} did not converge")
-            self.strain_field[k] = solution.reshape(-1, 6)
+            self.strain_field[k] = norm * solution.reshape(-1, 6)
 
         self.stress_field = (
             np.einsum("pij, kpj -> kpi", tangent, self.strain_field) + explicit
         )
-        update_history(self.stress_field)
+        update_history(self.stress_field, self.strain_field)
         if not record:
             return
 
@@ -177,7 +192,7 @@ class Sensitivity:
             return np.array(history[name])
         raise AttributeError(name)
 
-    def _linearize(self, stress, time_increment):
+    def _linearize_viscoplastic(self, stress, time_increment):
         """Pointwise linearization of the converged step, in the specimen frame.
 
         Returns the consistent tangent (points, 6, 6), the derivative of stress
@@ -277,7 +292,7 @@ class Sensitivity:
                 - explicit_plastic @ stiffness.T,
             )
 
-        def update_history(d_stress):
+        def update_history(d_stress, d_strain):
             for k in range(len(self._directions)):
                 d_crystal_stress = np.einsum("pji, pj -> pi", rotation, d_stress[k])
                 d_resistance = explicit_resistances[k] + np.einsum(

@@ -18,6 +18,7 @@ from materialite.border import Bordered, BorderSearch, _get_components, find_bor
 from materialite.keyed_random import get_places
 from materialite.material import Feature, Material
 from materialite.mesh import Mesh
+from materialite.region_study import find_average
 from materialite.tensor import Order2SymmetricTensor, Vector
 from scipy.ndimage import distance_transform_edt, map_coordinates
 
@@ -189,6 +190,57 @@ class Part:
         return [
             dict(zip("xyz", np.transpose([p, p + size] * self.spacing))) for p in places
         ]
+
+    def find_average(self, get_property, relative_accuracy, **options):
+        """
+        Find the average of a property over random regions, to a given accuracy.
+
+        This picks the number of regions and their size. Each region is calculated
+        whole, and again as eight separate blocks. If that changes the average, the
+        regions are too small, and it continues with regions twice as wide. If the
+        random differences between regions are too large, it adds regions.
+
+        Parameters
+        ----------
+        get_property : str or callable
+            Name of a field, for its average over the region. Or a function that takes a
+            region, as the process returned it, and returns one number.
+        relative_accuracy : float
+            Error to accept, as a fraction of the average (e.g., 0.01).
+        size : int, default 16
+            Width in points of the first regions. Half of it should be more than a grain.
+        max_size : int, default 64
+            Largest width to try.
+        max_regions : int, default 100
+            Largest number of regions of each size.
+        seed : int, optional
+            Seed for the places. The default is the seed of the part.
+        verbose : bool, default False
+            Print each step.
+
+        Returns
+        -------
+        RegionStudy
+            Print it to read the average, its error, and, if it is not settled, why. Use
+            ``is_settled`` in code.
+
+        Notes
+        -----
+        The error has 95% confidence. It assumes that the effect of the size keeps
+        shrinking as it did between the last two sizes. All regions lie fully inside the
+        part, so the average leaves out what is special about its surface.
+
+        A property that depends on the size of the region itself, such as a maximum, has
+        no average that settles, and the result says so.
+
+        Examples
+        --------
+        >>> def get_modulus(region):
+        ...     return region.extract("stress").cartesian[:, 2, 2].mean() / 0.001
+        >>> study = part.find_average(get_modulus, relative_accuracy=0.01)
+        >>> print(study)
+        """
+        return find_average(self, get_property, relative_accuracy, **options)
 
     def find_border(self, label, region, relative_tolerance=0.0, **options):
         """

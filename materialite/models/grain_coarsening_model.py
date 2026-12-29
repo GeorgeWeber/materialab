@@ -73,11 +73,10 @@ class GrainCoarseningModel(Model):
         if callable(self.temperature_mobility_relationship):
             mobility_field = self.temperature_mobility_relationship(temperature_field)
 
-        solid = self.get_solid(material)
-        solid_mobility = mobility_field * (solid > 0)
         solid_neighbors, num_solid_neighbors = _drop_empty_neighbors(
-            neighbors, num_neighbors, solid
+            neighbors, num_neighbors, self.get_solid(material)
         )
+        solid_mobility = mobility_field * (num_solid_neighbors > 0)
 
         if self.only_neighbors:
             new_spin_field, successful_flip_attempts, recorded_energy = (

@@ -250,6 +250,16 @@ def test_print_without_solid_adds_no_field():
 
 
 @pytest.mark.parametrize("only_neighbors", [True, False])
+def test_loose_point_keeps_its_grain(only_neighbors):
+    material = Material([3, 3, 3]).create_random_integer_field("grain", 1, 9)
+    solid = 1.0 * (np.arange(27) == 13)
+    material = material.create_fields({"solid": solid})
+    model = GrainCoarseningModel(num_flip_attempts=1000, only_neighbors=only_neighbors)
+    result = material.run(model)
+    assert_array_equal(result.extract("grain"), material.extract("grain"))
+
+
+@pytest.mark.parametrize("only_neighbors", [True, False])
 def test_grains_do_not_grow_across_or_into_empty_points(only_neighbors):
     material = Material([12, 12, 9]).create_random_integer_field(
         "grain", 0, 30, rng=np.random.default_rng(0)

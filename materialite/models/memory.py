@@ -42,11 +42,7 @@ _ROTATION = slice(18, 27)
 def write_memory(
     material, constitutive_model, orientations, strain, stress, stress_free_strain
 ):
-    parts = _get_parts(constitutive_model, material.num_points)
-    states = [_get_state(model, len(points)) for model, points in parts]
-    state = np.full((material.num_points, max(s.shape[1] for s in states)), np.nan)
-    for (_, points), s in zip(parts, states):
-        state[points, : s.shape[1]] = s
+    state = get_state(constitutive_model, material.num_points)
     tensors = [t.components for t in (strain, stress, stress_free_strain)]
     rotations = orientations.rotation_matrix.reshape(-1, 9)
     memory = np.hstack([*tensors, rotations, state])
@@ -77,7 +73,7 @@ def read_memory(material, constitutive_model, orientations, remember):
     num_values = np.sum(~np.isnan(state), axis=1)
     for model, points in _get_parts(constitutive_model, material.num_points):
         new_state = _get_state(model, len(points))
-        is_same[points] &= num_values[points] == new_state.shape[1]
+        is_same[points] &= num_values[points] == np.sum(~np.isnan(new_state), axis=1)
         same = is_same[points]
         if np.any(same):
             new_state[same] = state[points[same], : new_state.shape[1]]
@@ -113,6 +109,21 @@ def warn_if_unused(model, material):
         warnings.warn(
             f"{type(model).__name__} doesn't use the memory of the Material. Its results are for undeformed material."
         )
+
+
+def get_state(constitutive_model, num_points):
+    """What a constitutive model remembers at each point, followed by NaN if others have more."""
+    parts = _get_parts(constitutive_model, num_points)
+    states = [_get_state(model, len(points)) for model, points in parts]
+    all_states = np.full((num_points, max(s.shape[1] for s in states)), np.nan)
+    for (_, points), state in zip(parts, states):
+        all_states[points, : state.shape[1]] = state
+    return all_states
+
+
+def set_state(constitutive_model, state):
+    for model, points in _get_parts(constitutive_model, len(state)):
+        _set_state(model, state[points])
 
 
 def _get_parts(constitutive_model, num_points):

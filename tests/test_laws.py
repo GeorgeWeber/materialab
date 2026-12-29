@@ -62,9 +62,9 @@ def isotropic(
 
 
 class Implicit(IsotropicElasticPlastic):
-    """IsotropicElasticPlastic with the hardening solved inside the step.
+    """A second, independent way to write the shipped von Mises model.
 
-    A control: it shows that a von Mises model can obey every law.
+    A control that obeys every law, and the source of several broken copies.
     """
 
     def calculate_stress_and_tangent(self, strains, guess_stresses, time_increment):
@@ -386,23 +386,13 @@ def test_armstrong_frederick_crystal_obeys_its_laws_up_to_solver_tolerance():
 
 @pytest.mark.parametrize(
     "hardening, properties",
-    [(linear, {"hardening_rate": 1.0e4}), (voce, VOCE)],
-    ids=["linear", "voce"],
+    [(perfect_plasticity, None), (linear, {"hardening_rate": 1.0e4}), (voce, VOCE)],
+    ids=["perfect", "linear", "voce"],
 )
-def test_isotropic_plasticity_hardening_lags_one_step(hardening, properties):
-    """Known findings in the shipped model, recorded so that a fix shows here.
-
-    on_surface: a step is solved with the yield stress from the step before.
-    local: a point with no deviatoric strain becomes NaN next to a yielding one.
-    """
-    report = check_laws(isotropic(hardening, properties), cases=3, **J2_CLAIMS)
-    assert report.failures == {"local"}
-    assert report.warnings == {"on_surface"}
-
-
-def test_isotropic_plasticity_without_hardening():
-    report = check_laws(isotropic(), cases=3, **J2_CLAIMS)
-    assert report.failures == {"local"}
+def test_isotropic_plasticity_obeys_every_law(hardening, properties):
+    report = check_laws(isotropic(hardening, properties), **J2_CLAIMS)
+    report.assert_ok()
+    assert not report.warnings
 
 
 @pytest.mark.parametrize(

@@ -1,0 +1,385 @@
+# Copyright 2025 United States Government as represented by the Administrator of the
+# National Aeronautics and Space Administration.  All Rights Reserved.
+#
+# The Materialite platform is licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+"""
+Calculate a small window of a large material, and get the answer that a calculation
+of the whole material would give there.
+
+A window needs some of the material around it, its border. Write M for the whole
+material, f for a model, and crop(M, w) for the part of M in window w. A border m is
+wide enough when
+
+    crop(f(M), w) = crop(f(crop(M, w + m)), w)
+
+``find_border`` measures the smallest such m for any model, without ever running the
+whole material, and ``Bordered`` uses it.
+
+Why the whole material is not needed: with keyed random numbers (``KeyedRandom``) the
+luck beyond the border is independent of the luck within it. A material with the same
+luck within the border and any other luck beyond it is therefore exactly as likely as
+the true one, and the average difference between the window calculated alone and the
+window calculated inside such a stand-in is the average error of the window.
+
+It also gives a limit. If two stand-ins differ from each other at a fraction g of the
+points, on average, then any method that uses only the material within the border is
+wrong at g/2 of the points or more, because it cannot agree with both.
+"""
+
+from dataclasses import dataclass
+
+import numpy as np
+from materialite.material import Material
+from materialite.models import Model
+
+
+class Bordered(Model):
+    """
+    Run a model on a material plus a border, and return only the material.
+
+    Parameters
+    ----------
+    model : callable
+        Takes a Material and returns a Material with the same points.
+    border : int or array-like
+        Points to add on every side, or one number each for x, y, and z, or an array
+        with shape (3, 2) for the low and high sides of x, y, and z.
+    """
+
+    def __init__(self, model, border):
+        self.model = model
+        self.border = _get_sides(border)
+
+    def run(self, material):
+        result = self.model(add_border(material, self.border))
+        low = self.border[:, 0]
+        ranges = zip(low, low + material.dimensions - 1)
+        return result.crop_by_id(**dict(zip("xyz", ranges)))
+
+
+@dataclass
+class BorderSearch:
+    """
+    Result of ``find_border``. Print it for a summary in words.
+
+    Attributes
+    ----------
+    border : int or None
+        Width of the border in points, or None if no border was wide enough.
+    errors : dict
+        For each border that was tried, the difference in each window.
+    check : array or None
+        Differences for `border` in new windows that had no part in choosing it.
+    limit : float or None
+        If no border was wide enough: the least average error of any method that
+        uses only the material within the widest border.
+    message : str
+        What was found, and why.
+    """
+
+    border: int | None
+    errors: dict
+    check: np.ndarray | None
+    limit: float | None
+    message: str
+
+    def __str__(self):
+        return self.message
+
+
+def find_border(
+    model,
+    window,
+    label,
+    tolerance=0.0,
+    first_border=2,
+    max_border=32,
+    num_windows=4,
+    sides=1,
+    compare=None,
+    seed_label="seed",
+):
+    """
+    Find how much of the surrounding material a window needs.
+
+    The model can be anything that takes a Material and returns a Material, such as a
+    Materialite model or a function that runs several of them. It has to create its
+    fields from the coordinates and the field of seeds, so that it can also create
+    the material around the window.
+
+    Parameters
+    ----------
+    model : callable
+        Takes a Material and returns a Material with the same points.
+    window : Material
+        The part of interest. Any fields must be uniform, so that they can be
+        continued outside.
+    label : str
+        Field of the result to compare.
+    tolerance : float, default 0.0
+        Largest difference to accept in any window. The default asks for the same
+        value at every point.
+    first_border, max_border : int
+        Smallest and largest border to try, in points.
+    num_windows : int, default 4
+        Number of windows, each with its own luck, used to choose the border. The
+        same number of new windows is then used to check it.
+    sides : int or array-like, default 1
+        Relative width of the border on each side, in any form that ``Bordered``
+        takes. For example, [1, 1, 0] adds no border along z.
+    compare : callable, optional
+        Function of the two sets of values that returns their difference. The default
+        is the fraction of points that differ for integers (such as grain IDs), and
+        otherwise the average size of the difference relative to that of the values.
+    seed_label : str, default "seed"
+        Name of the field of seeds.
+
+    Returns
+    -------
+    BorderSearch
+
+    Notes
+    -----
+    No difference in n windows is not proof that there never is one. It means, with
+    95% confidence, that less than about 3 in n such windows have a difference. Use
+    more windows, or a wider border, where that matters.
+
+    Examples
+    --------
+    >>> def grains(material):
+    ...     material = material.run(VoronoiGrains(grain_size=5))
+    ...     return material.run(GrainCoarseningModel(sweeps=20))
+    >>> window = Material([16, 16, 16]).create_uniform_field("seed", 1)
+    >>> search = find_border(grains, window, "grain")
+    >>> print(search)
+    >>> material = window.run(Bordered(grains, search.border))
+    """
+    sides = _get_sides(sides)
+    compare = compare or _compare
+    seeds = _new_seeds(window, seed_label)
+
+    def run(material, border):
+        # Calculate the window inside a material that has the given border
+        result = material.run(Bordered(model, border * sides))
+        return _get_values(result, label)
+
+    # Widen: a window with twice the border stands in for the whole material
+    windows = [
+        window.create_uniform_field(seed_label, next(seeds)) for _ in range(num_windows)
+    ]
+    errors = {}
+    border, answers = first_border, [run(w, first_border) for w in windows]
+    while True:
+        wider = [run(w, 2 * border) for w in windows]
+        errors[border] = np.array([compare(a, b) for a, b in zip(answers, wider)])
+        if errors[border].max() <= tolerance or 2 * border > max_border:
+            break
+        border, answers = 2 * border, wider
+
+    # Narrow: every smaller border can be compared with the same answers
+    low, high = border // 2 if border > first_border else 0, border
+    while errors[border].max() <= tolerance and high - low > 1:
+        middle = (low + high) // 2
+        answers = [run(w, middle) for w in windows]
+        errors[middle] = np.array([compare(a, b) for a, b in zip(answers, wider)])
+        if errors[middle].max() <= tolerance:
+            high = middle
+        else:
+            low = middle
+    errors = dict(sorted(errors.items()))
+
+    # Check in new windows, and add to the border if they find something
+    found = errors[border].max() <= tolerance
+    border = high
+    while found and border <= max_border:
+        check = check_border(
+            model,
+            window.create_uniform_field(seed_label, next(seeds)),
+            label,
+            border,
+            num_windows,
+            sides,
+            compare,
+            seed_label,
+        )
+        if check.max() <= tolerance:
+            message = f"A border of {border} points is wide enough. In {num_windows} new windows of {window.num_points} points, the difference from the same window in a larger material is {check.max():.2g} at most."
+            return BorderSearch(border, errors, check, None, message)
+        errors[border] = np.append(errors.get(border, []), check)
+        border += max(1, border // 8)
+
+    return _explain_failure(
+        model, windows, label, tolerance, errors, sides, compare, seeds, seed_label
+    )
+
+
+def check_border(
+    model,
+    window,
+    label,
+    border,
+    num_windows=4,
+    sides=1,
+    compare=None,
+    seed_label="seed",
+):
+    """
+    Measure the error that a border leaves, in new windows.
+
+    Each window is calculated alone and inside a stand-in for the whole material,
+    which has the same luck within the border and other luck beyond it. The average
+    difference is an unbiased estimate of the average error compared with a whole
+    material of the size of the stand-in, which has twice the border.
+
+    The parameters are those of ``find_border``.
+
+    Returns
+    -------
+    numpy.ndarray, shape (num_windows,)
+        The difference in each window.
+    """
+    compare = compare or _compare
+    border = border * _get_sides(sides)
+    seeds = _new_seeds(window, seed_label)
+    errors = []
+    for _ in range(num_windows):
+        window = window.create_uniform_field(seed_label, next(seeds))
+        alone = _get_values(window.run(Bordered(model, border)), label)
+        stand_in = _run_stand_in(model, window, label, border, next(seeds), seed_label)
+        errors.append(compare(alone, stand_in))
+    return np.array(errors)
+
+
+def add_border(material, border):
+    """
+    Add points around a material, and continue its uniform fields into them.
+
+    Parameters
+    ----------
+    material : Material
+        Material whose fields, other than its coordinates, are all uniform.
+    border : int or array-like
+        Number of points to add, in any form that ``Bordered`` takes.
+
+    Returns
+    -------
+    Material
+    """
+    border = _get_sides(border)
+    result = Material(
+        dimensions=material.dimensions + border.sum(axis=1),
+        origin=material.origin - border[:, 0] * material.spacing,
+        spacing=material.spacing,
+    )
+    fields = material.get_fields()
+    for label in fields.columns.difference(result.get_fields().columns):
+        if fields[label].nunique() != 1:
+            raise ValueError(
+                f"The field {label} is not uniform, so its values outside the material are unknown. Create it in the model instead."
+            )
+        result = result.create_uniform_field(label, fields[label].iloc[0])
+    return result
+
+
+def _run_stand_in(model, window, label, border, outer_seed, seed_label):
+    def run_with_other_luck_outside(material):
+        ids = material.extract(["x_id", "y_id", "z_id"])
+        last = material.dimensions - 1 - border[:, 1]
+        is_inside = np.all((ids >= border[:, 0]) & (ids <= last), axis=1)
+        seeds = np.where(is_inside, material.extract(seed_label), outer_seed)
+        return model(material.create_fields({seed_label: seeds}))
+
+    return _get_values(
+        window.run(Bordered(run_with_other_luck_outside, 2 * border)), label
+    )
+
+
+def _explain_failure(
+    model, windows, label, tolerance, errors, sides, compare, seeds, seed_label
+):
+    border = max(errors)
+    window = windows[0]
+    alone = [
+        _get_values(window.run(Bordered(model, border * sides)), label)
+        for _ in range(2)
+    ]
+    if compare(*alone) > 0:
+        message = "No border works, because the model gives different answers for the same material. Key its random numbers to place (see KeyedRandom)."
+        return BorderSearch(None, errors, None, None, message)
+
+    between_stand_ins = np.mean(
+        [
+            compare(
+                *[
+                    _run_stand_in(
+                        model, w, label, border * sides, next(seeds), seed_label
+                    )
+                    for _ in range(2)
+                ]
+            )
+            for w in windows
+        ]
+    )
+    limit = between_stand_ins / 2
+    error = errors[border].mean()
+    message = f"No border up to {border} points is wide enough. The difference is still {error:.2g}, on average, at {border} points"
+    rate = _get_rate(errors)
+    if between_stand_ins < 0.1 * error:
+        message += f", but only {between_stand_ins:.2g} when the size of the box stays the same. The answer depends on the box and not on the material around the window. Look for random numbers that are not keyed to place, and for totals that should be per point."
+    elif rate < 0.25:
+        message += f", and a wider border has stopped helping. The model does not forget what is far away. Any method that uses only this much of the surroundings is wrong by at least {limit:.2g} on average."
+    elif tolerance > 0:
+        needed = border * (errors[border].max() / tolerance) ** (1 / rate)
+        message += f" and is falling. If it keeps falling at this rate, a border of about {needed:.2g} points would reach {tolerance:.2g}."
+    else:
+        message += " and is falling. Try a larger max_border, or accept a small difference with tolerance."
+    return BorderSearch(None, errors, None, limit, message)
+
+
+def _get_rate(errors):
+    # Exponent p of a power law, error = c * border^-p, through the widest two borders
+    borders = sorted(errors)[-2:]
+    if len(borders) < 2:
+        return np.inf
+    means = [max(errors[b].mean(), 1.0e-300) for b in borders]
+    return np.log(means[0] / means[1]) / np.log(borders[1] / borders[0])
+
+
+def _get_sides(border):
+    border = np.asarray(border)
+    border = border[:, np.newaxis] if border.shape == (3,) else border
+    return np.broadcast_to(border, (3, 2))
+
+
+def _new_seeds(window, seed_label):
+    # The first seed is that of the window itself
+    has_seed = seed_label in window.get_fields()
+    seed = int(window.extract(seed_label)[0]) if has_seed else 0
+    yield seed
+    rng = np.random.default_rng(abs(seed))
+    while True:
+        yield int(rng.integers(2**62))
+
+
+def _get_values(material, label):
+    values = material.extract(label)
+    values = getattr(values, "rotation_matrix", values)
+    return np.asarray(getattr(values, "components", values))
+
+
+def _compare(values, reference):
+    if not np.issubdtype(reference.dtype, np.floating):
+        is_different = values != reference
+        return np.mean(is_different.reshape(len(reference), -1).any(axis=1))
+    difference = (values - reference).reshape(len(reference), -1)
+    size = np.linalg.norm(reference.reshape(len(reference), -1), axis=1).mean()
+    difference = np.linalg.norm(difference, axis=1).mean()
+    return difference / size if size > 0 else difference

@@ -18,3 +18,4 @@ from .laser_path import LaserPath
 from .rosenthal_solidification_model import RosenthalSolidificationModel
 from .taylor_model import TaylorModel
 from .crop import Crop
+from .voronoi_grains import VoronoiGrains

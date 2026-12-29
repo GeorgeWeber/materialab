@@ -542,7 +542,7 @@ class RosenthalSolidificationModel(Model):
         )
         scan_velocities = scan_vectors.norm / durations
         scan_directions = scan_vectors.unit
-        powers = self.laser_path.powers[scan_indices]
+        powers = self.laser_path.powers
         return (
             laser_positions_array,
             scan_indices,

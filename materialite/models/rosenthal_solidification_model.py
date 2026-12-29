@@ -301,6 +301,8 @@ class RosenthalSolidificationModel(Model):
                 voxel_status = self._update_liquid_and_mushy_voxels(
                     voxel_status, temperature, active_mask
                 )
+                # Growth into a voxel starts over when it melts again
+                capture_distances[voxel_status == 2] = 0.0
                 voxel_status, grain_ids, capture_distances, new_solid_indices = (
                     self._solidify_voxels(
                         voxel_status,

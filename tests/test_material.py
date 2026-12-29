@@ -709,6 +709,26 @@ def test_insert_feature_with_phase(material):
     assert material.get_fields().phase.iloc[-1] == 1
 
 
+@pytest.mark.parametrize(
+    "old, new",
+    [(0, 0.7), ("Al", "steel"), (False, 3), (1, 2)],
+)
+def test_insert_feature_keeps_inserted_value(small_material, old, new):
+    sphere = Sphere(radius=0.5, centroid=[0, 0, 0])
+    material = small_material.create_uniform_field("a", old).insert_feature(
+        sphere, fields={"a": new}
+    )
+    assert material.extract("a").tolist() == [new] + [old] * 23
+
+
+def test_insert_multiple_features_keeps_inserted_values(small_material):
+    spheres = Sphere(radius=[0.5, 0.5], centroid=[[0, 0, 0], [0, 0, 1]])
+    material = small_material.create_uniform_field("a", 0).insert_feature(
+        spheres, fields={"a": [0.5, 1.5]}
+    )
+    assert material.extract("a").tolist() == [0.5, 1.5] + [0] * 22
+
+
 def test_power_of_two_below():
     assert (
         power_of_two_below(129) == 128

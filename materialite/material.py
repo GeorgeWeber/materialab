@@ -636,6 +636,14 @@ class Material:
                 else:
                     new_values = np.zeros(num_points)
 
+            if isinstance(new_values, np.ndarray) and not hasattr(values, "dims_str"):
+                # Widen the field if its type cannot hold the inserted values
+                value_type = np.asarray(values).dtype
+                if (new_values.dtype.kind == "U") == (value_type.kind == "U"):
+                    new_values = new_values.astype(
+                        np.result_type(new_values.dtype, value_type)
+                    )
+
             indices = np.where(is_inside)
             rows = indices[0]  # Point indices
 

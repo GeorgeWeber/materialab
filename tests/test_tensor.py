@@ -702,6 +702,27 @@ def test_add_broadcast(
     assert_allclose((vectors + vectors_p).components, result_vector)
 
 
+def test_add_sub_minor_sym_broadcast(rng):
+    # equal lengths, so that adding along the wrong dimension would not fail
+    all_components = rng.random((3, 3, 6, 6))
+    tensors_ps = Order4SymmetricTensor(all_components, "ps")
+    tensors_p = Order4SymmetricTensor(all_components[:, 0], "p")
+    tensors_s = Order4SymmetricTensor(all_components[0], "s")
+    c_ps, c_p, c_s = [t.components for t in (tensors_ps, tensors_p, tensors_s)]
+
+    result = tensors_ps + tensors_p
+    assert result.dims_str == "ps"
+    assert_allclose(result.components, c_ps + c_p[:, np.newaxis])
+
+    result = tensors_ps - tensors_ps.reorder("sp")
+    assert result.dims_str == "ps"
+    assert_allclose(result.components, 0.0, atol=1e-14)
+
+    result = tensors_p - tensors_s
+    assert result.dims_str == "ps"
+    assert_allclose(result.components, c_p[:, np.newaxis] - c_s)
+
+
 def test_sub(
     sym_tensors,
     sym_tensor,

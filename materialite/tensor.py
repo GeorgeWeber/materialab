@@ -1513,8 +1513,8 @@ class Order4SymmetricTensor(Tensor):
         if isinstance(tensor, Number):
             return Order4SymmetricTensor(self.components + tensor, self.dims_str)
         if isinstance(tensor, Order4SymmetricTensor):
-            dims = order_dims(self.dims_str, tensor.dims_str)
-            return Order4SymmetricTensor(self.components + tensor.components, dims)
+            components1, components2, new_dims = _broadcast_components(self, tensor)
+            return Order4SymmetricTensor(components1 + components2, new_dims)
         return NotImplemented
 
     def __sub__(self, tensor):

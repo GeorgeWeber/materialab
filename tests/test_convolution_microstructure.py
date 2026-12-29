@@ -389,6 +389,39 @@ def test_capture_distance_grows_by_speed_times_dt():
 @pytest.mark.skipif(
     not cupy_available, reason="cupy not installed or compatible device not available"
 )
+def test_capture_with_no_temperature_gradient():
+    # Site 0 is solid (spin 5); site 1 is mushy and its temperature gradient is
+    # exactly zero, which used to divide by zero in the alignment factor
+    new_spins, _, new_status, solidified = (
+        ConvolutionMicrostructureGPUModel._determine_solidifying_sites(
+            np.array([1]),  # current_mushy_1D_sites
+            np.array([1, 1]),  # sub_num_neighbors
+            np.array([[1], [0]]),  # sub_neighbors
+            np.array([5, 0]),  # spin_vector
+            np.array([[1.0], [1.0]]),  # sub_neighbor_distances [voxels]
+            np.zeros(2),  # grab_vector
+            np.array([60.0]),  # undercooling
+            np.full((6, 3), 0.3),  # all_euler_angles: not aligned with any axis
+            np.array([0.0]),  # dTdx
+            np.array([0.0]),  # dTdy
+            np.array([0.0]),  # dTdz
+            np.zeros((3, 3)),  # Axr
+            np.identity(3),  # Ax
+            np.zeros((3, 3)),  # rotation_matrix
+            1.09e-10,  # a_dendrite
+            5.23,  # b_dendrite
+            1e-4,  # dt: speed times dt is more than four voxels
+            5e-6,  # grab_distance
+        )
+    )
+
+    # No direction is preferred, so the grain counts as fully aligned and captures
+    assert new_spins[0] == 5 and new_status[0] == 0 and solidified[0]
+
+
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
 def test_capture_kernel_changes_only_the_mushy_distances():
     # The model passes its own spin and distance arrays to the kernel, without a copy.
     # Site 0 is solid (spin 5), site 1 is mushy, site 2 is liquid and not in the list

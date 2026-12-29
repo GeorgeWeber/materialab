@@ -1302,6 +1302,10 @@ def _calculate_misorientation_vs_temperature(
             )
 
     dT_mag = np.sqrt(dTdx**2 + dTdy**2 + dTdz**2)
+    if dT_mag == 0.0:
+        # With no temperature gradient there is no direction to be aligned with, so
+        # no orientation is held back: every grain counts as fully aligned
+        return 1.0
 
     dxj = dTdx / dT_mag
     dyj = dTdy / dT_mag

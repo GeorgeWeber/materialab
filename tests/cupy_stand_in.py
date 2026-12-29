@@ -16,6 +16,14 @@ import numpy as np
 import scipy.ndimage
 
 
+def _asnumpy(array, out=None):
+    """cupy.asnumpy, which can also fill an array that already exists."""
+    if out is None:
+        return np.asarray(array)
+    out[...] = array
+    return out
+
+
 def load_gpu_model(name):
     """The module materialite.models.<name>."""
     try:
@@ -28,10 +36,11 @@ def load_gpu_model(name):
 
     cupy = ModuleType("cupy")
     cupy.__getattr__ = lambda attribute: getattr(np, attribute)
-    cupy.asnumpy = np.asarray
+    cupy.asnumpy = _asnumpy
     cupy.get_default_memory_pool = Mock()
     cupy.get_default_pinned_memory_pool = Mock()
     cupyx = ModuleType("cupyx")
+    cupyx.empty_pinned = np.empty
     cupyx.scipy = ModuleType("cupyx.scipy")
     cupyx.scipy.ndimage = scipy.ndimage
     stand_ins = {

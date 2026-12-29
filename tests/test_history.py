@@ -4,6 +4,14 @@ import numpy as np
 import pytest
 from materialite import Material, Order2SymmetricTensor, Order4SymmetricTensor, Scalar
 from materialite import SlipSystem
+from materialite.models import (
+    DecoupledCrystalElasticity,
+    GrainCoarseningModel,
+    LaserPath,
+    RosenthalSolidificationModel,
+    TaylorModel,
+    forget_history,
+)
 from materialite.models.small_strain_fft import (
     Elastic,
     ElasticViscoplastic,
@@ -11,7 +19,6 @@ from materialite.models.small_strain_fft import (
     LoadSchedule,
     Multiphase,
     SmallStrainFFT,
-    forget_history,
     linear,
     voce,
 )
@@ -251,11 +258,61 @@ def test_changed_crystals(material):
             atol=1.0e-5,
         )
 
+    with pytest.raises(ValueError, match="must be 'soft', 'keep', or None"):
+        material.run(hold, changed_crystals="hard")
+
     # The new crystals are only new once
     assert_same_history(soft.run(hold), soft.run(hold, changed_crystals="keep"), 0.0)
 
     with pytest.raises(ValueError, match="must be 'soft', 'keep', or None"):
         material_2.run(hold, changed_crystals="hard")
+
+
+@pytest.mark.parametrize("make_model", [crystal, isotropic])
+def test_unload_and_pull_again(material, make_model):
+    model = make_model()
+    no_stress = lambda t, dt: Order2SymmetricTensor.zero()
+    release = SmallStrainFFT(
+        LoadSchedule(no_stress, no_stress, no_stress, np.ones(6)),
+        end_time=1.0e-3,
+        constitutive_model=model,
+    )
+    pulled = material.run(pull(model), keep_history=True)
+    released = pulled.run(release)
+    held = released.run(release)
+    again = held.run(pull(model, end_time=0.0002, step=0.0002))
+
+    strain = [m.extract("strain").mean().cartesian[2, 2] for m in (released, again)]
+    assert 0.001 < strain[0] < 0.004
+    assert_allclose(strain[1] - strain[0], 0.0002, rtol=1.0e-4)
+    for result in [released, held]:
+        assert_allclose(result.extract("stress").mean().components, 0.0, atol=1.0e-3)
+    assert_allclose(
+        held.extract("strain").components,
+        released.extract("strain").components,
+        atol=2.0e-5,
+    )
+
+
+def test_run_does_not_change_its_input(material):
+    first = material.run(pull(crystal(), end_time=0.002), keep_history=True)
+    copy = first.copy()
+    results = [first.run(pull(crystal(), end_time=0.002)) for _ in range(2)]
+
+    assert_same_history(first, copy, 0.0)
+    assert_same_history(*results, 0.0)
+
+
+def test_starting_values_only_count_for_undeformed_material(material):
+    first = material.run(pull(crystal(), end_time=0.002), keep_history=True)
+    weaker = crystal()
+    weaker.initial_slip_resistance = 0.5 * weaker.initial_slip_resistance
+
+    assert_same_history(
+        first.run(pull(crystal(), end_time=0.001)),
+        first.run(pull(weaker, end_time=0.001)),
+        0.0,
+    )
 
 
 def test_region_cut_out(material):
@@ -306,6 +363,40 @@ def test_change_phase_after_deformation(material):
     # Any other new phase can't have the plastic strains of the old one
     with pytest.raises(ValueError, match="Elastic doesn't use history_plastic_strains"):
         kept.run(pull(two_phases(kept, crystal(), Elastic(STIFFNESS))))
+
+
+def test_models_that_ignore_the_history(material):
+    strain = Order2SymmetricTensor.from_strain_voigt([-0.0005, -0.0005, 0.001, 0, 0, 0])
+    kept = material.run(pull(isotropic(), end_time=0.002), keep_history=True)
+    kept = kept.create_uniform_field("stiffness", STIFFNESS)
+    for model in [TaylorModel(strain), DecoupledCrystalElasticity(strain)]:
+        with pytest.warns(UserWarning, match="doesn't use the history"):
+            result = kept.run(model)
+        assert_same_history(kept, result, 0.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            forget_history(kept).run(model)
+
+
+def test_new_crystals_from_grain_growth(material):
+    kept = material.run(pull(crystal(), end_time=0.002), keep_history=True)
+    grown = kept.run(
+        GrainCoarseningModel(num_flip_attempts=2000, seed=0), grain_label="region"
+    )
+
+    with pytest.raises(ValueError, match="The orientation changed at"):
+        grown.run(pull(crystal(), end_time=0.001))
+    grown.run(pull(crystal(), end_time=0.001), changed_crystals="soft")
+
+
+def test_error_if_material_with_history_is_melted(material):
+    kept = material.run(pull(isotropic(), end_time=0.002), keep_history=True)
+    path = LaserPath.single_line_scan([0, 3, 5], [5, 3, 5], velocity=1000.0, power=1.0)
+    laser = RosenthalSolidificationModel(path, time_steps=2)
+
+    with pytest.raises(ValueError, match="melted material would keep"):
+        kept.run(laser, grain_id_label="region")
+    forget_history(kept).run(laser, grain_id_label="region")
 
 
 class ElasticWithoutHistory:

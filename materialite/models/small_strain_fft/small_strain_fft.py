@@ -16,31 +16,19 @@
 # [3]: T.W.J. de Geus, J. Vondrejc. FFT-based non-linear solvers made simple (v0.1.0). Zenodo, 2019. doi:10.5281/zenodo.3550748. url:https://github.com/tdegeus/GooseFFT
 
 import logging
-import warnings
 from collections import defaultdict
 
 import numpy as np
 
 from scipy.sparse.linalg import LinearOperator
 from materialite.models import Model
-from materialite.models.small_strain_fft.history import (
-    forget_history,
-    get_state,
-    has_history,
-    initialize_from_history,
-    read_history,
-    write_history,
+from materialite.models.history import (
+    start_constitutive_model,
+    update_history,
 )
 from materialite.models.small_strain_fft.minres import minres
 from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor
 from scipy.fft import fftfreq, rfftfreq, rfftn, irfftn
-
-
-NO_HISTORY_WARNING = (
-    "This Material already has strains, but it doesn't have their history, so this simulation "
-    "starts from undeformed material. To continue from an earlier simulation, run that one with "
-    "keep_history=True. To hide this warning, use keep_history=False."
-)
 
 
 class SmallStrainFFT(Model):
@@ -131,19 +119,13 @@ class SmallStrainFFT(Model):
         ndof = self._num_points * 6
 
         # Initialize
-        continuing = keep_history is not False and has_history(material)
-        if continuing:
-            history = read_history(
-                material, self._constitutive_model, orientations, changed_crystals
-            )
-            tangent = self._initialize_constitutive_model(orientations, history)
-        else:
-            if keep_history is not False and "strain" in material.get_fields():
-                warnings.warn(NO_HISTORY_WARNING)
-            tangent = self._constitutive_model.initialize(orientations)
-            if keep_history:
-                # An error now, not after the simulation, if there's no state to keep
-                get_state(self._constitutive_model, self._num_points)
+        tangent, history = start_constitutive_model(
+            self._constitutive_model,
+            material,
+            orientations,
+            keep_history,
+            changed_crystals,
+        )
         ref_stress = (
             tangent.mean("p") @ Order2SymmetricTensor([1.0e-10, 0, 0, 0, 0, 0])
         ).components[0]
@@ -155,19 +137,18 @@ class SmallStrainFFT(Model):
         old_stress = Order2SymmetricTensor.zero().repeat(self._num_points)
         old_fluctuation_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         old_thermal_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
-        if continuing:
-            old_strain = history["strain"]
-            old_stress = history["stress"]
-            old_thermal_strain = history["thermal_strain"]
-            stress, strain = old_stress.copy(), old_strain.copy()
-            thermal_strain = old_thermal_strain.copy()
         old_max_strain_increment = 0.0
         summed_von_mises_stress = 0.0
         time_step_id = 0
         time_increment = self.initial_time_increment
+        if history is not None:
+            # The last simulation counts as the first time step
+            strain, stress, thermal_strain = history
+            old_strain, old_stress, old_thermal_strain = (t.copy() for t in history)
+            summed_von_mises_stress = stress.dev.norm.mean().components * np.sqrt(1.5)
+            time_step_id = 1
 
         while time < (self.end_time - time_tolerance):
-            from_undeformed = time_step_id == 0 and not continuing
             self._logger.info(f"New increment: time {time} + {time_increment}")
             strain_increment = self.load_schedule.strain_increment(time, time_increment)
             stress_increment = self.load_schedule.stress_increment(time, time_increment)
@@ -193,7 +174,7 @@ class SmallStrainFFT(Model):
                     delta_temperature
                 )
                 thermal_strain = old_thermal_strain + thermal_strain_increment
-            if from_undeformed:
+            if time_step_id == 0:
                 # Avoid possibility of zero guess stress
                 guess_stress = stress_increment + tangent @ strain_increment
             else:
@@ -279,7 +260,7 @@ class SmallStrainFFT(Model):
                 if equilibrium_error < global_tolerance and (
                     scaled_strain_error < strain_correction_tolerance
                     or projected_scaled_strain_error < strain_correction_tolerance
-                    or from_undeformed
+                    or time_step_id == 0
                     or equilibrium_error < 1e-8
                 ):
                     converged = True
@@ -333,11 +314,13 @@ class SmallStrainFFT(Model):
                 if time_increment < self.min_time_increment:
                     raise ValueError("min time increment reached")
 
-        new_history = dict()
-        if keep_history or continuing:
-            new_history = write_history(
-                self._constitutive_model, orientations, stress, strain, thermal_strain
-            )
+        material = update_history(
+            material,
+            self._constitutive_model,
+            orientations,
+            (strain, stress, thermal_strain),
+            keep_history,
+        )
         outputs = self._constitutive_model.postprocess(output_variables)
         outputs.update({"stress": stress, "strain": strain})
         if self.temperature_history is not None:
@@ -358,16 +341,8 @@ class SmallStrainFFT(Model):
             new_material = material.create_fields(outputs)
             new_material.state.update(new_state)
 
-        if keep_history is False:
-            return forget_history(new_material)
-        return new_material.create_fields(new_history) if new_history else new_material
-
-    def _initialize_constitutive_model(self, orientations, history):
-        # A model made of several models checks the history of each at its own points
-        if hasattr(self._constitutive_model, "get_state"):
-            return self._constitutive_model.initialize(orientations, history=history)
-        return initialize_from_history(self._constitutive_model, orientations, history)
-
+        return new_material
+    
     def _get_stress_normalizer(self, mean_von_mises_stress, summed_von_mises_stress, ref_stress, time_step_id):
         time_avg_von_mises_stress = (
             summed_von_mises_stress + mean_von_mises_stress

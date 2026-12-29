@@ -13,7 +13,7 @@
 import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor
-from materialite.models.small_strain_fft.history import (
+from materialite.models.history import (
     get_history_variables,
     get_state,
     initialize_from_history,

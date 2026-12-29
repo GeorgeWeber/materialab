@@ -15,7 +15,7 @@ import logging
 import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Vector
-from materialite.models.small_strain_fft.history import HARDENING, SHAPE
+from materialite.models.history import HARDENING, SHAPE
 
 
 class ElasticViscoplastic:

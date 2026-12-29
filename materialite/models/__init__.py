@@ -14,6 +14,7 @@ from materialite.models.model import Model
 
 from .decoupled_crystal_elasticity import DecoupledCrystalElasticity
 from .grain_coarsening_model import GrainCoarseningModel
+from .history import forget_history
 from .laser_path import LaserPath
 from .rosenthal_solidification_model import RosenthalSolidificationModel
 from .taylor_model import TaylorModel

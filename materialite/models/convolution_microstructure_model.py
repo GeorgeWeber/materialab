@@ -18,6 +18,7 @@ import matplotlib.pyplot as plt
 import numba
 import numpy as np
 from materialite.models import Model
+from materialite.models.history import check_no_history
 from scipy import spatial
 from scipy.interpolate import RegularGridInterpolator
 from tqdm import trange
@@ -100,6 +101,7 @@ class ConvolutionMicrostructureGPUModel(Model):
         self.progress_bar = progress_bar
 
     def run(self, material, laser, temperature_label, spin_label):
+        check_no_history(self, material)
         self._clear_gpu_fields()
         self._check_orientations(material, spin_label)
         if self.seed is not None:

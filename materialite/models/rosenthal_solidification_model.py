@@ -18,6 +18,7 @@ from scipy.spatial import KDTree
 
 from materialite import Material
 from materialite.models import Model
+from materialite.models.history import check_no_history
 from materialite.models.laser_path import LaserPath
 from materialite.tensor import Scalar, Vector
 
@@ -231,6 +232,7 @@ class RosenthalSolidificationModel(Model):
         material: Material,
         grain_id_label: str = "grain",
     ):
+        check_no_history(self, material)
         positions = Vector(material.extract(["x", "y", "z"]), dims="p")
         grain_ids = material.extract(grain_id_label)
 

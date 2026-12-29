@@ -19,6 +19,19 @@ After a run with ``keep_history=True``, the Material holds a few more fields, na
 can be plotted, cropped with the Material, or changed by another step (e.g., a heat treatment
 that lowers ``history_slip_resistances``).
 
+A constitutive model's starting values, such as its initial slip resistance, only count for
+undeformed material. Material with a history has the values from the end of the last run.
+
+What other models do with a history
+-----------------------------------
+- Grain growth changes orientations. The next stress simulation notices that, and asks whether
+  new crystals grew there (``changed_crystals``).
+- ``TaylorModel`` and ``DecoupledCrystalElasticity`` give results for undeformed material, with
+  a warning. They leave the history as it is.
+- Models that melt material raise an error, because melted material loses its history, also
+  where the same crystal grows back.
+- Any other function leaves the history as it is, unless it changes the fields itself.
+
 What a constitutive model needs
 -------------------------------
 1. ``history_variables``: a dictionary of the state variables that a later run needs. Each name
@@ -26,15 +39,27 @@ What a constitutive model needs
    through it) or ``HARDENING`` (which belongs to the crystal and is lost with it).
 2. ``initialize(orientations, history=None)`` that starts from the values in ``history``, a
    dictionary with the same names, instead of from its usual starting values.
+3. Only for a model made of several others, such as ``Multiphase``: ``get_state()``, which
+   returns the values of all ``history_variables``, with NaN where a point has none.
 
 Tensors in the history are written in the axes of the Material, not in those of the crystal.
 """
+
+import warnings
 
 import numpy as np
 
 PREFIX = "history_"
 SHAPE = "shape"
 HARDENING = "hardening"
+
+_MECHANICAL = ("strain", "stress", "thermal_strain")
+_NO_HISTORY_WARNING = (
+    "This Material already has strains, but it doesn't have their history, so this simulation "
+    "starts from undeformed material. To continue from an earlier simulation, run that one with "
+    "keep_history=True. To start over without this warning, use keep_history=False or remove the "
+    "field 'strain'."
+)
 
 # Orientations are the same if no component of their rotation matrices differs by more
 _ORIENTATION_TOLERANCE = 1.0e-6
@@ -44,6 +69,23 @@ def has_history(material):
     return PREFIX + "strain" in material.get_fields()
 
 
+def warn_if_history_is_ignored(model, material):
+    if has_history(material):
+        warnings.warn(
+            f"{type(model).__name__} doesn't use the history of this Material: its results are for undeformed "
+            + "material, and later stress simulations continue as if it hadn't been run."
+        )
+
+
+def check_no_history(model, material):
+    if has_history(material):
+        raise ValueError(
+            f"{type(model).__name__} melts material, but can't update its history: melted material would keep the "
+            + "stress and hardening it had before. Use forget_history(material) first. The next stress simulation "
+            + "then starts from undeformed material."
+        )
+
+
 def forget_history(material):
     """Remove the history, so that the next run starts from undeformed material."""
     for label in [f for f in material.get_fields() if f.startswith(PREFIX)]:
@@ -51,25 +93,49 @@ def forget_history(material):
     return material
 
 
-def write_history(constitutive_model, orientations, stress, strain, thermal_strain):
-    """Fields that a later run needs to continue from this one."""
-    num_points = len(strain)
+def start_constitutive_model(
+    constitutive_model, material, orientations, keep_history, changed_crystals
+):
+    """
+    Initialize a constitutive model from the history of a Material, or for undeformed material.
+    Returns the tangent and the last (strain, stress, thermal strain), or None if undeformed.
+    """
+    if changed_crystals not in (None, "soft", "keep"):
+        raise ValueError("changed_crystals must be 'soft', 'keep', or None")
+    if keep_history is False or not has_history(material):
+        if keep_history is not False and "strain" in material.get_fields():
+            warnings.warn(_NO_HISTORY_WARNING)
+        tangent = constitutive_model.initialize(orientations)
+        if keep_history:
+            # An error now, not after the simulation, if there's no state to keep
+            get_state(constitutive_model, material.num_points)
+        return tangent, None
+    history = read_history(material, constitutive_model, orientations, changed_crystals)
+    tangent = initialize_from_history(constitutive_model, orientations, history)
+    return tangent, tuple(history[n] for n in _MECHANICAL)
+
+
+def update_history(
+    material, constitutive_model, orientations, mechanical, keep_history
+):
+    """Replace, start or remove the history of a Material after a simulation."""
+    if keep_history is False:
+        return forget_history(material)
+    if not keep_history and not has_history(material):
+        return material
+    state = get_state(constitutive_model, material.num_points)
     history = {
-        "strain": strain,
-        "stress": stress,
-        "thermal_strain": thermal_strain,
+        **dict(zip(_MECHANICAL, mechanical)),
         "orientation": orientations,
-        **get_state(constitutive_model, num_points),
+        **state,
     }
-    return {PREFIX + k: v for k, v in history.items()}
+    return material.create_fields({PREFIX + k: v for k, v in history.items()})
 
 
 def read_history(material, constitutive_model, orientations, changed_crystals=None):
     """Read the history from the fields of a Material, and check that it can be used."""
-    if changed_crystals not in (None, "soft", "keep"):
-        raise ValueError("changed_crystals must be 'soft', 'keep', or None")
     variables = get_history_variables(constitutive_model)
-    names = ["strain", "stress", "thermal_strain", "orientation", *variables]
+    names = [*_MECHANICAL, "orientation", *variables]
     fields = material.get_fields()
     missing = [PREFIX + n for n in names if PREFIX + n not in fields]
     if missing:
@@ -127,7 +193,10 @@ def get_state(constitutive_model, num_points):
 
 
 def initialize_from_history(constitutive_model, orientations, history):
-    """Initialize a constitutive model at points that all belong to it."""
+    """Initialize a constitutive model that starts from a history."""
+    if hasattr(constitutive_model, "get_state"):
+        # A model made of several models checks the history of each at its own points
+        return constitutive_model.initialize(orientations, history=history)
     variables = get_history_variables(constitutive_model)
     constitutive_model.initialize(orientations)
     new = get_state(constitutive_model, len(orientations))

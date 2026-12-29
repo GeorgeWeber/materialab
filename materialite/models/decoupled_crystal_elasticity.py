@@ -11,6 +11,7 @@
 # specific language governing permissions and limitations under the License.
 
 from materialite.models import Model
+from materialite.models.history import warn_if_history_is_ignored
 
 
 class DecoupledCrystalElasticity(Model):
@@ -22,6 +23,7 @@ class DecoupledCrystalElasticity(Model):
     ):
         # Inputs
         material = self.verify_material(material, [stiffness_label, orientation_label])
+        warn_if_history_is_ignored(self, material)
         stiffnesses = material.extract(stiffness_label)
         orientations = material.extract(orientation_label)
 

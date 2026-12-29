@@ -52,20 +52,18 @@ class GrainCoarseningModel(Model):
         luck = None
         if "luck" in material.get_fields():
             # The material is from a Part, so chance has to follow from the luck
+            if grain_label not in material.get_fields():
+                material = material.create_random_integer_field(
+                    grain_label, self.max_grain_id
+                )
             luck = material.extract("luck")
             if self.seed is not None:
                 luck = reroll(luck, self.seed)
         try:
             spin_field = material.extract(grain_label).astype(int)
         except KeyError:
-            if luck is None:
-                rng = np.random.default_rng(self.seed)
-                spin_field = rng.integers(
-                    0, self.max_grain_id, size=material.num_points
-                )
-            else:
-                spin_field = (reroll(luck, 1) * self.max_grain_id).astype(int)
-                luck = reroll(luck, 0)
+            rng = np.random.default_rng(self.seed)
+            spin_field = rng.integers(0, self.max_grain_id, size=material.num_points)
         try:
             mobility_field = material.extract(mobility_label).astype(np.float32)
         except KeyError:
@@ -126,10 +124,8 @@ class GrainCoarseningModel(Model):
                 mobility_label: mobility_field,
                 temperature_label: temperature_field,
             }
+            | ({} if luck is None else {"luck": luck})
         )
-
-        if luck is not None:
-            new_material = new_material.create_fields({"luck": luck})
 
         new_material.state["successful_flip_attempts"] = successful_flip_attempts
 
@@ -147,18 +143,16 @@ class GrainCoarseningModel(Model):
         num_points = len(luck)
         # Same order of neighbors at every point, however the part is cropped
         neighbors = np.sort(np.where(neighbors == -1, num_points, neighbors))
-        num_successful = 0
-        recorded_energy = []
+        num_successful, recorded_energy = 0, []
+        flip = self._do_neighbor_flips if self.only_neighbors else self._do_flips
+        max_spin = [] if self.only_neighbors else [self.max_grain_id]
+        settings = [*max_spin, num_points, None, self.record_frequency, self.kbTs]
         attempts_per_point = self.num_flip_attempts / num_points
         for start in range(int(np.ceil(attempts_per_point))):
             turns, chances = take_turns(luck, min(1.0, attempts_per_point - start))
             luck = reroll(luck, 0)
             args = [spin_field, mobility_field, neighbors, num_neighbors, len(turns)]
-            if not self.only_neighbors:
-                args.append(self.max_grain_id)
-            args += [num_points, None, self.record_frequency, self.kbTs, turns, chances]
-            flip = self._do_neighbor_flips if self.only_neighbors else self._do_flips
-            spin_field, successful, energies = flip(*args)
+            spin_field, successful, energies = flip(*args, *settings, turns, chances)
             num_successful += successful
             recorded_energy += energies
         return spin_field, num_successful, recorded_energy, luck
@@ -192,15 +186,13 @@ class GrainCoarseningModel(Model):
 
             if turns is None:
                 sample_point = random.randrange(0, num_points, 1)
+                probability_check = random.random()
             else:
                 sample_point = turns[current_flip]
+                probability_check = chances[current_flip, 0]
 
             # Check if mobility is greater than random value. If not, will
             # not accept so skip
-            if chances is None:
-                probability_check = random.random()
-            else:
-                probability_check = chances[current_flip, 0]
             if mobility_field[sample_point] < probability_check:
                 continue
 
@@ -261,15 +253,13 @@ class GrainCoarseningModel(Model):
 
             if turns is None:
                 sample_point = random.randrange(0, num_points, 1)
+                probability_check = random.random()
             else:
                 sample_point = turns[current_flip]
+                probability_check = chances[current_flip, 0]
 
             # Check if mobility is greater than random value. If not, will
             # not accept so skip
-            if chances is None:
-                probability_check = random.random()
-            else:
-                probability_check = chances[current_flip, 0]
             if mobility_field[sample_point] < probability_check:
                 continue
 

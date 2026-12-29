@@ -11,6 +11,8 @@
 # specific language governing permissions and limitations under the License.
 
 
+import warnings
+
 import numpy as np
 import pyvista as pv
 from materialite.luck import reroll
@@ -60,22 +62,20 @@ class Part:
         part._steps = self._steps + [(model, kwargs)]
         return part
 
-    def crop(self, x, y, z, border=None, tolerance=1.0e-9):
+    def crop(self, x, y, z):
         """
         Calculate the points in these ranges, including both ends.
 
         The region is calculated with more and more of its surroundings, until what is
         added acts on every side of the calculated box, but no longer on the region.
 
+        A step that feels the whole box, such as a simulation of stress, raises an
+        error. Crop first, then run it on the Material.
+
         Parameters
         ----------
         x, y, z : tuple
             Coordinate ranges (min, max) for each direction.
-        border : int, optional
-            Calculate only once, with this many points around the region.
-        tolerance : float, default 1e-9
-            Largest change of the region to accept: the root-mean-square change of each
-            field over its root-mean-square value. A new label counts as a change of 1.
 
         Returns
         -------
@@ -84,43 +84,46 @@ class Part:
         ends = np.array([x, y, z]) / self.spacing
         first = np.ceil(ends[:, 0] - 1e-6).astype(int)
         last = np.floor(ends[:, 1] + 1e-6).astype(int)
-        if not self._steps:
-            border = 0
-        if border is not None:
-            return _trim(self._calculate(first - border, last + border), border)
-
-        border, times_settled, last_changes = 4, 0, {}
-        box = self._calculate(first - border, last + border)
-        repeated = self._calculate(first - border, last + border)
-        if any(np.any(v > tolerance) for v in _get_changes(box, repeated).values()):
-            raise ValueError(
-                "A step gives another result each time it runs. Its random numbers have to come from the luck of the points (see reroll)."
+        share = np.mean(self._check_inside(first, last))
+        if share == 0:
+            raise ValueError(f"The region is outside the shape. {self._describe()}")
+        if share < 1:
+            warnings.warn(
+                f"Only {share:.0%} of the region is inside the shape. The field 'inside' shows where."
             )
+        if not self._steps:
+            return self._calculate(first, last)
+
+        border, times_settled = 4, 0
+        box = self._calculate(first - border, last + border)
         for new_border in (6, 9, 13, 19, 28, 42):
             new_box = self._calculate(first - new_border, last + new_border)
             changes = _get_changes(box, _trim(new_box, new_border - border))
-            total = sum(changes.values())
-            reaches_all_sides = all(
-                np.any(total.take(side, axis) > tolerance)
-                for axis in range(3)
-                for side in (0, -1)
-            )
+            _check_that_steps_are_local(changes)
+            if border == 4:
+                again = self._calculate(first - border, last + border)
+                if np.any(sum(_get_changes(box, again).values())):
+                    raise ValueError(
+                        "A step gives another result each time it runs. Its random numbers have to come from the luck of the points (see reroll)."
+                    )
             inner = (slice(border, -border),) * 3
-            changes = {k: np.sqrt(np.mean(v[inner] ** 2)) for k, v in changes.items()}
-            changes = {k: f"{v:.2g}" for k, v in changes.items() if v > tolerance}
-            is_settled = not changes
-            times_settled = times_settled + 1 if is_settled else 0
-            last_changes = changes or last_changes
+            unsettled = [label for label, c in changes.items() if np.any(c[inner])]
+            times_settled = 0 if unsettled else times_settled + 1
+            changed = sum(changes.values())
+            reaches_all_sides = all(
+                changed.take(side, axis).any() for axis in range(3) for side in (0, -1)
+            )
             box, border = new_box, new_border
-            if is_settled and reaches_all_sides:
-                return _trim(box, border)
-        if times_settled >= 2:  # such as steps that don't look at the surroundings
-            return _trim(box, border)
-        raise ValueError(
-            f"The region did not settle within a border of {border} points. Last changes: {last_changes}. Set tolerance if they are small enough. Otherwise, a step may depend on the whole box, such as on its mean, or use the same random numbers in any box."
-        )
+            if times_settled and reaches_all_sides:
+                break
+        else:
+            if times_settled < 2:  # steps that don't look around never reach the sides
+                raise ValueError(
+                    f"The region still changes with a border of {border} points (fields: {unsettled}). A step may depend on the size of the box, such as with a fixed number of grains, or use the same random numbers in any box."
+                )
+        return _trim(box, border)
 
-    def sample(self, num_regions, size, seed=0, **kwargs):
+    def sample(self, num_regions, size, seed=0):
         """
         Crop cubes at random places fully inside the shape, one after another.
 
@@ -132,27 +135,28 @@ class Part:
             Length of the sides.
         seed : int, default 0
             Another seed gives other places in the same part.
-        **kwargs
-            Passed to ``crop``.
 
         Yields
         ------
         Material
         """
         rng = np.random.default_rng(seed)
-        solid = Part(self.shape, self.spacing)
+        num_steps = int(np.floor(size / self.spacing + 1e-6))
         bounds = self.shape.bounds if self.shape else [0, 1e6 * self.spacing] * 3
         low, high = np.reshape(bounds, (3, 2)).T / self.spacing
+        high = np.maximum(high - num_steps, low)
         for _ in range(num_regions):
             for _ in range(1000):
-                corner = np.round(rng.uniform(low, high - size / self.spacing))
-                corner = corner * self.spacing
-                place = np.column_stack([corner, corner + size])
-                if np.all(solid.crop(*place).extract("inside")):
+                first = np.round(rng.uniform(low, high)).astype(int)
+                if np.all(self._check_inside(first, first + num_steps)):
                     break
             else:
-                raise ValueError("Found no place where the cube is inside the shape.")
-            yield self.crop(*place, **kwargs)
+                raise ValueError(f"No place for this cube. {self._describe()}")
+            yield self.crop(*np.transpose([first, first + num_steps]) * self.spacing)
+
+    def _describe(self):
+        bounds = np.round(self.shape.bounds, 3).tolist() if self.shape else "none"
+        return f"Bounds of the shape (x, y, z): {bounds}. Spacing: {self.spacing}. Are they in the same units?"
 
     def _calculate(self, first, last):
         material = Material(
@@ -174,6 +178,9 @@ class Part:
         return material
 
     def _check_inside(self, first, last):
+        dimensions = np.maximum(last - first + 1, 0)
+        if not 1 < np.prod(dimensions, dtype=float) < 1e9:
+            raise ValueError(f"The region has {dimensions} points. {self._describe()}")
         if self.shape is None:
             return True
         box = pv.ImageData(spacing=[self.spacing] * 3)
@@ -188,6 +195,15 @@ def _trim(material, num_layers):
     )
 
 
+def _check_that_steps_are_local(changes):
+    for label, change in changes.items():
+        # The points of a new grain change together. With stress, each changes on its own
+        if len(np.unique(change)) > 0.99 * change.size:
+            raise ValueError(
+                f"The field '{label}' changes at every point if the box around the region grows. A step feels the whole box, as a simulation of stress does. Crop first, then run it: part.crop(...).run(step)."
+            )
+
+
 def _get_changes(old, new):
     # Change of each field at each point, relative to the size of the field
     changes = {}
@@ -197,6 +213,7 @@ def _get_changes(old, new):
             a, b = [np.nan_to_num(v, posinf=0.0, neginf=0.0) for v in (a, b)]
             size = np.sqrt(np.mean(np.sum(b**2, axis=1))) or 1.0
             change = np.linalg.norm(a - b, axis=1) / size
+            change[change < 1e-9] = 0.0  # rounding errors
         else:
             change = np.any(a != b, axis=1).astype(float)
         changes[label] = change.reshape(old.dimensions)

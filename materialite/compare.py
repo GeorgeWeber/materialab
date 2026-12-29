@@ -74,7 +74,8 @@ def compare_materials(
     first, second : Material or list of Material
         Samples of each group, such as runs with different seeds. All need the same dimensions
         and spacing. Use about 10 samples per group: with 5, only large differences can reach
-        p < 0.01. A single Material is cut into blocks, which are its samples.
+        p < 0.01. One sample can be compared with many, such as one measurement with 150
+        simulations. With ``block``, a single Material is cut into blocks, which are its samples.
     values : str or list of str
         Fields whose values mean something, such as stress, temperature, or a phase fraction.
         Tensors are compared component by component, in the axes of the Material.
@@ -103,31 +104,32 @@ def compare_materials(
     rng = np.random.default_rng(0) if rng is None else rng
 
     groups = [_read_samples(g, values + regions, block) for g in (first, second)]
-    _check_grids(groups)
     num_samples = [len(g) for g in groups]
     smallest_p_value = 1.0 / min(comb(sum(num_samples), num_samples[0]), num_shuffles)
     if smallest_p_value >= significance:
         raise ValueError(
             f"With {num_samples[0]} and {num_samples[1]} samples and {num_shuffles} shuffles, p can't be below "
-            f"{smallest_p_value:.2g}, so no difference would ever be found. Use more samples"
+            f"{smallest_p_value:.2g}, so no difference would ever be found. Use more samples, "
+            "or give a block size to cut a single Material into blocks"
         )
+    _check_grids(groups)
     numbers = [[_describe(s.fields, values, regions) for s in g] for g in groups]
-    parts = {}
-    for part in numbers[0][0]:
-        x, y = (np.array([list(s[part].values()) for s in g]) for g in numbers)
-        parts[part] = (list(numbers[0][0][part]), x[..., 0], y[..., 0], x[..., 1])
+    aspects = {}
+    for aspect in numbers[0][0]:
+        x, y = (np.array([list(s[aspect].values()) for s in g]) for g in numbers)
+        aspects[aspect] = (list(numbers[0][0][aspect]), x[..., 0], y[..., 0], x[..., 1])
 
     weights = _shuffle(*num_samples, num_shuffles, rng)
-    tests = {p: _test(np.vstack(parts[p][1:3]), weights) for p in parts}
+    tests = {a: _test(np.vstack(aspects[a][1:3]), weights) for a in aspects}
     best = np.min([t for t in tests.values()], axis=0)
-    p_values = {p: float(np.mean(best <= t[0] + 1.0e-12)) for p, t in tests.items()}
-    results = {p: _explain(p_values[p], *parts[p]) for p in parts}
+    p_values = {a: float(np.mean(best <= t[0] + 1.0e-12)) for a, t in tests.items()}
+    results = {a: _explain(p_values[a], *aspects[a]) for a in aspects}
     return Comparison(min(p_values.values()), significance, num_samples, results)
 
 
 @dataclass
-class Part:
-    """Result for one part of the comparison, such as the values or the pattern of a field."""
+class Aspect:
+    """Result for one aspect of the Materials, such as the values or the pattern of a field."""
 
     p_value: float
     number: str  # the average that differs most, compared with its scatter
@@ -142,7 +144,7 @@ class Comparison:
     p_value: float  # chance of a difference like this if the groups are the same
     significance: float
     num_samples: list
-    parts: dict
+    aspects: dict
 
     @property
     def different(self):
@@ -152,13 +154,13 @@ class Comparison:
         n, m = self.num_samples
         answer = "Different" if self.different else "No difference found"
         lines = [f"{answer} (p = {self.p_value:.2g}, {n} and {m} samples)"]
-        width = max(len(p) for p in self.parts)
-        for name, part in self.parts.items():
-            if part.p_value < self.significance:
-                text = f"{part.number}: {part.first:.4g} and {part.second:.4g}"
+        width = max(len(a) for a in self.aspects)
+        for name, aspect in self.aspects.items():
+            if aspect.p_value < self.significance:
+                text = f"{aspect.number}: {aspect.first:.4g} and {aspect.second:.4g}"
             else:
-                text = f"no difference found, could miss one below about {part.could_miss:.0%}"
-            lines.append(f"  {name:{width}s}  p = {part.p_value:<7.2g} {text}")
+                text = f"no difference found, could miss one below about {aspect.could_miss:.0%}"
+            lines.append(f"  {name:{width}s}  p = {aspect.p_value:<7.2g} {text}")
         return "\n".join(lines)
 
 
@@ -175,12 +177,8 @@ def _read_samples(group, labels, block):
         shape = tuple(int(n) for n in material.dimensions)
         fields = {n: _read_field(material, n).reshape(*shape, -1) for n in labels}
         samples.append(_Sample(fields, np.asarray(material.spacing, dtype=float)))
-    if len(samples) == 1:
-        if block is None:
-            raise ValueError(
-                "One Material says nothing about chance. Give a list of Materials, or a block size to cut it into blocks"
-            )
-        samples = _cut(samples[0], block)
+    if len(samples) == 1 and block is not None:
+        return _cut(samples[0], block)
     return samples
 
 
@@ -222,12 +220,12 @@ def _check_grids(groups):
 
 
 def _describe(fields, values, regions):
-    """Averages of one sample: {part: {name: (average, size to compare it with)}}."""
-    parts = {}
+    """Averages of one sample: {aspect: {name: (average, size to compare it with)}}."""
+    aspects = {}
     size = {n: np.sqrt((fields[n] ** 2.0).sum(-1).mean()) or 1.0 for n in values}
     points = {n: fields[n].reshape(-1, fields[n].shape[-1]) for n in values}
     for n in values:
-        out = parts[f"values of {n}"] = {}
+        out = aspects[f"values of {n}"] = {}
         names = _component_names(n, points[n].shape[1])
         for name, average in zip(names, points[n].mean(axis=0)):
             out[f"average {name}"] = (average, size[n])
@@ -239,12 +237,12 @@ def _describe(fields, values, regions):
 
     labels = [*regions, *values]
     for n in labels:
-        parts[f"pattern of {n}"] = {}
+        aspects[f"pattern of {n}"] = {}
     for n, m in combinations(labels, 2):
-        parts[f"link of {n} and {m}"] = {}
+        aspects[f"link of {n} and {m}"] = {}
     for n, m in combinations(values, 2):
         names = [_component_names(k, points[k].shape[1]) for k in (n, m)]
-        parts[f"link of {n} and {m}"].update(
+        aspects[f"link of {n} and {m}"].update(
             _covariances(points[n], points[m], *names, size[n] * size[m])
         )
 
@@ -263,14 +261,14 @@ def _describe(fields, values, regions):
                 difference[n] = np.any(a != b, axis=-1).astype(float)
             average = difference[n].mean()
             name = f"difference of {n}" if n in values else f"share in unlike {n}"
-            parts[f"pattern of {n}"][f"{name} {where}"] = (average, average)
+            aspects[f"pattern of {n}"][f"{name} {where}"] = (average, average)
         for n, m in combinations(labels, 2):
             average = (difference[n] * difference[m]).mean()
-            parts[f"link of {n} and {m}"][f"product of differences {where}"] = (
+            aspects[f"link of {n} and {m}"][f"product of differences {where}"] = (
                 average,
                 average,
             )
-    return {k: v for k, v in parts.items() if v}
+    return {k: v for k, v in aspects.items() if v}
 
 
 def _component_names(label, num_components):
@@ -333,14 +331,15 @@ def _p_values(distances):
 
 def _explain(p_value, names, x, y, sizes):
     difference = np.abs(x.mean(axis=0) - y.mean(axis=0))
-    variance = (x.var(axis=0, ddof=1) + y.var(axis=0, ddof=1)) / 2.0
+    squares = len(x) * x.var(axis=0) + len(y) * y.var(axis=0)
+    variance = squares / (len(x) + len(y) - 2)
     error = np.sqrt(variance * (1.0 / len(x) + 1.0 / len(y)))
     tiny = np.finfo(float).tiny
     size = np.maximum(np.abs(sizes).mean(axis=0), tiny)
     i = np.argmax(difference / np.maximum(error, 1.0e-12 * size))
     # Rough: a difference in one average is usually noticed from 4 standard errors
     could_miss = np.max(4.0 * error / size)
-    return Part(
+    return Aspect(
         p_value,
         names[i],
         float(x[:, i].mean()),

@@ -57,7 +57,7 @@ def test_same_process():
 
     assert not result.different
     assert result.num_samples == [10, 10]
-    assert list(result.parts) == [
+    assert list(result.aspects) == [
         "values of stress",
         "pattern of grain",
         "pattern of stress",
@@ -92,7 +92,7 @@ def test_different_grains(kwargs):
 
     assert result.different
     assert str(result).startswith("Different (p = ")
-    assert result.parts["pattern of grain"].number.startswith("share in unlike grain")
+    assert result.aspects["pattern of grain"].number.startswith("share in unlike grain")
 
 
 def test_same_amount_of_boundary_in_another_pattern():
@@ -110,8 +110,8 @@ def test_different_values_only():
     result = compare_materials(first, second, values="stress", regions="grain")
 
     assert result.different
-    assert result.parts["values of stress"].p_value < 0.01
-    assert result.parts["pattern of grain"].p_value > 0.05
+    assert result.aspects["values of stress"].p_value < 0.01
+    assert result.aspects["pattern of grain"].p_value > 0.05
 
 
 def test_fields_that_do_not_belong_together():
@@ -120,7 +120,7 @@ def test_fields_that_do_not_belong_together():
     mixed = [m.create_fields({"grain": g}) for m, g in zip(second, grains_of_others)]
     result = compare_materials(first, mixed, values="stress", regions="grain")
 
-    p_values = {name: part.p_value for name, part in result.parts.items()}
+    p_values = {name: aspect.p_value for name, aspect in result.aspects.items()}
     assert p_values.pop("link of grain and stress") < 0.01
     assert min(p_values.values()) > 0.05
 
@@ -143,8 +143,18 @@ def test_one_material_is_cut_into_blocks():
 
     assert result.num_samples == [6, 9]
     assert result.different
-    with pytest.raises(ValueError, match="One Material says nothing about chance"):
+    with pytest.raises(ValueError, match="or give a block size"):
         compare_materials(first, second, regions="grain")
+
+
+def test_one_sample_against_many():
+    many = group(0, 150, size=8)
+    same = compare_materials(group(1, 1, size=8), many, regions="grain")
+    larger = compare_materials(group(1, 1, size=8, diameter=7.0), many, regions="grain")
+
+    assert not same.different
+    assert np.isfinite(same.aspects["pattern of grain"].could_miss)
+    assert larger.different
 
 
 def test_two_dimensional_materials():

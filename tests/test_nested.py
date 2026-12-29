@@ -208,7 +208,7 @@ def test_wrong_input():
     grains = make_grains()
     big = make_uniform([2, 1, 1])
     deformed = pull(big, Nested([grains, make_grains(1)], crystal()), remember=True)
-    with pytest.raises(ValueError, match="aren't those of the last simulation"):
+    with pytest.raises(ValueError, match="remembers other crystals or another"):
         pull(deformed, Nested([make_grains(1), grains], crystal()))
     with pytest.raises(ValueError, match="same dimensions"):
         Nested([grains, make_uniform([2, 2, 2])], crystal())

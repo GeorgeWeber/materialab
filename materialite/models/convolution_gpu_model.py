@@ -72,6 +72,10 @@ class ConvolutionGPUModel(Model):
         self.progress_bar = progress_bar
 
     def run(self, material, laser, temperature_label):
+        if "memory" in material.get_fields():
+            raise ValueError(
+                "This model melts material, but can't tell its memory where. Remove the field 'memory'."
+            )
         self._clear_gpu_fields()
         self._initiate_temperature_simulation(material, laser, temperature_label)
         self._initiate_enthalpy_method()

@@ -14,6 +14,7 @@ cuts into that grain.
 """
 
 import warnings
+from functools import lru_cache
 
 import numpy as np
 import pytest
@@ -39,14 +40,20 @@ def rotation_about_y(degrees):
     return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
 
 
-def get_boundary_angle(left, right, lean, gradient, width=160.0e-6, height=275.0e-6):
+@lru_cache(maxsize=None)
+def get_boundary_angle(
+    left, right, lean, gradient, width=320.0e-6, height=275.0e-6, thickness=1
+):
     """
     Angle in degrees between the boundary of two grains and the temperature gradient.
 
     The gradient leans from z toward +x by ``lean`` degrees, and so do both crystals.
-    The grains grow from material below a plane across the gradient.
+    The grains grow from material below a plane across the gradient. The block is one
+    point thick, which gives the same angles as a thicker one, and wide enough that its
+    sides don't change them: at half the width, 0/-30 degrees on the coarse grid reads
+    -1.0 degree, not -0.2. Runs are kept, since tests share them.
     """
-    dimensions = [int(round(width / SPACING)), 4, int(round(height / SPACING))]
+    dimensions = [int(round(width / SPACING)), thickness, int(round(height / SPACING))]
     num_x, _, num_z = dimensions
     num_points = int(np.prod(dimensions))
     ids = np.column_stack(np.unravel_index(np.arange(num_points), dimensions))
@@ -102,46 +109,46 @@ def test_boundary_angle_does_not_depend_on_the_grid_angle_on_a_fine_grid(pair):
     angles = [get_boundary_angle(*pair, lean, RESOLVED) for lean in LEANS]
     # The better aligned grain, on the left, is not cut into
     assert min(angles) > pair[0] - 1.0
-    assert abs(angles[1] - angles[0]) < 4.0
-
-
-@pytest.mark.parametrize(
-    "pair", [(0, 20), (0, 30), (10, 30), (15, 30), (-10, 30), (-15, 30)]
-)
-def test_better_aligned_grain_is_not_cut_into_on_a_coarse_grid(pair):
-    # The right grain leans away from the left one, or less toward it than the left
-    # grain leans away
-    for lean in LEANS:
-        assert get_boundary_angle(*pair, lean, UNRESOLVED) > pair[0] - 1.0
-
-
-@pytest.mark.parametrize("pair", [(0, -20), (0, -30), (10, -30), (15, -30)])
-def test_grain_that_leans_toward_a_better_aligned_one_does_not_cut_into_it(pair):
-    # 0/-30 degrees passes by little: it gives -0.98 degrees at a grid angle of 20
-    for lean in (10, 0, 20):
-        assert get_boundary_angle(*pair, lean, UNRESOLVED) > pair[0] - 1.0
+    # The largest difference is 1.1 degrees, for 0/-30
+    assert abs(angles[1] - angles[0]) < 2.0
 
 
 @pytest.mark.parametrize(
     "pair",
     [
+        # The right grain leans away from the left one
+        (0, 20),
         (0, 30),
+        (10, 30),
+        (15, 30),
         (-10, 30),
-        pytest.param(
-            (15, 30),
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="On a grid too coarse for the grains to compete, the boundary "
-                "between grains tilted by 15 and 30 degrees is at 22.0 degrees with "
-                "the gradient along the grid and at 14.8 degrees turned by 20 "
-                "degrees. 0/30 and -10/30 move by 3.4 and 3.9 degrees.",
-            ),
-        ),
+        (-15, 30),
+        # The right grain leans toward the left one
+        (0, -20),
+        (0, -30),
+        (10, -30),
+        (15, -30),
     ],
 )
+def test_better_aligned_grain_is_not_cut_into_on_a_coarse_grid(pair):
+    for lean in LEANS:
+        assert get_boundary_angle(*pair, lean, UNRESOLVED) > pair[0] - 1.0
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="On a grid too coarse for the grains to compete, the boundary of a grain "
+    "that leans away from a better aligned one depends on the grid angle. At 2e6 K/m "
+    "and grid angles of 0 and 20 degrees, 0/20 degrees gives 10.8 and 8.5 degrees, "
+    "0/30 gives 15.1 and 11.5, 15/30 gives 21.3 and 15.1, and -15/30 gives 8.8 and "
+    "3.0. It gets worse as the grid gets coarser for the grains: at 5e6 K/m, 0/30 "
+    "gives 17.5 and 10.0, and -15/40 gives 12.7 and 3.1.",
+)
+@pytest.mark.parametrize("pair", [(0, 20), (0, 30), (15, 30), (-15, 30)])
 def test_boundary_angle_does_not_depend_on_the_grid_angle_on_a_coarse_grid(pair):
+    # The same limit as on the fine grid
     angles = [get_boundary_angle(*pair, lean, UNRESOLVED) for lean in LEANS]
-    assert abs(angles[1] - angles[0]) < 4.0
+    assert abs(angles[1] - angles[0]) < 2.0
 
 
 @pytest.mark.parametrize("gradient", [RESOLVED, UNRESOLVED])

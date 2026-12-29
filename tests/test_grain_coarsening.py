@@ -61,6 +61,23 @@ def test_assign_neighbors():
     assert_array_equal(np.sort(neighbors[5])[::-1], expected_neighbors[5])
 
 
+@pytest.mark.parametrize(
+    "distance, expected",
+    [(0.5, 0), (1, 6), (np.sqrt(2), 18), (np.sqrt(3), 26), (2, 32), (3, 122)],
+)
+def test_neighborhood_distance_sets_number_of_neighbors(distance, expected):
+    material = Material(dimensions=[7, 7, 7])
+    neighbors, num_neighbors = _get_neighbors(material, distance)
+    ids = material.extract(["x_id", "y_id", "z_id"])
+    center = np.flatnonzero(np.all(ids == 3, axis=1))[0]
+    distances = np.linalg.norm(ids - 3, axis=1)
+    assert num_neighbors[center] == expected
+    assert_array_equal(
+        np.sort(neighbors[center, :expected]),
+        np.flatnonzero((distances > 0) & (distances < distance + 1e-6)),
+    )
+
+
 def test_run_model(model, material):
     expected_spins = np.ones(8, dtype=int)
     expected_successful_attempts = 300

@@ -308,10 +308,16 @@ def _reuse_or_get_neighbors(material, neighborhood_distance):
 def _get_neighbors(material, neighborhood_distance):
     points = material.extract(["x_id", "y_id", "z_id"])
     epsilon = 10 ** (-8)
+    max_distance = neighborhood_distance + epsilon
+    # Number of points within this distance on an endless grid, with the point itself
+    squares = np.arange(-int(max_distance), int(max_distance) + 1) ** 2
+    num_within = np.sum(
+        squares + squares[:, None] + squares[:, None, None] <= max_distance**2
+    )
     distances, neighbors = spatial.KDTree(points).query(
         points,
-        k=27,
-        distance_upper_bound=(neighborhood_distance + epsilon),
+        k=max(27, num_within),
+        distance_upper_bound=max_distance,
         workers=-1,
     )
     neighbors[distances == 0] = -1

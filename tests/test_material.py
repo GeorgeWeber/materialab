@@ -671,6 +671,32 @@ def test_export_to_vtk_single_layer_given_by_sizes(tmp_path):
     assert_allclose(grid.cell_centers().points, points)
 
 
+def test_export_to_vtk_boolean_and_nan_fields(small_material, tmp_path):
+    output_filename = tmp_path / "fields.vtk"
+    x_id = small_material.extract("x_id")
+    material = small_material.create_fields(
+        {"mask": x_id == 1, "gaps": np.where(x_id == 1, np.nan, 2.5), "last": x_id}
+    )
+    material.export_to_vtk(output=output_filename)
+    grid = pv.read(output_filename)
+    assert_array_equal(grid.cell_data["mask"], np.tile([0, 1], 12))
+    assert_array_equal(grid.cell_data["gaps"], np.tile([2.5, np.nan], 12))
+    assert_array_equal(grid.cell_data["last"], np.tile([0, 1], 12))
+
+
+def test_export_to_vtk_skips_non_numeric_fields(small_material, tmp_path):
+    output_filename = tmp_path / "fields.vtk"
+    x_id = small_material.extract("x_id")
+    material = small_material.create_fields(
+        {"orientation": Orientation.random(24), "last": x_id}
+    )
+    with pytest.warns(UserWarning, match="orientation"):
+        material.export_to_vtk(output=output_filename)
+    grid = pv.read(output_filename)
+    assert "orientation" not in grid.cell_data
+    assert_array_equal(grid.cell_data["last"], np.tile([0, 1], 12))
+
+
 def test_export_to_evpfft(tmp_path, expected_evpfft_file_contents):
     data_container = "DataContainers/SyntheticVolumeDataContainer"
     material = import_dream3d(

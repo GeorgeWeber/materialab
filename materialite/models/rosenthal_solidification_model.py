@@ -17,6 +17,7 @@ from tqdm import trange
 from scipy.spatial import KDTree
 
 from materialite import Material
+from materialite.luck import reroll, take_turns
 from materialite.models import Model
 from materialite.models.laser_path import LaserPath
 from materialite.tensor import Scalar, Vector
@@ -24,9 +25,9 @@ from materialite.tensor import Scalar, Vector
 
 @njit
 def _potts_monte_carlo_flips(
-    grain_ids, voxel_status, neighbors, mobility_values, selected_voxels
+    grain_ids, voxel_status, neighbors, mobility_values, selected_voxels, chances=None
 ):
-    for voxel_idx in selected_voxels:
+    for flip, voxel_idx in enumerate(selected_voxels):
         # Skip if voxel is not solid
         if voxel_status[voxel_idx] != 3:
             continue
@@ -39,7 +40,11 @@ def _potts_monte_carlo_flips(
         if len(valid_neighbors) == 0:
             continue
 
-        selected_neighbor = valid_neighbors[np.random.randint(0, len(valid_neighbors))]
+        if chances is None:
+            choice = np.random.randint(0, len(valid_neighbors))
+        else:
+            choice = int(chances[flip, 0] * len(valid_neighbors))
+        selected_neighbor = valid_neighbors[choice]
         proposed_grain_id = grain_ids[selected_neighbor]
 
         current_grain_id = grain_ids[voxel_idx]
@@ -62,7 +67,8 @@ def _potts_monte_carlo_flips(
         if delta_energy > 0:
             continue
         else:
-            if np.random.rand() < mobility_values[voxel_idx]:
+            chance = np.random.rand() if chances is None else chances[flip, 1]
+            if chance < mobility_values[voxel_idx]:
                 grain_ids[voxel_idx] = proposed_grain_id
     return grain_ids
 
@@ -237,6 +243,14 @@ class RosenthalSolidificationModel(Model):
         grain_ids = material.extract(grain_id_label)
 
         neighbors, distances = _get_neighbors(material)
+        luck = step_luck = None
+        if "luck" in material.get_fields():
+            # The material is from a Part, so chance has to follow from the luck, and the
+            # neighbors need the same order however the part is cropped
+            luck = material.extract("luck")
+            order = np.argsort(np.where(neighbors == -1, len(luck), neighbors))
+            neighbors = np.take_along_axis(neighbors, order, axis=1)
+            distances = np.take_along_axis(distances, order, axis=1)
         capture_distances = np.zeros(material.num_points)
 
         # Initialize indices for liquid and mushy zone sites
@@ -264,6 +278,8 @@ class RosenthalSolidificationModel(Model):
         output_idx = 0
         for time_step in trange(self.time_steps):
             scan_idx = scan_indices[time_step]
+            if luck is not None:
+                step_luck = reroll(luck, time_step + 1)
 
             if scan_idx < 0:
                 # Laser is not active at this time - use ambient temperature
@@ -312,22 +328,33 @@ class RosenthalSolidificationModel(Model):
                         neighbors,
                         distances,
                         active_mask,
+                        step_luck,
                     )
                 )
                 # Layers that are not deposited yet have no grains to pass on
                 deposited_status = np.where(active_mask, voxel_status, 0)
-                for _ in range(self.smoothing_steps):
+                for i in range(self.smoothing_steps):
+                    chances = None
+                    if luck is not None:
+                        rolls = np.array([28, 29]) + 2 * i
+                        chances = reroll(step_luck[new_solid_indices, None], rolls)
                     grain_ids = _potts_monte_carlo_flips(
                         grain_ids,
                         deposited_status,
                         neighbors,
                         np.ones(len(grain_ids)),
                         new_solid_indices,
+                        chances,
                     )
 
                 eligible_mask = (voxel_status == 3) & active_mask
                 grain_ids = self._coarsen_microstructure(
-                    deposited_status, grain_ids, temperature, neighbors, eligible_mask
+                    deposited_status,
+                    grain_ids,
+                    temperature,
+                    neighbors,
+                    eligible_mask,
+                    step_luck,
                 )
 
             if self.output_times is not None:
@@ -351,6 +378,8 @@ class RosenthalSolidificationModel(Model):
                 grain_id_label: grain_ids,
             }
 
+        if luck is not None:
+            new_fields["luck"] = reroll(luck, 0)
         new_material = material.create_fields(new_fields)
 
         if self.output_times is not None:
@@ -359,7 +388,7 @@ class RosenthalSolidificationModel(Model):
         return new_material
 
     def _coarsen_microstructure(
-        self, voxel_status, grain_ids, temperature, neighbors, active_mask
+        self, voxel_status, grain_ids, temperature, neighbors, active_mask, luck=None
     ):
         Q = self.potts_properties["Q"]
         K_0 = self.potts_properties["K_0"]
@@ -370,23 +399,34 @@ class RosenthalSolidificationModel(Model):
             * (temperature - self.melt_temperature)
             / (8.314 * temperature * self.melt_temperature)
         ).apply(np.exp)
-        num_flips = int(
-            (5.0e-6) ** 2
-            * K_MC
-            / K_0
-            * np.exp(Q / 8.314 / self.melt_temperature)
-            / self.time_step_duration
+        # Time in which each voxel gets one flip attempt on average
+        time_per_sweep = (
+            (5.0e-6) ** 2 * K_MC / K_0 * np.exp(Q / 8.314 / self.melt_temperature)
         )
+        num_flips = int(time_per_sweep / self.time_step_duration)
 
+        if luck is not None:
+            active_mask = active_mask & (mobility.components > 1.0e-3)
         active_indices = np.where(active_mask)[0]
         if len(active_indices) == 0:
             return grain_ids
-        selected_voxels = active_indices[
-            np.random.randint(0, len(active_indices), size=num_flips)
-        ]
+        if luck is None:
+            chances = None
+            selected_voxels = np.random.randint(0, len(active_indices), size=num_flips)
+        else:
+            selected_voxels, chances = take_turns(
+                reroll(luck[active_indices], 0),
+                self.time_step_duration / time_per_sweep,
+            )
+        selected_voxels = active_indices[selected_voxels]
 
         grain_ids = _potts_monte_carlo_flips(
-            grain_ids, voxel_status, neighbors, mobility.components, selected_voxels
+            grain_ids,
+            voxel_status,
+            neighbors,
+            mobility.components,
+            selected_voxels,
+            chances,
         )
 
         return grain_ids
@@ -486,6 +526,7 @@ class RosenthalSolidificationModel(Model):
         neighbors,
         distances,
         active_mask,
+        luck=None,
     ):
         # Find voxels in mushy zone that are also in active region
         mushy_mask = (voxel_status == 1) & active_mask
@@ -517,7 +558,10 @@ class RosenthalSolidificationModel(Model):
         eligible_mask = valid_mask & within_capture & is_solid & is_active
 
         # Random selection via argmax trick (one neighbor per mushy voxel)
-        random_vals = np.random.rand(*eligible_mask.shape)
+        if luck is None:
+            random_vals = np.random.rand(*eligible_mask.shape)
+        else:
+            random_vals = reroll(luck[mushy_indices, None], np.arange(1, 28))
         random_vals[~eligible_mask] = -np.inf
         selected_idx = np.argmax(random_vals, axis=1)
 

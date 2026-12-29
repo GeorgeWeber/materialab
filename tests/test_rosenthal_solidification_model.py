@@ -301,8 +301,8 @@ def test_calculating_only_the_track_changes_nothing(
     ).create_random_integer_field("grain", 1, 10000)
     # The second scan starts while the first track is still liquid, and leaves the block
     points = [
-        [[-50, 20, 40], [150, 80, 40 + height_change]],
-        [[120, 50, 55], [-500, 20, 55]],
+        [[-50, 20, 40], [150, 80, 40 + height_change], power],
+        [[120, 50, 55], [-500, 20, 55], 2 * power],
     ]
     path = LaserPath.from_segments(
         [
@@ -310,9 +310,9 @@ def test_calculating_only_the_track_changes_nothing(
                 "start": np.array(start) * 1.0e-6,
                 "end": np.array(end) * 1.0e-6,
                 "velocity": velocity,
-                "power": power,
+                "power": scan_power,
             }
-            for start, end in points
+            for start, end, scan_power in points
         ]
     )
     model = RosenthalSolidificationModel(

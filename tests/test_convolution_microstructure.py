@@ -1265,6 +1265,52 @@ def test_one_nucleation_site_in_every_voxel_is_allowed(model, material, laser):
 @pytest.mark.skipif(
     not cupy_available, reason="cupy not installed or compatible device not available"
 )
+@pytest.mark.parametrize("radius_in_spreads, warns", [(2.9, True), (3.1, False)])
+def test_a_time_step_that_is_long_for_the_beam_warns(
+    model, material, radius_in_spreads, warns
+):
+    # Heat spreads this far in one time step of 0.9 voxels at 1 m/s
+    spread = np.sqrt(2 * model.thermal_diffusivity * 4.5e-6)
+    laser = LaserBeam(
+        material,
+        beam_x_radius=10 * spread,
+        beam_y_radius=radius_in_spreads * spread,
+        z_start=30,
+    )
+    laser.create_build_path(material)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model._warn_if_time_step_is_long(laser)
+    messages = [str(w.message) for w in caught if "time step" in str(w.message)]
+    assert len(messages) == (1 if warns else 0)
+    if warns:
+        # The time step it names, 4.5 us * (2.9 / 3)**2 rounded down, does not warn
+        assert "4.20 us or less" in messages[0]
+
+
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
+def test_a_path_with_the_beam_off_has_no_time_step_to_warn_about(model, material):
+    laser = LaserBeam(material, beam_x_radius=5e-6, beam_y_radius=5e-6, z_start=30)
+    ones = np.ones(4)
+    laser.import_beam_path(
+        np.arange(4) * 5e-6,
+        0 * ones,
+        0 * ones,
+        np.arange(4) * 4.5e-6,
+        0 * ones,
+        0 * ones,
+        0 * ones,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        model._warn_if_time_step_is_long(laser)
+
+
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
 def test_z_range_warning_reads_a_path_given_as_pandas_series(model, material, laser):
     imported = LaserBeam(
         material,

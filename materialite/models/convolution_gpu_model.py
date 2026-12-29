@@ -23,6 +23,7 @@ from tqdm import trange
 
 from materialite import Material
 from materialite.models import Model
+from materialite.models.discrete_gaussian import discrete_gaussian_weights
 
 
 class ConvolutionGPUModel(Model):
@@ -51,6 +52,19 @@ class ConvolutionGPUModel(Model):
     - A warning is issued at the start of a run if the window is shallower than
       about twice the depth heat penetrates while the beam passes, because the
       reflection then affects the melt pool itself.
+
+    Each time step first conducts the heat that is there, with a discrete
+    Gaussian kernel that is exact for any step length, and then adds the heat of
+    the beam for that step.
+
+    - The heat of a step goes in at its end, with the shape of the beam, and has
+      not spread when the temperature is read. The peak temperature under the
+      beam therefore reads high when conduction spreads heat in one step,
+      ``sqrt(2 * thermal_diffusivity * dt)``, by an amount that is not small
+      beside the beam radius: about 10 % high at 0.2 of the radius, 25 % at a
+      third, 60 % at a half, and 3 times at the radius. Away from the beam the
+      temperature is not affected. A warning is issued above a third; a shorter
+      step along the path brings the peak down.
     """
 
     def __init__(
@@ -194,6 +208,7 @@ class ConvolutionGPUModel(Model):
         self.origin = material.origin
         self.voxel_volume = np.prod(material.spacing)
         self._warn_if_z_range_is_shallow(material, laser)
+        self._warn_if_time_step_is_long(laser)
 
         self.time = 0.0
         self.previous_time = 0.0
@@ -280,14 +295,30 @@ class ConvolutionGPUModel(Model):
         self.previous_time = self.time
         self.time_step += 1
 
+    def _conduct(self, temperature):
+        """The temperature after conducting heat for the time step self.dt."""
+        # The discrete Gaussian has the right variance at any time step, where a
+        # sampled Gaussian spreads too little under about one voxel
+        variance = (
+            2 * self.thermal_diffusivity * np.round(self.dt, decimals=12) / self.dx**2
+        )
+        weights = discrete_gaussian_weights(variance)
+        weights = cp.asarray(weights)
+        # The sides are held at the initial temperature; the top and the bottom
+        # of the window reflect heat
+        for axis, mode in enumerate(["constant", "constant", "reflect"]):
+            temperature = cupyx.scipy.ndimage.correlate1d(
+                temperature,
+                weights,
+                axis=axis,
+                mode=mode,
+                cval=self.initial_temperature,
+            )
+        return temperature
+
     def _take_temperature_time_step(self, laser):
 
         if self.dt != 0:
-            standard_deviation = (
-                np.sqrt(2 * self.thermal_diffusivity * np.round(self.dt, decimals=12))
-                / self.dx
-            )
-
             if laser.get_power() > 0.0001:
                 dtemp_beam = (
                     self.dt
@@ -303,12 +334,7 @@ class ConvolutionGPUModel(Model):
             else:
                 dtemp_beam = 0.0
 
-            dtemp_diffusion = cupyx.scipy.ndimage.gaussian_filter(
-                self._temperature.sub_set,
-                standard_deviation,
-                mode=["constant", "constant", "reflect"],
-                cval=self.initial_temperature,
-            )
+            dtemp_diffusion = self._conduct(self._temperature.sub_set)
 
             self._temperature.sub_set[:, :, :] = dtemp_beam + dtemp_diffusion
 
@@ -321,11 +347,6 @@ class ConvolutionGPUModel(Model):
     def _take_enthalpy_time_step(self, laser):
 
         if self.dt != 0:
-            standard_deviation = (
-                np.sqrt(2 * self.thermal_diffusivity * np.round(self.dt, decimals=12))
-                / self.dx
-            )
-
             if laser.get_power() > 0.0001:
                 dtemp_beam = (
                     self.dt
@@ -341,12 +362,7 @@ class ConvolutionGPUModel(Model):
             else:
                 dtemp_beam = 0.0
 
-            dtemp_diffusion = cupyx.scipy.ndimage.gaussian_filter(
-                self._temperature.sub_set,
-                standard_deviation,
-                mode=["constant", "constant", "reflect"],
-                cval=self.initial_temperature,
-            )
+            dtemp_diffusion = self._conduct(self._temperature.sub_set)
             dtemp_diffusion = dtemp_diffusion - self._temperature.sub_set
 
             dtemp = dtemp_beam + dtemp_diffusion
@@ -464,6 +480,43 @@ class ConvolutionGPUModel(Model):
                 UserWarning,
             )
         return None
+
+    def _warn_if_time_step_is_long(self, laser):
+        # The heat of a time step is put in at its end, with the shape of the
+        # beam, and has not spread when the temperature is read. Conduction
+        # spreads heat by sqrt(2 * diffusivity * dt) in a step. Where that is
+        # not small beside the beam, the peak under the beam reads high
+        time_step = _beam_on_time_step(laser)
+        if time_step is None:
+            return None
+        spread = np.sqrt(2 * self.thermal_diffusivity * time_step)
+        radius = min(laser.beam_x_radius, laser.beam_y_radius)
+        if spread > radius / 3:
+            # Rounded down, so that the time step it names does not warn
+            suggested = radius**2 / (18 * self.thermal_diffusivity)
+            suggested = np.floor(suggested * 1e8) / 1e8
+            warnings.warn(
+                f"Heat spreads {spread * 1e6:.1f} um in one time step of "
+                f"{time_step * 1e6:.2f} us, which is more than a third of the beam "
+                f"radius of {radius * 1e6:.0f} um. The heat of a step is put in at "
+                "its end, so the peak temperature under the beam will read more "
+                "than about a quarter too high (three times too high when the "
+                "spread equals the radius). Away from the beam the temperature is "
+                f"not affected. Use a time step of {suggested * 1e6:.2f} us or less "
+                "along the path.",
+                UserWarning,
+            )
+        return None
+
+
+def _beam_on_time_step(laser):
+    """The usual time step along the path while the beam is on [s], or None."""
+    # An imported path may be held on the GPU
+    duration = np.diff(_on_cpu(laser.time))
+    beam_on = (_on_cpu(laser.beam_power)[1:] > 0) & (duration > 0)
+    if not np.any(beam_on):
+        return None
+    return float(np.median(duration[beam_on]))
 
 
 def _scan_speed(laser):

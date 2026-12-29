@@ -200,6 +200,14 @@ def test_iteration_keeps_dims(seeded_rng):
         )
 
 
+def test_set_item_of_orientations_from_integer_matrices(seeded_rng):
+    orientations = Orientation([[[1, 0, 0], [0, 1, 0], [0, 0, 1]]] * 2)
+    orientation = Orientation.random(rng=seeded_rng)
+    orientations[1] = orientation
+    assert_array_equal(orientations[0].rotation_matrix, np.eye(3))
+    assert_array_equal(orientations[1].rotation_matrix, orientation.rotation_matrix)
+
+
 def test_get_random_orientation(seeded_rng):
     orientation = Orientation.random(1, rng=seeded_rng)
     expected_euler_angles = np.array([1.42839436, 1.94602287, 5.00999493 - 2 * np.pi])

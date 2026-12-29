@@ -1677,7 +1677,7 @@ class Orientation:
         if isinstance(rotation_matrix, Orientation):
             dims = rotation_matrix.dims_str if dims is None else dims
             rotation_matrix = rotation_matrix.rotation_matrix.copy()
-        self.rotation_matrix = np.asarray(rotation_matrix)
+        self.rotation_matrix = np.asarray(rotation_matrix, dtype=np.float64)
         if dims is None:
             num_indices = len(self.rotation_matrix.shape) - 2
             dims = _default_dims(num_indices)

@@ -100,7 +100,7 @@ class Part:
             return self._calculate(first, last).remove_field("known")
 
         old, num_quiet = None, 0
-        for i, border in enumerate((4, 9, 16, 27, 40, 59)):
+        for i, border in enumerate((2, 7, 12, 19, 30, 43, 60)):
             # Each box has another center and other point numbers, also if these are
             # divided by 2, 3 or 4, so that a step that uses them doesn't go unnoticed
             extra = 3 * (i % 2)

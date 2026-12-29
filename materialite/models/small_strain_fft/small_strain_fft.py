@@ -23,6 +23,7 @@ import numpy as np
 from scipy.sparse.linalg import LinearOperator
 from materialite.models import Model
 from materialite.models.small_strain_fft.minres import minres
+from materialite.models.small_strain_fft.step_control import StepErrorControl
 from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor
 from scipy.fft import fftfreq, rfftfreq, rfftn, irfftn
 
@@ -72,6 +73,7 @@ class SmallStrainFFT(Model):
         linear_solver_tolerance=1.0e-5,
         postprocessor=None,
         G_type="staggered",
+        stress_error_tolerance=None,
     ):
         self._G_type = G_type
         self._sizes = material.sizes
@@ -112,8 +114,39 @@ class SmallStrainFFT(Model):
         summed_von_mises_stress = 0.0
         time_step_id = 0
         time_increment = self.initial_time_increment
+        control = None
+        if stress_error_tolerance is not None:
+            control = StepErrorControl(
+                stress_error_tolerance,
+                self._constitutive_model,
+                stiffness,
+                self.min_time_increment,
+            )
+            time_increment = min(time_increment, self.end_time - time)
 
         while time < (self.end_time - time_tolerance):
+            if control is not None and control.starting_a_step:
+                planned_increment = time_increment
+                time_increment = control.fit_to_load(
+                    self.load_schedule, self.temperature_history, time, time_increment
+                )
+                old_fluctuation_strain = (
+                    old_fluctuation_strain * time_increment / planned_increment
+                )
+                control.save(
+                    dict(
+                        time=time,
+                        old_strain=old_strain,
+                        old_stress=old_stress,
+                        old_tangent=old_tangent,
+                        old_thermal_strain=old_thermal_strain,
+                        old_fluctuation_strain=old_fluctuation_strain,
+                        summed_von_mises_stress=summed_von_mises_stress,
+                        old_max_strain_increment=old_max_strain_increment,
+                        time_step_id=time_step_id,
+                    ),
+                    time_increment,
+                )
             self._logger.info(f"New increment: time {time} + {time_increment}")
             strain_increment = self.load_schedule.strain_increment(time, time_increment)
             stress_increment = self.load_schedule.stress_increment(time, time_increment)
@@ -246,6 +279,27 @@ class SmallStrainFFT(Model):
                     self._logger.info("Too many iterations in macroloading loop")
                     break
 
+            if control is not None:
+                keep, next_increment = control.judge(
+                    converged, time_increment, time, stress, strain, thermal_strain
+                )
+                if not keep:
+                    saved = control.restore()
+                    time = saved["time"]
+                    old_strain = saved["old_strain"]
+                    old_stress = saved["old_stress"]
+                    old_tangent = saved["old_tangent"]
+                    old_thermal_strain = saved["old_thermal_strain"]
+                    old_fluctuation_strain = (
+                        saved["old_fluctuation_strain"] * next_increment / control.step
+                    )
+                    summed_von_mises_stress = saved["summed_von_mises_stress"]
+                    old_max_strain_increment = saved["old_max_strain_increment"]
+                    time_step_id = saved["time_step_id"]
+                    tangent = old_tangent.copy()
+                    time_increment = next_increment
+                    continue
+
             if converged:
                 self._constitutive_model.update_state_variables()
                 old_stress = stress.copy()
@@ -267,13 +321,21 @@ class SmallStrainFFT(Model):
                         new_state[k].append(v)
                     time_idx += 1
                     next_output_time = output_times[time_idx]
-                max_constit_iters = np.max(all_constit_iters)
-                new_time_increment = self._get_new_time_increment(
-                    time,
-                    time_increment,
-                    next_output_time,
-                    max_constit_iters,
-                )
+                if control is None:
+                    max_constit_iters = np.max(all_constit_iters)
+                    new_time_increment = self._get_new_time_increment(
+                        time,
+                        time_increment,
+                        next_output_time,
+                        max_constit_iters,
+                    )
+                else:
+                    new_time_increment = min(
+                        next_increment,
+                        self.max_time_increment,
+                        next_output_time - time,
+                        self.end_time - time,
+                    )
                 old_fluctuation_strain = (
                     old_fluctuation_strain * new_time_increment / time_increment
                 )

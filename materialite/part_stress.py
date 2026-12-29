@@ -27,7 +27,8 @@ class ShapeStress(Model):
         Shape of the part, such as ``part.shape``.
     constitutive_model : constitutive model
         Average behavior of the metal, such as an isotropic Elastic or
-        IsotropicElasticPlastic.
+        IsotropicElasticPlastic. It is given only the points with metal, so a
+        Multiphase model does not work here.
     load_schedule : LoadSchedule, optional
         Average stress and strain of the whole box, including its empty points. The
         default is zero average stress, for a part that is loaded only by pressure.
@@ -151,6 +152,20 @@ class RegionStress(Model):
 
     A few points near the edge of the region feel the layer. Use a border of one to two
     grains (``Part(..., border=8)``) to leave them out.
+
+    The loads are only as good as the coarse calculation. Give it at least 10 points
+    across the thinnest wall. With fewer than about three grains across the wall, or
+    much plastic flow, the region is only a rough estimate.
+
+    Examples
+    --------
+    >>> coarse = box.run(ShapeStress(shape, metal, pressure=10, cavity=channel))
+    >>> def add_grains(material):
+    ...     material = material.create_voronoi(material.num_points // 125, "grain")
+    ...     material = material.assign_random_orientations("grain")
+    ...     return material.run(RegionStress(Elastic(crystal_stiffness)))
+    >>> part = Part(shape, 0.05, add_grains, bounds, border=8).with_loads(coarse)
+    >>> regions = part.sample(20, dimensions=[16, 16, 16])
     """
 
     def __init__(self, constitutive_model, times=1.0, **options):

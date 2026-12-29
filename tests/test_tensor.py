@@ -630,6 +630,27 @@ def test_index_with_integer_and_list(scalars_pst):
     assert_array_equal(new_scalars.components[1], 0)
 
 
+def test_set_item_matches_dims(rng):
+    # equal lengths, so that setting the wrong elements would not fail
+    vectors_ps = Vector(rng.random((3, 3, 3)), "ps")
+    vectors_p = Vector(rng.random((3, 3)), "p")
+
+    new_vectors = Vector.zero().repeat((3, 3))
+    new_vectors[:] = vectors_ps.reorder("sp")
+    assert_array_equal(new_vectors.components, vectors_ps.components)
+
+    new_vectors[:] = vectors_p
+    for s in range(3):
+        assert_array_equal(new_vectors[:, s].components, vectors_p.components)
+
+    new_vectors[:, 1:] = vectors_ps.reorder("sp")[1:]
+    assert_array_equal(new_vectors[:, 1:].components, vectors_ps[:, 1:].components)
+
+    # dimensions that are not selected are set by position
+    new_vectors[1] = vectors_p
+    assert_array_equal(new_vectors[1].components, vectors_p.components)
+
+
 def test_broadcast_with_different_dims(scalars, scalars_p):
     scalars_sp = scalars.reorder("sp")
 

@@ -447,7 +447,27 @@ class Tensor(ABC):
     def _set_components(self, key, item):
         integers, others = self._separate_integers(key)
         components = self.components[integers] if integers else self.components
-        components[others] = item.components
+        components[others] = self._align_with_selection(key, item)
+
+    def _align_with_selection(self, key, item):
+        """
+        Match the dimensions of item to the selected ones by name.
+
+        Positions are used, as in numpy, if a name in item is not selected.
+        """
+        keys = key if isinstance(key, tuple) else (key,)
+        dims = self._get_remaining_dims(key)
+        if (
+            item.dims_str == dims
+            or not item.dims_str
+            or not set(item.dims_str) <= set(dims)
+            or any(s is None or s is ... or np.ndim(s) > 1 for s in keys)
+        ):
+            return item.components
+
+        aligned = _transpose_to_match_dims(item.components, item.dims_str, dims)
+        missing = [i for i, dim in enumerate(dims) if dim not in item.dims_str]
+        return np.expand_dims(aligned, tuple(missing))
 
     def _get_remaining_dims(self, slice_):
         """

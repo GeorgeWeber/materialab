@@ -1,0 +1,172 @@
+# Copyright 2025 United States Government as represented by the Administrator of the
+# National Aeronautics and Space Administration.  All Rights Reserved.
+#
+# The Materialite platform is licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+
+import numpy as np
+import pytest
+import pyvista as pv
+from materialite import Material, Order4SymmetricTensor, Part, reroll
+from materialite.models import GrainCoarseningModel
+from materialite.models.small_strain_fft import Elastic, LoadSchedule, SmallStrainFFT
+
+REGION = [[0, 9], [-5, 4], [20, 29]]
+
+
+def make_grains(material, size=5):
+    return material.create_voronoi(material.num_points / size**3, label="grain")
+
+
+def grow(material, sweeps=5):
+    model = GrainCoarseningModel(num_flip_attempts=sweeps * material.num_points)
+    return material.run(model)
+
+
+def crop_whole(part, region=REGION):
+    # Calculate much more than the region, and crop the result
+    whole = part.crop(*[[low - 25, high + 25] for low, high in region], border=0)
+    return whole.crop(*region)
+
+
+def assert_equal(material1, material2):
+    fields1, fields2 = material1.get_fields(), material2.get_fields()
+    assert list(fields1) == list(fields2)
+    for label in fields1.drop(columns="orientation", errors="ignore"):
+        np.testing.assert_array_equal(fields1[label], fields2[label], label)
+    if "orientation" in fields1:
+        np.testing.assert_array_equal(
+            material1.extract("orientation").rotation_matrix,
+            material2.extract("orientation").rotation_matrix,
+        )
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_crop_is_the_same_as_cropping_the_whole(seed):
+    part = Part(seed=seed).run(make_grains).run(grow)
+    part = part.run(lambda m: m.assign_random_orientations("grain"))
+    region = part.crop(*REGION)
+    assert_equal(region, crop_whole(part))
+    assert len(np.unique(region.extract("grain"))) > 5
+    np.testing.assert_array_equal(region.origin, [0, -5, 20])
+
+
+def test_same_function_runs_on_an_ordinary_material():
+    material = Material(dimensions=[10, 10, 10]).run(make_grains, size=4).run(grow)
+    assert len(np.unique(material.extract("grain"))) <= 16
+
+
+def test_random_integer_field_and_free_flips():
+    part = Part().run(lambda m: m.create_random_integer_field("grain", 2, 6))
+    part = part.run(
+        lambda m: m.run(
+            GrainCoarseningModel(
+                num_flip_attempts=2 * m.num_points, max_grain_id=6, only_neighbors=False
+            )
+        )
+    )
+    region = part.crop(*REGION)
+    assert_equal(region, crop_whole(part))
+    assert set(np.unique(region.extract("grain"))) <= set(range(6))
+
+
+def test_grain_growth_can_stop_and_continue():
+    material = Part().run(make_grains).crop(*REGION, border=0)
+    once = grow(material, sweeps=6)
+    assert_equal(grow(grow(material, sweeps=2), sweeps=4), once)
+    assert np.any(once.extract("grain") != material.extract("grain"))
+
+
+def test_grain_growth_seed_gives_other_luck():
+    material = Part().run(make_grains).crop(*REGION, border=0)
+    grains = []
+    for seed in (None, 1, 2):
+        model = GrainCoarseningModel(num_flip_attempts=5000, seed=seed)
+        grains.append(material.run(model).extract("grain"))
+    assert np.any(grains[0] != grains[1]) and np.any(grains[1] != grains[2])
+
+
+def test_grains_much_larger_than_the_region():
+    # The first few borders don't reach another grain, which must not end the search
+    for seed in range(4):
+        part = Part(seed=seed).run(make_grains, size=20)
+        region = part.crop(*REGION)
+        np.testing.assert_array_equal(
+            region.extract("grain"), part.crop(*REGION, border=50).extract("grain")
+        )
+
+
+def test_seed_and_place_change_luck():
+    luck = Part().crop(*REGION).extract("luck")
+    assert np.all(luck != Part(seed=1).crop(*REGION).extract("luck"))
+    assert np.all(luck != Part().crop([1, 10], *REGION[1:]).extract("luck"))
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        lambda m: m.create_fields({"a": m.extract("luck") / m.extract("luck").mean()}),
+        lambda m: m.create_voronoi(50, rng=np.random.default_rng(0)),
+    ],
+)
+def test_error_if_a_step_depends_on_the_whole_box(step):
+    with pytest.raises(ValueError, match="did not settle"):
+        Part().run(step).crop([0, 5], [0, 5], [0, 5])
+
+
+def test_stress_within_tolerance():
+    def pull(material):
+        law = Elastic(Order4SymmetricTensor.from_cubic_constants(250, 140, 120))
+        load = LoadSchedule.from_constant_uniaxial_strain_rate(1.0, "z")
+        model = SmallStrainFFT(load, end_time=0.001, constitutive_model=law)
+        return material.assign_random_orientations("grain").run(model)
+
+    part = Part().run(make_grains, size=3).run(pull)
+    stress = part.crop(*REGION, tolerance=0.05).extract("stress").components
+    whole = part.crop(*REGION, border=20).extract("stress").components
+    assert np.linalg.norm(stress - whole) < 0.05 * np.linalg.norm(whole)
+
+
+def test_steps_are_added_to_a_new_part():
+    part = Part()
+    with_grains = part.run(make_grains, size=4)
+    assert "grain" not in part.crop(*REGION).get_fields()
+    assert "grain" in with_grains.crop(*REGION).get_fields()
+
+
+def test_shape_from_file(tmp_path):
+    pv.Sphere(2.0, theta_resolution=60, phi_resolution=60).save(tmp_path / "ball.stl")
+    part = Part(str(tmp_path / "ball.stl"), spacing=0.1)
+    region = part.crop([0, 2.5], [-1, 1], [0.05, 1])
+    np.testing.assert_allclose(region.origin, [0, -1, 0.1])
+    np.testing.assert_array_equal(region.dimensions, [26, 21, 10])
+    radius = np.linalg.norm(region.extract(["x", "y", "z"]), axis=1)
+    inside = region.extract("inside")
+    assert np.all(inside[radius < 1.98]) and not np.any(inside[radius > 2.0])
+
+
+def test_open_shape_raises_error():
+    with pytest.raises(ValueError, match="closed"):
+        Part(pv.Plane())
+
+
+def test_error_if_a_step_changes_the_points():
+    with pytest.raises(ValueError, match="changed the points"):
+        Part().run(lambda m: m.crop_by_id([0, 3])).crop(*REGION)
+
+
+def test_reroll():
+    luck = reroll(0.5, np.arange(100_000))
+    assert np.all((luck >= 0) & (luck < 1)) and len(np.unique(luck)) == len(luck)
+    np.testing.assert_array_equal(luck, reroll(0.5, np.arange(100_000)))
+    for numbers in (luck, reroll(luck, 0), reroll(luck, 1)):
+        counts, _ = np.histogram(numbers, 10, (0, 1))
+        np.testing.assert_allclose(counts, 10_000, rtol=0.05)
+    assert abs(np.corrcoef(luck, reroll(luck, 1))[0, 1]) < 0.02

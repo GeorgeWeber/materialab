@@ -1,0 +1,3 @@
+# The repository ignores *.json, but reports need theirs
+!report.json
+!results.json

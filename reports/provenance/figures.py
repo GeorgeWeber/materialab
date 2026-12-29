@@ -49,6 +49,9 @@ TIGHT = {
     "linear_solver_tolerance": 1.0e-8,
 }
 NOTHING = Order2SymmetricTensor.zero()
+# Expected here: some points are new material, or the memory was removed on purpose
+warnings.filterwarnings("ignore", message=".*have a new crystal")
+warnings.filterwarnings("ignore", message=".*was deformed before")
 
 
 def crystal(hardening=voce, properties=VOCE, **kwargs):
@@ -109,10 +112,47 @@ def array(tensor):
     return np.asarray(getattr(tensor, "components", tensor), float)
 
 
-def gap(one, two, field):
-    """Largest difference at any point, as a share of the largest value."""
-    a, b = array(one.extract(field)), array(two.extract(field))
-    return float(np.nanmax(np.abs(a - b)) / max(np.nanmax(np.abs(a)), 1.0e-30))
+# How many numbers each state variable of the shipped laws has at a point
+SIZES = {
+    "_plastic_strains": 6,
+    "plastic_strains": 6,
+    "slip_resistances": 12,
+    "slip_system_shear_strains": 12,
+    "accumulated_slip": 1,
+    "eq_plastic_strains": 1,
+    "yield_stresses": 1,
+}
+
+
+def parts(law, material):
+    """Where the field "memory" keeps each quantity: (points, first column, last column)."""
+    everywhere = np.arange(material.num_points)
+    found = [(everywhere, 0, 6), (everywhere, 6, 12), (everywhere, 12, 18)]
+    numbers = array(material.extract("memory"))
+    models = getattr(law, "models", [law])
+    indices = getattr(law, "indices", [everywhere])
+    for model, points in zip(models, indices):
+        points = np.asarray(points)
+        end = 27  # after strain, stress, stress-free strain and rotation
+        for name in model.memory:
+            found.append((points, end, end + SIZES[name]))
+            end += SIZES[name]
+        assert np.all(np.sum(~np.isnan(numbers[points]), axis=1) == end)
+    return found
+
+
+def gap(one, two, law):
+    """
+    Largest difference between two memories at any point, for each quantity as a share of its
+    largest value.
+    """
+    a, b = array(one.extract("memory")), array(two.extract("memory"))
+    worst = 0.0
+    for points, start, end in parts(law, one):
+        x, y = a[points, start:end], b[points, start:end]
+        largest = max(np.abs(x).max(), 1.0e-30)
+        worst = max(worst, float(np.abs(x - y).max() / largest))
+    return worst
 
 
 # Experiments. Each returns what the figures and tables need.
@@ -129,9 +169,9 @@ def curve():
         return result, [strain.tolist(), stress.tolist()]
 
     _, one = stretch(material, 0.0, 0.012)
-    half, first = stretch(material, 0.0, 0.006, keep_history=True)
+    half, first = stretch(material, 0.0, 0.006, remember=True)
     _, continued = stretch(half, 0.006, 0.012)
-    _, without = stretch(half, 0.006, 0.012, keep_history=False)
+    _, without = stretch(half.remove_field("memory"), 0.006, 0.012)
     return {"one": one, "first": first, "continued": continued, "without": without}
 
 
@@ -206,14 +246,13 @@ def halves():
     ]
     rows = []
     for name, start, law, options in cases:
-        one = start.run(pull(law(start), 0.006, **options), keep_history=True, **TIGHT)
-        half = start.run(pull(law(start), 0.003, **options), keep_history=True, **TIGHT)
+        model = law(start)
+        one = start.run(pull(model, 0.006, **options), remember=True, **TIGHT)
+        half = start.run(pull(law(start), 0.003, **options), remember=True, **TIGHT)
         rest = pull(law(half), 0.006, 0.003, **options)
         two = half.run(rest, **TIGHT)
-        without = half.run(rest, keep_history=False, **TIGHT)
-        kept = [f for f in one.get_fields() if f.startswith("history_")]
-        kept.remove("history_orientation")
-        worst = max(gap(one, two, f) for f in kept)
+        without = half.remove_field("memory").run(rest, **TIGHT)
+        worst = gap(one, two, model)
         rows.append([name, mean(one), mean(two), mean(without), worst])
         print(f"  {name}: {worst:.1e}", flush=True)
     return {"rows": rows}
@@ -243,39 +282,39 @@ def harder():
     )
 
     def split(material, schedule, times, step):
-        def stage(start, end):
+        def stage(start, end, law):
             return SmallStrainFFT(
                 schedule,
                 start_time=start,
                 end_time=end,
                 initial_time_increment=step,
-                constitutive_model=crystal(),
+                constitutive_model=law,
             )
 
-        one = material.run(stage(times[0], times[-1]), keep_history=True, **TIGHT)
+        law = crystal()
+        one = material.run(stage(times[0], times[-1], law), remember=True, **TIGHT)
         pieces = material
         for start, end in zip(times[:-1], times[1:]):
-            pieces = pieces.run(stage(start, end), keep_history=True, **TIGHT)
-        fields = ["stress", "strain", "plastic_strains", "slip_resistances"]
-        return max(gap(one, pieces, f"history_{f}") for f in fields)
+            pieces = pieces.run(stage(start, end, crystal()), remember=True, **TIGHT)
+        return gap(one, pieces, law)
 
     turn = split(material, turning, [0.0, 0.003, 0.006], 0.001)
     stressed = split(small, stressing, [0.0, 0.005, 0.01], 0.001)
     cycled = split(small, cycling, [0.0, 0.25, 0.5, 0.75, 1.0], 0.025)
 
-    one = material.run(pull(crystal(), 0.006), keep_history=True)
-    half = material.run(pull(crystal(), 0.003), keep_history=True)
+    law = crystal()
+    one = material.run(pull(law, 0.006), remember=True)
+    half = material.run(pull(crystal(), 0.003), remember=True)
     two = half.run(pull(crystal(), 0.006, 0.003))
-    default = max(gap(one, two, f"history_{f}") for f in ("stress", "plastic_strains"))
+    default = gap(one, two, law)
 
-    kept = small.run(pull(crystal(), 0.003), keep_history=True)
+    law = crystal()
+    kept = small.run(pull(law, 0.003), remember=True)
     loaded = pickle.loads(pickle.dumps(kept))
-    saved = gap(
-        kept.run(pull(crystal(), 0.003)), loaded.run(pull(crystal(), 0.003)), "stress"
-    )
+    saved = gap(kept.run(pull(law, 0.003)), loaded.run(pull(crystal(), 0.003)), law)
 
     along_x = pull(crystal(), 0.005, step=0.0005, axis="x")
-    pulled = material.run(pull(crystal(), 0.02, step=0.002), keep_history=True)
+    pulled = material.run(pull(crystal(), 0.02, step=0.002), remember=True)
     return {
         "turn": turn,
         "stressed": stressed,
@@ -288,7 +327,7 @@ def harder():
 
 
 def fingerprint():
-    """Hash of results from scripts that never mention a history. Runs on main too."""
+    """Hash of results from scripts that never ask to remember. Runs on main too."""
     material = (
         block(8, grains=6)
         .create_uniform_field("phase", 1)
@@ -355,16 +394,19 @@ def memory():
         .assign_random_orientations(region_label="grain", rng=rng)
     )
     squeeze = pull(crystal(), 0.02, step=0.002, axis="y", rate=-1.0)
-    states = [sheet.run(squeeze, keep_history=True).run(unload(crystal()))]
+    states = [sheet.run(squeeze, remember=True).run(unload(crystal()))]
     for seed, sweeps in enumerate((60, 220, 700), 1):
         growth = GrainCoarseningModel(num_flip_attempts=sweeps * n * n, seed=seed)
         grown = states[-1].run(growth)
-        states.append(grown.run(unload(crystal()), changed_crystals="soft"))
+        states.append(grown.run(unload(crystal())))
 
     def maps(field):
         return np.stack([array(s.extract(field)).reshape(n, n) for s in states])
 
-    slip, grain = maps("history_accumulated_slip"), maps("grain")
+    # For this law the last number that a point remembers is its accumulated slip
+    assert array(states[0].extract("memory")).shape[1] == 27 + 6 + 12 + 12 + 1
+    memories = np.stack([array(s.extract("memory")) for s in states])
+    slip, grain = memories[..., -1].reshape(-1, n, n), maps("grain")
     darkest = float(np.percentile(slip[0], 99.5))
     np.savez_compressed(
         HERE / "memory.npz",
@@ -381,19 +423,13 @@ def strength():
     material = block(16, seed=1, grains=60)
     test = pull(crystal(), 0.004, step=0.0005)
     squeeze = pull(crystal(), 0.02, step=0.002, rate=-1.0)
-    worked = material.run(squeeze, keep_history=True).run(unload(crystal(), 0.0005))
+    worked = material.run(squeeze, remember=True).run(unload(crystal(), 0.0005))
     rows = []
     for sweeps in (2, 10, 40):
         growth = GrainCoarseningModel(num_flip_attempts=sweeps * 16**3, seed=3)
         grown = worked.run(growth)
         changed = array(worked.extract("grain")) != array(grown.extract("grain"))
-        rows.append(
-            [
-                float(changed.mean()),
-                mean(grown.run(test, changed_crystals="soft")),
-                mean(grown.run(test, changed_crystals="keep")),
-            ]
-        )
+        rows.append([float(changed.mean()), mean(grown.run(test))])
     return {
         "never_worked": mean(material.run(test)),
         "worked": mean(worked.run(test)),
@@ -421,7 +457,7 @@ def _middle(material, offset):
 
 def _whole_block(job):
     seed, folder = job
-    deformed = block(32, seed=seed, grains=150).run(_first(), keep_history=True)
+    deformed = block(32, seed=seed, grains=150).run(_first(), remember=True)
     Path(folder, f"{seed}.pickle").write_bytes(pickle.dumps(deformed))
     return seed, {axis: _middle(deformed.run(_second(axis)), 0) for axis in "zx"}
 
@@ -432,13 +468,13 @@ def _regions(job):
     deformed = pickle.loads(Path(folder, f"{seed}.pickle").read_bytes())
     region = deformed[cut, cut, cut]
     alone = block(32, seed=seed, grains=150)[cut, cut, cut]
-    alone = alone.run(_first(), keep_history=True)
+    alone = alone.run(_first(), remember=True)
 
     errors = {}
     for axis in "zx":
         results = {
-            "history": region.run(_second(axis)),
-            "ignored": region.run(_second(axis), keep_history=False),
+            "memory": region.run(_second(axis)),
+            "removed": region.remove_field("memory").run(_second(axis)),
             "alone": alone.run(_second(axis)),
         }
         norm = np.sqrt((truth[axis] ** 2).sum((-1, -2))).mean()
@@ -461,7 +497,7 @@ def cut():
             both = [errors for at, errors in done if at == low]
             means = [
                 float(np.mean([e[axis, name] for e in both]))
-                for name in ("ignored", "alone", "history")
+                for name in ("removed", "alone", "memory")
             ]
             rows.append([axis, CORNER - low, *means])
     return {"rows": rows}
@@ -469,33 +505,24 @@ def cut():
 
 def cost():
     material = block(32)
-    kept = material.run(pull(crystal(), 0.002), keep_history=True)
-    bytes_per_point = (
-        sum(
-            array(kept.extract(f)).nbytes
-            for f in kept.get_fields()
-            if f.startswith("history_") and f != "history_orientation"
-        )
-        / material.num_points
-        + 9 * 8
-    )  # the orientation, as a rotation matrix
+    kept = material.run(pull(crystal(), 0.002), remember=True)
     seconds = {"plain": [], "kept": []}
-    for _ in range(3):
-        for name, options in (("plain", {}), ("kept", {"keep_history": True})):
+    runs = (("plain", {}), ("kept", {"remember": True}))
+    for i in range(7):
+        for name, options in runs[:: 1 if i % 2 else -1]:  # take turns going first
             start = time.perf_counter()
             material.run(pull(crystal(), 0.002), **options)
             seconds[name].append(time.perf_counter() - start)
     return {
-        "bytes": bytes_per_point,
+        "bytes": array(kept.extract("memory")).nbytes / material.num_points,
         **{name: float(np.median(t)) for name, t in seconds.items()},
+        "range": [float(f(sum(seconds.values(), []))) for f in (min, max)],
     }
 
 
 def tests():
     return {
-        "new": report.test_counts(
-            os.environ["SOURCE_FEATURE"], "tests/test_history.py"
-        ),
+        "new": report.test_counts(os.environ["SOURCE_FEATURE"], "tests/test_memory.py"),
         "branch": report.test_counts(os.environ["SOURCE_FEATURE"], "tests"),
         "main": report.test_counts(os.environ["SOURCE_MAIN"], "tests"),
     }
@@ -538,8 +565,8 @@ def draw_curve(results):
     axes.plot(
         *one, color=report.GREY, lw=10, solid_capstyle="round", label="one run of 1.2 %"
     )
-    axes.plot(*continued, "o-", color=report.BLUE, label="second run, history kept")
-    axes.plot(*without, "s-", color=report.ORANGE, label="second run, no history")
+    axes.plot(*continued, "o-", color=report.BLUE, label="second run, continued")
+    axes.plot(*without, "s-", color=report.ORANGE, label="second run, memory removed")
     axes.axvline(start[0], color=report.MUTED, lw=0.8, ls=":")
     axes.text(start[0] - 0.015, 25, "first run ends", color=report.MUTED, ha="right")
     for points, offset in ((continued, 12), (without, -20)):
@@ -584,25 +611,22 @@ def draw_memory(results):
 def draw_strength(results):
     data = results["strength"]
     share = [0.0, *(100 * r[0] for r in data["rows"])]
-    figure, axes = plt.subplots(figsize=(9.2, 4.0))
-    for column, colour, marker, label in (
-        (2, report.BLUE, "o-", '"keep": the new crystal inherits the hardening'),
-        (1, report.ORANGE, "s-", '"soft": the hardening is lost'),
-    ):
-        values = [data["worked"], *(r[column] for r in data["rows"])]
-        axes.plot(share, values, marker, color=colour, label=label)
+    stress = [data["worked"], *(r[1] for r in data["rows"])]
+    figure, axes = plt.subplots(figsize=(9.2, 3.4))
+    axes.plot(share, stress, "o-", color=report.BLUE)
+    for x, y in zip(share, stress):
         axes.annotate(
-            f"{values[-1]:.0f}",
-            (share[-1], values[-1]),
-            xytext=(9, -4),
+            f"{y:.0f}",
+            (x, y),
+            xytext=(0, 9),
             textcoords="offset points",
+            ha="center",
         )
     axes.axhline(data["never_worked"], color=report.MUTED, ls="--", lw=1.2)
     axes.text(1, data["never_worked"] + 3, "never compressed", color=report.MUTED)
-    axes.set(ylim=(360, 470), xlim=(-1, 57))
+    axes.set(ylim=(360, 460), xlim=(-2, 57))
     axes.set_xlabel("points taken over by another grain (%)")
     axes.set_ylabel("stress at 0.4 % stretch (MPa)")
-    axes.legend(loc="center left", bbox_to_anchor=(0.0, 0.4))
     report.save(figure, HERE / "strength.svg")
 
 
@@ -616,8 +640,8 @@ def draw(results):
         [
             "Constitutive model",
             "One run",
-            "Two runs, history kept",
-            "Two runs, no history",
+            "Two runs, continued",
+            "Two runs, memory removed",
             "Largest difference",
         ],
         [
@@ -660,9 +684,9 @@ def draw(results):
         [
             "Second pull",
             "Border (points)",
-            "History ignored",
+            "Memory removed",
             "Region deformed alone",
-            "Cut out with its history",
+            "Cut out with its memory",
         ],
         [
             [f"along {axis}", border, *(f"{100 * e:.1f} %" for e in errors)]
@@ -674,7 +698,7 @@ def draw(results):
     tests_table = report.table(
         ["Tests", "Result"],
         [
-            ["`tests/test_history.py` (new)", report.describe(t["new"])],
+            ["`tests/test_memory.py` (new)", report.describe(t["new"])],
             ["Whole suite on the branch", report.describe(t["branch"])],
             ["Whole suite on `main`", report.describe(t["main"])],
         ],
@@ -682,14 +706,20 @@ def draw(results):
     )
     c, s, g = results["cost"], results["size"], results["strength"]
     commits = results["curve"]["commits"]
+    slower = results["cost"]["kept"] / results["cost"]["plain"] - 1
+    assert abs(slower) < 0.05, f"remembering changes the run time by {slower:.0%}"
     everything = [r["commits"] for r in results.values()]
     assert all(x == commits for x in everything), "results come from different commits"
-    assert results["unchanged"]["same"], "scripts without a history give other numbers"
+    assert results["unchanged"][
+        "same"
+    ], "scripts that don't ask to remember give other numbers"
     values = {
         "worst": report.bound(max(r[4] for r in rows)),
         "darkest": f"{100 * results['memory']['darkest']:.0f}",
-        "swing": f"{g['rows'][-1][2] - g['rows'][-1][1]:.0f}",
         "share": f"{100 * g['rows'][-1][0]:.0f}",
+        "regrown_stress": f"{g['rows'][-1][1]:.0f}",
+        "worked_stress": f"{g['worked']:.0f}",
+        "fresh_stress": f"{g['never_worked']:.0f}",
         "sideways": f"{h['sideways']:.0f}",
         "sideways_fresh": f"{h['sideways_fresh']:.0f}",
         "fields": results["unchanged"]["fields"],
@@ -697,6 +727,8 @@ def draw(results):
         "gigabytes": f"{c['bytes'] * 128**3 / 1e9:.1f}",
         "plain_seconds": f"{c['plain']:.1f}",
         "kept_seconds": f"{c['kept']:.1f}",
+        "fastest": f"{c['range'][0]:.1f}",
+        "slowest": f"{c['range'][1]:.1f}",
         "added": s["added"],
         "removed": s["removed"],
         "feature": f"`{commits['feature']}`",

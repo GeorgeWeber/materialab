@@ -2,19 +2,21 @@
 
 *An experimental feature for [Materialite](https://github.com/nasa/materialite), in [an independent fork](https://github.com/GeorgeWeber/materialab). Not part of Materialite, and not endorsed by NASA.*
 
-**A simulation should start from what the metal has already been through, so the `Material` now carries its own past.**
+**Two runs equal one run: a `Material` can now remember how it was deformed, and the next stress simulation starts from there.**
 
 ![Four views of one polycrystal. After compression every grain holds a pattern of slip. As grains grow, their moving boundaries leave white, unslipped crystal behind.](memory.png)
 
-*A polycrystal compressed by 2 %, then left to grow. Darker means more slip remembered (black is <!--v:darkest-->10<!--/v--> % or more). Growing grains leave clean, white crystal behind. The next stress simulation can start from any of these.*
+*A polycrystal compressed by 2 %, then left to grow. Darker means more slip remembered (black is <!--v:darkest-->10<!--/v--> % or more). Where a grain has grown over its neighbor, the metal is new again. The next stress simulation can start from any of these.*
 
 ## What you write
 
 ```python
-worked = material.run(compress, keep_history=True)        # ask once
-grown  = worked.run(grain_growth)                          # any model in between
-result = grown.run(pull, changed_crystals="soft")          # continues; regrown grains start soft
+rolled = material.run(roll, remember=True)   # ask once
+grown  = rolled.run(grain_growth)            # any model in between
+result = grown.run(pull)                     # starts where the metal left off
 ```
+
+One rule: where the crystal changed, the point is new material, without stress or hardening, and a warning says how many points that is. To make your own constitutive law rememberable, you add one line to it, such as `memory = ["plastic_strains", "yield_stresses"]`.
 
 ## The one equation
 
@@ -24,27 +26,27 @@ A run stopped halfway and picked up again is the same run:
 \mathrm{run}_{t \to T} \circ \mathrm{run}_{0 \to t} \;=\; \mathrm{run}_{0 \to T}
 ```
 
-It holds because the `Material` now carries all that a time step needs from the past: strain, stress, plastic strain and the hardening of each slip system.
+It holds because the `Material` carries everything a time step needs from the past, in one field called `memory`.
 
 ## Evidence
 
-![Stress against stretch. A second run that keeps the history follows the single long run. Without it, the metal starts again from zero stress.](curve.svg)
+![Stress against stretch. A second run that continues follows the single long run. With the memory removed, the metal starts again from zero stress.](curve.svg)
 
-For ten constitutive setups, one run and two agree to <!--v:worst-->3×10⁻⁶<!--/v--> at every point. Scripts that don't ask get results identical to Materialite 0.1.4, bit for bit.
+For ten constitutive setups, one run and two agree to <!--v:worst-->3×10⁻⁶<!--/v--> at every point. Scripts that don't ask to remember get results identical to Materialite 0.1.4, bit for bit.
 
 ## Limits
 
-- Only the FFT stress solver reads the history. Other models carry it along.
-- Melting and freezing have no rule yet.
-- What a regrown grain remembers is a modeling choice, not yet compared with experiments.
+- Only the FFT stress solver uses the memory. The Taylor and decoupled elasticity models warn that they ignore it.
+- A point is either new or unchanged. A crystal turned on purpose counts as new, and there is no partial softening.
+- The rule for new material has not been compared with experiments.
 
-A tested prototype at commit [`c7cf4f6`](https://github.com/GeorgeWeber/materialab/tree/c7cf4f6). A smaller interface is being tried, so expect this page to change.
+A tested prototype at commit [`4a08783`](https://github.com/GeorgeWeber/materialab/tree/4a08783).
 
 **[Measurements, details and how to try it](DETAILS.md)** · [all reports](../README.md)
 
 ## References
 
-Restarting from saved state is long established [3]. Here the state is part of the microstructure, so other models can act on it.
+Restarting from saved state is long established [3]. Here the saved state is part of the microstructure: cropping a `Material` crops it, and new grains start without it.
 
 1. H. Moulinec and P. Suquet, Computer Methods in Applied Mechanics and Engineering (1998): the FFT method. [doi:10.1016/S0045-7825(97)00218-1](https://doi.org/10.1016/S0045-7825(97)00218-1)
 2. R. A. Lebensohn, A. K. Kanjarla and P. Eisenlohr, International Journal of Plasticity 32–33, 59–69 (2012): the elasto-viscoplastic form used here. [doi:10.1016/j.ijplas.2011.12.005](https://doi.org/10.1016/j.ijplas.2011.12.005)

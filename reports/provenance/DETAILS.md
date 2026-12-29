@@ -2,74 +2,57 @@
 
 [← Back to the report](README.md)
 
-## Arguments
+## How it works
 
-| Argument of `run` | Value | Meaning |
-|---|---|---|
-| `keep_history` | not given | Continue if the `Material` has a history. Otherwise start from undeformed metal, with a warning if it already has strains. |
-| | `True` | As above, and return the history. |
-| | `False` | Start from undeformed metal and remove the history. |
-| `changed_crystals` | not given | Stop with an error if an orientation changed since the last run and the model has hardening. |
-| | `"soft"` | A new crystal grew there: keep the change of shape, lose the hardening. |
-| | `"keep"` | It is the same crystal: keep both. |
+Restarting an analysis, and carrying its state into another, is well established in engineering codes [2, 3].
 
-A constitutive model takes part by naming its state variables and by accepting starting values:
+| You write | What happens |
+|---|---|
+| `material.run(model, remember=True)` | The result has one more field, `memory`. |
+| `remembered.run(model)` | Starts from the memory and updates it. No option is needed. |
+| `remembered.remove_field("memory")` | The next run starts from undeformed material again, and warns that the material was deformed before. |
+| `forget(material, points)` | Makes those points new, for a model that remakes material without changing the crystal. |
+
+A constitutive model takes part with one line, the names of the state variables that a time step starts from:
 
 ```python
-from materialite.models.small_strain_fft.history import HARDENING, SHAPE
-
 class MyLaw:
-    history_variables = {"plastic_strains": SHAPE, "yield_stresses": HARDENING}
-
-    def initialize(self, orientations, history=None):
-        ...   # start from history["plastic_strains"] and so on, when history is given
+    memory = ["plastic_strains", "yield_stresses"]
 ```
 
-`Elastic`, `IsotropicElasticPlastic`, `ElasticViscoplastic` and `Multiphase` already do. A model without `history_variables` works as before, and stops with a clear message if it is asked to keep a history.
+`Elastic`, `IsotropicElasticPlastic`, `ElasticViscoplastic` and `Multiphase` already do. A model without this line works as before, and stops with a clear message if it is asked to remember.
 
-### Where the state is kept
+### What is remembered
 
-It is kept in ordinary fields of the `Material`, so it is cropped, plotted, saved and changed like any other field.
-
-| Field | Contents | If a new crystal grows there (`"soft"`) |
-|---|---|---|
-| `history_strain`, `history_stress`, `history_thermal_strain` | Where the last run ended | Kept |
-| `history_plastic_strains` | Permanent change of shape | Kept |
-| `history_slip_resistances` | Resistance of each slip system | Starts again |
-| `history_slip_system_shear_strains`, `history_accumulated_slip` | Slip on each system, and their total | Starts again |
-| `history_orientation` | The crystal this history belongs to | Used to notice the change |
-
-(The isotropic model keeps `yield_stresses` and `eq_plastic_strains` in place of the slip fields. An elastic model adds none.)
-
-Plastic strain is stored in the axes of the sample, $`\boldsymbol\varepsilon^{p}_{\text{sample}} = \mathbf{Q}\, \boldsymbol\varepsilon^{p}_{\text{crystal}} \mathbf{Q}^{T}`$, where $`\mathbf{Q}`$ is the orientation. A change of shape therefore keeps its meaning when a different crystal takes over the point.
+`memory` is an ordinary field of the `Material`, with one row for each point: strain, stress, stress-free strain (such as thermal strain), the rotation of the crystal, and the state of the constitutive model. Cropping a `Material` crops its memory, and saving it saves the memory.
 
 ### What a continued run means
 
-Strains count from the first run. A strain-controlled load adds to the strain the material already has. A stress-controlled component takes its value from the new load schedule in the first time step, so a component that was left under load and is now stress-free is released at once.
+Strains add up over all runs. Prescribed stresses don't: the load schedule of the last run counts, so a component that was left under load and is now stress-free is released at once. The starting values of the law, such as `slip_resistance`, only count for new material.
 
-### New crystals
+### New material
 
-When a grain grows, its crystal takes over points that belonged to a neighbor. The change of shape of that material remains, but what happens to its hardening is a modeling choice, so there is no default.
+A point is new where its crystal differs from the remembered one, or where the remembered state does not fit the law. It starts without stress in its present shape, and with the starting values of the law. Melting is one case that the rule can't see, because the same crystal may grow back, so `RosenthalSolidificationModel` calls `forget` for the points that it melts.
 
-The choice matters:
+How much new grains soften the metal:
 
-![Stress at 0.4 % stretch against the share of points taken over. With "keep" it stays nearly level. With "soft" it falls.](strength.svg)
+![Stress at 0.4 % stretch against the share of points taken over by another grain. It falls as more of the metal is new, and stays above the never compressed block in this range.](strength.svg)
 
-*One block of 60 grains, 16 × 16 × 16 points, compressed by 2 %, unloaded, coarsened for longer and longer, then stretched by 0.4 %. With <!--v:share-->51<!--/v--> % of the points taken over, the two rules differ by <!--v:swing-->42<!--/v--> MPa.*
+*One block of 60 grains, 16 × 16 × 16 points, compressed by 2 %, unloaded, coarsened for longer and longer, then stretched by 0.4 %. With <!--v:share-->51<!--/v--> % of the points taken over, the stress is <!--v:regrown_stress-->403<!--/v--> MPa, against <!--v:worked_stress-->439<!--/v--> MPa with no growth and <!--v:fresh_stress-->378<!--/v--> MPa for a block never compressed.*
 
-Published models do not all reset to zero. For example, a full-field model of recrystallization in copper lets a new grain inherit 90 % of the geometrically necessary dislocation density and all of the statistically stored density [1, Section 2.5]. A rule in between `"soft"` and `"keep"` can be applied by editing the history fields before the next run.
+Published models don't all reset a new grain completely. For example, a full-field model of recrystallization in copper lets a new grain inherit 90 % of the geometrically necessary dislocation density and all of the statistically stored density [1, Section 2.5]. This feature has no such setting.
 
 ## Measurements
 
-All of this compares the software with itself. It shows that a chain of runs behaves like one run, not that the constitutive models agree with experiments. Measured on commit <!--v:feature-->`c7cf4f6`<!--/v-->, compared with `main` at <!--v:main-->`41a99c5`<!--/v--> (Materialite 0.1.4).
+All of this compares the software with itself. It shows that a chain of runs behaves like one run, not that the constitutive models agree with experiments. Measured on commit <!--v:feature-->`4a08783`<!--/v-->, compared with `main` at <!--v:main-->`41a99c5`<!--/v--> (Materialite 0.1.4).
 
 ### Two runs against one
 
-Average stress in MPa along the pull at 0.6 % stretch, 12 × 12 × 12 points, 20 grains, tight solver tolerances. The last column is the largest difference between one run and two, at any point, in any history field, as a share of that field's largest value.
+Average stress in MPa along the pull at 0.6 % stretch, 12 × 12 × 12 points, 20 grains, tight solver tolerances. The last column is the largest difference between one run and two, at any point, in anything remembered, as a share of that quantity's largest value.
 
 <!-- auto:halves -->
 
-| Constitutive model | One run | Two runs, history kept | Two runs, no history | Largest difference |
+| Constitutive model | One run | Two runs, continued | Two runs, memory removed | Largest difference |
 | --- | --: | --: | --: | --: |
 | Elastic | 1273.1 | 1273.1 | 636.6 | 5×10⁻⁹ |
 | Crystal, Voce hardening | 376.7 | 376.7 | 345.3 | 2×10⁻⁶ |
@@ -90,8 +73,8 @@ Average stress in MPa along the pull at 0.6 % stretch, 12 × 12 × 12 points, 20
 
 | Case | Result |
 | --- | :-- |
-| Stretch direction turns from z to x halfway | same as one run, within 6×10⁻⁶ |
-| Stress-controlled load, in 2 runs | same as one run, within 5×10⁻⁸ |
+| Stretch direction turns from z to x halfway | same as one run, within 2×10⁻⁵ |
+| Stress-controlled load, in 2 runs | same as one run, within 6×10⁻⁸ |
 | Strain cycle, in 4 runs | same as one run, within 2×10⁻⁵ |
 | Solver's default tolerances instead of tight ones | same as one run, within 9×10⁻⁵ |
 | Material pickled and loaded between runs | identical |
@@ -102,14 +85,14 @@ Changing which sides are free between runs also works, which a single run cannot
 
 ### Nothing changes unless you ask
 
-Ten constitutive setups, run twice in a row without `keep_history`, give <!--v:fields-->38<!--/v--> stress and strain fields that are identical to `main`, bit for bit.
+Ten constitutive setups, run twice in a row without `remember`, give <!--v:fields-->38<!--/v--> stress and strain fields that are identical to `main`, bit for bit.
 
 <!-- auto:tests -->
 
 | Tests | Result |
 | --- | :-- |
-| `tests/test_history.py` (new) | 20 passed |
-| Whole suite on the branch | 414 passed, 2 failed, 2 errors, 2 skipped |
+| `tests/test_memory.py` (new) | 17 passed |
+| Whole suite on the branch | 411 passed, 2 failed, 2 errors, 2 skipped |
 | Whole suite on `main` | 394 passed, 2 failed, 2 errors, 2 skipped |
 
 <!-- /auto -->
@@ -118,11 +101,11 @@ Ten constitutive setups, run twice in a row without `keep_history`, give <!--v:f
 
 ### Cutting a region out of a deformed block
 
-A region cut from a deformed block keeps its history, so it can be studied on its own. To measure the error, a 32 × 32 × 32 block is stretched by 1 %, and then again by 0.5 %. The reference is the whole block doing both. The other runs do the second stretch on a smaller region around the central 12 × 12 × 12 points, where the error in stress is measured (mean norm of the difference over mean norm of the stress, averaged over two blocks, grains about 6 points wide).
+A region cut from a deformed block keeps its memory, so it can be studied on its own. To measure the error, a 32 × 32 × 32 block is stretched by 1 %, and then again by 0.5 %. The reference is the whole block doing both. The other runs do the second stretch on a smaller region around the central 12 × 12 × 12 points, where the error in stress is measured (mean norm of the difference over mean norm of the stress, averaged over two blocks, grains about 6 points wide).
 
 <!-- auto:cut -->
 
-| Second pull | Border (points) | History ignored | Region deformed alone | Cut out with its history |
+| Second pull | Border (points) | Memory removed | Region deformed alone | Cut out with its memory |
 | --- | --: | --: | --: | --: |
 | along z | 2 | 29.6 % | 25.8 % | 20.9 % |
 | along z | 4 | 24.3 % | 18.0 % | 13.8 % |
@@ -133,31 +116,31 @@ A region cut from a deformed block keeps its history, so it can be studied on it
 
 <!-- /auto -->
 
-Along z, the region cut out with its history is closer to the whole block than the region deformed alone. Along x, the two are within half a point of each other. Dropping the history is worse than both in every row. What error remains comes largely from the missing surroundings: a region deformed alone has it too, and it shrinks as the border grows.
+Along z, the region cut out with its memory is closer to the whole block than the region deformed alone. Along x, the two are within half a point of each other. Removing the memory is worse than both in every row. What error remains comes largely from the missing surroundings: a region deformed alone has it too, and it shrinks as the border grows.
 
 ### Cost
 
 | Cost | Measured |
 |---|---|
 | Memory | <!--v:bytes-->464<!--/v--> bytes per point for crystal plasticity, against 96 for stress and strain. For 128 × 128 × 128 points that is <!--v:gigabytes-->1.0<!--/v--> GB. |
-| Run time, 32 × 32 × 32 points | <!--v:kept_seconds-->7.8<!--/v--> s keeping the history, <!--v:plain_seconds-->7.4<!--/v--> s without (median of 3 runs, one machine) |
-| Code | <!--v:added-->341<!--/v--> lines added and <!--v:removed-->29<!--/v--> removed in `materialite/` |
+| Run time, 32 × 32 × 32 points | No difference beyond the noise: <!--v:kept_seconds-->6.6<!--/v--> s remembering, <!--v:plain_seconds-->6.6<!--/v--> s without (medians of 7 runs each, single runs from <!--v:fastest-->5.7<!--/v--> to <!--v:slowest-->6.9<!--/v--> s, one machine) |
+| Code | <!--v:added-->199<!--/v--> lines added and <!--v:removed-->1<!--/v--> removed in `materialite/` |
 
 ## Limits
 
-- Only `SmallStrainFFT` reads and updates the history. The Taylor model and the decoupled elasticity model ignore it, and grain growth and laser models carry the fields along without acting on them.
-- A changed crystal is noticed by its orientation. A neighbor with the same orientation that takes over a point goes unnoticed.
-- Melting and freezing have no rule yet. A point that needs state it never had stops the run with an error.
-- "Same as one run" assumes the same time steps and applies to within the solver's tolerances.
+- Only `SmallStrainFFT` reads and updates the memory. The Taylor model and the decoupled elasticity model warn and ignore it, and the GPU laser model refuses a material that has one.
+- A point is either new or unchanged. A crystal turned on purpose counts as new, and hardening cannot be lowered in part.
+- A change between two phases that have the same kind of law and the same orientation goes unnoticed.
+- "Same as one run" assumes the same time steps, and holds to within the solver's tolerances.
 - Nothing larger than 32 × 32 × 32 points was tried. Memory is counted from array sizes, not measured in a running process.
-- The `"soft"` and `"keep"` rules have not been compared with experiments.
+- The rule for new material has not been compared with experiments.
 
 ## How to try it
 
 ```bash
 git clone https://github.com/GeorgeWeber/materialab
 cd materialab
-git checkout c7cf4f6
+git checkout 4a08783
 pip install -e .
 ```
 
@@ -190,10 +173,12 @@ def pull(start, end):
     return SmallStrainFFT(schedule, start_time=start, end_time=end,
                           initial_time_increment=0.001, constitutive_model=law)
 
-first = material.run(pull(0.0, 0.003), keep_history=True)
+first = material.run(pull(0.0, 0.003), remember=True)
 second = first.run(pull(0.003, 0.006))  # continues from the first
 print(second.extract("stress").mean().cartesian[2, 2], "MPa")
 ```
+
+A longer walk through, with grain growth between two runs, is in the demo notebook [`remembering.ipynb`](https://github.com/GeorgeWeber/materialab/blob/4a08783/docs/_sources/demos/remembering.ipynb).
 
 To rebuild every figure, table and number on this page (about 15 minutes on 4 cores), check out the `reports` branch with `main` and `feature/continue-steps` fetched, and run:
 

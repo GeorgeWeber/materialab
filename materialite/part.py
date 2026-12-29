@@ -67,7 +67,8 @@ class Part:
         Calculate the points in these ranges, including both ends.
 
         The region is calculated with more and more of its surroundings, until what is
-        added acts on every side of the calculated box, but no longer on the region.
+        added acts on every side of the calculated box, but no longer on the region. One
+        more growth has to confirm that.
 
         A step that feels the whole box, such as a simulation of stress, raises an
         error. Crop first, then run it on the Material.
@@ -94,32 +95,31 @@ class Part:
         if not self._steps:
             return self._calculate(first, last)
 
-        border, times_settled = 4, 0
+        border, times_same, settled = 4, 0, False
         box = self._calculate(first - border, last + border)
-        for new_border in (6, 9, 13, 19, 28, 42):
+        for new_border in (6, 6, 9, 13, 19, 28, 42, 60):
             new_box = self._calculate(first - new_border, last + new_border)
             changes = _get_changes(box, _trim(new_box, new_border - border))
+            changed = sum(changes.values())
             _check_that_steps_are_local(changes)
-            if border == 4:
-                again = self._calculate(first - border, last + border)
-                if np.any(sum(_get_changes(box, again).values())):
+            if new_border == border:
+                if np.any(changed):
                     raise ValueError(
                         "A step gives another result each time it runs. Its random numbers have to come from the luck of the points (see reroll)."
                     )
-            inner = (slice(border, -border),) * 3
-            unsettled = [label for label, c in changes.items() if np.any(c[inner])]
-            times_settled = 0 if unsettled else times_settled + 1
-            changed = sum(changes.values())
-            reaches_all_sides = all(
+                continue
+            is_same = not np.any(changed[(slice(border, -border),) * 3])
+            times_same = times_same + 1 if is_same else 0
+            box, border = new_box, new_border
+            if settled and is_same:
+                break
+            settled = is_same and all(
                 changed.take(side, axis).any() for axis in range(3) for side in (0, -1)
             )
-            box, border = new_box, new_border
-            if times_settled and reaches_all_sides:
-                break
         else:
-            if times_settled < 2:  # steps that don't look around never reach the sides
+            if times_same < 2:  # steps that don't look around never reach the sides
                 raise ValueError(
-                    f"The region still changes with a border of {border} points (fields: {unsettled}). A step may depend on the size of the box, such as with a fixed number of grains, or use the same random numbers in any box."
+                    f"The region still changes with a border of {border} points. Its grains may be much larger than the region. Or a step may depend on the size of the box, such as with a fixed number of grains, or use the same random numbers in any box."
                 )
         return _trim(box, border)
 

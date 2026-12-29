@@ -24,3 +24,4 @@ from .solidification_conditions import (
     RosenthalTemperature,
     SolidificationConditions,
 )
+from .solidification_model import SolidificationModel

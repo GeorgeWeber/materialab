@@ -1,0 +1,399 @@
+# Copyright 2025 United States Government as represented by the Administrator of the
+# National Aeronautics and Space Administration.  All Rights Reserved.
+#
+# The Materialite platform is licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+"""
+Grain growth during solidification, as a cellular automaton.
+
+Each point at the solidification front carries the growth envelope of its grain: an
+octahedron whose six corners point along the <100> directions of the crystal, the
+fast growth directions of a cubic metal. The envelope grows at the speed of a
+dendrite tip, and a liquid neighbor joins the grain when the envelope reaches its
+centre. This is the decentered octahedron method of Gandin and Rappaz [1]_. A grain
+grows along its crystal directions and not along the grid.
+
+References
+----------
+.. [1] Ch.-A. Gandin and M. Rappaz, "A 3D cellular automaton algorithm for the
+   prediction of dendritic grain growth", Acta Materialia 45, 2187-2195, 1997.
+"""
+
+import warnings
+
+import numpy as np
+from materialite.models.memory import forget
+from materialite.models.model import Model
+from materialite.tensor import Orientation
+
+_SOLID, _LIQUID, _FRONT = 0, 1, 2
+_OFFSETS = np.array(
+    [
+        (i, j, k)
+        for i in (-1, 0, 1)
+        for j in (-1, 0, 1)
+        for k in (-1, 0, 1)
+        if (i, j, k) != (0, 0, 0)
+    ]
+)
+# Nearest neighbors first, so a point at the edge of the melt takes after its nearest
+_OFFSETS = _OFFSETS[np.argsort(np.sum(_OFFSETS**2, axis=1), kind="stable")]
+
+
+class SolidificationModel(Model):
+    """
+    Grow grains into the melted part of a Material as it solidifies.
+
+    The material that never melted keeps its grains. Where melted material touches
+    it, its grains grow back into the melt with their own orientation (epitaxial
+    growth). A grain whose <100> direction is far from the direction in which the
+    liquid cools must grow at a larger undercooling to keep up, falls behind, and is
+    overgrown by better aligned neighbors.
+
+    The thermal conditions come from ``SolidificationConditions``. After a point has
+    cooled to the liquidus, its undercooling is its cooling rate times the time
+    since. The temperature is not changed by the growth.
+
+    Parameters
+    ----------
+    tip_speed : callable
+        Growth speed in m/s of a dendrite tip for an array of undercoolings in K. It
+        must not decrease with undercooling.
+    step_fraction : float, default 0.2
+        The largest part of a grid spacing that an envelope may grow in one time
+        step.
+    grain_label : str, default "grain"
+        Field with the grain number of each point.
+    orientation_label : str, default "orientation"
+        Field with the crystal orientation of each point.
+
+    Notes
+    -----
+    The Material needs the fields ``liquidus_time`` and ``cooling_rate`` of
+    ``SolidificationConditions``. A point is melted if it has a liquidus time. Only
+    its last solidification with known conditions is modeled: a point that only ever
+    froze in a jump of the temperature source, such as the end of a scan, counts as
+    not melted and keeps its grain.
+
+    The returned Material has new grains and orientations in the melted points, and
+    two new fields: ``capture_time``, the time in s at which each melted point became
+    solid, and ``capture_undercooling``, its undercooling in K at that time. Both are
+    NaN where the material did not melt. A high capture undercooling marks a place
+    where the front fell behind the liquidus.
+
+    A melted point that no grain can reach, such as melt with no solid around it,
+    stays liquid: its grain number is -1 and a warning says how many there are.
+    """
+
+    def __init__(
+        self,
+        tip_speed,
+        step_fraction=0.2,
+        grain_label="grain",
+        orientation_label="orientation",
+    ):
+        self.tip_speed = tip_speed
+        self.step_fraction = step_fraction
+        self.grain_label = grain_label
+        self.orientation_label = orientation_label
+
+    def run(self, material):
+        labels = [self.grain_label, self.orientation_label]
+        self.verify_material(material, labels + ["liquidus_time", "cooling_rate"])
+        liquidus_time = _last_event(material.extract("liquidus_time"))
+        cooling_rate = _last_event(material.extract("cooling_rate"))
+        melted = np.isfinite(liquidus_time) & np.isfinite(cooling_rate)
+        grains = np.array(material.extract(self.grain_label))
+        rotations = material.extract(self.orientation_label).rotation_matrix
+
+        crystal, capture_time, capture_undercooling = grow_grains(
+            dimensions=material.dimensions,
+            spacing=material.spacing,
+            melted=melted,
+            liquidus_time=liquidus_time,
+            cooling_rate=cooling_rate,
+            rotations=rotations,
+            tip_speed=self.tip_speed,
+            step_fraction=self.step_fraction,
+        )
+        still_liquid = crystal < 0
+        if np.any(still_liquid):
+            warnings.warn(
+                f"{np.sum(still_liquid)} melted points were not reached by any grain "
+                "and are returned with grain -1."
+            )
+        source = np.where(still_liquid, 0, crystal)
+        new_grains = np.where(still_liquid, -1, grains[source])
+        new_rotations = np.where(
+            still_liquid[:, np.newaxis, np.newaxis], rotations, rotations[source]
+        )
+        return forget(material, melted).create_fields(
+            {
+                self.grain_label: new_grains,
+                self.orientation_label: Orientation(new_rotations, "p"),
+                "capture_time": capture_time,
+                "capture_undercooling": capture_undercooling,
+            }
+        )
+
+
+def grow_grains(
+    dimensions,
+    spacing,
+    melted,
+    liquidus_time,
+    cooling_rate,
+    rotations,
+    tip_speed,
+    step_fraction=0.2,
+    seeds=(),
+):
+    """
+    Grow crystals into the melted points of a regular grid.
+
+    Parameters
+    ----------
+    dimensions, spacing : array_like
+        Number of points and distance between them along x, y and z.
+    melted : ndarray of bool
+        Points that were liquid and will solidify.
+    liquidus_time, cooling_rate : ndarray
+        For each melted point, the time in s at which it cools to the liquidus and
+        its cooling rate in K/s from then on.
+    rotations : ndarray, shape (num_points, 3, 3)
+        Rotation matrix of the crystal at each point. Its columns are the crystal
+        axes. Only those of points that are not melted, and of seeds, are used.
+    tip_speed : callable
+        Growth speed in m/s for an array of undercoolings in K.
+    step_fraction : float
+        The largest part of a grid spacing an envelope may grow in one time step.
+    seeds : sequence of int
+        Melted points that start a crystal of their own, with the rotation given for
+        them, when they reach the liquidus.
+
+    Returns
+    -------
+    crystal : ndarray of int
+        For each point, the point whose crystal it has now: itself where the
+        material did not melt, and -1 where it is still liquid.
+    capture_time, capture_undercooling : ndarray
+        Time and undercooling at which each melted point became solid.
+    """
+    dimensions = np.asarray(dimensions).astype(int)
+    spacing = np.asarray(spacing, dtype=float)
+    num_points = int(np.prod(dimensions))
+    melted = np.asarray(melted, dtype=bool)
+    seeds = np.asarray(seeds, dtype=int)
+    liquidus_time = np.where(melted, liquidus_time, np.nan)
+    cooling_rate = np.where(melted, cooling_rate, np.nan)
+    smallest = np.min(spacing)
+    # No envelope needs to reach further than the furthest neighbor
+    reach = np.linalg.norm(spacing)
+
+    state = np.where(melted, _LIQUID, _SOLID).astype(np.int8)
+    crystal = np.where(melted, -1, np.arange(num_points))
+    centers = np.zeros((num_points, 3))
+    sizes = np.zeros(num_points)
+    capture_time = np.full(num_points, np.nan)
+    capture_undercooling = np.full(num_points, np.nan)
+    grid = _Grid(dimensions, spacing)
+
+    def undercooling(points, time):
+        return np.maximum(cooling_rate[points] * (time - liquidus_time[points]), 0.0)
+
+    # Melted points that start to grow when they reach the liquidus: those next to
+    # material that did not melt, which take its crystal, and the seeds
+    edge, edge_parents = _find_edge_of_melt(grid, state)
+    # A seed at the edge of the melt is a seed, not a part of its neighbor
+    keep = ~np.isin(edge, seeds)
+    starters = np.concatenate([edge[keep], seeds])
+    parents = np.concatenate([edge_parents[keep], seeds])
+    order = np.argsort(liquidus_time[starters], kind="stable")
+    starters, parents = starters[order], parents[order]
+    num_started = 0
+
+    front = np.empty(0, dtype=int)
+    time = np.nanmin(liquidus_time) if np.any(melted) else 0.0
+    step = np.inf
+    while True:
+        # Start the points that have reached the liquidus
+        end = np.searchsorted(liquidus_time[starters], time, side="right")
+        new = starters[num_started:end]
+        new_parents = parents[num_started:end]
+        num_started = end
+        still = state[new] == _LIQUID
+        new, new_parents = new[still], new_parents[still]
+        state[new] = _FRONT
+        crystal[new] = new_parents
+        centers[new] = grid.get_positions(new)
+        sizes[new] = 0.0
+        capture_time[new] = liquidus_time[new]
+        capture_undercooling[new] = 0.0
+        front = np.concatenate([front, new])
+
+        if len(front) == 0:
+            if num_started == len(starters):
+                break
+            time = liquidus_time[starters[num_started]]
+            continue
+
+        # The longest step in which no envelope grows too far
+        waiting = starters[num_started:]
+        growing = np.concatenate([front, waiting[state[waiting] == _LIQUID]])
+        step = 2 * step if np.isfinite(step) else _first_step(
+            tip_speed, undercooling, growing, time, smallest * step_fraction
+        )
+        while (
+            np.max(tip_speed(undercooling(growing, time + step))) * step
+            > step_fraction * smallest
+        ):
+            step = step / 2
+        if num_started < len(starters):
+            # Not far past the next point that starts to grow
+            next_start = liquidus_time[starters[num_started]]
+            step = min(step, max(next_start - time, 0.0) + 0.5 * step)
+
+        speed = 0.5 * (
+            tip_speed(undercooling(front, time))
+            + tip_speed(undercooling(front, time + step))
+        )
+        sizes[front] += speed * step
+        time = time + step
+
+        # Liquid neighbors below the liquidus whose centre an envelope has reached
+        captors, captured, depth, local = [], [], [], []
+        has_liquid = np.zeros(len(front), dtype=bool)
+        front_rotations = rotations[crystal[front]]
+        for offset in _OFFSETS:
+            neighbors, exists = grid.get_neighbors(front, offset)
+            liquid = exists & (state[neighbors] == _LIQUID)
+            has_liquid |= liquid
+            index = np.nonzero(liquid)[0]
+            index = index[liquidus_time[neighbors[index]] <= time]
+            if len(index) == 0:
+                continue
+            separation = grid.get_positions(neighbors[index]) - centers[front[index]]
+            # In the axes of the crystal
+            in_crystal = np.einsum("pji, pj -> pi", front_rotations[index], separation)
+            inside = sizes[front[index]] - np.sum(np.abs(in_crystal), axis=1)
+            reached = inside > 0
+            captors.append(front[index[reached]])
+            captured.append(neighbors[index[reached]])
+            depth.append(inside[reached])
+            local.append(in_crystal[reached])
+        # A point with no liquid left around it has done its growing
+        state[front[~has_liquid]] = _SOLID
+        front = front[has_liquid]
+        if sum(len(points) for points in captured) == 0:
+            continue
+        captors, captured = np.concatenate(captors), np.concatenate(captured)
+        depth, local = np.concatenate(depth), np.concatenate(local)
+        # A point reached by several envelopes joins the one that reached it first:
+        # the one it is deepest in
+        order = np.lexsort((captors, -depth, captured))
+        first = np.ones(len(order), dtype=bool)
+        first[1:] = captured[order][1:] != captured[order][:-1]
+        chosen = order[first]
+        captors, captured, local = captors[chosen], captured[chosen], local[chosen]
+
+        new_sizes, new_centers = _get_new_envelopes(local, sizes[captors], reach)
+        centers[captured] = centers[captors] + np.einsum(
+            "pij, pj -> pi", rotations[crystal[captors]], new_centers
+        )
+        sizes[captured] = new_sizes
+        crystal[captured] = crystal[captors]
+        state[captured] = _FRONT
+        capture_time[captured] = time
+        capture_undercooling[captured] = undercooling(captured, time)
+        front = np.concatenate([front, captured])
+
+    state[state == _FRONT] = _SOLID
+    return crystal, capture_time, capture_undercooling
+
+
+def _get_new_envelopes(local, sizes, reach):
+    """
+    The envelope of a point that was just captured.
+
+    ``local`` is the centre of the captured point seen from the centre of the envelope
+    that captured it, in crystal axes, and ``sizes`` the half diagonal of that
+    envelope. The new envelope shares the corner of the old one that is nearest to the
+    captured point, so the grain keeps its outline there, and is no larger than needed
+    to reach the neighbors of the point. Returns its half diagonal and its centre,
+    seen from the old centre in crystal axes.
+    """
+    signs = np.where(local < 0, -1.0, 1.0)
+    # Fold into the octant with the face x + y + z = size, and drop onto that face
+    folded = np.abs(local)
+    on_face = folded + ((sizes - folded.sum(axis=1)) / 3)[:, np.newaxis]
+    nearest = np.argmax(on_face, axis=1)
+    rows = np.arange(len(local))
+    edge = np.sqrt(2) * sizes
+    new_edge = np.zeros(len(local))
+    for shift in (1, 2):
+        other = (nearest + shift) % 3
+        # Where the point on the face falls along the edge from the nearest corner
+        part = (on_face[rows, other] - on_face[rows, nearest] + sizes) / (2 * sizes)
+        to_nearest, to_other = part * edge, (1 - part) * edge
+        half = 0.5 * (np.minimum(to_nearest, reach) + np.minimum(to_other, reach))
+        new_edge = np.maximum(new_edge, 2 * half)
+    new_sizes = new_edge / np.sqrt(2)
+    new_centers = np.zeros_like(local)
+    new_centers[rows, nearest] = signs[rows, nearest] * (sizes - new_sizes)
+    return new_sizes, new_centers
+
+
+def _first_step(tip_speed, undercooling, points, time, distance):
+    # Long enough for the fastest envelope to grow the distance, to within a factor 2
+    step = 1.0e-12
+    while np.max(tip_speed(undercooling(points, time + step))) * step < distance:
+        step = 2 * step
+        if step > 1.0e6:
+            raise ValueError("The tip speed is zero at every undercooling reached.")
+    return step
+
+
+def _find_edge_of_melt(grid, state):
+    """Liquid points with a solid neighbor, and the nearest such neighbor of each."""
+    liquid = np.nonzero(state == _LIQUID)[0]
+    parents = np.full(len(liquid), -1)
+    for offset in _OFFSETS:
+        neighbors, exists = grid.get_neighbors(liquid, offset)
+        found = exists & (state[neighbors] == _SOLID) & (parents < 0)
+        parents[found] = neighbors[found]
+    at_edge = parents >= 0
+    return liquid[at_edge], parents[at_edge]
+
+
+def _last_event(values):
+    """The last value of each point that is not NaN, from a points by events field."""
+    values = np.asarray(getattr(values, "components", values), dtype=float)
+    if values.ndim == 1:
+        return values
+    last = np.full(len(values), np.nan)
+    for column in values.T:
+        last = np.where(np.isfinite(column), column, last)
+    return last
+
+
+class _Grid:
+    def __init__(self, dimensions, spacing):
+        self.dimensions = dimensions
+        self.spacing = spacing
+
+    def get_positions(self, points):
+        ids = np.column_stack(np.unravel_index(points, self.dimensions))
+        return ids * self.spacing
+
+    def get_neighbors(self, points, offset):
+        ids = np.column_stack(np.unravel_index(points, self.dimensions)) + offset
+        exists = np.all((ids >= 0) & (ids < self.dimensions), axis=1)
+        ids = np.where(exists[:, np.newaxis], ids, 0)
+        return np.ravel_multi_index(ids.T, self.dimensions), exists

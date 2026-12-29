@@ -438,20 +438,22 @@ class ConvolutionModel(Model):
 
     def _warn_if_z_range_is_shallow(self, material, laser):
         dx = material.spacing[0]
-        # The window is the z_range voxels below the current layer, cut off at
-        # the bottom of the domain. Use the highest layer in the path.
+        # The window is the z_range voxels below the current layer, cut off at the
+        # top and at the bottom of the material. Use the highest layer in the path.
         top_layer = int(np.round((np.max(laser.z_pos) - material.origin[2]) / dx))
-        top_layer = min(top_layer, material.dimensions[2])
         if self.z_range >= top_layer:
-            return None  # the window reaches the bottom of the domain
+            return None  # the window reaches the bottom of the material
 
-        window_depth = self.z_range * dx
+        # A layer above the material leaves that much less of the window inside it
+        voxels_above = max(top_layer - material.dimensions[2], 0)
+        window_depth = max(self.z_range - voxels_above, 0) * dx
         beam_diameter = 2 * max(laser.beam_x_radius, laser.beam_y_radius)
-        transit_time = beam_diameter / laser.laser_velocity
+        transit_time = beam_diameter / _scan_speed(laser)
         required_depth = 2 * np.sqrt(4 * self.thermal_diffusivity * transit_time)
 
         if window_depth < required_depth:
-            suggested = min(int(np.ceil(required_depth / dx)), top_layer)
+            suggested = int(np.ceil(required_depth / dx)) + voxels_above
+            suggested = min(suggested, top_layer)
             warnings.warn(
                 f"z_range={self.z_range} voxels gives a thermal window "
                 f"{window_depth * 1e6:.0f} um deep, but heat penetrates about "
@@ -461,6 +463,20 @@ class ConvolutionModel(Model):
                 UserWarning,
             )
         return None
+
+
+def _scan_speed(laser):
+    """The speed of the beam along its path while it is on [m/s].
+
+    Taken from the path itself, because an imported path need not move at the
+    laser_velocity the LaserBeam was made with.
+    """
+    distance = np.hypot(np.diff(laser.x_pos), np.diff(laser.y_pos))
+    duration = np.diff(laser.time)
+    moving = (np.asarray(laser.beam_power)[1:] > 0) & (duration > 0) & (distance > 0)
+    if not np.any(moving):
+        return laser.laser_velocity
+    return float(np.median(distance[moving] / duration[moving]))
 
 
 class Domain:
@@ -992,6 +1008,14 @@ class LaserBeam:
         )
 
     def heat_input(self, x, y, z, voxel_volume=None):
+        """The heat the beam puts into each point of a grid [W/m^3].
+
+        x, y and z must be the coordinates of a regular 3D grid, as np.meshgrid
+        gives with indexing="ij": three arrays of one shape, where x changes only
+        along the first axis, y along the second and z along the third. The beam
+        is worked out along each axis on its own, so points in another order, or
+        1D lists of points, give a wrong result.
+        """
         # The volume of one point of the grid that x, y and z belong to. The
         # spacing the laser was built with is only right for that grid.
         if voxel_volume is None:

@@ -203,6 +203,85 @@ def test_sample_from_an_endless_block():
     assert np.all(first.extract("luck") != second.extract("luck"))
 
 
+def make_part(shape=None, spacing=1, seed=3, sweeps=2, noise=0.0):
+    def add_field(material):
+        noises = 1 + noise * (material.extract("luck") - 0.5)
+        temperature = (300 + material.extract("z") / 7) * noises
+        return material.create_fields({"temperature": temperature})
+
+    part = Part(shape, spacing, seed).run(make_grains, size=6).run(grow, sweeps=sweeps)
+    return part.run(lambda m: m.assign_random_orientations("grain")).run(add_field)
+
+
+def test_fingerprint_is_the_same_with_any_computer_and_version():
+    # If this fails, parts that people have shared are no longer the same
+    assert make_part().fingerprint() == "e3b0-cc94-7e3e-5cbf"
+
+
+def test_fingerprint_shows_what_changed():
+    def compare(**changes):
+        other = make_part(**({"shape": shape} | changes)).fingerprint()
+        return [a == b for a, b in zip(original.split("-"), other.split("-"))]
+
+    shape = pv.Box([0, 200, 0, 100, 0, 100]).triangulate().subdivide(2)
+    original = make_part(shape).fingerprint()
+    assert compare() == [True, True, True, True]
+    assert compare(noise=1e-12) == [True, True, True, True]
+    assert compare(noise=1e-2) == [True, False, False, False]
+    assert compare(seed=4) == [True, False, False, False]
+    assert compare(sweeps=2.002) == [True, False, False, False]
+    assert compare(spacing=1.001) == [True, False, False, False]
+    dented = shape.copy()
+    dented.points[40, 2] += 1
+    assert not compare(shape=dented)[0]
+
+
+def test_fingerprint_of_a_left_and_a_right_twist():
+    fingerprints = []
+    for twist in (0.3, -0.3):
+        shape = pv.Box([-5, 5, -5, 5, -5, 5]).triangulate()
+        x, y, z = shape.points.T
+        angle = twist * (z > 0)
+        turned = [x * np.cos(angle) - y * np.sin(angle)]
+        turned += [x * np.sin(angle) + y * np.cos(angle), z]
+        shape.points = np.transpose(turned)
+        fingerprints.append(Part(shape).fingerprint()[:4])
+    assert fingerprints[0] != fingerprints[1]
+
+
+def test_fingerprint_looks_where_the_part_is(monkeypatch):
+    def heat(material, temperature):
+        temperatures = np.where(material.extract("inside"), temperature, 20)
+        return material.create_fields({"temperature": temperatures})
+
+    shape = pv.Cylinder(direction=(1, 1, 1), radius=20, height=1500)
+    shape = shape.triangulate().clean()
+    cold, hot = [Part(shape).run(heat, temperature=t) for t in (30, 31)]
+    cold, hot = [part.fingerprint().split("-") for part in (cold, hot)]
+    assert [a == b for a, b in zip(cold, hot)] == [True, False, False, False]
+    monkeypatch.setattr(Part, "_check_inside", lambda *_: False)
+    with pytest.raises(ValueError, match="inside the shape"):
+        Part(shape, spacing=1000).fingerprint()
+
+
+def test_fingerprint_of_a_shape_from_file(tmp_path):
+    shape = pv.Sphere(radius=30)
+    shape.save(tmp_path / "sphere.stl")
+    part = make_part(str(tmp_path / "sphere.stl"))
+    assert part.fingerprint() == make_part(shape).fingerprint()
+
+
+def test_fingerprint_of_fields_without_numbers():
+    def add(material, first):
+        values = np.full(material.num_points, first, dtype=object)
+        values[1::2] = "liquid"
+        cracks = np.where(material.extract("x_id") > 3, np.nan, 0.0)
+        return material.create_fields({"phase": values, "cracks": cracks})
+
+    solid, powder = [Part().run(add, first=first) for first in ("solid", "powder")]
+    assert solid.fingerprint() == solid.fingerprint() != powder.fingerprint()
+
+
 def test_region_outside_the_shape():
     part = Part(pv.Cube(x_length=4, y_length=4, z_length=4), spacing=0.25)
     with pytest.raises(ValueError, match="outside the shape"):

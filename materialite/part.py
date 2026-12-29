@@ -11,6 +11,7 @@
 # specific language governing permissions and limitations under the License.
 
 
+import hashlib
 import warnings
 
 import numpy as np
@@ -143,8 +144,7 @@ class Part:
         """
         rng = np.random.default_rng(seed)
         num_steps = int(np.floor(size / self.spacing + 1e-6))
-        bounds = self.shape.bounds if self.shape else [0, 1e6 * self.spacing] * 3
-        low, high = np.reshape(bounds, (3, 2)).T / self.spacing
+        low, high = self._get_limits()
         high = np.maximum(high - num_steps, low)
         for _ in range(num_regions):
             for _ in range(1000):
@@ -154,6 +154,54 @@ class Part:
             else:
                 raise ValueError(f"No place for this cube. {self._describe()}")
             yield self.crop(*np.transpose([first, first + num_steps]) * self.spacing)
+
+    def fingerprint(self):
+        """
+        Get a short text that changes when the part does.
+
+        A short script is enough to share a part of any size. Put the fingerprint in it,
+        and anyone can check that they get the same part, with their computer and their
+        versions of Python and its libraries.
+
+        The first four characters follow from the shape, and each other four from all
+        fields in a box of 32 x 32 x 32 points at a random place in the part. Rounding
+        errors don't change them. A difference that isn't in any of these boxes isn't
+        noticed.
+
+        Returns
+        -------
+        str
+
+        Examples
+        --------
+        >>> part.fingerprint()
+        '5b0c-91f2-0d3e-77a4'
+        """
+        shape = {}
+        if self.shape:
+            # Order of the points along three arbitrary directions
+            directions = reroll(np.arange(9) / 9, 0).reshape(3, 3)
+            points = self.shape.points[:, :, None] * directions
+            shape["points"] = np.sort(np.sum(points, axis=1), axis=0)
+        parts = [_hash_fields(shape)]
+        low, high = self._get_limits()
+        high = np.maximum(high - 31, low)
+        for place in range(10_000):
+            chances = reroll(reroll(0.0, place), np.arange(3))
+            first = np.round(low + chances * (high - low)).astype(int)
+            if np.any(self._check_inside(first, first + 31)):
+                box = self._calculate(first, first + 31)
+                fields = {label: _get_array(box, label) for label in box.get_fields()}
+                parts.append(_hash_fields(fields))
+            if len(parts) == 4:
+                return "-".join(parts)
+        raise ValueError(
+            f"Too few places inside the shape were found. {self._describe()}"
+        )
+
+    def _get_limits(self):
+        bounds = self.shape.bounds if self.shape else [0, 1e6 * self.spacing] * 3
+        return np.reshape(bounds, (3, 2)).T / self.spacing
 
     def _describe(self):
         bounds = np.round(self.shape.bounds, 3).tolist() if self.shape else "none"
@@ -219,6 +267,25 @@ def _get_changes(old, new):
             change = np.any(a != b, axis=1).astype(float)
         changes[label] = change.reshape(old.dimensions)
     return changes
+
+
+def _hash_fields(fields):
+    text = []
+    for label in sorted(fields):
+        values = np.asarray(fields[label])
+        if values.dtype.kind == "f":
+            # Random weights, so that a sum shows a change at any point. A sum is hardly
+            # ever at the edge where a rounding error would change its last digit
+            values = values.reshape(len(values), -1).astype(float)
+            num_finite = np.isfinite(values).sum()
+            values = np.nan_to_num(values, posinf=0.0, neginf=0.0)
+            weights = reroll(np.arange(len(values)) / len(values), 0) / len(values)
+            size = np.sqrt(np.sum(weights * np.sum(values**2, axis=1)))
+            sums = np.sum(weights[:, None] * values, axis=0) / (size or 1.0)
+            sums = np.round(sums * 1e6).astype(np.int64)
+            values = np.array([f"{size:.6g}", num_finite, *sums])
+        text.append(f"{label} {values.tolist()}")
+    return hashlib.sha256("\n".join(text).encode()).hexdigest()[:4]
 
 
 def _get_array(material, label):

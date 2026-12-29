@@ -208,3 +208,18 @@ def test_a_short_path_does_not_shorten_later_runs():
     model.run(material, small_laser(material), "temperature")
 
     assert max(model.temperature_history) == 40
+
+
+def test_a_run_without_history():
+    material = small_block()
+    laser = small_laser(material)
+    model = ConvolutionModel(
+        time_steps=20, z_range=8, save_history=False, progress_bar=False
+    )
+
+    result = model.run(material, laser, "temperature")
+
+    np.testing.assert_array_equal(
+        result.extract("temperature"), small_run(material, laser)
+    )
+    assert result.state["temperature_history"] == {}

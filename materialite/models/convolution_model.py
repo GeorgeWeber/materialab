@@ -145,11 +145,11 @@ class ConvolutionModel(Model):
         if self.num_steps < self.time_steps:
             print("Too many steps. Adjusting total time steps to ", self.num_steps)
 
-        if self.save_history:
-            self.temperature_history = {}
-            self.phase_history = {}
-            self.dt_history = {}
-            self.time_history = {}
+        # Empty when save_history is off, so nothing from an earlier run is left
+        self.temperature_history = {}
+        self.phase_history = {}
+        self.dt_history = {}
+        self.time_history = {}
 
         return None
 

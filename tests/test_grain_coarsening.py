@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 import pytest  # Includes: tmp_path, mocker
-from materialite import Material
+from materialite import Material, reroll
 from materialite.models import GrainCoarseningModel
 from materialite.models.grain_coarsening_model import (
     _get_energy,
@@ -191,3 +191,63 @@ def test_neighbors_are_kept_for_the_next_run(model, material, monkeypatch):
     )
     model(material)
     calculate_potts_energy(material, model)
+
+
+def grow_with_every_turn(material, num_sweeps, distance, max_spin, kbTs):
+    # What the model does with luck, in plain Python and without skipping any turn
+    points = material.extract(["x_id", "y_id", "z_id"])
+    grain, luck = material.extract("grain").copy(), material.extract("luck")
+    for _ in range(num_sweeps):
+        turns = []
+        for point in range(len(luck)):
+            roll, time = 1, -np.log1p(-reroll(luck[point], 1))
+            while time < 1:
+                chances = reroll(luck[point], roll + 1), reroll(luck[point], roll + 2)
+                turns.append((time, point, *chances))
+                roll += 3
+                time -= np.log1p(-reroll(luck[point], roll))
+        for _, point, chance, choice in sorted(turns):
+            distances = np.linalg.norm(points - points[point], axis=1)
+            neighbors = np.flatnonzero((distances > 0) & (distances < distance + 1e-8))
+            if max_spin is None:
+                test_spin = grain[neighbors[int(choice * len(neighbors))]]
+            else:
+                test_spin = int(choice * max_spin)
+            num_same = np.sum(grain[neighbors] == grain[point])
+            energy_change = max(0, num_same - np.sum(grain[neighbors] == test_spin))
+            if (
+                energy_change == 0
+                or kbTs
+                and np.exp(-0.5 * energy_change / kbTs) > chance
+            ):
+                grain[point] = test_spin
+        luck = reroll(luck, 0)
+    return grain, luck
+
+
+@pytest.mark.parametrize("distance", [1, np.sqrt(3), 2])
+@pytest.mark.parametrize("max_spin", [None, 3])
+@pytest.mark.parametrize("kbTs", [0, 0.01, 1.0])
+def test_skipped_turns_change_nothing(distance, max_spin, kbTs):
+    material = Material(dimensions=[8, 5, 6])
+    rng = np.random.default_rng(0)
+    grain = np.where(material.extract("x") < 5, 0, rng.integers(0, 3, 240))
+    material = material.create_fields({"grain": grain, "luck": rng.random(240)})
+    model = GrainCoarseningModel(
+        num_flip_attempts=3 * 240,
+        neighborhood_distance=distance,
+        only_neighbors=max_spin is None,
+        max_grain_id=max_spin,
+        kbTs=kbTs,
+    )
+
+    new_material = model(material)
+
+    grain, luck = grow_with_every_turn(material, 3, distance, max_spin, kbTs)
+    assert_array_equal(new_material.extract("grain"), grain)
+    assert_array_equal(new_material.extract("luck"), luck)
+    assert np.any(grain != material.extract("grain"))
+    # The energy is recorded before each sweep
+    assert new_material.recorded_energy[0] == calculate_potts_energy(material, model)
+    last_energy = model(new_material).recorded_energy[0]
+    assert last_energy == calculate_potts_energy(new_material, model)

@@ -1379,7 +1379,9 @@ class Material:
         Parameters
         ----------
         x, y, z : tuple, optional
-            Coordinate ranges (min, max) for each direction.
+            Coordinate ranges (min, max) for each direction. A point within a millionth
+            of the spacing of an end of a range counts as inside it, because coordinates
+            are rounded (the fourth point at spacing 0.1 is at 0.30000000000000004).
 
         Returns
         -------
@@ -1390,9 +1392,12 @@ class Material:
         x_range = (self.origin[0], np.inf) if x is None else x
         y_range = (self.origin[1], np.inf) if y is None else y
         z_range = (self.origin[2], np.inf) if z is None else z
-        fields = fields.query(
-            f"x >= {x_range[0]} and x <= {x_range[1]} and y >= {y_range[0]} and y <= {y_range[1]} and z >= {z_range[0]} and z <= {z_range[1]}"
-        )
+        tol = 1.0e-6 * self.spacing
+        in_range = np.ones(len(fields), dtype=bool)
+        for label, (low, high), t in zip("xyz", [x_range, y_range, z_range], tol):
+            coordinate = fields[label].to_numpy()
+            in_range &= (coordinate >= low - t) & (coordinate <= high + t)
+        fields = fields.loc[in_range]
         dimensions = [
             fields.x_id.max() - fields.x_id.min() + 1,
             fields.y_id.max() - fields.y_id.min() + 1,

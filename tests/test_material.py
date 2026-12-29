@@ -984,6 +984,32 @@ def test_dimensions_and_origin_of_cropped_material(
     assert_array_equal(submaterial.origin, origin)
 
 
+@pytest.mark.parametrize(
+    "x_range, expected_num_x, expected_x_origin",
+    [
+        ((0, 0.3), 4, 0.0),  # 3 * 0.1 is 0.30000000000000004
+        ((0.1, 0.3), 3, 0.1),
+        ((0.30000000000000004, 0.4), 2, 0.3),
+        ((0, 0.2), 3, 0.0),
+        ((0, 0.25), 3, 0.0),
+        ((0.05, 0.35), 3, 0.1),
+        ((0, 0.2999), 3, 0.0),  # well short of the point at 0.3
+        ((0.1001, 0.4), 3, 0.2),
+    ],
+)
+def test_crop_includes_the_ends_of_a_range_despite_rounding(
+    x_range, expected_num_x, expected_x_origin
+):
+    material = Material(dimensions=[5, 5, 5], spacing=[0.1, 0.1, 0.1])
+
+    for axis, label in enumerate("xyz"):
+        cropped = material.crop(**{label: x_range})
+        expected_dimensions = [5, 5, 5]
+        expected_dimensions[axis] = expected_num_x
+        assert_array_equal(cropped.dimensions, expected_dimensions)
+        assert_allclose(cropped.origin[axis], expected_x_origin)
+
+
 def test_material_is_unchanged_when_crop_has_no_input(material):
     material = material.create_random_integer_field("field", 0, 100)
     submaterial = material.crop()

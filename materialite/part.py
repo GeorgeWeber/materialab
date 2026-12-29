@@ -120,6 +120,40 @@ class Part:
             f"The region did not settle within a border of {border} points. Last changes: {last_changes}. Set tolerance if they are small enough. Otherwise, a step may depend on the whole box, such as on its mean, or use the same random numbers in any box."
         )
 
+    def sample(self, num_regions, size, seed=0, **kwargs):
+        """
+        Crop cubes at random places fully inside the shape, one after another.
+
+        Parameters
+        ----------
+        num_regions : int
+            Number of cubes. They can overlap.
+        size : float
+            Length of the sides.
+        seed : int, default 0
+            Another seed gives other places in the same part.
+        **kwargs
+            Passed to ``crop``.
+
+        Yields
+        ------
+        Material
+        """
+        rng = np.random.default_rng(seed)
+        solid = Part(self.shape, self.spacing)
+        bounds = self.shape.bounds if self.shape else [0, 1e6 * self.spacing] * 3
+        low, high = np.reshape(bounds, (3, 2)).T / self.spacing
+        for _ in range(num_regions):
+            for _ in range(1000):
+                corner = np.round(rng.uniform(low, high - size / self.spacing))
+                corner = corner * self.spacing
+                place = np.column_stack([corner, corner + size])
+                if np.all(solid.crop(*place).extract("inside")):
+                    break
+            else:
+                raise ValueError("Found no place where the cube is inside the shape.")
+            yield self.crop(*place, **kwargs)
+
     def _calculate(self, first, last):
         material = Material(
             dimensions=last - first + 1,

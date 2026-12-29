@@ -158,6 +158,27 @@ def test_shape_from_file(tmp_path):
     assert np.all(inside[radius < 1.98]) and not np.any(inside[radius > 2.0])
 
 
+def test_sample():
+    ball = pv.Sphere(2.0, theta_resolution=60, phi_resolution=60)
+    part = Part(ball, spacing=0.1).run(make_grains, size=3)
+    regions = list(part.sample(5, size=1))
+    assert len({tuple(region.origin) for region in regions}) == 5
+    for region in regions:
+        assert np.all(region.extract("inside"))
+        np.testing.assert_array_equal(region.dimensions, [11, 11, 11])
+    # Each region is the crop at its place
+    x, y, z = np.transpose([regions[0].min_corner, regions[0].max_corner])
+    assert_equal(regions[0], part.crop(x, y, z))
+    with pytest.raises(ValueError, match="no place"):
+        next(Part(ball, spacing=0.5).sample(1, size=3))
+
+
+def test_sample_from_an_endless_block():
+    first, second = Part().run(make_grains).sample(2, size=9)
+    assert first.num_points == second.num_points == 1000
+    assert np.all(first.extract("luck") != second.extract("luck"))
+
+
 def test_open_shape_raises_error():
     with pytest.raises(ValueError, match="closed"):
         Part(pv.Plane())

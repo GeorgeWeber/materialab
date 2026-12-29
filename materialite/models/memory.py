@@ -27,6 +27,11 @@ A constitutive model is the same if it is of the same class, starts from the sam
 belongs to the same phase. Its other properties may change, such as the stiffness if the next run
 is at another temperature.
 
+Two runs equal one run within the tolerances of the solver, if they take the same time steps. The
+solver may need shorter steps in the second run, because it starts without the last step as a
+first guess. A cropped Material is out of balance with its new surroundings, so its stresses
+change in the next run. Changing the fields ``strain`` and ``stress`` has no effect.
+
 A constitutive model needs one line to be remembered: ``memory = [...]``, with the names of the
 state variables that a time step starts from. ``update_state_variables`` must set all others that
 change, such as old values.

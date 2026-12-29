@@ -82,8 +82,9 @@ class SmallStrainFFT(Model):
         ----------
         remember : bool, default False
             If True, the Material remembers how it was deformed: later simulations start where
-            this one ended, so that two runs equal one run. They remember too. The load schedule
-            adds to the average strain, and its stresses replace the earlier ones.
+            this one ended, so that two runs equal one run, if they take the same time steps.
+            They remember too. The load schedule adds to the average strain, and its stresses
+            replace the earlier ones. For limits, see ``materialite.models.memory``.
         """
         self._G_type = G_type
         self._sizes = material.sizes

@@ -10,6 +10,8 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+import warnings
+
 import numpy as np
 from numba import njit
 from tqdm import trange
@@ -251,6 +253,8 @@ class RosenthalSolidificationModel(Model):
         # Initialize indices for liquid and mushy zone sites
         voxel_status = np.ones(material.num_points, dtype=np.int8) * 3
         melted = np.zeros(material.num_points, dtype=bool)
+        solid = self.get_solid(material)
+        voxel_status[solid == 0] = 0  # powder
 
         time_array = np.arange(self.time_steps) * self.time_step_duration
 
@@ -372,6 +376,15 @@ class RosenthalSolidificationModel(Model):
                 grain_id_label: grain_ids,
             }
 
+        if "solid" in material.get_fields():
+            solid[solid == 0] = 1.0  # powder that melted, unless it is still liquid
+            solid[voxel_status != 3] = 0.0
+            num_liquid = np.sum((voxel_status == 1) | (voxel_status == 2))
+            if num_liquid > 0:
+                warnings.warn(
+                    f"{num_liquid} points were still liquid at the end, so they are zero in the field solid. Give them time with a longer laser path (end_offset). A layer thicker than the depth of the melt pool never becomes solid."
+                )
+            new_fields["solid"] = solid
         new_material = forget(material, melted).create_fields(new_fields)
 
         if self.output_times is not None:

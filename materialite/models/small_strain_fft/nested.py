@@ -103,6 +103,10 @@ class Nested:
         solver._dimensions = self._dimensions
         solver._G_type = "staggered"
         self._projection = solver._get_projection_operator()
+        if any(np.any(solver.get_solid(m) < 1) for m in self.materials):
+            raise ValueError(
+                "Nested can't have pores or surfaces inside a point yet (field solid)."
+            )
 
         self._fingerprints = [self._get_fingerprint(m) for m in self.materials]
         self._orientations = None

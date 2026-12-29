@@ -82,12 +82,20 @@ class GrainCoarseningModel(Model):
         if callable(self.temperature_mobility_relationship):
             mobility_field = self.temperature_mobility_relationship(temperature_field)
 
+        is_solid = self.get_solid(material) > 0
+        if luck is None:
+            solid_neighbors, num_solid_neighbors = _drop_empty_neighbors(
+                neighbors, num_neighbors, is_solid
+            )
+            solid_mobility = mobility_field * (num_solid_neighbors > 0)
+
         if luck is not None:
             new_spin_field, successful_flip_attempts, recorded_energy, luck = (
                 _do_flips_from_luck(
                     spin_field,
                     mobility_field,
                     luck,
+                    None if np.all(is_solid) else is_solid,
                     tuple(int(n) for n in material.dimensions),
                     _get_offsets(self.neighborhood_distance),
                     self.num_flip_attempts / material.num_points,
@@ -99,9 +107,9 @@ class GrainCoarseningModel(Model):
             new_spin_field, successful_flip_attempts, recorded_energy = (
                 self._do_neighbor_flips(
                     spin_field,
-                    mobility_field,
-                    neighbors,
-                    num_neighbors,
+                    solid_mobility,
+                    solid_neighbors,
+                    num_solid_neighbors,
                     self.num_flip_attempts,
                     material.num_points,
                     self.seed,
@@ -112,9 +120,9 @@ class GrainCoarseningModel(Model):
         else:
             new_spin_field, successful_flip_attempts, recorded_energy = self._do_flips(
                 spin_field,
-                mobility_field,
-                neighbors,
-                num_neighbors,
+                solid_mobility,
+                solid_neighbors,
+                num_solid_neighbors,
                 self.num_flip_attempts,
                 self.max_grain_id,
                 material.num_points,
@@ -292,6 +300,16 @@ def _get_energy_change(sample_point, test_spin, neighbors, num_neighbors, spin_f
     return energy_change
 
 
+def _drop_empty_neighbors(neighbors, num_neighbors, is_solid):
+    if np.all(is_solid):
+        return neighbors, num_neighbors
+    is_solid = np.append(is_solid, False)  # the last one is for neighbor -1
+    keep = is_solid[neighbors] & is_solid[:-1, np.newaxis]
+    order = np.argsort(~keep, axis=1, kind="stable")
+    neighbors = np.take_along_axis(np.where(keep, neighbors, -1), order, axis=1)
+    return neighbors, np.sum(keep, axis=1, dtype=np.int32)
+
+
 # This assumes that material has a grain, and will break if it does not
 def calculate_potts_energy(material, model: GrainCoarseningModel):
     neighbors, num_neighbors = _reuse_or_get_neighbors(
@@ -322,6 +340,7 @@ def _do_flips_from_luck(
     spin_field,
     mobility_field,
     luck,
+    is_solid,
     dimensions,
     offsets,
     num_sweeps,
@@ -343,7 +362,7 @@ def _do_flips_from_luck(
     support = np.zeros(len(spin_field), dtype=np.int64)
     energy = 0
     for point in range(len(spin_field)):
-        num_neighbors = _find_neighbors(point, dimensions, offsets, neighbors)
+        num_neighbors = _find_neighbors(point, is_solid, dimensions, offsets, neighbors)
         for neighbor in neighbors[:num_neighbors]:
             is_same = spin_field[neighbor] == spin_field[point]
             support[point] += 1 if is_same else -1
@@ -375,11 +394,13 @@ def _do_flips_from_luck(
 
             now, point, roll = heappop(turns)
             has_turn[point] = False
-            num_neighbors = _find_neighbors(point, dimensions, offsets, neighbors)
+            num_neighbors = _find_neighbors(
+                point, is_solid, dimensions, offsets, neighbors
+            )
             neighbors[num_neighbors] = point
             changed_points = neighbors[num_neighbors : num_neighbors + 1]
             probability_check = reroll(luck[point], roll + 1)
-            if mobility_field[point] < probability_check:
+            if num_neighbors == 0 or mobility_field[point] < probability_check:
                 continue
 
             spin, choice = spin_field[point], reroll(luck[point], roll + 2)
@@ -434,8 +455,11 @@ def _get_offsets(neighborhood_distance):
 
 
 @jit(nopython=True)
-def _find_neighbors(point, dimensions, offsets, neighbors):
-    # Fill in the neighbors in order of their number, and return how many there are
+def _find_neighbors(point, is_solid, dimensions, offsets, neighbors):
+    # Fill in the neighbors in order of their number, and return how many there are.
+    # Empty points have none, and are none
+    if is_solid is not None and not is_solid[point]:
+        return 0
     num_x, num_y, num_z = dimensions
     point_x, point_yz = divmod(point, num_y * num_z)
     point_y, point_z = divmod(point_yz, num_z)
@@ -445,6 +469,8 @@ def _find_neighbors(point, dimensions, offsets, neighbors):
         y = point_y + offsets[n, 1]
         z = point_z + offsets[n, 2]
         if 0 <= x < num_x and 0 <= y < num_y and 0 <= z < num_z:
-            neighbors[num_neighbors] = (x * num_y + y) * num_z + z
-            num_neighbors += 1
+            neighbor = (x * num_y + y) * num_z + z
+            if is_solid is None or is_solid[neighbor]:
+                neighbors[num_neighbors] = neighbor
+                num_neighbors += 1
     return num_neighbors

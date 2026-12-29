@@ -146,11 +146,13 @@ def import_vgstudio(
     ]
     dimensions = field.shape[::-1]
 
+    # The file is indexed (z, y, x) with x running fastest. The points of a
+    # Material run with z fastest, so flatten the array indexed (x, y, z).
     return Material(
         dimensions=dimensions,
         spacing=spacing,
         origin=origin,
-        fields={label: field.ravel()},
+        fields={label: field.T.ravel()},
     )
 
 

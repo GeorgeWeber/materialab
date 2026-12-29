@@ -314,6 +314,102 @@ def test_end_of_a_scan_is_not_a_solidification():
     assert_allclose(speeds[2.0e-6][both], speeds[1.0e-6][both], rtol=0.1)
 
 
+def two_scans(split, delay, second_y=TRACK_Y, time_step=2.0e-6):
+    # The track of rosenthal(), as two scans one after the other
+    surface = (slab().dimensions[2] - 1) * SPACING
+    path = LaserPath.from_segments(
+        [
+            {
+                "start": [-2.0e-4, TRACK_Y, surface],
+                "end": [split, TRACK_Y, surface],
+                "velocity": SPEED,
+                "power": POWER,
+            },
+            {
+                "start": [split, second_y, surface],
+                "end": [1.2e-3, second_y, surface],
+                "velocity": SPEED,
+                "power": POWER,
+                "delay": delay,
+            },
+        ]
+    )
+    return RosenthalTemperature(
+        path, time_step, CONDUCTIVITY, DIFFUSIVITY, ABSORPTIVITY, INITIAL
+    )
+
+
+def test_scan_that_goes_on_at_once_keeps_the_melt_pool():
+    material = slab()
+    one = SolidificationConditions(rosenthal(2.0e-6), LIQUIDUS)(material)
+    # The laser is just past the slab, whose track is liquid, when the scans change
+    source = two_scans(split=1.0e-4, delay=0.0)
+    two = SolidificationConditions(source, LIQUIDUS)(material)
+
+    assert np.max(one.extract("melt_count")) == 1
+    assert_array_equal(two.extract("melt_count"), one.extract("melt_count"))
+    assert two.extract("liquidus_time").components.shape[1] == 1
+    for name in ("liquidus_time", "cooling_rate", "front_speed"):
+        values, expected = two.extract(name), one.extract(name)
+        values = np.asarray(getattr(values, "components", values))
+        expected = np.asarray(getattr(expected, "components", expected))
+        assert_array_equal(np.isnan(values), np.isnan(expected))
+        assert_allclose(values, expected, rtol=0.02, equal_nan=True)
+
+
+def test_scan_that_ends_before_a_delay_leaves_its_melt_pool_unknown():
+    material = slab()
+    source = two_scans(split=1.0e-4, delay=1.0e-3, second_y=TRACK_Y + 1.0)
+    result = SolidificationConditions(source, LIQUIDUS)(material)
+    melt_count = np.asarray(result.extract("melt_count"))
+    liquidus_time = result.extract("liquidus_time").components
+
+    # The second scan is a metre away: the slab only sees the first one end
+    assert np.any(melt_count == 1)
+    assert liquidus_time.shape[1] == 1
+    assert np.all(np.isnan(liquidus_time[melt_count == 1]))
+    assert np.all(np.isnan(result.extract("front_speed")))
+
+
+def test_jump_clears_the_gradient_of_an_earlier_freezing():
+    material = Material(dimensions=[6, 3, 3], spacing=[1.0e-5] * 3)
+    times = np.array([0.0, 1.0, 2.0, 3.0, 3.0])
+    over_time = np.array([1700.0, 1500.0, 1700.0, 1700.0, 300.0])
+    slope = 2.0e5 * np.asarray(material.extract("x"))
+    temperatures = over_time[np.newaxis, :] + slope[:, np.newaxis]
+    temperatures[:, -1] = 300.0
+    material = material.create_fields({"temperature": Scalar(temperatures, "pt")})
+    result = SolidificationConditions(FieldTemperature(times), 1600.0)(material)
+
+    liquidus_time = result.extract("liquidus_time").components
+    assert np.all(np.isfinite(liquidus_time[:, 0]))
+    assert np.all(np.isnan(liquidus_time[:, 1]))
+    assert_array_equal(result.extract("melt_count"), 2)
+    # What is known of the first freezing is not the state the point was left in
+    assert np.all(np.isnan(result.extract("thermal_gradient").components))
+    assert np.all(np.isnan(result.extract("front_speed")))
+
+
+def test_times_that_decrease_are_refused():
+    material, times = cooling_bar()
+    times = times.copy()
+    times[5] = times[3]
+    with pytest.raises(ValueError, match="must not decrease"):
+        SolidificationConditions(FieldTemperature(times), 1590.0)(material)
+
+
+def test_docstring_example_gives_conditions_for_its_track():
+    material = Material(dimensions=[80, 40, 20], spacing=[5e-6, 5e-6, 5e-6])
+    path = LaserPath.single_line_scan(
+        start=[0, 1e-4, 95e-6], end=[1.2e-3, 1e-4, 95e-6], velocity=0.5, power=100
+    )
+    source = RosenthalTemperature(path, time_step=2e-6)
+    result = SolidificationConditions(source, liquidus_temperature=1609.0)(material)
+    melted = np.asarray(result.extract("melt_count")) > 0
+    assert np.sum(melted) > 1000
+    assert np.all(np.isfinite(np.asarray(result.extract("front_speed"))[melted]))
+
+
 def test_material_above_the_laser_does_not_change_the_answer():
     below = ending_track(1.0e-6)
     with_more = ending_track(1.0e-6, extra_height=4)

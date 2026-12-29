@@ -215,3 +215,28 @@ def test_stress_models_turn_when_their_load_does(model):
     )
     assert not report.failures, "\n" + str(report)
     assert check_model(model(STRAIN), material)["turn"].status == "FAIL"
+
+
+def test_input_with_nan_is_seen_as_kept():
+    values = example().extract("value")
+    event = np.where(values > 0.5, values, np.nan)
+    material = example().create_fields({"event": event})
+
+    def doubles(material):
+        return material.create_fields({"twice": 2 * material.extract("value")})
+
+    report = check_model(doubles, material)
+    assert report["keeps_inputs"].status == "pass"
+
+
+def test_changed_input_is_seen_with_nan_or_other_types():
+    from materialite.model_laws import _unchanged
+
+    event = np.array([1.0, np.nan, 3.0])
+    assert _unchanged(event, event.copy())
+    assert not _unchanged(event, np.array([1.0, 0.0, 3.0]))
+    assert not _unchanged(event, np.array([1.0, np.nan, 4.0]))
+    assert _unchanged(np.array([1, 2]), np.array([1, 2]))
+    assert _unchanged(np.array([1.0, 2.0]), np.array([1.0, 2.0], dtype=object))
+    assert not _unchanged(np.array(["a", "b"]), np.array(["a", "c"]))
+

@@ -10,6 +10,8 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+import warnings
+
 import numpy as np
 from numba import njit
 from tqdm import trange
@@ -34,6 +36,8 @@ def _potts_monte_carlo_flips(
 
         neighbor_list = neighbors[voxel_idx]
         valid_neighbors = neighbor_list[neighbor_list != -1]
+        # Liquid and mushy neighbors still hold their pre-melt grain ids
+        valid_neighbors = valid_neighbors[voxel_status[valid_neighbors] == 3]
 
         if len(valid_neighbors) == 0:
             continue
@@ -241,6 +245,8 @@ class RosenthalSolidificationModel(Model):
         # Initialize indices for liquid and mushy zone sites
         voxel_status = np.ones(material.num_points, dtype=np.int8) * 3
         melted = np.zeros(material.num_points, dtype=bool)
+        solid = self.get_solid(material)
+        voxel_status[solid == 0] = 0  # powder
 
         time_array = np.arange(self.time_steps) * self.time_step_duration
 
@@ -315,10 +321,12 @@ class RosenthalSolidificationModel(Model):
                         active_mask,
                     )
                 )
+                # Layers that are not deposited yet have no grains to pass on
+                deposited_status = np.where(active_mask, voxel_status, 0)
                 for _ in range(self.smoothing_steps):
                     grain_ids = _potts_monte_carlo_flips(
                         grain_ids,
-                        voxel_status,
+                        deposited_status,
                         neighbors,
                         np.ones(len(grain_ids)),
                         new_solid_indices,
@@ -326,7 +334,7 @@ class RosenthalSolidificationModel(Model):
 
                 eligible_mask = (voxel_status == 3) & active_mask
                 grain_ids = self._coarsen_microstructure(
-                    voxel_status, grain_ids, temperature, neighbors, eligible_mask
+                    deposited_status, grain_ids, temperature, neighbors, eligible_mask
                 )
 
             if self.output_times is not None:
@@ -350,6 +358,15 @@ class RosenthalSolidificationModel(Model):
                 grain_id_label: grain_ids,
             }
 
+        if "solid" in material.get_fields():
+            solid[solid == 0] = 1.0  # powder that melted, unless it is still liquid
+            solid[voxel_status != 3] = 0.0
+            num_liquid = np.sum((voxel_status == 1) | (voxel_status == 2))
+            if num_liquid > 0:
+                warnings.warn(
+                    f"{num_liquid} points were still liquid at the end, so they are zero in the field solid. Give them time with a longer laser path (end_offset). A layer thicker than the depth of the melt pool never becomes solid."
+                )
+            new_fields["solid"] = solid
         new_material = forget(material, melted).create_fields(new_fields)
 
         if self.output_times is not None:

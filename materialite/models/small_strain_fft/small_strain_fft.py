@@ -24,7 +24,7 @@ from scipy.sparse.linalg import LinearOperator
 from materialite.models import Model
 from materialite.models.memory import read_memory, write_memory
 from materialite.models.small_strain_fft.minres import minres
-from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor
+from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor, Scalar
 from scipy.fft import fftfreq, rfftfreq, rfftn, irfftn
 
 
@@ -61,6 +61,8 @@ class SmallStrainFFT(Model):
         self._num_points = None
         self._projection = None
         self._G_type = None
+        self._solid = None
+        self._empty = None
 
     def run(
         self,
@@ -105,11 +107,14 @@ class SmallStrainFFT(Model):
 
         # Values that stay constant
         orientations = material.extract(orientation_label)
+        solid = self.get_solid(material)
+        self._solid = Scalar(solid, "p")
+        self._empty = Scalar(np.where(solid > 0, 0.0, 1.0), "p")
         self._projection = self._get_projection_operator()
         ndof = self._num_points * 6
 
         # Initialize
-        tangent = self._constitutive_model.initialize(orientations)
+        tangent = self._constitutive_model.initialize(orientations) * self._solid
         ref_stress = (
             tangent.mean("p") @ Order2SymmetricTensor([1.0e-10, 0, 0, 0, 0, 0])
         ).components[0]
@@ -176,7 +181,7 @@ class SmallStrainFFT(Model):
                 self._logger.debug(f"global iteration {iteration}")
                 if iteration == 1:
                     stress, tangent, constit_iters = (
-                        self._constitutive_model.calculate_stress_and_tangent(
+                        self._calculate_stress_and_tangent(
                             strain - thermal_strain - birth_strain,
                             guess_stress,
                             time_increment,
@@ -209,7 +214,7 @@ class SmallStrainFFT(Model):
                 old_fluctuation_strain += fluctuation_strain
 
                 stress, tangent, constit_iters = (
-                    self._constitutive_model.calculate_stress_and_tangent(
+                    self._calculate_stress_and_tangent(
                         strain - thermal_strain - birth_strain,
                         guess_stress,
                         time_increment,
@@ -306,6 +311,8 @@ class SmallStrainFFT(Model):
                     raise ValueError("min time increment reached")
 
         if remember or last is not None:
+            # Metal that fills an empty point later has no stress in its present shape
+            empty = self._empty
             material = write_memory(
                 material,
                 self._constitutive_model,
@@ -314,7 +321,7 @@ class SmallStrainFFT(Model):
                 strain,
                 stress,
                 thermal_strain,
-                birth_strain,
+                birth_strain * (1.0 - empty) + (strain - thermal_strain) * empty,
             )
         outputs = self._constitutive_model.postprocess(output_variables)
         outputs.update({"stress": stress, "strain": strain})
@@ -338,6 +345,20 @@ class SmallStrainFFT(Model):
 
         return new_material
     
+    def _calculate_stress_and_tangent(self, strain, guess_stress, time_increment):
+        # Stresses are averages over each point, but the constitutive model needs the
+        # stress in its solid. The strain of an empty point has no meaning, so use zero.
+        stress, tangent, iterations = (
+            self._constitutive_model.calculate_stress_and_tangent(
+                strain * (1.0 - self._empty),
+                guess_stress / (self._solid + self._empty),
+                time_increment,
+            )
+        )
+        if iterations:
+            stress, tangent = stress * self._solid, tangent * self._solid
+        return stress, tangent, iterations
+
     def _get_stress_normalizer(self, mean_von_mises_stress, summed_von_mises_stress, ref_stress, time_step_id):
         time_avg_von_mises_stress = (
             summed_von_mises_stress + mean_von_mises_stress

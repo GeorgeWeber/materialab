@@ -173,7 +173,7 @@ class ElasticViscoplastic:
 
             # Check convergence
             conv_check = np.logical_or(
-                (stress_diff / guess_stress_norms).components <= TOLERANCE,
+                stress_diff.components <= TOLERANCE * guess_stress_norms.components,
                 stress_diff.components / self._ref_modulus < 1.0e-12,
             )
             converged_percent = len(np.nonzero(conv_check)[0]) / num_points

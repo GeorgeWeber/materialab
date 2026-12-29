@@ -1591,10 +1591,15 @@ class Material:
         )
 
         for label in fields.columns:
+            try:
+                values = fields[label].astype(float)
+            except (TypeError, ValueError):
+                warnings.warn(f"{label} is not numeric and was not exported to VTK")
+                continue
             output_text += (
                 f"SCALARS {label} float\n"
                 + "LOOKUP_TABLE default\n"
-                + "\n".join(fields[label].astype(str))
+                + "\n".join(map(str, values))
                 + "\n"
             )
 

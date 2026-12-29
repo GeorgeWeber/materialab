@@ -1203,7 +1203,12 @@ class Domain:
         x_new = cp.array(x[0, 0, 0] + (xv - x_id[0]) * dx)
         y_new = cp.array(y[0, 0, 0] + (yv - y_id[0]) * dy)
         z_new = cp.array(z_interp(points).reshape(self.super_dimensions))
-        temp_new = cp.array(temp_interp(points).reshape(self.super_dimensions))
+        # Outside the material, take the temperature of the nearest point in it.
+        # Extrapolating a hot spot gives values below zero or far too high
+        inside = np.clip(
+            points, [x_id[0], y_id[0], z_id[0]], [x_id[-1], y_id[-1], z_id[-1]]
+        )
+        temp_new = cp.array(temp_interp(inside).reshape(self.super_dimensions))
 
         x_field = Field(self, x_new)
         y_field = Field(self, y_new)

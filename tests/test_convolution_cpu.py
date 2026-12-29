@@ -224,3 +224,20 @@ def test_the_waits_in_the_path_last_as_long_as_asked(material, wait):
     expected = num_scans * wait + 3 * wait
     np.testing.assert_allclose(laser.dt_step[laser_off].sum(), expected)
     np.testing.assert_allclose(laser.time[-1], np.sum(laser.dt_step))
+
+
+def test_a_hot_edge_is_not_extrapolated_out_of_the_material(material, laser):
+    # Hot at one side, as an earlier run can leave it
+    x = material.extract("x")
+    temperature = 300.0 + 1500.0 * np.exp(-((x / 15e-6) ** 2))
+    temperature += 500.0 * np.exp(-(((x - np.max(x) + 20e-6) / 15e-6) ** 2))
+    material = material.create_fields({"temperature": temperature})
+
+    laser.beam_power = np.zeros_like(laser.beam_power)
+    model = ConvolutionModel(time_steps=10, save_frequency=1, progress_bar=False)
+    new_material = model.run(material, laser, "temperature")
+
+    # With the laser off, nothing gets hotter or colder than it was at the start
+    for field in new_material.state["temperature_history"].values():
+        assert np.min(field) > 300.0 - 1e-6
+        assert np.max(field) < np.max(temperature) + 1e-6

@@ -220,10 +220,22 @@ class SmallStrainFFT(Model):
                 )
             strain = old_strain + strain_increment + old_fluctuation_strain
             initial_fluctuation_strain = old_fluctuation_strain
+            # A correction larger than this means the iteration has blown up. It is
+            # 100% strain, unless the load step itself is as large as that
+            largest_correction = max(
+                1.0, 100 * self._get_point_norm(strain - old_strain)
+            )
 
             # Stress and thermal strain increments
             if not np.all(stress_increment.components < 1.0e-14):
-                strain += tangent.mean().inv @ stress_increment
+                # A first guess at the strain that the stress increment causes. It is
+                # left out if there is too little stiffness to make it
+                try:
+                    estimate = tangent.mean().inv @ stress_increment
+                    if np.linalg.norm(estimate.components) <= largest_correction:
+                        strain += estimate
+                except np.linalg.LinAlgError:
+                    pass
             if self.temperature_history is not None:
                 delta_temperature = self.temperature_history.temperature_increment(
                     time, time_increment
@@ -278,6 +290,14 @@ class SmallStrainFFT(Model):
                     linear_solver_tolerance,
                     self._get_rounding_error(stress, stiffness, strain),
                 )
+                # Perfect plasticity can leave almost no stiffness against some strain
+                # field, and then the correction is enormous. The iteration does not
+                # come back from there, or "converges" to a wrong answer, so take a
+                # shorter step instead. "not <=" also catches NaN
+                if not self._get_point_norm(fluctuation_strain) <= largest_correction:
+                    self._logger.info("Runaway correction in macroloading loop")
+                    tangent = old_tangent.copy()
+                    break
                 strain += fluctuation_strain
                 old_fluctuation_strain += fluctuation_strain
 
@@ -444,6 +464,10 @@ class SmallStrainFFT(Model):
         if hasattr(self._constitutive_model, "get_state"):
             return self._constitutive_model.initialize(orientations, history=history)
         return initialize_from_history(self._constitutive_model, orientations, history)
+
+    def _get_point_norm(self, tensor):
+        # Root mean square over the points of the norm at each point
+        return np.linalg.norm(tensor.components) / np.sqrt(self._num_points)
 
     def _get_stress_normalizer(self, mean_von_mises_stress, summed_von_mises_stress, ref_stress, time_step_id):
         time_avg_von_mises_stress = (

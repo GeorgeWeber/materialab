@@ -258,6 +258,34 @@ def test_laser_movement(small_material):
     assert not np.allclose(temp_1, temp_2)
 
 
+def test_each_scan_uses_its_own_power(small_material):
+    def run(powers):
+        laser_path = LaserPath.from_segments(
+            [
+                {
+                    "start": [0, y, 0.009],
+                    "end": [0.01, y, 0.009],
+                    "velocity": 1.0,
+                    "power": power,
+                }
+                for y, power in zip([0, 0.005], powers)
+            ]
+        )
+        # One output time during each scan
+        model = RosenthalSolidificationModel(
+            laser_path, time_step_duration=0.0005, output_times=[0.005, 0.015]
+        )
+        return model.run(small_material).extract("temperature").components
+
+    temperature = run([75, 25])
+    high_power = run([75, 75])
+    low_power = run([25, 25])
+
+    assert np.any(high_power[:, 1] != low_power[:, 1])
+    assert_array_equal(temperature[:, 0], high_power[:, 0])
+    assert_array_equal(temperature[:, 1], low_power[:, 1])
+
+
 def test_model_with_raster_scan(small_material):
     """Test model with a raster scan pattern."""
     laser_path = LaserPath.raster_scan(

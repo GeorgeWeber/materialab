@@ -6,6 +6,7 @@ import pyvista as pv
 from materialite import Box, KeyedRandom, Material, Part, Sphere
 from materialite.border import BorderSearch
 from materialite.models import GrainCoarseningModel, VoronoiGrains
+from scipy.ndimage import uniform_filter
 
 BOUNDS = [[-10, -10, -10], [10, 10, 10]]
 
@@ -205,3 +206,48 @@ def test_errors():
         part.sample(1, 30)
     with pytest.raises(ValueError, match="Use a smaller region"):
         part.sample(1, 100)
+
+
+def test_places_without_calculating():
+    part = Part(ball, 0.5, bounds=BOUNDS)
+    places = part.find_places(4, [8, 4, 6], seed=2)
+    regions = [part.crop(**place) for place in places]
+    for region, sample in zip(regions, part.sample(4, [8, 4, 6], seed=2)):
+        np.testing.assert_array_equal(region.dimensions, [8, 4, 6])
+        np.testing.assert_array_equal(region.origin, sample.origin)
+    assert part.find_places(0, 4) == [] and list(part.sample(0, 4)) == []
+
+
+def test_error_for_region_outside_part():
+    with pytest.raises(ValueError, match="Check the units"):
+        Part(ball, 0.5, bounds=BOUNDS).crop([100, 102], [0, 2], [0, 2])
+
+
+def test_process_can_return_a_number_but_not_nothing():
+    ranges = dict(x=[0, 2], y=[0, 2], z=[0, 2])
+
+    def measure(material):
+        return make_hardness(material).extract("hardness").mean()
+
+    part = Part(ball, 0.5, measure, bounds=BOUNDS)
+    assert len([float(value) for value in part.sample(3, 4)]) == 3
+    with pytest.raises(TypeError, match="returned float"):
+        part.with_border(2).crop(**ranges)
+    with pytest.raises(TypeError, match="returned None"):
+        Part(ball, 0.5, lambda material: None, bounds=BOUNDS).crop(**ranges)
+
+
+def test_border_covers_every_given_field():
+    def process(material):
+        material = make_hardness(material)
+        smooth = uniform_filter(
+            material.extract("hardness").reshape(material.dimensions), 5
+        )
+        return material.create_fields({"smooth": smooth.ravel()})
+
+    part = Part(ball, 0.5, process, bounds=BOUNDS)
+    region = next(part.sample(1, 6))
+    assert part.find_border("hardness", region).border == 0
+    search = part.find_border(["hardness", "smooth"], region)
+    assert search.border == 2
+    assert "checked for hardness and smooth only" in repr(part.with_border(search))

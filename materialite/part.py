@@ -14,7 +14,7 @@ import warnings
 from copy import copy
 
 import numpy as np
-from materialite.border import Bordered, BorderSearch, _get_values, find_border
+from materialite.border import Bordered, BorderSearch, _get_components, find_border
 from materialite.keyed_random import get_places
 from materialite.material import Feature, Material
 from materialite.mesh import Mesh
@@ -41,6 +41,8 @@ class Part:
         ``apply``, and any other code. The material it receives has the coordinates and
         two more fields: "inside" is True inside the part, and "seed" has the same
         value everywhere, for random numbers that are tied to place (``KeyedRandom``).
+        Points outside the part are ordinary points until the process treats them
+        differently.
     bounds : array-like, shape (2, 3), optional
         Smallest and largest x, y, and z of the part. Needed for a Feature or a
         function, unless each region is given by its full coordinate ranges.
@@ -57,8 +59,13 @@ class Part:
     then only a sample of the material and not a match to the same place in the whole
     part.
 
+    Each region runs the process again. If its random numbers are not tied to place,
+    even the same region gets new grains each time.
+
     To match the whole part, the process has to depend only on the material nearby, and
-    its random numbers have to be tied to place. ``find_border`` tests both.
+    its random numbers have to be tied to place. ``find_border`` tests both. To try
+    other surroundings it changes "seed" outside the region, so use the whole field
+    (``KeyedRandom.from_material``) and not only its first value.
 
     Examples
     --------
@@ -80,6 +87,7 @@ class Part:
         self.bounds = getattr(shape, "bounds", None) if bounds is None else bounds
         self.border = border
         self.seed = seed
+        self._border_labels = []
 
     def __repr__(self):
         lines = ["Part"]
@@ -89,8 +97,10 @@ class Part:
             lines.append(
                 f"size: {size}, or {num_points:.2g} points with spacing {self.spacing}"
             )
+        labels = " and ".join(self._border_labels)
+        checked = f", checked for {labels} only" if labels else ""
         lines.append(
-            f"regions: calculated with a border of {self.border} points"
+            f"regions: calculated with a border of {self.border} points{checked}"
             if np.any(self.border)
             else "regions: calculated alone, so they are samples and do not match the whole part"
         )
@@ -121,13 +131,20 @@ class Part:
             raise ValueError(
                 f"The region has no points in it. The spacing of the part is {self.spacing}."
             )
-        return self._calculate(first, last - first + 1)
+        dimensions = last - first + 1
+        if not np.any(self._check_inside(_get_box(first, dimensions) * self.spacing)):
+            raise ValueError(
+                f"No point of the region is inside the part. The bounds of the part are {self.bounds}. Check the units."
+            )
+        return self._calculate(first, dimensions)
 
     def sample(self, num_regions, dimensions, seed=None):
         """
         Calculate regions at random places that are fully inside the part.
 
         Every place where the region fits is equally likely, so regions can overlap.
+        Regions are boxes along x, y, and z. In a curved wall, large regions fit only
+        where the wall is along an axis, so use ``find_places`` to see where they are.
 
         Parameters
         ----------
@@ -144,23 +161,49 @@ class Part:
             Each region is calculated when it is asked for, so that not all of them have
             to be in memory. Use ``list`` to get all of them.
         """
+        return self._calculate_sample(self.find_places(num_regions, dimensions, seed))
+
+    def find_places(self, num_regions, dimensions, seed=None):
+        """
+        Find the places of the regions that ``sample`` calculates.
+
+        Use this to calculate the regions in another order or on several processors.
+        The parameters are those of ``sample``.
+
+        Returns
+        -------
+        list of dict
+            The coordinate ranges x, y, and z of each region, for ``crop``.
+
+        Examples
+        --------
+        >>> places = part.find_places(20, dimensions=[16, 16, 16])
+        >>> regions = [part.crop(**place) for place in places]
+        """
         dimensions = np.broadcast_to(dimensions, 3)
         seed = self.seed if seed is None else seed
         places = self._get_random_places(num_regions, dimensions, seed)
-        return self._calculate_sample(places, dimensions)
+        size = dimensions - 1
+        return [
+            dict(zip("xyz", np.transpose([p, p + size] * self.spacing))) for p in places
+        ]
 
-    def find_border(self, label, region, tolerance=0.0, **options):
+    def find_border(self, label, region, relative_tolerance=0.0, **options):
         """
         Find the border that a region needs to match the whole part.
 
         Parameters
         ----------
-        label : str
-            Field to compare.
+        label : str or list of str
+            Field or fields to compare. Give every field that has to match, because one
+            field can need a wider border than another.
         region : Material
             Region of this part. Only its place and size are used.
-        tolerance : float, default 0.0
-            Largest difference to accept.
+        relative_tolerance : float, default 0.0
+            Largest difference to accept, as a fraction. For integers it is the fraction
+            of points that differ, and otherwise the average size of the difference
+            divided by the average size of the values. It is not in the units of the
+            field, and single points can differ by more.
         **options
             Other parameters of ``materialite.border.find_border``.
 
@@ -172,7 +215,7 @@ class Part:
         """
         window = Material(region.dimensions, region.origin, region.spacing)
         window = window.create_uniform_field("seed", self.seed)
-        return find_border(self._run, window, label, tolerance, **options)
+        return find_border(self._run, window, label, relative_tolerance, **options)
 
     def with_border(self, border):
         """
@@ -190,9 +233,12 @@ class Part:
         if isinstance(border, BorderSearch):
             if border.border is None:
                 raise ValueError(border.message)
+            labels = border.labels
             border = border.border
+        else:
+            labels = []
         part = copy(self)
-        part.border = border
+        part.border, part._border_labels = border, labels
         return part
 
     def _calculate(self, first, dimensions):
@@ -206,7 +252,12 @@ class Part:
         # Whole numbers of spacings give the same rounding in every region
         is_inside = self._check_inside(get_places(material) * self.spacing)
         material = material.create_fields({"inside": is_inside})
-        return material if self.process is None else self.process(material)
+        if self.process is None:
+            return material
+        result = self.process(material)
+        if result is None:
+            raise TypeError("The process returned None. It has to return a Material.")
+        return result
 
     def _check_inside(self, points):
         if isinstance(self.shape, Feature):
@@ -226,10 +277,10 @@ class Part:
         last = last - dimensions + 1
         rng = np.random.default_rng(seed)
         corners = np.indices((2, 2, 2)).reshape(3, -1).T * (dimensions - 1)
-        points = np.indices(dimensions).reshape(3, -1).T
+        points = _get_box(0, dimensions)
         places = []
         num_misses = 0 if np.all(last >= first) else MAX_MISSES
-        while num_misses < MAX_MISSES:
+        while len(places) < num_regions and num_misses < MAX_MISSES:
             # The corners rule out most places that do not fit
             trials = rng.integers(first, last + 1, (1000, 3))
             trial_corners = (trials[:, np.newaxis] + corners).reshape(-1, 3)
@@ -239,16 +290,16 @@ class Part:
                 if self._check_inside((place + points) * self.spacing).all():
                     places.append(place)
                     num_misses = 0
-                if len(places) == num_regions:
-                    return places
+        if len(places) >= num_regions:
+            return places[:num_regions]
         raise ValueError(
             f"Found room for {len(places)} regions of {dimensions} points inside the part, and none in the last {MAX_MISSES} random places. Use a smaller region or a smaller spacing."
         )
 
-    def _calculate_sample(self, places, dimensions):
+    def _calculate_sample(self, places):
         previous = None
         for i, place in enumerate(places):
-            region = self._calculate(place, dimensions)
+            region = self.crop(**place)
             if i == 1:
                 _warn_about_copies(previous, region)
             previous = region
@@ -258,16 +309,20 @@ class Part:
 MAX_MISSES = 100_000
 
 
+def _get_box(first, dimensions):
+    return first + np.indices(dimensions).reshape(3, -1).T
+
+
 def _warn_about_copies(region, other):
     if not (isinstance(region, Material) and isinstance(other, Material)):
         return
     given = ["x", "y", "z", "x_id", "y_id", "z_id", "seed", "inside"]
     labels = region.get_fields().columns.difference(given)
     for label in labels.intersection(other.get_fields().columns):
-        values = _get_values(region, label)
+        values = _get_components(region, label)
         if np.all(values == values[0]):
             continue
-        if np.array_equal(values, _get_values(other, label)):
+        if np.array_equal(values, _get_components(other, label)):
             warnings.warn(
                 f"The field {label} is identical in two random regions, so they are not independent samples. Look for a fixed seed in the process."
             )

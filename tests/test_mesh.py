@@ -39,6 +39,7 @@ def test_grid_on_faces_and_edges():
 def test_hollow_shape(points):
     surface = pv.Cube(x_length=2, y_length=2, z_length=2).triangulate()
     hole = pv.Cube(x_length=1, y_length=1, z_length=1).triangulate()
+    hole = hole.flip_faces()
     size = np.abs(points).max(axis=1)
     np.testing.assert_array_equal(
         Mesh(surface.merge(hole)).check_inside(Vector(points)),
@@ -63,3 +64,22 @@ def test_read_stl_with_scale(tmp_path):
 def test_error_for_open_surface():
     with pytest.raises(ValueError, match="not closed"):
         Mesh(pv.Plane())
+
+
+def test_overlapping_bodies(points):
+    corners = [[-1, -1, -1], [0.5, 1, 1]], [[-0.2, -0.5, -0.5], [1, 0.5, 0.5]]
+    bodies = [pv.Box(np.transpose(c).ravel()).triangulate() for c in corners]
+    is_inside = Mesh(bodies[0] + bodies[1]).check_inside(Vector(points))
+    expected = [Box(*c).check_inside(Vector(points)) for c in corners]
+    np.testing.assert_array_equal(is_inside, expected[0] | expected[1])
+
+
+def test_triangles_facing_the_wrong_way(points):
+    cube = pv.Cube(x_length=2, y_length=2, z_length=2).triangulate()
+    faces = cube.regular_faces.copy()
+    faces[[1, 4, 7]] = faces[[1, 4, 7], ::-1]
+    mixed = pv.PolyData.from_regular_faces(cube.points, faces)
+    expected = np.abs(points).max(axis=1) < 1.0
+    for surface in (mixed, cube.flip_faces()):
+        is_inside = Mesh(surface).check_inside(Vector(points))
+        np.testing.assert_array_equal(is_inside, expected)

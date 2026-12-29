@@ -25,7 +25,9 @@ class Mesh(Feature):
     ----------
     surface : str, Path, or pyvista.DataSet
         A file that PyVista can read (STL, PLY, OBJ, VTP, and others), or a mesh. The
-        surface must be closed.
+        surface must be closed. It can have several bodies, and points where they
+        overlap are inside. For a cavity, the triangles must face into the cavity, as
+        the STL format asks.
     scale : float, default 1.0
         Factor for all lengths. Use 0.001 to get meters from a file in millimeters.
 
@@ -42,6 +44,10 @@ class Mesh(Feature):
             raise ValueError(
                 f"The surface is not closed, so its inside is not defined. It has {surface.n_open_edges} open edges."
             )
+        # Turn single triangles that face the other way from the rest of their body
+        surface = surface.compute_normals(
+            point_normals=False, consistent_normals=True, split_vertices=False
+        )
         triangles = surface.regular_faces
         self._corners = scale * surface.points[triangles].astype(np.float64)
         self._cells = _sort_into_cells(self._corners)
@@ -97,9 +103,9 @@ def _fill_cells(first, last, num_cells):
 
 @njit(parallel=True)
 def _is_inside(points, corners, origin, size, num_cells, starts, triangles):
-    # A point is inside if a line from it along z crosses the surface an odd number of
-    # times
-    result = np.zeros(len(points), dtype=np.bool_)
+    # Follow a line from each point along z. It leaves the shape where the surface faces
+    # up and enters where it faces down. A point is inside if these do not cancel.
+    result = np.zeros(len(points), dtype=np.int64)
     for p in prange(len(points)):
         x, y, z = points[p]
         i = int(np.floor((x - origin[0]) / size[0]))
@@ -117,5 +123,5 @@ def _is_inside(points, corners, origin, size, num_cells, starts, triangles):
             if is_crossed and area != 0:
                 height = (area_a * a[2] + area_b * b[2] + area_c * c[2]) / area
                 if height > z:
-                    result[p] = not result[p]
-    return result
+                    result[p] += 1 if area > 0 else -1
+    return result != 0

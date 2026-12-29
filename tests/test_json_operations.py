@@ -124,3 +124,18 @@ def test_read_and_write_simple_material(tmp_path):
     assert_frame_equal(loaded_material.get_fields(), material.get_fields())
     assert not loaded_material.state
     assert not loaded_material._regional_fields
+
+
+@pytest.mark.parametrize("label", ["state", "metadata", "regional_fields"])
+def test_field_with_reserved_label(tmp_path, label):
+    fname = tmp_path / "test.txt"
+    material = Material(dimensions=[2, 1, 1]).create_fields(
+        {label: [3, 4], "grain": [1, 2]}
+    )
+    material = material.create_regional_fields("grain", {"grain": [1, 2], "a": [5, 6]})
+    material.state = {"time": 1.5}
+    write_to_json(material, fname)
+    loaded_material = read_from_json(fname)
+    assert_array_equal(loaded_material.extract(label), [3, 4])
+    assert_array_equal(loaded_material.extract("a"), [5, 6])
+    assert loaded_material.state == material.state

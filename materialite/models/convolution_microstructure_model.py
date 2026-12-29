@@ -329,11 +329,16 @@ class ConvolutionMicrostructureGPUModel(Model):
                 "m^3: zero for no nucleation, or above zero."
             )
         site_probability = density * self.dx**3
-        if site_probability > 1:
+        # One site in every voxel is allowed, also when round-off puts it just above
+        if site_probability > 1 + 1e-9:
+            # The highest density, rounded down so that the number shown is allowed
+            highest = 1 / self.dx**3
+            digit = 10.0 ** (np.floor(np.log10(highest)) - 2)
+            highest = np.floor(highest / digit) * digit
             raise ValueError(
                 f"nucleation_density is {density} per m^3, which is "
                 f"{site_probability:.3g} sites per voxel of {self.dx} m. A voxel is "
-                f"one site at most, so use {1 / self.dx**3:.3g} per m^3 or less."
+                f"one site at most, so use {highest:.3g} per m^3 or less."
             )
         if not np.isfinite(self.nucleation_undercooling):
             raise ValueError(
@@ -1420,12 +1425,28 @@ def _scan_speed(laser):
     Taken from the path itself, because an imported path need not move at the
     laser_velocity the LaserBeam was made with.
     """
-    distance = np.hypot(np.diff(laser.x_pos), np.diff(laser.y_pos))
-    duration = np.diff(laser.time)
-    moving = (np.asarray(laser.beam_power)[1:] > 0) & (duration > 0) & (distance > 0)
-    if not np.any(moving):
+    # An imported path may be held on the GPU
+    x, y, time, power = (
+        _on_cpu(values)
+        for values in (laser.x_pos, laser.y_pos, laser.time, laser.beam_power)
+    )
+    distance = np.hypot(np.diff(x), np.diff(y))
+    duration = np.diff(time)
+    # The steps that end with the beam on, also those where it stays in place
+    beam_on = (power[1:] > 0) & (duration > 0)
+    if not np.any(beam_on) or distance[beam_on].sum() == 0:
         return laser.laser_velocity
-    return float(np.median(distance[moving] / duration[moving]))
+    # The usual speed of a step. Jumps between scan lines do not move it
+    speed = float(np.median(distance[beam_on] / duration[beam_on]))
+    if speed == 0:
+        # The beam mostly stays in place and hops on: take its speed overall
+        speed = float(distance[beam_on].sum() / duration[beam_on].sum())
+    return speed
+
+
+def _on_cpu(values):
+    """A NumPy array of values that may be a CuPy array."""
+    return values.get() if hasattr(values, "get") else np.asarray(values)
 
 
 class Domain:
@@ -1958,8 +1979,8 @@ class LaserBeam:
         x, y and z must be the coordinates of a regular 3D grid, as np.meshgrid
         gives with indexing="ij": three arrays of one shape, where x changes only
         along the first axis, y along the second and z along the third. The beam
-        is worked out along each axis on its own, so points in another order, or
-        1D lists of points, give a wrong result.
+        is worked out along each axis on its own, so a grid in another axis order
+        gives a wrong result, and 1D lists of points are not accepted.
         """
         # The volume of one point of the grid that x, y and z belong to. The
         # spacing the laser was built with is only right for that grid.

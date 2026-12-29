@@ -457,3 +457,54 @@ def test_scan_line_points_are_nine_tenths_of_a_voxel_apart():
     in_one_line = (np.diff(laser.scan_number) == 0) & beam_on[1:] & beam_on[:-1]
     assert np.count_nonzero(in_one_line) > 0
     np.testing.assert_allclose(steps[in_one_line], 0.9 * 5e-6, rtol=1e-9)
+
+
+def test_scan_speed_is_taken_where_the_beam_is_on():
+    material = Material(dimensions=[50, 50, 30], spacing=[5e-6, 5e-6, 5e-6])
+    laser = LaserBeam(material, z_start=30)
+    ones = np.ones(9)
+
+    def speed(x, time, power):
+        laser.import_beam_path(x, 0 * ones, 0 * ones, time, power, 0 * ones, 0 * ones)
+        return gpu_module._scan_speed(laser)
+
+    # 2 m/s with the beam on; the fast moves with the beam off do not count,
+    # though there are more of them
+    x = np.array([0, 2, 4, 44, 84, 124, 164, 204, 206]) * 1e-6
+    power = np.array([0, 100, 100, 0, 0, 0, 0, 0, 100])
+    assert speed(x, np.arange(9) * 1e-6, power) == pytest.approx(2.0)
+
+    # A beam that hops 2 um in 1 us and then stays for 3 us moves at 0.5 m/s
+    x = np.array([0, 2, 2, 2, 2, 4, 4, 4, 4]) * 1e-6
+    time = np.array([0, 1, 2, 3, 4, 5, 6, 7, 8]) * 1e-6
+    assert speed(x, time, 100 * ones) == pytest.approx(0.5)
+
+    # A beam that never moves has no speed of its own
+    assert speed(0 * ones, np.arange(9) * 1e-6, 100 * ones) == laser.laser_velocity
+
+
+def test_z_range_warning_reads_a_path_held_on_the_gpu(model, material, laser):
+    imported = LaserBeam(
+        material,
+        beam_x_radius=50.0e-6,
+        beam_y_radius=50.0e-6,
+        beam_z_radius=30.0e-6,
+        z_start=30,
+    )
+    imported.import_beam_path(
+        *(
+            gpu_module.cp.asarray(values)
+            for values in (
+                laser.x_pos,
+                laser.y_pos,
+                laser.z_pos,
+                laser.time,
+                laser.beam_power,
+                laser.scan_number,
+                laser.layer_number,
+            )
+        )
+    )
+    model.z_range = 5
+    with pytest.warns(UserWarning, match="z_range=5.*about 139 um"):
+        model._warn_if_z_range_is_shallow(material, imported)

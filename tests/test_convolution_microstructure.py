@@ -1209,3 +1209,50 @@ def test_nucleation_settings_that_make_no_sense_raise(
     setattr(model, setting, value)
     with pytest.raises(ValueError, match=setting):
         model.run(material, laser, "temperature", "spin")
+
+
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
+def test_z_range_warning_reads_a_path_held_on_the_gpu(model, material, laser):
+    imported = LaserBeam(
+        material,
+        beam_x_radius=50.0e-6,
+        beam_y_radius=50.0e-6,
+        beam_z_radius=30.0e-6,
+        z_start=30,
+    )
+    imported.import_beam_path(
+        *(
+            cupy.asarray(values)
+            for values in (
+                laser.x_pos,
+                laser.y_pos,
+                laser.z_pos,
+                laser.time,
+                laser.beam_power,
+                laser.scan_number,
+                laser.layer_number,
+            )
+        )
+    )
+    model.z_range = 5
+    with pytest.warns(UserWarning, match="z_range=5.*about 139 um"):
+        model._warn_if_z_range_is_shallow(material, imported)
+
+
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
+def test_one_nucleation_site_in_every_voxel_is_allowed(model, material, laser):
+    # 1 / (5 um)^3 is 8e15 per m^3, and round-off puts 8e15 * (5e-6)^3 just above 1
+    model.nucleation_density = 8.0e15
+    model.dx = 5e-6
+    model._check_nucleation_settings()
+
+    model.nucleation_density = 8.1e15
+    # The density it names is rounded down, so that it is one the check accepts
+    with pytest.raises(ValueError, match="use 7.99e\\+15 per m\\^3 or less"):
+        model._check_nucleation_settings()
+    model.nucleation_density = 7.99e15
+    model._check_nucleation_settings()

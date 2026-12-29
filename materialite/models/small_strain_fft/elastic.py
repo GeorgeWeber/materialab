@@ -14,6 +14,8 @@ import numpy as np
 
 
 class Elastic:
+    history_variables = {}
+
     def __init__(self, stiffness, thermal_expansion_coefficients=None):
         self.stiffness = stiffness
         self.thermal_expansion_coefficients = thermal_expansion_coefficients
@@ -21,7 +23,7 @@ class Elastic:
         self.available_state_variables = None
         self._state_variable_info = dict()
 
-    def initialize(self, orientations):
+    def initialize(self, orientations, history=None):
         self.state_variables["stiffnesses"] = self.stiffness.rotate(orientations)
         if self.thermal_expansion_coefficients is not None:
             self.state_variables["thermal_expansion_coefficients"] = (

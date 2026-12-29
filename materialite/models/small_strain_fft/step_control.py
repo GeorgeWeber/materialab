@@ -14,7 +14,8 @@
 
 Each step is solved three times: whole, then as two halves from the same starting
 state. The two halves are kept if the estimated error is below the tolerance,
-otherwise everything is put back and a shorter step is tried.
+otherwise everything is put back and a shorter step is tried. The tolerance is a
+goal for the error of the whole run, calibrated on test cases, not a proven bound.
 
 The estimate is the larger of two numbers, relative to the stress:
 
@@ -35,6 +36,10 @@ class StepErrorControl:
         if not tolerance > 0:
             raise ValueError("stress_error_tolerance must be positive")
         self.tolerance = tolerance
+        # Errors of single steps add up. Each step's error grows with the square of
+        # its length and their sum with the length itself, so the limit on one step
+        # has to fall with the square of the tolerance. The 1% is from measurements
+        self.step_tolerance = tolerance * min(1.0, tolerance / 0.01)
         self.stiffness = stiffness
         self.min_time_increment = min_time_increment
         self.starting_a_step = True
@@ -83,8 +88,8 @@ class StepErrorControl:
         self._start_over()
         error = self._estimate(stress, strain - thermal_strain, *halves_done)
         # The error of one step grows with the square of its length
-        factor = 0.9 * np.sqrt(self.tolerance / max(error, 1.0e-30))
-        if error <= self.tolerance:
+        factor = 0.9 * np.sqrt(self.step_tolerance / max(error, 1.0e-30))
+        if error <= self.step_tolerance:
             self._largest["stress"] = max(
                 self._largest.get("stress", 0.0), _size(stress.components)
             )

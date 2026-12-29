@@ -18,6 +18,9 @@ from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Ve
 
 
 class ElasticViscoplastic:
+    # Relative change in stress at which the local Newton iterations stop
+    tolerance = 2.0e-5
+
     def __init__(
         self,
         stiffness,
@@ -96,7 +99,6 @@ class ElasticViscoplastic:
         return self.stiffness.rotate(orientations)
 
     def calculate_stress_and_tangent(self, strains, guess_stresses, time_increment):
-        TOLERANCE = 2.0e-5
         MAX_ITERATIONS = 60
         orientations = self.state_variables["orientations"]
         guess_stress_norms = guess_stresses.norm
@@ -166,7 +168,7 @@ class ElasticViscoplastic:
 
             # Check convergence
             conv_check = np.logical_or(
-                (stress_diff / guess_stress_norms).components <= TOLERANCE,
+                (stress_diff / guess_stress_norms).components <= self.tolerance,
                 stress_diff.components / self._ref_modulus < 1.0e-12,
             )
             converged_percent = len(np.nonzero(conv_check)[0]) / num_points

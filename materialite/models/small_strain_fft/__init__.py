@@ -16,4 +16,5 @@ from .hardening_laws import armstrong_frederick, linear, perfect_plasticity, voc
 from .isotropic_elastic_plastic import IsotropicElasticPlastic
 from .load_schedule import LoadSchedule
 from .multiphase import Multiphase
+from .sensitivity import Sensitivity
 from .small_strain_fft import SmallStrainFFT

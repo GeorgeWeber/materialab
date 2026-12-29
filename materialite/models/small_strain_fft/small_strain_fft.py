@@ -72,6 +72,7 @@ class SmallStrainFFT(Model):
         linear_solver_tolerance=1.0e-5,
         postprocessor=None,
         G_type="staggered",
+        sensitivity=None,
     ):
         self._G_type = G_type
         self._sizes = material.sizes
@@ -96,6 +97,8 @@ class SmallStrainFFT(Model):
 
         # Initialize
         tangent = self._constitutive_model.initialize(orientations)
+        if sensitivity is not None:
+            sensitivity.initialize(self._constitutive_model)
         ref_stress = (
             tangent.mean("p") @ Order2SymmetricTensor([1.0e-10, 0, 0, 0, 0, 0])
         ).components[0]
@@ -241,6 +244,19 @@ class SmallStrainFFT(Model):
                     break
 
             if converged:
+                if sensitivity is not None:
+                    sensitivity.advance(
+                        stress,
+                        strain,
+                        time + time_increment,
+                        time_increment,
+                        lambda x: self._apply_projection_tensor(
+                            Order2SymmetricTensor(x, "p")
+                        ),
+                        record=output_times is None
+                        or time + time_increment
+                        >= next_output_time - time_tolerance,
+                    )
                 self._constitutive_model.update_state_variables()
                 old_stress = stress.copy()
                 old_strain = strain.copy()

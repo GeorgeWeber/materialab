@@ -37,7 +37,8 @@ from materialite.models.memory import forget
 from materialite.models.model import Model
 from materialite.tensor import Orientation
 
-_SOLID, _LIQUID, _FRONT = 0, 1, 2
+# An absent point has no metal: powder, a layer that is not there yet, or a gap
+_SOLID, _LIQUID, _FRONT, _ABSENT = 0, 1, 2, 3
 # The tilt for which the model warns that the grid is too coarse for competition
 _TILT = np.deg2rad(20.0)
 _OFFSETS = np.array(
@@ -118,6 +119,15 @@ class SolidificationModel(Model):
     solid, and ``capture_undercooling``, its undercooling in K at that time. Both are
     NaN where the material did not melt. A high capture undercooling marks a place
     where the front fell behind the liquidus.
+
+    If the Material has the field ``solid``, a point where it is 0 and that did not
+    melt has no crystal to grow from: powder, a layer that is not laid yet, or a
+    pore. Its grain is a placeholder. No grain grows from it into the melt, and it
+    is left as it is. A melted point is liquid whatever its ``solid`` was. Where a
+    grain captured a point whose ``solid`` was 0, it is 1 in the returned Material,
+    as in ``RosenthalSolidificationModel``, so that the next layer can grow from it.
+    A melted point that no grain reached keeps its value. Without the field, every
+    point is solid, and none is added.
 
     A grain whose <100> direction is tilted by an angle psi from the direction of
     cooling trails an aligned grain by the distance
@@ -303,6 +313,8 @@ class SolidificationModel(Model):
         self._warn_of_coarse_grid(material, melted, liquidus_time, cooling_rate)
         grains = np.array(material.extract(self.grain_label))
         rotations = material.extract(self.orientation_label).rotation_matrix
+        has_solid = "solid" in material.get_fields()
+        absent = self.get_solid(material) == 0 if has_solid else None
         luck = self._get_luck(material)
         sites, site_undercoolings, site_rotations = self._get_sites(
             luck, melted, np.prod(material.spacing)
@@ -321,6 +333,7 @@ class SolidificationModel(Model):
             step_fraction=self.step_fraction,
             seeds=sites,
             seed_undercoolings=site_undercoolings,
+            absent=absent,
         )
         top = _get_top(self.tip_speed)
         if top is not None:
@@ -350,6 +363,11 @@ class SolidificationModel(Model):
             "capture_time": capture_time,
             "capture_undercooling": capture_undercooling,
         }
+        if has_solid:
+            # What a grain captured is metal now, whatever it was before it melted
+            solid = np.array(material.extract("solid"))
+            solid[melted & ~still_liquid & (solid == 0)] = 1
+            fields["solid"] = solid
         if "luck" in material.get_fields() and self.site_density > 0:
             # The next step must not get the same random numbers
             fields["luck"] = reroll(luck, 0)
@@ -550,6 +568,7 @@ def grow_grains(
     step_fraction=0.2,
     seeds=(),
     seed_undercoolings=None,
+    absent=None,
 ):
     """
     Grow crystals into the melted points of a regular grid.
@@ -576,6 +595,9 @@ def grow_grains(
     seed_undercoolings : sequence of float, optional
         Undercooling in K at which each seed starts. The default is 0: at the
         liquidus.
+    absent : ndarray of bool, optional
+        Whether each point has no metal, such as powder. No crystal grows from an
+        absent point that did not melt. The default is that none is absent.
 
     Returns
     -------
@@ -599,6 +621,8 @@ def grow_grains(
     reach = np.linalg.norm(spacing)
 
     state = np.where(melted, _LIQUID, _SOLID).astype(np.int8)
+    if absent is not None:
+        state[np.asarray(absent, dtype=bool) & ~melted] = _ABSENT
     crystal = np.where(melted, -1, np.arange(num_points))
     centers = np.zeros((num_points, 3))
     sizes = np.zeros(num_points)
@@ -870,7 +894,6 @@ def grow_grains(
         capture_undercooling[captured] = undercooling(captured, time)
         front = np.concatenate([front, captured])
 
-    state[state == _FRONT] = _SOLID
     return crystal, capture_time, capture_undercooling
 
 

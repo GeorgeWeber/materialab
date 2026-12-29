@@ -996,6 +996,107 @@ def test_new_grain_does_not_take_the_number_of_a_grain_with_no_points_left():
     assert result.extract("orientation").rotation_matrix.shape[1:] == (3, 3)
 
 
+def bar_under_powder(num_z=40, num_melted=24, num_powder=6):
+    """
+    The melted bar with powder above the melt that did not melt, in a placeholder
+    grain 9 of its own orientation. The melt cools from the top down, so that the
+    powder would be the first to grow into it if it were solid.
+    """
+    material, melted = melted_bar(num_z=num_z, num_melted=num_melted + num_powder)
+    z = get_positions([16, 3, num_z], SPACING)[:, 2]
+    powder = z > (num_z - num_powder - 0.5) * SPACING
+    melted = melted & ~powder
+    grain = np.where(powder, 9, np.asarray(material.extract("grain")))
+    rotations = np.array(material.extract("orientation").rotation_matrix)
+    rotations[powder] = rotation("y", 45)
+    liquidus_time = np.where(melted, (z.max() - z) / PULL_SPEED, np.nan)
+    cooling_rate = np.where(melted, GRADIENT * PULL_SPEED, np.nan)
+    material = material.create_fields(
+        {
+            "grain": grain,
+            "orientation": Orientation(rotations, "p"),
+            "liquidus_time": Scalar(liquidus_time[:, np.newaxis], "pe"),
+            "cooling_rate": Scalar(cooling_rate[:, np.newaxis], "pe"),
+        }
+    )
+    return material, melted, powder
+
+
+def test_powder_that_did_not_melt_does_not_grow_into_the_melt():
+    material, melted, powder = bar_under_powder()
+    # As solid, the powder is the first to grow, and takes most of the melt
+    as_solid = run_quietly(SolidificationModel(tip_speed), material)
+    as_solid = np.asarray(as_solid.extract("grain"))
+    assert np.mean(as_solid[melted] == 9) > 0.5
+
+    with_powder = material.create_fields({"solid": np.where(powder, 0, 1)})
+    result = run_quietly(SolidificationModel(tip_speed), with_powder)
+    grain = np.asarray(result.extract("grain"))
+    assert set(grain[melted]) == {1, 2}
+    # The powder is as it was, also in what the model adds
+    assert np.all(grain[powder] == 9)
+    assert_array_equal(np.asarray(result.extract("solid")), np.where(powder, 0, 1))
+    assert np.all(np.isnan(np.asarray(result.extract("capture_time"))[powder]))
+    assert np.all(np.isfinite(np.asarray(result.extract("capture_time"))[melted]))
+
+
+def test_melted_powder_is_liquid_and_solid_once_a_grain_has_it():
+    # All of the melt was powder before
+    material, melted, powder = bar_under_powder()
+    with_powder = material.create_fields({"solid": np.where(powder | melted, 0, 1)})
+    result = run_quietly(SolidificationModel(tip_speed), with_powder)
+    assert set(np.asarray(result.extract("grain"))[melted]) == {1, 2}
+    assert_array_equal(np.asarray(result.extract("solid")), np.where(powder, 0, 1))
+
+
+def test_share_of_a_point_that_a_surface_cuts_and_unreached_powder_are_kept():
+    material, melted, powder = bar_under_powder()
+    # Half solid in the melt, and a melted point that no grain reaches: it is
+    # walled in by powder
+    solid = np.where(powder, 0.0, np.where(melted, 0.5, 1.0))
+    z = get_positions([16, 3, 40], SPACING)[:, 2]
+    island = powder & (z > 38.5 * SPACING)
+    island[np.nonzero(island)[0][1:]] = False
+    liquidus_time = np.array(material.extract("liquidus_time").components)[:, 0]
+    cooling_rate = np.array(material.extract("cooling_rate").components)[:, 0]
+    liquidus_time[island], cooling_rate[island] = 0.0, GRADIENT * PULL_SPEED
+    material = material.create_fields(
+        {
+            "solid": solid,
+            "liquidus_time": Scalar(liquidus_time[:, np.newaxis], "pe"),
+            "cooling_rate": Scalar(cooling_rate[:, np.newaxis], "pe"),
+        }
+    )
+    result = run_quietly(SolidificationModel(tip_speed), material)
+    assert_array_equal(np.asarray(result.extract("solid")), solid)
+    assert np.asarray(result.extract("grain"))[island][0] == 9
+    assert np.isnan(np.asarray(result.extract("capture_time"))[island][0])
+
+
+def test_no_grain_nucleates_in_powder_and_none_grows_from_it():
+    material, melted, powder = bar_under_powder()
+    with_powder = material.create_fields({"solid": np.where(powder, 0, 1)})
+    model = nucleating_model(density=3.0e14)
+    result = run_quietly(model, with_powder)
+    grain = np.asarray(result.extract("grain"))
+    assert np.all(grain[powder] == 9)
+    assert 9 not in set(grain[melted])
+    assert grain.max() > 9
+
+
+def test_field_of_ones_for_solid_changes_nothing():
+    material, melted = melted_bar()
+    model = nucleating_model()
+    plain = run_quietly(model, material)
+    all_solid = material.create_uniform_field("solid", 1)
+    result = run_quietly(model, all_solid)
+    for label in ("grain", "capture_time", "capture_undercooling"):
+        assert_array_equal(
+            np.asarray(result.extract(label)), np.asarray(plain.extract(label))
+        )
+    assert "solid" not in plain.get_fields()
+
+
 def test_new_grains_are_numbered_after_the_largest_grain_of_the_points():
     # Without a table of the grains, and with a gap in the numbers
     material, melted = melted_bar(num_z=60, num_melted=50)

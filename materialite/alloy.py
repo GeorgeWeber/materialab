@@ -509,6 +509,10 @@ class TabulatedLaw:
         - "warn": use the last speed, and warn in every call in which this happens;
         - "hold": use the last speed without a warning;
         - "raise": raise a ValueError.
+
+        Use "warn" in ``SolidificationModel``. A grain that is tilted from the gradient grows at
+        a larger undercooling than the front, so "raise" can stop a run whose front speed is
+        well below the last speed.
     complete : bool, default False
         Whether the last point is where dendrite tips have their largest undercooling. If False,
         the table just stops there, and faster tips may have a larger undercooling.

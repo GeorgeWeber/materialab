@@ -31,6 +31,10 @@ Conventions:
   its components in the axes of the Material, as everywhere in Materialite.
 - A unit cell is "cubic" (also "fcc", "bcc") or "hexagonal" (also "hcp"). Crystal directions are
   given in Cartesian crystal axes, with the hexagonal c axis along z and an a axis along x.
+- A periodic Material repeats after as many points as it has along an axis. Grains from
+  ``Material.create_voronoi(periodic=True)`` repeat after one point less, so the first and the
+  last layer of points are the same grains: crop off the last layer along each axis (for 25
+  points, ``material[:24, :24, :24]``) before using ``periodic=True`` here.
 - A point of the grid stands for a box of the size of the spacing around it. In a Material that
   is one point thick, grains are described in the plane: "volume" is an area and "diameter" is
   the diameter of a circle.
@@ -40,7 +44,7 @@ don't give the axis of a misorientation, so special boundaries (twins, coinciden
 can't be picked out yet.
 """
 
-from itertools import permutations, product
+from itertools import product
 
 import numpy as np
 import pandas as pd
@@ -48,10 +52,12 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.special import gamma
 
+from materialite.get_ipf_colors import get_symmetry_operators
 from materialite.material import Material
 from materialite.tensor import Orientation
 
 _MAX_PAIRS = 2_000_000
+_CHUNK = 100_000
 
 
 # --------------------------------------------------------------------------------------------
@@ -71,9 +77,12 @@ def find_grains(material, label, grain_label="grain", periodic=False):
     ----------
     material : Material
     label : str
-        Field with one value per grain, such as a spin or a region number.
+        Field with one value per grain, such as a spin, a region number, or an orientation.
+        Orientations are the same if their rotation matrices are, to 8 decimals: symmetry is
+        not considered, and neither are small differences inside a grain.
     grain_label : str, default "grain"
         Name of the new field. Grains are numbered from 0 in the order of their first point.
+        It can't be a field that has fields by region, which wouldn't fit the new numbers.
     periodic : bool or list of bool, default False
         Whether grains continue across the faces of the Material, for all or for each of x, y, z.
 
@@ -82,7 +91,11 @@ def find_grains(material, label, grain_label="grain", periodic=False):
     Material
         New Material with the grain numbers as a field.
     """
-    grid = _grid(material, label)
+    if grain_label in material._regional_fields:
+        raise ValueError(
+            f"{grain_label} has fields by region, which wouldn't fit the new grain numbers. Use another grain_label"
+        )
+    grid = _grid(material, label, any_values=True)
     periodic = _periodic_axes(periodic, grid.shape)
     numbers = np.arange(grid.size).reshape(grid.shape)
     rows, columns = [], []
@@ -268,7 +281,8 @@ def pole_figure(
     Density of a crystal direction (and the directions symmetry makes equal to it) over the
     directions of the Material, in multiples of the density without texture.
 
-    Opposite directions count as one, so only the half of the sphere with z >= 0 is covered.
+    Opposite directions count as one, so only the half of the sphere with z >= 0 is covered. A
+    pole in the xy plane counts half at each of its two ends.
     It is cut into bins of equal area: ``num_polar`` rings between the z axis and the xy plane,
     each cut into ``num_azimuth`` pieces around z. Without texture, every bin is 1.
 
@@ -295,21 +309,31 @@ def pole_figure(
     azimuth : numpy.ndarray
         Edges of the pieces: angles from the x axis about z, from 0 to 360.
     """
+    if num_polar < 1 or num_azimuth < 1:
+        raise ValueError(
+            "A pole figure needs at least one bin: check num_polar and num_azimuth"
+        )
     matrices, weights = _orientations(orientations, orientation_label)
     poles = _equivalent_directions(pole, unit_cell)
-    in_material = np.einsum("pij, sj -> psi", matrices, poles)
-    in_material = np.where(in_material[..., 2:] < 0.0, -in_material, in_material)
-    cosine = np.clip(in_material[..., 2], 0.0, 1.0)
-    angle = np.arctan2(in_material[..., 1], in_material[..., 0]) % (2.0 * np.pi)
     # Rings of equal height on a sphere have equal area
     cosine_edges = np.linspace(0.0, 1.0, num_polar + 1)
     angle_edges = np.linspace(0.0, 2.0 * np.pi, num_azimuth + 1)
-    counts, _, _ = np.histogram2d(
-        cosine.ravel(),
-        angle.ravel(),
-        bins=[cosine_edges, angle_edges],
-        weights=np.repeat(weights, len(poles)),
-    )
+    counts = np.zeros((num_polar, num_azimuth))
+    for start in range(0, len(matrices), _CHUNK):
+        part = slice(start, start + _CHUNK)
+        in_material = np.einsum("pij, sj -> psi", matrices[part], poles).reshape(-1, 3)
+        pole_weights = np.repeat(weights[part], len(poles))
+        # A pole in the xy plane is on the edge of the half sphere twice: half to each side
+        in_plane = np.abs(in_material[:, 2]) < 1.0e-9
+        in_material = np.where(in_material[:, 2:] < 0.0, -in_material, in_material)
+        in_material = np.vstack([in_material, -in_material[in_plane]])
+        pole_weights[in_plane] /= 2.0
+        pole_weights = np.concatenate([pole_weights, pole_weights[in_plane]])
+        cosine = np.clip(in_material[:, 2], 0.0, 1.0)
+        angle = np.arctan2(in_material[:, 1], in_material[:, 0]) % (2.0 * np.pi)
+        counts += np.histogram2d(
+            cosine, angle, bins=[cosine_edges, angle_edges], weights=pole_weights
+        )[0]
     density = counts[::-1] / counts.sum() * counts.size
     polar = np.degrees(np.arccos(cosine_edges[::-1]))
     return density, polar, np.degrees(angle_edges)
@@ -390,9 +414,12 @@ def component_fraction(
         degrees: 0.023 for 15 degrees.
     """
     matrices, weights = _orientations(orientations, orientation_label)
+    if not isinstance(component, Orientation) or component.rotation_matrix.shape != (
+        3,
+        3,
+    ):
+        raise ValueError("Give a single Orientation as the component")
     ideal = np.asarray(component.rotation_matrix, dtype=float)
-    if ideal.shape != (3, 3):
-        raise ValueError("Give a single orientation as the component")
     angles = _disorientation(matrices, ideal, _symmetry(unit_cell))
     inside = angles <= tolerance + 1.0e-9
     return float(weights[inside].sum() / weights.sum())
@@ -454,8 +481,8 @@ def texture_index(
         i, j = i[different], j[different]
         pair_weights = np.ones(len(i))
     alike = np.zeros(len(i), dtype=bool)
-    for start in range(0, len(i), 100_000):
-        part = slice(start, start + 100_000)
+    for start in range(0, len(i), _CHUNK):
+        part = slice(start, start + _CHUNK)
         angles = _disorientation(matrices[i[part]], matrices[j[part]], symmetry)
         alike[part] = angles <= resolution
     return float(pair_weights[alike].sum() / pair_weights.sum() / chance)
@@ -484,8 +511,14 @@ def disorientation(first, second, unit_cell="cubic"):
     numpy.ndarray or float
         At most 62.8 degrees for cubic crystals and 93.8 degrees for hexagonal crystals.
     """
+    if not isinstance(first, Orientation) or not isinstance(second, Orientation):
+        raise ValueError("Give two Orientations")
     a = np.asarray(first.rotation_matrix, dtype=float)
     b = np.asarray(second.rotation_matrix, dtype=float)
+    if a.ndim > 2 and b.ndim > 2 and a.shape != b.shape:
+        raise ValueError(
+            f"Give the same number of orientations twice, or a single one: not {a.shape[:-2]} and {b.shape[:-2]}"
+        )
     angles = _disorientation(a, b, _symmetry(unit_cell))
     return float(angles) if angles.ndim == 0 else angles
 
@@ -515,7 +548,9 @@ def grain_boundaries(
         Field with the number of the grain at each point.
     orientation_label : str, default "orientation"
         Field with the orientations, by grain or by point. If the orientation varies inside a
-        grain, the average orientation of the grain is used. Use None to skip the angles.
+        grain, the average orientation of the grain is used: each point is first written the
+        way symmetry allows that is nearest to the first point of the grain, so it doesn't
+        matter how symmetry writes the points. Use None to skip the angles.
     unit_cell : str, default "cubic"
     periodic : bool or list of bool, default False
         Whether grains continue across the faces of the Material, for all or for each of x, y, z.
@@ -550,11 +585,12 @@ def grain_boundaries(
         "area": np.bincount(inverse, weights=areas, minlength=len(pairs)),
     }
     if orientation_label is not None:
+        symmetry = _symmetry(unit_cell)
         matrices = _grain_orientations(
-            material, region_label, orientation_label, regions
+            material, region_label, orientation_label, regions, symmetry
         )
         table["misorientation"] = _disorientation(
-            matrices[first], matrices[second], _symmetry(unit_cell)
+            matrices[first], matrices[second], symmetry
         )
     return pd.DataFrame(table)
 
@@ -564,12 +600,27 @@ def grain_boundaries(
 # --------------------------------------------------------------------------------------------
 
 
-def _grid(material, label):
+def _grid(material, label, any_values=False):
     """Values of a field as an array with the dimensions of the Material."""
     fields = material.fields
     if label not in fields:
-        raise ValueError(f"{label} is not a field with a value at each point")
+        if label in material.get_fields():
+            raise ValueError(
+                f"{label} is a field by region. Give the field with the region of each point"
+            )
+        raise ValueError(f"{label} is not a field")
     values = fields[label].to_numpy()
+    if values.dtype == object:
+        # Objects such as orientations are only equal to themselves: number their values
+        if not any_values or not all(isinstance(v, Orientation) for v in values):
+            raise ValueError(
+                f"{label} needs numbers that name the grains, not objects such as orientations or tensors"
+            )
+        matrices = np.round([v.rotation_matrix for v in values], 8) + 0.0
+        _, values = np.unique(
+            matrices.reshape(len(values), -1), axis=0, return_inverse=True
+        )
+        values = values.reshape(-1)
     grid = np.empty(tuple(int(n) for n in material.dimensions), dtype=values.dtype)
     grid[_point_indices(material)] = values
     return grid
@@ -590,9 +641,13 @@ def _spacing(material):
 
 
 def _periodic_axes(periodic, shape):
-    periodic = np.broadcast_to(np.asarray(periodic, dtype=bool), 3)
-    # Along an axis with one or two points, a point would be its own neighbor or count twice
-    return periodic & (np.asarray(shape) > 2)
+    periodic = np.asarray(periodic)
+    if periodic.dtype != bool or periodic.shape not in ((), (3,)):
+        raise ValueError(
+            f"periodic should be True, False, or one of them for each of x, y, z, not {periodic.tolist()}"
+        )
+    # Along an axis with one point, a point would be its own neighbor
+    return np.broadcast_to(periodic, 3) & (np.asarray(shape) > 1)
 
 
 def _neighbors(grid, axis, periodic):
@@ -616,25 +671,12 @@ def _unit(direction):
 
 def _symmetry(unit_cell):
     """Rotations that leave the crystal unchanged, as an array of rotation matrices."""
-    name = str(unit_cell).lower()
-    if name in ("cubic", "fcc", "bcc"):
-        # Swaps and reversals of the axes that keep them right-handed
-        matrices = []
-        for order, signs in product(permutations(range(3)), product((1, -1), repeat=3)):
-            matrix = np.zeros((3, 3))
-            matrix[np.arange(3), order] = signs
-            if np.linalg.det(matrix) > 0.0:
-                matrices.append(matrix)
-        return np.array(matrices)
-    if name in ("hexagonal", "hcp"):
-        matrices = []
-        flip = np.diag([1.0, -1.0, -1.0])
-        for k in range(6):
-            c, s = np.cos(k * np.pi / 3.0), np.sin(k * np.pi / 3.0)
-            turn = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
-            matrices += [turn, turn @ flip]
-        return np.array(matrices)
-    raise ValueError(f'The unit cell should be "cubic" or "hexagonal", not {unit_cell}')
+    try:
+        return get_symmetry_operators(str(unit_cell)).astype(float)
+    except ValueError:
+        raise ValueError(
+            f'The unit cell should be "cubic" or "hexagonal", not {unit_cell}'
+        ) from None
 
 
 def _equivalent_directions(direction, unit_cell):
@@ -679,7 +721,9 @@ def _orientations(orientations, orientation_label):
         )
         return matrices, np.ones(len(matrices))
     if not isinstance(orientations, Material):
-        raise ValueError("Give a Material or an Orientation")
+        raise ValueError(
+            f"Give a Material or an Orientation, not {type(orientations).__name__}"
+        )
     material = orientations
     for region_label, table in material._regional_fields.items():
         if orientation_label in table:
@@ -696,12 +740,14 @@ def _orientations(orientations, orientation_label):
 
 def _matrices(column):
     values = column.to_list()
-    if not isinstance(values[0], Orientation):
+    if not all(
+        isinstance(v, Orientation) and v.rotation_matrix.shape == (3, 3) for v in values
+    ):
         raise ValueError(f"{column.name} is not a field of orientations")
     return np.array([v.rotation_matrix for v in values], dtype=float)
 
 
-def _grain_orientations(material, region_label, orientation_label, regions):
+def _grain_orientations(material, region_label, orientation_label, regions, symmetry):
     """One rotation matrix per grain, in the order of the grain numbers given."""
     table = material._regional_fields.get(region_label)
     if table is not None and orientation_label in table:
@@ -713,6 +759,15 @@ def _grain_orientations(material, region_label, orientation_label, regions):
         raise ValueError(f"{orientation_label} is not a field")
     matrices = _matrices(fields[orientation_label])
     grain = np.searchsorted(regions, fields[region_label].to_numpy())
+    # Symmetry can write the points of a grain in ways that are far apart as matrices. Write
+    # each point the way that is nearest to the first point of its grain.
+    first = np.unique(grain, return_index=True)[1]
+    reference = matrices[first][grain]
+    for start in range(0, len(matrices), _CHUNK):
+        part = slice(start, start + _CHUNK)
+        between = np.einsum("pki, pkj -> pij", reference[part], matrices[part])
+        nearest = np.einsum("pij, sij -> ps", between, symmetry).argmax(axis=1)
+        matrices[part] = matrices[part] @ symmetry[nearest].transpose(0, 2, 1)
     sums = np.zeros((len(regions), 3, 3))
     np.add.at(sums, grain, matrices)
     # The rotation nearest to the average matrix. Good while the spread in a grain is small.

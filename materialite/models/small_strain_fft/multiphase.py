@@ -94,9 +94,9 @@ class Multiphase:
                 data_vm = m.state_variables.get(v, None)
                 if data_vm is None:
                     continue
-                try:
-                    data_v[i] = data_vm
-                except ValueError:
+                if isinstance(shape_v, list):
                     data_v[i, : data_vm.shape[-1]] = data_vm
+                else:
+                    data_v[i] = data_vm
             outputs[v] = data_v
         return outputs

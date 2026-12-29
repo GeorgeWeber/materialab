@@ -1,6 +1,7 @@
 import numpy as np
 import pytest  # Includes: tmp_path, mocker
 from materialite.models.small_strain_fft import (
+    ElasticViscoplastic,
     IsotropicElasticPlastic,
     LoadSchedule,
     SmallStrainFFT,
@@ -9,7 +10,15 @@ from materialite.models.small_strain_fft import (
 )
 from numpy.testing import assert_allclose
 
-from materialite import Box, Material, Orientation, Scalar
+from materialite import (
+    Box,
+    Material,
+    Order4SymmetricTensor,
+    Orientation,
+    Scalar,
+    SlipSystem,
+    Vector,
+)
 
 
 @pytest.fixture
@@ -79,3 +88,32 @@ def test_with_linear_hardening(material, constitutive_model):
         mean_eq_plastic_strains, (len(eq_plastic_strains), 1)
     )
     assert_allclose(eq_plastic_strains.components, mean_eq_plastic_strains)
+
+
+def test_output_with_different_numbers_of_slip_systems(material):
+    octahedral = SlipSystem.octahedral()
+    single = SlipSystem(Vector([[1, 1, 1]], "s"), Vector([[0, 1, -1]], "s"))
+    models = [
+        ElasticViscoplastic(
+            stiffness=Order4SymmetricTensor.from_cubic_constants(
+                C11=243300, C12=156700, C44=117800
+            ),
+            slip_systems=slip_systems,
+            reference_slip_rate=1.0,
+            rate_exponent=10.0,
+            slip_resistance=100.0,
+            hardening_function=linear,
+            hardening_properties={"hardening_rate": 10.0},
+        )
+        for slip_systems in [octahedral, single]
+    ]
+    multiphase_model = Multiphase.from_material(
+        material, phase_label="phase", phases=[0, 1], constitutive_models=models
+    )
+    multiphase_model.initialize(material.extract("orientation"))
+    outputs = multiphase_model.generate_outputs(["slip_resistances"])
+    slip_resistances = outputs["slip_resistances"].components
+    indices = material.get_region_indices("phase")
+    assert_allclose(slip_resistances[indices[0]], 100.0)
+    assert_allclose(slip_resistances[indices[1], 0], 100.0)
+    assert_allclose(slip_resistances[indices[1], 1:], 0.0)

@@ -1,16 +1,25 @@
 import numpy as np
 import pytest  # Includes: tmp_path, mocker
 from materialite.models.small_strain_fft import (
-    Elastic,
+    ElasticViscoplastic,
     IsotropicElasticPlastic,
     LoadSchedule,
     SmallStrainFFT,
     Multiphase,
     linear,
+    Elastic,
 )
 from numpy.testing import assert_allclose
 
-from materialite import Box, Material, Order4SymmetricTensor, Orientation, Scalar
+from materialite import (
+    Box,
+    Material,
+    Order4SymmetricTensor,
+    Orientation,
+    Scalar,
+    SlipSystem,
+    Vector,
+)
 
 
 @pytest.fixture
@@ -115,3 +124,32 @@ def test_phases_with_the_same_model():
         for m in [elastic_model, multiphase_model]
     ]
     assert_allclose(stress.components, expected_stress.components, atol=1.0e-9)
+
+
+def test_output_with_different_numbers_of_slip_systems(material):
+    octahedral = SlipSystem.octahedral()
+    single = SlipSystem(Vector([[1, 1, 1]], "s"), Vector([[0, 1, -1]], "s"))
+    models = [
+        ElasticViscoplastic(
+            stiffness=Order4SymmetricTensor.from_cubic_constants(
+                C11=243300, C12=156700, C44=117800
+            ),
+            slip_systems=slip_systems,
+            reference_slip_rate=1.0,
+            rate_exponent=10.0,
+            slip_resistance=100.0,
+            hardening_function=linear,
+            hardening_properties={"hardening_rate": 10.0},
+        )
+        for slip_systems in [octahedral, single]
+    ]
+    multiphase_model = Multiphase.from_material(
+        material, phase_label="phase", phases=[0, 1], constitutive_models=models
+    )
+    multiphase_model.initialize(material.extract("orientation"))
+    outputs = multiphase_model.generate_outputs(["slip_resistances"])
+    slip_resistances = outputs["slip_resistances"].components
+    indices = material.get_region_indices("phase")
+    assert_allclose(slip_resistances[indices[0]], 100.0)
+    assert_allclose(slip_resistances[indices[1], 0], 100.0)
+    assert_allclose(slip_resistances[indices[1], 1:], 0.0)

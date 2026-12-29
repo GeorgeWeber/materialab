@@ -126,6 +126,7 @@ class SmallStrainFFT(Model):
                     self._num_points
                 )
             strain = old_strain + strain_increment + old_fluctuation_strain
+            initial_fluctuation_strain = old_fluctuation_strain
 
             # Stress and thermal strain increments
             if not np.all(stress_increment.components < 1.0e-14):
@@ -283,7 +284,8 @@ class SmallStrainFFT(Model):
                 time_increment = new_time_increment
             else:
                 time_increment = time_increment / 2.0
-                old_fluctuation_strain = old_fluctuation_strain / 2.0
+                # Retry without the corrections of the failed attempt
+                old_fluctuation_strain = initial_fluctuation_strain / 2.0
                 if time_increment < self.min_time_increment:
                     raise ValueError("min time increment reached")
 

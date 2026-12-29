@@ -1113,6 +1113,25 @@ def test_overwrite_old_regional_fields(small_material):
     assert_frame_equal(new_material.get_fields(), expected_fields)
 
 
+def test_add_regional_field_to_unordered_regional_fields(small_material):
+    # row labels of a sorted or filtered DataFrame are not 0, 1, 2, ...
+    df = pd.DataFrame({"y": [2, 9, 0, 1], "new1": [2.5, 9.5, 0.5, 1.5]})
+    df = df[df["y"] != 9].sort_values(by="new1")
+    new_material = small_material.create_regional_fields(
+        "y", df
+    ).create_regional_fields("y", {"y": [0, 1, 2], "new2": [10, 11, 12]})
+    y = small_material.extract("y")
+    assert_array_equal(new_material.extract("new1"), y + 0.5)
+    assert_array_equal(new_material.extract("new2"), y + 10)
+
+
+def test_overwrite_old_regional_fields_with_nan(small_material):
+    new_material = small_material.create_regional_fields(
+        "x", {"x": [0, 1], "new1": [1.0, 2.0]}
+    ).create_regional_fields("x", {"x": [0, 1], "new1": [np.nan, 3.0]})
+    assert_array_equal(new_material.extract_regional_field("x", "new1"), [np.nan, 3.0])
+
+
 def test_extract_regional_field(small_material):
     labels = ["x", "new1", "new2"]
     regions = [0, 1]

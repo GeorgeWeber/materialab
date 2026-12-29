@@ -1877,7 +1877,7 @@ class Orientation:
         """
         euler_angles = np.asarray(euler_angles, dtype=np.float64)
         if in_degrees:
-            euler_angles *= np.pi / 180.0
+            euler_angles = euler_angles * np.pi / 180.0
 
         z1 = euler_angles[..., 0]
         x2 = euler_angles[..., 1]

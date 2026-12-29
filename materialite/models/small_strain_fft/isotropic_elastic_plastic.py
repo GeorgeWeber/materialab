@@ -155,7 +155,7 @@ class IsotropicElasticPlastic:
         # A point with no deviatoric stress is divided by one instead of zero
         nonzero_mises = Scalar(np.where(mises > 0.0, mises, 1.0), dims)
         stress_ratios = dev_predictor_stresses / nonzero_mises
-        elastic_idx = mises <= old_yield_stresses.components
+        elastic_idx = mises <= old_yield_stresses.components * (1.0 + 1.0e-8)
         if np.all(elastic_idx):
             stresses = (
                 dev_predictor_stresses

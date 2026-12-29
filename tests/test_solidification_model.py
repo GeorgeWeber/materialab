@@ -175,9 +175,10 @@ def test_front_settles_where_its_tips_keep_up_with_the_isotherms(tilt, gradient)
 
 def get_coarse_boundary_angle(pair, gradient=1.0e7):
     """
-    Angle in degrees by which the left of two grains widens at 1e7 K/m.
+    Angle in degrees by which the left of two grains widens on a coarse grid.
 
-    There the better aligned grain is ahead by a hundredth of the spacing or less.
+    At 1e7 K/m the better aligned grain is ahead by a hundredth of the spacing or
+    less. Rows in which the boundary has reached a side of the box are left out.
     """
     dimensions, _, grain, _ = grow_columns(
         pair, width=80 * SPACING, height=120 * SPACING, gradient=gradient
@@ -185,6 +186,7 @@ def get_coarse_boundary_angle(pair, gradient=1.0e7):
     width_of_left = (grain.reshape(dimensions) == 0).sum(axis=0).mean(axis=0)
     z = np.arange(dimensions[2])
     steady = (z > 20) & (z < 110)
+    steady &= (width_of_left > 2) & (width_of_left < dimensions[0] - 2)
     slope = np.polyfit(z[steady], width_of_left[steady], 1)[0]
     return np.rad2deg(np.arctan(slope))
 
@@ -212,11 +214,10 @@ def test_better_grain_fills_the_opening_between_diverging_grains_on_a_coarse_gri
 
 
 @pytest.mark.parametrize("pair", [(15, 45), (30, 45)])
-def test_grain_of_45_degrees_does_not_overgrow_a_better_one_on_a_coarse_grid(pair):
+def test_boundary_with_a_grain_of_45_degrees_follows_the_better_one(pair):
     # A grain at 45 degrees has a second <100> direction that grows toward the other
-    # grain. The boundary lies between the grid and the direction of the better
-    # grain: its lead can be under-predicted, but is not turned around
-    assert -0.5 <= get_coarse_boundary_angle(pair) <= pair[0] + 1.5
+    # grain, so the two converge
+    assert_allclose(get_coarse_boundary_angle(pair), pair[0], atol=1.5)
 
 
 @pytest.mark.parametrize("tilt", [0, 15])

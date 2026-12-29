@@ -12,12 +12,15 @@
 
 
 import warnings
+from dataclasses import dataclass
+from itertools import product
 
 import numpy as np
 import pyvista as pv
 from materialite.luck import reroll
 from materialite.material import Material
 from materialite.tensor import Orientation
+from scipy.stats import t as student_t
 
 
 class Part:
@@ -141,19 +144,105 @@ class Part:
         ------
         Material
         """
+        for place in self._find_places(num_regions, size, seed):
+            yield self.crop(*place)
+
+    def measure(self, function, within=0.01, sizes=(8, 16, 32, 64), seed=0):
+        """
+        Measure a property of the part, with an error bar.
+
+        The property is calculated for cubes at random places in the part, for more of
+        them and for larger ones, until the error is small enough. The error covers
+
+        - chance, because no two cubes have the same grains, and
+        - the size of the cubes, because each is cut out of its surroundings. To see what
+          that does, every cube is also calculated as eight blocks. The difference is
+          taken to shrink with each further doubling of the size, up to the size of the
+          part, as fast as it has been seen to shrink, but at most by half.
+
+        So a maximum gets a large error, because it keeps growing with the size.
+
+        The error does not cover the model, the spacing of the points, places too close to
+        the surface for a cube, or something so rare that hardly any cube contains it.
+
+        Parameters
+        ----------
+        function : callable
+            Takes a Material and returns a number, or an array such as a curve.
+        within : float, default 0.01
+            Error to reach, as a fraction of the value, or of the largest one in an array.
+        sizes : tuple of int, default (8, 16, 32, 64)
+            Widths of the cubes to try, in points, each twice the one before.
+        seed : int, default 0
+            Another seed gives cubes at other places in the same part.
+
+        Returns
+        -------
+        Measurement
+            The property is within ``value`` +- ``error``, with 95% confidence.
+
+        Examples
+        --------
+        >>> def get_stiffness(material):
+        ...     material = material.run(pull)  # such as SmallStrainFFT
+        ...     return material.extract("stress").cartesian[:, 2, 2].mean() / 0.001
+        >>> print(part.measure(get_stiffness, within=0.02))  # doctest: +SKIP
+        227.6 +- 4.1 (12 cubes, 16 points wide)
+        """
+        width = np.cbrt(self.shape.volume) / self.spacing if self.shape else 1e6
+        sizes = [size for size in sizes if self._has_place(size)] or sizes[:1]
+        effects = None
+        for size in sizes:
+            doublings_left = max(1, int(np.ceil(np.log2(width / size))))
+            values, last_effects, effects = [], effects, []
+            for region in self.sample(64, (size - 1) * self.spacing, [seed, size]):
+                values.append(function(region))
+                blocks = [function(block) for block in _cut_into_blocks(region)]
+                effects.append(values[-1] - np.mean(blocks, axis=0))
+                if not np.all(np.isfinite(effects[-1])):
+                    raise ValueError(f"The property is not finite: {values[-1]}")
+                if len(values) < 8:
+                    continue
+                value, chance, from_size = _estimate(
+                    values, effects, last_effects, doublings_left
+                )
+                result = Measurement(value, chance + from_size, size, len(values))
+                goal = within * np.max(np.abs(value))
+                # If many cubes agree exactly, they are too small to hold what matters
+                many_agree = len(np.unique(values, axis=0)) <= len(values) / 2
+                is_last = size == sizes[-1]
+                if np.max(result.error) <= goal and (is_last or not many_agree):
+                    return result
+                error_of_64 = chance * np.sqrt(len(values) / 64) + from_size
+                if len(values) >= 16 and not is_last and np.max(error_of_64) > goal:
+                    break  # more cubes of this size won't be enough
+        reason = "more cubes are needed"
+        if np.max(from_size) > goal / 2:
+            reason = "it changes with the size of the cubes, as a maximum does"
+        warnings.warn(f"The property is not known to within {within:.2g}: {reason}.")
+        return result
+
+    def _has_place(self, size):
+        try:
+            return bool(list(self._find_places(1, (size - 1) * self.spacing, 0)))
+        except ValueError:
+            return False
+
+    def _find_places(self, num_regions, size, seed):
         rng = np.random.default_rng(seed)
         num_steps = int(np.floor(size / self.spacing + 1e-6))
         bounds = self.shape.bounds if self.shape else [0, 1e6 * self.spacing] * 3
         low, high = np.reshape(bounds, (3, 2)).T / self.spacing
-        high = np.maximum(high - num_steps, low)
+        room = high - low - num_steps
+        num_tries = 1000 if np.all(room > -1e-6) else 0
         for _ in range(num_regions):
-            for _ in range(1000):
-                first = np.round(rng.uniform(low, high)).astype(int)
+            for _ in range(num_tries):
+                first = np.round(low + rng.random(3) * room).astype(int)
                 if np.all(self._check_inside(first, first + num_steps)):
                     break
             else:
                 raise ValueError(f"No place for this cube. {self._describe()}")
-            yield self.crop(*np.transpose([first, first + num_steps]) * self.spacing)
+            yield np.transpose([first, first + num_steps]) * self.spacing
 
     def _describe(self):
         bounds = np.round(self.shape.bounds, 3).tolist() if self.shape else "none"
@@ -188,6 +277,60 @@ class Part:
         box.extent = np.transpose([first, last]).ravel()
         mask = self.shape.voxelize_binary_mask(reference_volume=box)["mask"]
         return mask.reshape(last[::-1] - first[::-1] + 1).T.ravel().astype(bool)
+
+
+@dataclass
+class Measurement:
+    """
+    A property of a part: ``value`` +- ``error``, with 95% confidence.
+
+    It comes from ``num_regions`` cubes, ``size`` points wide.
+    """
+
+    value: float
+    error: float
+    size: int
+    num_regions: int
+
+    def __str__(self):
+        return f"{self.value:.4g} +- {self.error:.2g} ({self.num_regions} cubes, {self.size} points wide)"
+
+
+def _estimate(values, effects, last_effects, doublings_left):
+    """
+    Get the value and the two parts of its error, from chance and from the size.
+
+    The effects are what each cube gains by not being cut into blocks of half its size.
+    The last effects are those of the cubes half as large.
+    """
+    effect, margin = _average(effects)
+    ratio = np.ones_like(effect)
+    if last_effects is not None:
+        last_effect, last_margin = _average(last_effects)
+        smallest = np.abs(last_effect) - last_margin
+        largest = np.abs(effect) + margin
+        np.divide(largest, smallest, out=ratio, where=smallest > 0)
+    ratio = np.clip(ratio, 0.5, 1)
+    left = sum(ratio**i for i in range(1, doublings_left + 1))
+    # The truth is between the values as they are and the values with all that is left
+    ends = [_average(values), _average(np.array(values) + left * np.array(effects))]
+    low = np.min([value - margin for value, margin in ends], axis=0)
+    high = np.max([value + margin for value, margin in ends], axis=0)
+    from_size = np.abs(left * effect) / 2
+    return (low + high) / 2, (high - low) / 2 - from_size, from_size
+
+
+def _average(values):
+    # With the margin for 95% confidence
+    n = len(values)
+    margin = student_t.ppf(0.975, n - 1) * np.std(values, axis=0, ddof=1) / np.sqrt(n)
+    return np.mean(values, axis=0), margin
+
+
+def _cut_into_blocks(region):
+    half = region.dimensions[0] // 2
+    for corner in product((0, half), repeat=3):
+        yield region.crop_by_id(*[(i, i + half - 1) for i in corner])
 
 
 def _trim(material, num_layers):

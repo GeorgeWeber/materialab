@@ -11,6 +11,7 @@
 # specific language governing permissions and limitations under the License.
 
 
+import materialite.part as part_module
 import numpy as np
 import pytest
 import pyvista as pv
@@ -241,3 +242,97 @@ def test_reroll():
         counts, _ = np.histogram(numbers, 10, (0, 1))
         np.testing.assert_allclose(counts, 10_000, rtol=0.05)
     assert abs(np.corrcoef(luck, reroll(luck, 1))[0, 1]) < 0.02
+
+
+def get_stiffness(material):
+    stress = pull(material).extract("stress").cartesian[:, 2, 2]
+    return stress.mean() / 0.001
+
+
+def test_measure_stiffness():
+    # 226.9 +- 0.1 is the average of 40 cubes, 64 points wide
+    part = Part().run(make_grains)
+    result = part.measure(get_stiffness, within=0.05, sizes=(8, 16))
+    assert abs(result.value - 226.9) < result.error < 0.05 * result.value
+    assert str(result).startswith(f"{result.value:.4g} +- ")
+
+
+def test_measure_curve():
+    part = Part().run(make_grains)
+
+    def get_shares(material):
+        luck = material.extract("luck")
+        return [np.mean(luck < limit) for limit in (0.2, 0.5, 1)]
+
+    result = part.measure(get_shares, within=0.05, seed=1)
+    assert np.all(np.abs(result.value - [0.2, 0.5, 1]) <= result.error)
+    assert result.error[2] == 0 and np.max(result.error) <= 0.05
+    again = part.measure(get_shares, within=0.05, seed=1)
+    np.testing.assert_array_equal(again.value, result.value)
+
+
+def test_measure_does_not_stop_before_it_has_seen_something():
+    # One point in 5,000 is a pore. The first cubes have none, and agree exactly
+    part = Part()
+    result = part.measure(lambda m: 1 - 100 * np.mean(m.extract("luck") < 2e-4))
+    assert result.size > 8
+    assert abs(result.value - 0.98) <= result.error <= 0.01
+
+
+def test_measure_in_a_thin_shape():
+    plate = pv.Box([0, 100, 0, 100, 0, 20]).triangulate()
+    result = Part(plate).measure(lambda m: m.extract("z").mean(), within=0.2)
+    assert result.size <= 16 and abs(result.value - 10) < result.error
+    with pytest.raises(ValueError, match="No place"):
+        Part(plate).measure(get_stiffness, sizes=(32, 64))
+
+
+def test_measure_refuses_a_property_that_is_not_finite():
+    with pytest.raises(ValueError, match="not finite"):
+        Part().measure(lambda m: np.nan)
+
+
+class FakePart(Part):
+    """Cubes with a made-up property that is 1 for a cube as large as the part."""
+
+    def __init__(self, power, effect=0.05, spread=0.05, seed=0):
+        super().__init__()
+        self.rng = np.random.default_rng(seed)
+        self.power, self.effect, self.spread = power, effect, spread
+
+    def get_mean(self, size):
+        # What is missing at this size, with a factor of 2^power for every doubling
+        if self.power == 0:
+            return 1 - self.effect * np.log2(1e6 / size)
+        return 1 - self.effect * (16 / size) ** self.power
+
+    def sample(self, num_regions, size, seed):
+        size = int(size) + 1
+        spread = self.spread * (16 / size) ** 1.5
+        for _ in range(num_regions):
+            whole = self.get_mean(size) + spread * self.rng.standard_normal()
+            change = self.get_mean(size) - self.get_mean(size / 2)
+            blocks = whole - change + 0.2 * spread * self.rng.standard_normal()
+            yield whole, blocks
+
+
+@pytest.fixture
+def use_fake_blocks(monkeypatch):
+    monkeypatch.setattr(part_module, "_cut_into_blocks", lambda cube: [cube[1:]])
+
+
+@pytest.mark.parametrize("power, effect", [(1, 0.05), (2, 0.1), (3, 0.1), (3, 0)])
+def test_error_holds_the_truth_as_often_as_it_says(use_fake_blocks, power, effect):
+    results = [
+        FakePart(power, effect, seed=seed).measure(lambda cube: cube[0], within=0.02)
+        for seed in range(50)
+    ]
+    assert all(result.error <= 0.02 * result.value for result in results)
+    assert sum(abs(result.value - 1) <= result.error for result in results) >= 45
+
+
+def test_maximum_is_not_settled(use_fake_blocks):
+    # The property changes by as much with every doubling, up to the size of the part
+    with pytest.warns(UserWarning, match="changes with the size"):
+        result = FakePart(power=0).measure(lambda cube: cube[0], within=0.05)
+    assert abs(result.value - 1) <= result.error and result.error > 0.2

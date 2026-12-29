@@ -8,6 +8,7 @@ from materialite.models.small_strain_fft import (
     ElasticViscoplastic,
     IsotropicElasticPlastic,
     LoadSchedule,
+    Multiphase,
     SmallStrainFFT,
     linear,
     perfect_plasticity,
@@ -337,3 +338,83 @@ def test_eshelby_problem():
         material.extract("stress")[inclusion_idx].mean().components[0]
     )
     assert_allclose(mean_stress_inclusion, expected_stress, atol=1)
+
+
+def heated_layers(second_layer):
+    """One layer of four of a second material, heated by 100 K and free to grow."""
+    material = (
+        Material(dimensions=[4, 4, 4])
+        .create_uniform_field("orientation", Orientation.identity())
+        .create_uniform_field("phase", 0)
+        .insert_feature(Box(max_corner=[None, None, 0]), fields={"phase": 1})
+    )
+    first_layer = Elastic(
+        Order4SymmetricTensor.from_isotropic_constants(200.0e3, 200.0e3 / 2.6),
+        Order2SymmetricTensor([1.2e-5, 1.2e-5, 1.2e-5, 0, 0, 0]),
+    )
+    temperatures = np.zeros((material.num_points, 2))
+    temperatures[:, 1] = 100.0
+    zero = Order2SymmetricTensor.zero()
+    # The temperature history stops halfway through the run
+    model = SmallStrainFFT(
+        load_schedule=LoadSchedule.from_constant_rates(zero, zero, np.ones(6)),
+        end_time=1.0,
+        initial_time_increment=0.25,
+        constitutive_model=Multiphase.from_material(
+            material, "phase", [0, 1], [first_layer, second_layer]
+        ),
+        temperature_history=TemperatureHistory(
+            Scalar(temperatures, dims="pt"), [0.0, 0.5]
+        ),
+    )
+    return model(material, linear_solver_tolerance=1.0e-12)
+
+
+@pytest.mark.parametrize("yield_stress", [None, 50.0], ids=["elastic", "yielding"])
+def test_multiphase_layers_with_different_expansion(yield_stress):
+    modulus = np.array([200.0e3, 70.0e3])
+    poisson = np.array([0.3, 0.25])
+    thermal_strains = 100.0 * np.array([1.2e-5, 2.3e-5])
+    fraction = np.array([0.75, 0.25])
+    stiffness = Order4SymmetricTensor.from_isotropic_constants(70.0e3, 28.0e3)
+    expansion = Order2SymmetricTensor([2.3e-5, 2.3e-5, 2.3e-5, 0, 0, 0])
+    if yield_stress is None:
+        second_layer = Elastic(stiffness, expansion)
+    else:
+        second_layer = IsotropicElasticPlastic(
+            70.0e3, 28.0e3, yield_stress, perfect_plasticity, None, expansion
+        )
+
+    # The layers share the in-plane strain and their in-plane forces balance
+    biaxial_modulus = modulus / (1 - poisson)
+    in_plane_strain = np.average(thermal_strains, weights=fraction * biaxial_modulus)
+    stresses = biaxial_modulus * (in_plane_strain - thermal_strains)
+    if yield_stress is not None:  # the second layer stays at yield in compression
+        stresses = np.array([yield_stress * fraction[1] / fraction[0], -yield_stress])
+        in_plane_strain = thermal_strains[0] + stresses[0] / biaxial_modulus[0]
+    plastic_strains = in_plane_strain - thermal_strains - stresses / biaxial_modulus
+    through_strains = (
+        thermal_strains - 2 * poisson * stresses / modulus - 2 * plastic_strains
+    )
+
+    material = heated_layers(second_layer)
+
+    indices = material.get_region_indices("phase")
+    stress = material.extract("stress").components
+    for phase in (0, 1):
+        assert_allclose(stress[indices[phase]][:, [0, 1]], stresses[phase])
+        assert_allclose(stress[indices[phase]][:, 2], 0.0, atol=1.0e-8)
+        assert_allclose(
+            material.extract("thermal_strain").components[indices[phase], :3],
+            thermal_strains[phase],
+        )
+    strain = material.extract("strain").components.mean(axis=0)
+    assert_allclose(strain[:3], [in_plane_strain] * 2 + [fraction @ through_strains])
+
+
+def test_multiphase_needs_expansion_coefficients_in_every_phase():
+    without_expansion = Elastic(
+        Order4SymmetricTensor.from_isotropic_constants(70.0e3, 28.0e3)
+    )
+    with pytest.raises(ValueError, match="Thermal expansion coefficients not defined"):
+        heated_layers(without_expansion)

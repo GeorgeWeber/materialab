@@ -57,6 +57,16 @@ class Multiphase:
             iterations.append(converged)
         return stress, tangent, np.max(iterations)
 
+    def calculate_thermal_strain(self, temperature_increment):
+        thermal_strain = Order2SymmetricTensor.zero().repeat(self.num_points)
+        for m, i in zip(self.models, self.indices):
+            # Outside the temperature history the increment is one number for all points
+            pointwise = "p" in temperature_increment.dims_str
+            thermal_strain[i] = m.calculate_thermal_strain(
+                temperature_increment[i] if pointwise else temperature_increment
+            )
+        return thermal_strain
+
     def update_state_variables(self):
         for m in self.models:
             m.update_state_variables()

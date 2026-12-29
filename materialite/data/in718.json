@@ -11,6 +11,10 @@
       "citation": "Y. Lian, Z. Gan, C. Yu, D. Kats, W. K. Liu and G. J. Wagner, Materials & Design 169, 107672 (2019), doi:10.1016/j.matdes.2019.107672",
       "opened": true,
       "note": "The main text was read. Its Appendix B, with the inputs of the growth law, was not."
+    },
+    "wei2019": {
+      "citation": "H. L. Wei, G. L. Knapp, T. Mukherjee and T. DebRoy, Additive Manufacturing 25, 448-459 (2019), doi:10.1016/j.addma.2018.11.028",
+      "opened": true
     }
   },
   "properties": {
@@ -82,8 +86,10 @@
       "value": 285000.0,
       "units": "J/mol",
       "origin": "assumed",
+      "source": "wei2019",
+      "where": "Table 3",
       "applies_to": ["RosenthalSolidificationModel", "ConvolutionMicrostructureModel"],
-      "note": "The default Q of both models. No source or record of a calibration is known."
+      "note": "The default Q of both models. It matches the activation enthalpy for grain growth of this alloy in Wei et al. 2019. Where the default came from is not confirmed."
     },
     "coarsening_K_0": {
       "value": 0.2994,

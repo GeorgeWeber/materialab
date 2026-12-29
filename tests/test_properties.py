@@ -103,6 +103,9 @@ def test_in718_has_its_melting_range_and_growth_law():
     assert np.all(np.diff(speed(np.linspace(0.0, 200.0, 50))) > 0.0)
     assert in718.record("coarsening_K_0").origin == "assumed"
     assert in718.record("coarsening_K_0").citation is None
+    activation_energy = in718.record("coarsening_activation_energy")
+    assert activation_energy.origin == "assumed"
+    assert "Wei" in activation_energy.citation
 
 
 def test_sheet_is_found_whatever_the_case_and_missing_one_is_named():

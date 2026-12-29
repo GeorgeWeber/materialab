@@ -67,6 +67,23 @@ def test_rotation_vector_with_singleton_dimension():
     assert_allclose(rotation_vector.components, np.array([[0, 0, pi / 2]]))
 
 
+@pytest.mark.parametrize(
+    "axis",
+    [[0, 1, -1], [0, -1, 2], [1, 0, -1], [1, -1, 0], [1, -2, 3], [1, 0, 0], [0, 0, 1]],
+)
+def test_rotation_vector_half_turn(axis):
+    axis = np.array(axis) / np.linalg.norm(axis)
+    orientation = Orientation(2 * np.outer(axis, axis) - np.eye(3))
+    assert_allclose(orientation.rotation_vector.components, pi * axis, atol=1e-7)
+
+
+@pytest.mark.parametrize("angle", [1e-9, 1e-8, 1e-3, pi - 1e-5, pi - 2e-6])
+def test_rotation_vector_near_zero_and_half_turn(angle):
+    rotation_vector = angle * np.array([1, -2, 2]) / 3
+    orientation = Orientation.from_rotation_vector(rotation_vector)
+    assert_allclose(orientation.rotation_vector.components, rotation_vector, rtol=1e-8)
+
+
 def test_euler_angles_R22_equals_one():
     euler_angles = [pi / 6, 0, pi / 4]
     expected_euler_angles = [5 * pi / 12, 0, 0]

@@ -2066,11 +2066,8 @@ class Orientation:
         """
         Q = self.rotation_matrix
 
-        # Compute angle from trace: trace(Q) = 1 + 2*cos(θ)
+        # trace(Q) = 1 + 2*cos(θ)
         trace = self.trace.components
-
-        # Just letting AI do its thing below for now but there are better ways
-        angle = np.arccos(np.clip((trace - 1.0) / 2.0, -1.0, 1.0))
 
         # Extract axis from skew-symmetric part of Q
         # Q - Q^T = 2 * sin(θ) * K, where K is the skew-symmetric matrix of the axis
@@ -2078,6 +2075,9 @@ class Orientation:
         axis[..., 0] = Q[..., 2, 1] - Q[..., 1, 2]
         axis[..., 1] = Q[..., 0, 2] - Q[..., 2, 0]
         axis[..., 2] = Q[..., 1, 0] - Q[..., 0, 1]
+
+        # arctan2 stays accurate where arccos of the trace does not (θ ≈ 0 and θ ≈ π)
+        angle = np.arctan2(np.linalg.norm(axis, axis=-1), trace - 1.0)
 
         # Normalize axis (handle small angles where sin(θ) ≈ 0)
         sin_angle = np.sin(angle)
@@ -2105,12 +2105,12 @@ class Orientation:
 
             # Determine signs from off-diagonal elements
             # Q_ij = 2*k_i*k_j for i ≠ j when θ = π (Q is symmetric there, same as R)
-            diag_axis[..., 1] = np.where(
-                Q[..., 0, 1] < 0, -diag_axis[..., 1], diag_axis[..., 1]
-            )
-            diag_axis[..., 2] = np.where(
-                Q[..., 0, 2] < 0, -diag_axis[..., 2], diag_axis[..., 2]
-            )
+            # Use the row of the largest component, because the others can be zero
+            largest = np.argmax(diag_axis, axis=-1)[..., np.newaxis, np.newaxis]
+            row = np.take_along_axis(Q + np.eye(3), largest, axis=-2)[..., 0, :]
+            diag_axis = np.where(row < 0, -diag_axis, diag_axis)
+            # k and -k are the same rotation when θ = π, so choose k_0 >= 0
+            diag_axis = np.where(diag_axis[..., :1] < 0, -diag_axis, diag_axis)
 
             axis = np.where(near_pi[..., np.newaxis], diag_axis, axis)
 

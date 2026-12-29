@@ -25,15 +25,22 @@ def make_grains(material, size=5):
     return material.create_voronoi(material.num_points / size**3, label="grain")
 
 
+def pull(material):
+    law = Elastic(Order4SymmetricTensor.from_cubic_constants(250, 140, 120))
+    load = LoadSchedule.from_constant_uniaxial_strain_rate(1.0, "z")
+    model = SmallStrainFFT(load, end_time=0.001, constitutive_model=law)
+    return material.assign_random_orientations("grain").run(model)
+
+
 def grow(material, sweeps=5):
     model = GrainCoarseningModel(num_flip_attempts=sweeps * material.num_points)
     return material.run(model)
 
 
-def crop_whole(part, region=REGION):
+def crop_whole(part, border=25):
     # Calculate much more than the region, and crop the result
-    whole = part.crop(*[[low - 25, high + 25] for low, high in region], border=0)
-    return whole.crop(*region)
+    low, high = np.transpose(REGION)
+    return part._calculate(low - border, high + border).crop(*REGION)
 
 
 def assert_equal(material1, material2):
@@ -78,14 +85,14 @@ def test_random_integer_field_and_free_flips():
 
 
 def test_grain_growth_can_stop_and_continue():
-    material = Part().run(make_grains).crop(*REGION, border=0)
+    material = Part().run(make_grains).crop(*REGION)
     once = grow(material, sweeps=6)
     assert_equal(grow(grow(material, sweeps=2), sweeps=4), once)
     assert np.any(once.extract("grain") != material.extract("grain"))
 
 
 def test_grain_growth_seed_gives_other_luck():
-    material = Part().run(make_grains).crop(*REGION, border=0)
+    material = Part().run(make_grains).crop(*REGION)
     grains = []
     for seed in (None, 1, 2):
         model = GrainCoarseningModel(num_flip_attempts=5000, seed=seed)
@@ -99,7 +106,7 @@ def test_grains_much_larger_than_the_region():
         part = Part(seed=seed).run(make_grains, size=20)
         region = part.crop(*REGION)
         np.testing.assert_array_equal(
-            region.extract("grain"), part.crop(*REGION, border=50).extract("grain")
+            region.extract("grain"), crop_whole(part, 50).extract("grain")
         )
 
 
@@ -109,35 +116,45 @@ def test_seed_and_place_change_luck():
     assert np.all(luck != Part().crop([1, 10], *REGION[1:]).extract("luck"))
 
 
-@pytest.mark.parametrize(
-    "step",
-    [
-        lambda m: m.create_fields({"a": m.extract("luck") / m.extract("luck").mean()}),
+def test_error_if_grains_depend_on_the_size_of_the_box():
+    for step in (
+        lambda m: m.create_voronoi(50),
         lambda m: m.create_voronoi(50, rng=np.random.default_rng(0)),
-    ],
-)
-def test_error_if_a_step_depends_on_the_whole_box(step):
-    with pytest.raises(ValueError, match="did not settle"):
-        Part().run(step).crop([0, 5], [0, 5], [0, 5])
+    ):
+        with pytest.raises(ValueError, match="still changes"):
+            Part().run(step).crop([0, 5], [0, 5], [0, 5])
 
 
 def test_error_if_a_step_has_its_own_random_numbers():
-    part = Part().run(lambda m: m.create_fields({"a": np.random.rand(m.num_points)}))
-    with pytest.raises(ValueError, match="luck"):
+    rng = np.random.default_rng(0)
+    part = Part().run(lambda m: m.create_voronoi(50, rng=rng, periodic=True))
+    with pytest.raises(ValueError, match="luck of the points"):
         part.crop(*REGION)
 
 
-def test_stress_within_tolerance():
-    def pull(material):
-        law = Elastic(Order4SymmetricTensor.from_cubic_constants(250, 140, 120))
-        load = LoadSchedule.from_constant_uniaxial_strain_rate(1.0, "z")
-        model = SmallStrainFFT(load, end_time=0.001, constitutive_model=law)
-        return material.assign_random_orientations("grain").run(model)
+@pytest.mark.parametrize("size", [5, 40])
+def test_stress_raises_error_before_the_box_gets_large(size, monkeypatch):
+    boxes = []
+    calculate = Part._calculate
+    monkeypatch.setattr(
+        Part, "_calculate", lambda *args: boxes.append(args) or calculate(*args)
+    )
+    part = Part(seed=1).run(make_grains, size=size).run(pull)
+    with pytest.raises(ValueError, match="Crop first, then run it"):
+        part.crop(*REGION)
+    assert len(boxes) < (3 if size == 5 else 8)
+    # What the error says to do
+    region = Part(seed=1).run(make_grains, size=size).crop(*REGION).run(pull)
+    assert "stress" in region.get_fields()
 
-    part = Part().run(make_grains, size=3).run(pull)
-    stress = part.crop(*REGION, tolerance=0.05).extract("stress").components
-    whole = part.crop(*REGION, border=20).extract("stress").components
-    assert np.linalg.norm(stress - whole) < 0.05 * np.linalg.norm(whole)
+
+def test_other_steps_that_feel_the_whole_box():
+    for step in (
+        lambda m: m.create_fields({"a": m.extract("luck") / m.extract("luck").mean()}),
+        lambda m: m.create_fields({"a": np.random.rand(m.num_points)}),
+    ):
+        with pytest.raises(ValueError, match="feels the whole box"):
+            Part().run(step).crop(*REGION)
 
 
 def test_steps_are_added_to_a_new_part():
@@ -169,7 +186,7 @@ def test_sample():
     # Each region is the crop at its place
     x, y, z = np.transpose([regions[0].min_corner, regions[0].max_corner])
     assert_equal(regions[0], part.crop(x, y, z))
-    with pytest.raises(ValueError, match="no place"):
+    with pytest.raises(ValueError, match="No place"):
         next(Part(ball, spacing=0.5).sample(1, size=3))
 
 
@@ -177,6 +194,26 @@ def test_sample_from_an_endless_block():
     first, second = Part().run(make_grains).sample(2, size=9)
     assert first.num_points == second.num_points == 1000
     assert np.all(first.extract("luck") != second.extract("luck"))
+
+
+def test_region_outside_the_shape():
+    part = Part(pv.Cube(x_length=4, y_length=4, z_length=4), spacing=0.25)
+    with pytest.raises(ValueError, match="outside the shape"):
+        part.run(make_grains).crop([3, 4], [0, 1], [0, 1])
+    with pytest.warns(UserWarning, match="Only 50% of the region is inside"):
+        region = part.crop([1.25, 3], [0, 1], [0, 1])
+    assert np.mean(region.extract("inside")) == 0.5
+
+
+@pytest.mark.parametrize("spacing", [20, 1e-4])
+def test_shape_and_spacing_in_different_units(spacing):
+    part = Part(pv.Cube(x_length=4, y_length=4, z_length=4), spacing=spacing)
+    for get_region in (
+        lambda: part.crop([0, 1], [0, 1], [0, 1]),
+        lambda: next(part.sample(1, size=1)),
+    ):
+        with pytest.raises(ValueError, match="points.*same units"):
+            get_region()
 
 
 def test_open_shape_raises_error():

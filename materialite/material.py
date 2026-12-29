@@ -17,7 +17,7 @@ from copy import deepcopy
 import numpy as np
 import pandas as pd
 import pyvista as pv
-from materialite.luck import Luck, reroll
+from materialite.luck import reroll
 from materialite.tensor import Order2SymmetricTensor, Orientation, Scalar, Vector
 from materialite.util import cartesian_grid, power_of_two_below, repeat_data
 from matplotlib import pyplot as plt
@@ -581,17 +581,14 @@ class Material:
     def _create_voronoi_from_luck(self, num_regions, label):
         points, luck = self.extract(["x", "y", "z"]), self.extract("luck")
         is_seed = luck < num_regions / self.num_points
-        if not np.any(is_seed):
-            return self.create_fields({label: -1, "luck": reroll(luck, 0)})
-        luck = luck[is_seed]
-        shifts = np.column_stack([reroll(luck, i) for i in (1, 2, 3)]) - 0.5
+        seed_luck = luck[is_seed]
+        shifts = np.column_stack([reroll(seed_luck, i) for i in (1, 2, 3)]) - 0.5
         seeds = spatial.cKDTree(points[is_seed] + shifts * self.spacing)
-        # A region is named after the luck of its seed, so it has the same ID in any crop
-        ids = (luck * 2.0**53).astype(np.int64)
+        # A region is named after the luck of its seed, so it has the same ID in any crop.
+        # It is -1 if there are no seeds
+        ids = np.append((seed_luck * 2.0**53).astype(np.int64), -1)
         regions = ids[seeds.query(points)[1]]
-        return self.create_fields(
-            {label: regions, "luck": reroll(self.extract("luck"), 0)}
-        )
+        return self.create_fields({label: regions, "luck": reroll(luck, 0)})
 
     def assign_random_orientations(
         self,
@@ -621,12 +618,15 @@ class Material:
         unique_regions = self.fields[region_label].unique()
         num_regions = len(unique_regions)
         if rng is None and "luck" in self.fields:
-            rng = Luck(pd.util.hash_array(unique_regions) * 2.0**-64)
-        orientations = Orientation.random(
-            num_regions, rng=rng or np.random.default_rng()
-        )
-        if num_regions == 1:
-            orientations = Orientation([orientations.rotation_matrix], dims="p")
+            luck = pd.util.hash_array(unique_regions) * 2.0**-64
+            z1, cos_x2, z3 = [reroll(luck, i) for i in (1, 2, 3)]
+            angles = [2 * np.pi * z1, np.arccos(2 * cos_x2 - 1), 2 * np.pi * z3]
+            orientations = Orientation.from_euler_angles(np.column_stack(angles))
+        else:
+            rng = rng or np.random.default_rng()
+            orientations = Orientation.random(num_regions, rng=rng)
+            if num_regions == 1:
+                orientations = Orientation([orientations.rotation_matrix], dims="p")
         regional_field = {region_label: unique_regions, orientation_label: orientations}
         return self.create_regional_fields(
             region_label,

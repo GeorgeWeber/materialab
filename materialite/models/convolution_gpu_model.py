@@ -10,7 +10,9 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+import copy
 import random
+import warnings
 
 import cupy as cp
 import cupyx.scipy.ndimage
@@ -24,6 +26,33 @@ from materialite.models import Model
 
 
 class ConvolutionGPUModel(Model):
+    """
+    Temperature model for laser scanning using the convolution method (GPU).
+
+    Notes
+    -----
+    ``z_range`` sets the depth of the thermal window. Each step, heat conduction
+    is solved only in a window that extends ``z_range`` voxels below the current
+    layer. This is what keeps the run time down, so the window is normally
+    shallower than the domain.
+
+    - ``z_range`` is in voxels. The physical depth is ``z_range`` times the voxel
+      size: the default of 30 is 150 um at a 5 um voxel. If the voxel size
+      changes, scale ``z_range`` to keep the same physical depth (30 at 5 um
+      becomes 60 at 2.5 um).
+    - The window starts just below the current layer and extends ``z_range``
+      voxels down, or to the bottom of the domain if that is closer. With the
+      layer at voxel 20 and ``z_range`` = 30, the window is the 20 voxels below
+      the layer. Voxels at or above the current layer are not in the window.
+    - The bottom of the window reflects heat. Over a long run, heat that would
+      diffuse deeper stays in the window, so the material runs warmer than it
+      would with a deeper window. To see how much this matters for a result,
+      repeat the run with a larger ``z_range``.
+    - A warning is issued at the start of a run if the window is shallower than
+      about twice the depth heat penetrates while the beam passes, because the
+      reflection then affects the melt pool itself.
+    """
+
     def __init__(
         self,
         auto_assign_fields=False,
@@ -74,6 +103,7 @@ class ConvolutionGPUModel(Model):
 
     def run(self, material, laser, temperature_label):
         self._clear_gpu_fields()
+        laser = laser._with_time_steps(material)
         self._initiate_temperature_simulation(material, laser, temperature_label)
         self._initiate_enthalpy_method()
         self._save_fields()
@@ -126,6 +156,14 @@ class ConvolutionGPUModel(Model):
         return None
 
     def _initiate_temperature_simulation(self, material, laser, temperature_label):
+        # The model uses the x spacing for all three directions
+        spacing = np.asarray(material.spacing, dtype=float)
+        if not np.allclose(spacing, spacing[0], rtol=1e-9, atol=0.0):
+            raise ValueError(
+                f"The voxel spacing is {spacing.tolist()}, but this model needs cubic "
+                "voxels. Use a Material with the same spacing in x, y and z."
+            )
+
         if self.auto_assign_fields:
             material = material.create_uniform_field(
                 temperature_label, self.initial_temperature
@@ -151,6 +189,8 @@ class ConvolutionGPUModel(Model):
         self.dx = material.spacing[0]
         self.origin = material.origin
         self.voxel_volume = np.prod(material.spacing)
+        self._warn_if_z_range_is_shallow(material, laser)
+
         self.time = 0.0
         self.previous_time = 0.0
         self.time_step = 0
@@ -169,11 +209,11 @@ class ConvolutionGPUModel(Model):
         if self.num_steps < self.time_steps:
             print("Too many steps. Adjusting total time steps to ", self.num_steps)
 
-        if self.save_history:
-            self.temperature_history = {}
-            self.phase_history = {}
-            self.dt_history = {}
-            self.time_history = {}
+        # Empty when save_history is off, so nothing from an earlier run is left
+        self.temperature_history = {}
+        self.phase_history = {}
+        self.dt_history = {}
+        self.time_history = {}
 
         return None
 
@@ -391,6 +431,32 @@ class ConvolutionGPUModel(Model):
         if self.enthalpy_method:
             self._enthalpy._update_sub_set()
 
+        return None
+
+    def _warn_if_z_range_is_shallow(self, material, laser):
+        dx = material.spacing[0]
+        # The window is the z_range voxels below the current layer, cut off at
+        # the bottom of the domain. Use the highest layer in the path.
+        top_layer = int(np.round((np.max(laser.z_pos) - material.origin[2]) / dx))
+        top_layer = min(top_layer, material.dimensions[2])
+        if self.z_range >= top_layer:
+            return None  # the window reaches the bottom of the domain
+
+        window_depth = self.z_range * dx
+        beam_diameter = 2 * max(laser.beam_x_radius, laser.beam_y_radius)
+        transit_time = beam_diameter / laser.laser_velocity
+        required_depth = 2 * np.sqrt(4 * self.thermal_diffusivity * transit_time)
+
+        if window_depth < required_depth:
+            suggested = min(int(np.ceil(required_depth / dx)), top_layer)
+            warnings.warn(
+                f"z_range={self.z_range} voxels gives a thermal window "
+                f"{window_depth * 1e6:.0f} um deep, but heat penetrates about "
+                f"{required_depth * 1e6:.0f} um while the beam passes. The window "
+                "bottom reflects heat, so the melt pool will run hot. "
+                f"Use z_range >= {suggested}.",
+                UserWarning,
+            )
         return None
 
 
@@ -649,6 +715,7 @@ class LaserBeam:
         self.dt_short = self.dt_between_lines
 
         self.time_step = 0
+        self.dt_step = None
 
         self.goldak_prefactor = (
             6
@@ -717,6 +784,7 @@ class LaserBeam:
         self.beam_power = beam_power
         self.scan_number = scan_number
         self.layer_number = layer_number
+        self.dt_step = None
 
         if adjust_domain:
             # The path is still measured from the laser's own corner, so put the
@@ -839,6 +907,20 @@ class LaserBeam:
 
         return None
 
+    def _with_time_steps(self, material):
+        """The path as a model runs it, with the time spent at each point.
+
+        Trimming a path to the material works these out. For a path that was not
+        trimmed, return a copy that keeps every point where the laser is on and
+        waits between scans and layers in the same way. The path itself is left
+        as it was built.
+        """
+        if self.dt_step is not None:
+            return self
+        timed = copy.copy(self)
+        timed.adjust_beam_pathing_to_domain(material, np.inf)
+        return timed
+
     def plot_beam_path(self):
         fig, ax = plt.subplots(figsize=(10, 10))
         ax.plot(
@@ -887,10 +969,17 @@ class LaserBeam:
         )
 
     def _gaussian_beam(self, x, y, z):
+        # x, y and z are a regular 3D grid: x changes only along the first axis, y
+        # along the second and z along the third. Each term is worked out along
+        # its own axis and the sum fills the grid, which takes far fewer passes
+        # over the grid than working out every term at every point
+        x_offset = x[:, :1, :1] - self.x_pos[self.time_step]
+        y_offset = y[:1, :, :1] - self.y_pos[self.time_step]
+        z_offset = z[:1, :1, :] - self.z_pos[self.time_step]
         return cp.exp(
-            -2 * ((x - self.x_pos[self.time_step]) ** 2) / self.beam_x_radius**2
-            + -2 * ((y - self.y_pos[self.time_step]) ** 2) / self.beam_y_radius**2
-            + -2 * ((z - self.z_pos[self.time_step]) ** 2) / self.beam_z_radius**2
+            -2 * x_offset**2 / self.beam_x_radius**2
+            + -2 * y_offset**2 / self.beam_y_radius**2
+            + -2 * z_offset**2 / self.beam_z_radius**2
         )
 
     def heat_input(self, x, y, z, voxel_volume=None):
@@ -941,6 +1030,7 @@ class LaserBeam:
                 self.y_pos = y
                 self.z_pos = z
                 self.time = time
+                self.dt_step = np.diff(time, prepend=0.0)
                 self.beam_power = power
                 self.scan_number = scan
                 self.layer_number = layer
@@ -1323,7 +1413,8 @@ class LaserScan:
     def generate_path_points(
         self, x_start, y_start, z, time_start, xy_coord_type="global"
     ):
-        path_points = np.arange(0, self._distance + self._path_step, self._path_step)
+        # As many points as num_points, so every array of the line has the same length
+        path_points = np.arange(self.num_points) * self._path_step
         self._rotate_and_shift_path_points(path_points, x_start, y_start, xy_coord_type)
         self._generate_time_points(time_start)
         self.z_points = z * np.ones((self.num_points,))

@@ -58,15 +58,3 @@ def take_turns(luck, duration=1.0):
     turns = np.concatenate(turns)
     turns = turns[np.argsort(turns[:, 0])]
     return turns[:, 1].astype(np.int64), turns[:, 2:]
-
-
-class Luck:
-    """Use luck in place of a NumPy random number generator."""
-
-    def __init__(self, luck):
-        self.luck = luck
-        self.num_rolls = 0
-
-    def random(self, size=None):
-        self.num_rolls += 1
-        return reroll(self.luck, self.num_rolls)

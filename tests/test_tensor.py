@@ -498,6 +498,18 @@ def test_from_stack(vectors_p, vectors):
     assert vectors_stacked_t.dims_str == "st"
 
 
+def test_from_stack_negative_axis(scalars, vectors, minor_sym_tensors):
+    for tensors in [scalars, vectors, minor_sym_tensors]:
+        for axis, dims in [(-1, "pst"), (-2, "pts"), (-3, "tps")]:
+            stacked = type(tensors).from_stack([tensors, 2 * tensors], "t", axis)
+            assert stacked.dims_str == dims
+            reordered = stacked.reorder("tps")
+            assert_array_equal(reordered[0].components, tensors.components)
+            assert_array_equal(reordered[1].components, 2 * tensors.components)
+        with pytest.raises(ValueError, match="out of range"):
+            _ = type(tensors).from_stack([tensors, tensors], "t", axis=-4)
+
+
 def test_get_item(
     scalars,
     o2_tensors,

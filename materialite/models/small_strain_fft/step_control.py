@@ -30,11 +30,17 @@ quarter points of a step. Use max_time_increment to rule that out.
 
 import numpy as np
 
+SMALLEST_TOLERANCE = 0.001
+
 
 class StepErrorControl:
     def __init__(self, tolerance, model, stiffness, min_time_increment):
-        if not tolerance > 0:
-            raise ValueError("stress_error_tolerance must be positive")
+        if not tolerance >= SMALLEST_TOLERANCE:
+            raise ValueError(
+                f"stress_error_tolerance is a fraction of the stress and must be at"
+                f" least {SMALLEST_TOLERANCE}: the solver's own tolerances are too"
+                " coarse for less"
+            )
         self.tolerance = tolerance
         # Errors of single steps add up. Each step's error grows with the square of
         # its length and their sum with the length itself, so the limit on one step

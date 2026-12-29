@@ -722,10 +722,9 @@ class Material:
                 raise ValueError(
                     f"Values of {region_label} do not match between new and existing regional field"
                 )
-            regional_fields = (
-                old_df[[region_label]]
-                .merge(regional_fields, on=region_label, how="left")
-                .combine_first(old_df)
+            overwritten = regional_fields.columns.drop(region_label)
+            regional_fields = old_df.drop(columns=overwritten, errors="ignore").merge(
+                regional_fields, on=region_label, how="left"
             )
         elif region_label not in list(self.fields):
             raise ValueError(

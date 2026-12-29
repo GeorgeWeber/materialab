@@ -111,6 +111,39 @@ def test_from_segments():
     assert_array_equal(path.end_positions[1], [0, 0.001, 0])
 
 
+@pytest.mark.parametrize("key", ["time_delay", "delay"])
+def test_from_segments_delay_before_a_segment(key):
+    segments = [
+        {"start": [0, 0, 0], "end": [0.01, 0, 0], "velocity": 0.5, "power": 100},
+        {
+            "start": [0.01, 0.001, 0],
+            "end": [0, 0.001, 0],
+            "velocity": 0.5,
+            "power": 100,
+            key: 1.0,
+        },
+    ]
+    path = LaserPath.from_segments(segments)
+
+    assert_allclose(path.start_times, [0.0, 1.02])
+    assert_allclose(path.end_times, [0.02, 1.04])
+
+
+def test_from_segments_rejects_both_delay_keys():
+    segments = [
+        {
+            "start": [0, 0, 0],
+            "end": [0.01, 0, 0],
+            "velocity": 0.5,
+            "power": 100,
+            "time_delay": 1.0,
+            "delay": 1.0,
+        },
+    ]
+    with pytest.raises(ValueError, match="time_delay"):
+        LaserPath.from_segments(segments)
+
+
 def test_get_position_multi_segment():
     """Test getting position across multiple segments."""
     segments = [

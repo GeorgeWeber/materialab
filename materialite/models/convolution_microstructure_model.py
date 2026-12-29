@@ -113,7 +113,7 @@ class ConvolutionMicrostructureGPUModel(Model):
 
         progress_range = trange if self.progress_bar else range
         if self.enthalpy_method:
-            for i in progress_range(self.time_steps):
+            for i in progress_range(self.num_steps):
                 # Check and update the z-domain details
                 self._check_and_update_layer(laser)
                 self._take_enthalpy_time_step(laser)
@@ -122,7 +122,7 @@ class ConvolutionMicrostructureGPUModel(Model):
                 self._update_time(laser)
                 self._save_fields()
         else:
-            for i in progress_range(self.time_steps):
+            for i in progress_range(self.num_steps):
                 # Check and update the z-domain details
                 self._check_and_update_layer(laser)
                 self._take_temperature_time_step(laser)
@@ -705,20 +705,25 @@ class ConvolutionMicrostructureGPUModel(Model):
         self._phase = Field(self.domain, phase_temp)
 
         self.dx = material.spacing[0]
+        self.origin = material.origin
+        self.voxel_volume = np.prod(material.spacing)
         self.time = 0.0
         self.previous_time = 0.0
         self.time_step = 0
         self.dt = 0
+
+        # A laser may have been run before, so start at the beginning of its path
+        laser.time_step = 0
 
         # Updating the z-domain details
         conditions = laser.get_current_beam_conditions()
         self.current_layer = conditions["layer_number"]
         self.previous_layer = self.current_layer
 
-        maximum_time_steps = laser.x_pos.size - 2
-        if maximum_time_steps < self.time_steps:
-            print("Too many steps. Adjusting total time steps to ", maximum_time_steps)
-            self.time_steps = maximum_time_steps
+        # A short path limits this run only, not the model's setting
+        self.num_steps = min(self.time_steps, laser.x_pos.size - 2)
+        if self.num_steps < self.time_steps:
+            print("Too many steps. Adjusting total time steps to ", self.num_steps)
 
         if self.save_history:
             self.temperature_history = {}
@@ -802,7 +807,10 @@ class ConvolutionMicrostructureGPUModel(Model):
                     / self.volumetric_specific_heat
                     * self.power_absorptivity
                     * laser.heat_input(
-                        self._x.sub_set, self._y.sub_set, self._z.sub_set
+                        self._x.sub_set,
+                        self._y.sub_set,
+                        self._z.sub_set,
+                        self.voxel_volume,
                     )
                 )
             else:
@@ -838,7 +846,10 @@ class ConvolutionMicrostructureGPUModel(Model):
                     / self.volumetric_specific_heat
                     * self.power_absorptivity
                     * laser.heat_input(
-                        self._x.sub_set, self._y.sub_set, self._z.sub_set
+                        self._x.sub_set,
+                        self._y.sub_set,
+                        self._z.sub_set,
+                        self.voxel_volume,
                     )
                 )
             else:
@@ -953,7 +964,7 @@ class ConvolutionMicrostructureGPUModel(Model):
         # Keep the updates from the previous sub-range before it changes
         self._sync_sub_vectors()
         conditions = laser.get_current_beam_conditions()
-        self.z_upper = int(np.round(conditions["z"] / self.dx))
+        self.z_upper = int(np.round((conditions["z"] - self.origin[2]) / self.dx))
         self.z_lower = int(self.z_upper - self.z_range)
         self.domain._set_sub_z_range(self.z_lower, self.z_upper)
         self._x._update_sub_set()
@@ -1358,6 +1369,7 @@ class LaserBeam:
         self.minimum_time_step = minimum_time_step
 
         self.dx = material.spacing[0]
+        self.origin = material.origin
         self.x_voxels = material.dimensions[0]
         self.y_voxels = material.dimensions[1]
         self.z_voxels = material.dimensions[2]
@@ -1439,7 +1451,18 @@ class LaserBeam:
         self.layer_number = layer_number
 
         if adjust_domain:
-            self.adjust_beam_pathing_to_domain(material, domain_epsilon)
+            # The path is still measured from the laser's own corner, so put the
+            # material there too while trimming the path to it
+            local = Material(
+                material.dimensions,
+                origin=material.origin - self.origin,
+                spacing=material.spacing,
+            )
+            self.adjust_beam_pathing_to_domain(local, domain_epsilon)
+
+        self.x_pos = self.x_pos + self.origin[0]
+        self.y_pos = self.y_pos + self.origin[1]
+        self.z_pos = self.z_pos + self.origin[2]
 
     def adjust_beam_pathing_to_domain(self, material, domain_epsilon=0.0):
         dt = np.copy(self.dt)
@@ -1556,8 +1579,10 @@ class LaserBeam:
             "k-",
             linewidth=5,
         )
-        plt.plot(self.x_pos / self.dx, self.y_pos / self.dx, "ro")
-        plt.plot(self.x_pos / self.dx, self.y_pos / self.dx, "b--")
+        x_points = (self.x_pos - self.origin[0]) / self.dx
+        y_points = (self.y_pos - self.origin[1]) / self.dx
+        plt.plot(x_points, y_points, "ro")
+        plt.plot(x_points, y_points, "b--")
         ax.set_aspect(1.0)
         plt.show()
 
@@ -1600,9 +1625,13 @@ class LaserBeam:
             + -2 * ((z - self.z_pos[self.time_step]) ** 2) / self.beam_z_radius**2
         )
 
-    def heat_input(self, x, y, z):
+    def heat_input(self, x, y, z, voxel_volume=None):
+        # The volume of one point of the grid that x, y and z belong to. The
+        # spacing the laser was built with is only right for that grid.
+        if voxel_volume is None:
+            voxel_volume = self.dx**3
         q_beam = self.goldak_prefactor * self._gaussian_beam(x, y, z)
-        normalization_coeff = cp.sum(q_beam * self.dx**3)
+        normalization_coeff = cp.sum(q_beam * voxel_volume)
         if normalization_coeff == 0:
             q_beam = 0
         else:

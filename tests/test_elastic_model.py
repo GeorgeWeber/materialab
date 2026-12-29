@@ -278,3 +278,44 @@ def test_periodicity(elastic_model):
         double_data = np.sort(stress_double[indices_double[i]])
         assert_allclose(half_data, data)
         assert_allclose(double_data, data)
+
+
+@pytest.mark.parametrize("G_type", ["staggered", "rotated", "continuum", "centered"])
+def test_unequal_spacing(G_type):
+    # A stiff square in the center of a square domain responds equally in x and y,
+    # also if there are more points in y than in x
+    dimensions = np.array([16, 32, 1])
+    spacing = 32 / dimensions
+    material = (
+        Material(dimensions=dimensions, spacing=spacing, origin=spacing / 2)
+        .create_uniform_field("orientation", Orientation.identity())
+        .create_uniform_field("phase", 1)
+        .insert_feature(
+            Box(min_corner=[8, 8, None], max_corner=[24, 24, None]),
+            fields={"phase": 2},
+        )
+    )
+    stiffness = Order4SymmetricTensor.from_isotropic_constants(
+        modulus=1.0, shear_modulus=0.4
+    )
+    constitutive_model = Multiphase.from_material(
+        material,
+        phase_label="phase",
+        phases=[1, 2],
+        constitutive_models=[Elastic(stiffness), Elastic(stiffness * 100.0)],
+    )
+    axial_stresses = []
+    for i in range(2):
+        strain_rate = np.zeros(6)
+        strain_rate[i] = 1.0
+        load_schedule = LoadSchedule.from_constant_rates(
+            Order2SymmetricTensor(strain_rate),
+            Order2SymmetricTensor.zero(),
+            np.zeros(6),
+        )
+        model = SmallStrainFFT(
+            load_schedule=load_schedule, constitutive_model=constitutive_model
+        )
+        stress = model(material, G_type=G_type).extract("stress")
+        axial_stresses.append(stress.mean().components[i])
+    assert_allclose(axial_stresses[0], axial_stresses[1], rtol=0.02)

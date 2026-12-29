@@ -714,6 +714,60 @@ def test_angled_raster_scan_90_degrees():
     )
 
 
+@pytest.mark.parametrize("angle", [90, 180, 270, -90, 360])
+@pytest.mark.parametrize("hatch_spacing", [1e-3, 2e-4, 2.5e-4, 1.25e-4])
+def test_angled_raster_scan_keeps_hatches_on_domain_edges(angle, hatch_spacing):
+    # cos(90 deg) is 6e-17, not 0, which used to put the hatch on an edge of
+    # the domain a rounding error outside it, so it was dropped
+    kwargs = dict(
+        hatch_spacing=hatch_spacing,
+        x_bounds=(0.0, 0.01),
+        y_bounds=(0.0, 0.01),
+        velocity=0.5,
+        power=100,
+    )
+    reference = LaserPath.angled_raster_scan(angle=0, **kwargs)
+    path = LaserPath.angled_raster_scan(angle=angle, **kwargs)
+
+    assert path.n_scans == reference.n_scans
+
+    # Hatches are spread along x for scans along y, and along y otherwise
+    across = 0 if angle % 180 == 90 else 1
+    hatch_positions = np.sort(path.start_positions[:, across])
+    assert_allclose(
+        hatch_positions, np.linspace(0.0, 0.01, reference.n_scans), atol=1e-12
+    )
+    assert_allclose(
+        path.start_positions[:, across], path.end_positions[:, across], atol=1e-12
+    )
+    assert np.all(path.start_positions[:, :2] >= 0.0)
+    assert np.all(path.start_positions[:, :2] <= 0.01)
+    lengths = np.linalg.norm(path.end_positions - path.start_positions, axis=1)
+    assert_allclose(lengths, 0.01)
+
+
+def test_angled_raster_scan_hatch_through_a_corner():
+    # A hatch that passes through a corner meets both edges of that corner; it
+    # used to be counted as three intersections and raise
+    path = LaserPath.angled_raster_scan(
+        angle=60,
+        hatch_spacing=1e-3,
+        x_bounds=(0.1, 0.13),
+        y_bounds=(0.0, 0.01),
+        velocity=0.5,
+        power=100,
+        bidirectional=False,
+    )
+
+    assert path.n_scans == 30
+    assert np.all(path.start_positions[:, 0] >= 0.1)
+    assert np.all(path.end_positions[:, 0] <= 0.13)
+    assert np.all(path.start_positions[:, 1] >= 0.0)
+    assert np.all(path.end_positions[:, 1] <= 0.01)
+    lengths = np.linalg.norm(path.end_positions - path.start_positions, axis=1)
+    assert np.all(lengths > 1e-9)
+
+
 def test_angled_raster_scan_45_degrees():
     """Test angled raster scan at 45 degrees (diagonal scans)."""
     path = LaserPath.angled_raster_scan(
@@ -1243,8 +1297,9 @@ def test_angled_raster_scan_180_degree():
         bidirectional=False,
     )
 
-    # Should have 2 scans at 180°
-    assert path.n_scans == 2
+    # Should have 3 scans at 180°, at y = 0, 0.005 and 0.01, as at 0°
+    assert path.n_scans == 3
+    assert_allclose(np.sort(path.start_positions[:, 1]), [0.0, 0.005, 0.01], atol=1e-12)
 
     # First scan should go from right to left (negative x direction)
     # even in unidirectional mode

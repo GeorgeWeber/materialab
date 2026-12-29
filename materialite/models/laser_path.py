@@ -612,6 +612,11 @@ class LaserPath:
         perp_max = np.max(projections)
         hatch_offsets = np.arange(perp_min, perp_max + hatch_spacing / 2, hatch_spacing)
 
+        # A hatch that lies on an edge of the domain can land a rounding error
+        # outside it (cos(90 deg) is 6e-17, not 0), so compare with a tolerance
+        # far below any hatch spacing and put the point back on the edge.
+        tol = 1e-12 * max(abs(x_min), abs(x_max), abs(y_min), abs(y_max), hatch_spacing)
+
         segments = []
         for i, offset in enumerate(hatch_offsets):
             reference_point = offset * perp_dir
@@ -622,42 +627,38 @@ class LaserPath:
             if abs(scan_dir[1]) > 1e-10:
                 t = (y_min - reference_point[1]) / scan_dir[1]
                 x = reference_point[0] + t * scan_dir[0]
-                if x_min <= x <= x_max:
-                    intersections.append((x, y_min, t))
+                if x_min - tol <= x <= x_max + tol:
+                    intersections.append((min(max(x, x_min), x_max), y_min, t))
 
             # Edge 2: y = y_max (top edge)
             if abs(scan_dir[1]) > 1e-10:
                 t = (y_max - reference_point[1]) / scan_dir[1]
                 x = reference_point[0] + t * scan_dir[0]
-                if x_min <= x <= x_max:
-                    intersections.append((x, y_max, t))
+                if x_min - tol <= x <= x_max + tol:
+                    intersections.append((min(max(x, x_min), x_max), y_max, t))
 
             # Edge 3: x = x_min (left edge)
             if abs(scan_dir[0]) > 1e-10:
                 t = (x_min - reference_point[0]) / scan_dir[0]
                 y = reference_point[1] + t * scan_dir[1]
-                if y_min <= y <= y_max:
-                    intersections.append((x_min, y, t))
+                if y_min - tol <= y <= y_max + tol:
+                    intersections.append((x_min, min(max(y, y_min), y_max), t))
 
             # Edge 4: x = x_max (right edge)
             if abs(scan_dir[0]) > 1e-10:
                 t = (x_max - reference_point[0]) / scan_dir[0]
                 y = reference_point[1] + t * scan_dir[1]
-                if y_min <= y <= y_max:
-                    intersections.append((x_max, y, t))
+                if y_min - tol <= y <= y_max + tol:
+                    intersections.append((x_max, min(max(y, y_min), y_max), t))
 
-            # We should have exactly 2 intersections (entry and exit)
-            num_intersections = len(intersections)
-            if num_intersections < 2:
+            if len(intersections) < 2:
                 continue
-            elif num_intersections > 2:
-                raise ValueError("more than two intersections")
 
             # Sort by parameter t (time) to get the correct order
             intersections.sort(key=lambda pt: pt[2])
 
-            # Remove duplicate intersections (can happen at corners)
-            # Keep only intersections that are sufficiently distinct
+            # Remove duplicate intersections (a hatch through a corner meets
+            # both edges of that corner at the same point)
             unique_intersections = [intersections[0]]
             for pt in intersections[1:]:
                 last_pt = unique_intersections[-1]
@@ -665,9 +666,11 @@ class LaserPath:
                 if dist > 1e-9:
                     unique_intersections.append(pt)
 
-            # Only proceed if we have at least 2 distinct intersections
+            # We should have exactly 2 distinct intersections (entry and exit)
             if len(unique_intersections) < 2:
                 continue
+            elif len(unique_intersections) > 2:
+                raise ValueError("more than two intersections")
 
             start_pt = unique_intersections[0]
             end_pt = unique_intersections[-1]

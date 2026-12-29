@@ -102,6 +102,7 @@ class SmallStrainFFT(Model):
         stress = Order2SymmetricTensor.zero().repeat(self._num_points)
         strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         thermal_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
+        stiffness = tangent.copy()
         old_tangent = tangent.copy()
         old_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         old_stress = Order2SymmetricTensor.zero().repeat(self._num_points)
@@ -178,7 +179,11 @@ class SmallStrainFFT(Model):
 
                 # Solve A * x = b for fluctuation strains
                 fluctuation_strain = self._get_fluctuation_strain(
-                    tangent, ndof, b, linear_solver_tolerance
+                    tangent,
+                    ndof,
+                    b,
+                    linear_solver_tolerance,
+                    self._get_rounding_error(stress, stiffness, strain),
                 )
                 strain += fluctuation_strain
                 old_fluctuation_strain += fluctuation_strain
@@ -328,7 +333,17 @@ class SmallStrainFFT(Model):
             eligible_increments.append(time_increment)
         return np.min(eligible_increments)
 
-    def _get_fluctuation_strain(self, tangent, ndof, b, linear_solver_tolerance):
+    def _get_rounding_error(self, stress, stiffness, strain):
+        # The size of the rounding error in b. Stiffness times strain covers large
+        # terms that cancel to a small stress, as in free thermal expansion
+        scale = np.linalg.norm(stress.components) + np.linalg.norm(
+            (stiffness @ strain).components
+        )
+        return np.finfo(float).eps * max(10.0 * scale, 1.0)
+
+    def _get_fluctuation_strain(
+        self, tangent, ndof, b, linear_solver_tolerance, rounding_error
+    ):
         linear_solver_iters = 0
 
         def count_iters(arr):
@@ -338,6 +353,8 @@ class SmallStrainFFT(Model):
         Ax = lambda deps: self._left_hand_side(deps, tangent)
         deps_vector, _ = minres(
             rtol=linear_solver_tolerance,
+            # A relative tolerance alone is unreachable when b is only rounding error
+            atol=rounding_error,
             A=LinearOperator(shape=(ndof, ndof), matvec=Ax, dtype="float"),
             b=b,
             callback=count_iters,

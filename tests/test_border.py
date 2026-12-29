@@ -123,14 +123,19 @@ def test_predicted_border_for_long_range_interaction(window):
         return material.create_fields({"pull": pull.ravel()})
 
     search = find_border(
-        attract, window, "pull", tolerance=0.001, max_border=16, sides=[0, 0, 1]
+        attract,
+        window,
+        "pull",
+        relative_tolerance=0.001,
+        max_border=16,
+        sides=[0, 0, 1],
     )
     assert search.border is None
     assert "is falling" in str(search)
     assert np.all(np.diff([e.mean() for e in search.errors.values()]) < 0)
 
     search = find_border(
-        attract, window, "pull", tolerance=0.2, max_border=16, sides=[0, 0, 1]
+        attract, window, "pull", relative_tolerance=0.2, max_border=16, sides=[0, 0, 1]
     )
     assert search.border <= 16
     assert search.check.max() <= 0.2
@@ -200,3 +205,19 @@ def test_rosenthal_window_is_part_of_whole():
 
     assert np.mean(solid != expected) > 0.4
     assert_array_equal(result, expected)
+
+
+def test_error_for_model_that_changes_the_points(window):
+    def trim(material):
+        return luck_field(material).crop_by_id(x=(1, 100))
+
+    def luck_field(material):
+        return material.create_fields({"luck": luck(material).ravel()})
+
+    with pytest.raises(ValueError, match="points it was given"):
+        window.run(Bordered(trim, 2))
+
+
+def test_relative_tolerance_is_a_fraction(window):
+    with pytest.raises(ValueError, match="not in the units of the field"):
+        find_border(grow_grains, window, "grain", relative_tolerance=1.0)

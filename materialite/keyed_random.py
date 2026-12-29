@@ -75,6 +75,21 @@ class KeyedRandom:
         """One place per point of a material, which must have a field of seeds."""
         return cls(material.extract(seed_label), get_places(material), stream, step)
 
+    @classmethod
+    def from_regions(cls, material, region_label, stream=0, seed=0):
+        """
+        One place per region, such as a grain, in the order that ``Material`` uses.
+
+        A region with the same ID gets the same luck in every material.
+
+        Examples
+        --------
+        >>> material = material.run(VoronoiGrains(grain_size=5))
+        >>> rng = KeyedRandom.from_regions(material, "grain")
+        >>> material = material.assign_random_orientations("grain", rng=rng)
+        """
+        return cls(seed, material.get_fields()[region_label].unique(), stream)
+
     def at(self, step, points=slice(None)):
         """The same luck at another step, optionally for only some of the places."""
         other = copy.copy(self)

@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 from materialite import KeyedRandom, Material, Orientation
 from materialite.keyed_random import get_places, philox
+from materialite.models import VoronoiGrains
 from numpy.testing import assert_allclose, assert_array_equal
 
 
@@ -151,3 +152,20 @@ def test_get_places(offset):
     assert_array_equal(places[0], first)
     assert_array_equal(places[-1], first + [3, 4, 5])
     assert_array_equal(get_places(material[1:, 2, 3:])[0], first + [1, 2, 3])
+
+
+def test_regions_keep_their_luck():
+    def make_grains(material):
+        material = material.create_uniform_field("seed", 1).run(VoronoiGrains(4))
+        rng = KeyedRandom.from_regions(material, "grain")
+        return material.assign_random_orientations("grain", rng=rng)
+
+    material = make_grains(Material([24, 12, 12]))
+    other = make_grains(Material([18, 12, 12], origin=[6, 0, 0]))
+    shared = material.crop(x=[6, 23])
+    is_same = shared.extract("grain") == other.extract("grain")
+    assert is_same.mean() > 0.8
+    np.testing.assert_allclose(
+        shared.extract("orientation").rotation_matrix[is_same],
+        other.extract("orientation").rotation_matrix[is_same],
+    )

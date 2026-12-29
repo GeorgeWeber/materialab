@@ -59,7 +59,12 @@ class Bordered(Model):
         self.border = _get_sides(border)
 
     def run(self, material):
-        result = self.model(add_border(material, self.border))
+        bordered = add_border(material, self.border)
+        result = self.model(bordered)
+        if not _is_same_grid(result, bordered):
+            raise ValueError(
+                "The model did not return a material with the points it was given, so the border cannot be removed. Crop or resample the result afterwards, not in the model."
+            )
         low = self.border[:, 0]
         ranges = zip(low, low + material.dimensions - 1)
         return result.crop_by_id(**dict(zip("xyz", ranges)))
@@ -83,6 +88,8 @@ class BorderSearch:
         uses only the material within the widest border.
     message : str
         What was found, and why.
+    labels : list of str
+        Fields that were compared. The border may be too narrow for other fields.
     """
 
     border: int | None
@@ -90,6 +97,7 @@ class BorderSearch:
     check: np.ndarray | None
     limit: float | None
     message: str
+    labels: list
 
     def __str__(self):
         return self.message
@@ -99,7 +107,7 @@ def find_border(
     model,
     window,
     label,
-    tolerance=0.0,
+    relative_tolerance=0.0,
     first_border=2,
     max_border=32,
     num_windows=4,
@@ -124,25 +132,28 @@ def find_border(
     window : Material
         The part of interest. Any fields must be uniform, so that they can be
         continued outside.
-    label : str
-        Field of the result to compare.
-    tolerance : float, default 0.0
-        Largest difference to accept in any window. The default asks for the same
-        value at every point.
+    label : str or list of str
+        Field or fields of the result to compare. The border is wide enough for all
+        of them, but maybe not for other fields.
+    relative_tolerance : float, default 0.0
+        Largest difference to accept in any window, as a fraction and not in the units
+        of the field. See `compare`. The default asks for the same value at every
+        point.
     first_border, max_border : int
         Smallest and largest border to try, in points.
     num_windows : int, default 4
         Number of windows, each with its own luck, used to choose the border.
     num_checks : int, default 20
         Number of new windows used to check the border. If any of them has a larger
-        difference than the tolerance, a wider border is checked in new windows.
+        difference than the relative_tolerance, a wider border is checked in new windows.
     sides : int or array-like, default 1
         Relative width of the border on each side, in any form that ``Bordered``
         takes. For example, [1, 1, 0] adds no border along z.
     compare : callable, optional
         Function of the two sets of values that returns their difference. The default
         is the fraction of points that differ for integers (such as grain IDs), and
-        otherwise the average size of the difference relative to that of the values.
+        otherwise the average size of the difference divided by the average size of
+        the values. Single points can differ by more than this average.
     seed_label : str, default "seed"
         Name of the field of seeds.
     verbose : bool, default False
@@ -168,9 +179,13 @@ def find_border(
     >>> print(search)
     >>> material = window.run(Bordered(grains, search.border))
     """
+    if compare is None and relative_tolerance >= 1:
+        raise ValueError(
+            "relative_tolerance is a fraction, such as 0.01 for 1%, and is not in the units of the field."
+        )
     sides = _get_sides(sides)
-    compare = compare or _compare
     seeds = _new_seeds(window, seed_label)
+    names = " and ".join(_to_list(label))
 
     def run(material, border):
         # Calculate the window inside a material that has the given border
@@ -184,7 +199,9 @@ def find_border(
     errors = {}
 
     def record(border, answers, references):
-        errors[border] = np.array([compare(*a) for a in zip(answers, references)])
+        errors[border] = np.array(
+            [_compare(*a, compare) for a in zip(answers, references)]
+        )
         if verbose:
             print(f"border {border}: difference {errors[border].mean():.2g}")
 
@@ -192,23 +209,23 @@ def find_border(
     while True:
         wider = [run(w, 2 * border) for w in windows]
         record(border, answers, wider)
-        if errors[border].max() <= tolerance or 2 * border > max_border:
+        if errors[border].max() <= relative_tolerance or 2 * border > max_border:
             break
         border, answers = 2 * border, wider
 
     # Narrow: every smaller border can be compared with the same answers
     low, high = border // 2 if border > first_border else -1, border
-    while errors[border].max() <= tolerance and high - low > 1:
+    while errors[border].max() <= relative_tolerance and high - low > 1:
         middle = (low + high) // 2
         record(middle, [run(w, middle) for w in windows], wider)
-        if errors[middle].max() <= tolerance:
+        if errors[middle].max() <= relative_tolerance:
             high = middle
         else:
             low = middle
     errors = dict(sorted(errors.items()))
 
     # Check in new windows, and add to the border if they find something
-    found = errors[border].max() <= tolerance
+    found = errors[border].max() <= relative_tolerance
     border = high
     while found and border <= max_border:
         check = check_border(
@@ -221,14 +238,22 @@ def find_border(
             compare,
             seed_label,
         )
-        if check.max() <= tolerance:
-            message = f"A border of {border} points is wide enough. In {num_checks} new windows of {window.num_points} points, the difference from the same window in a larger material is {check.max():.2g} at most. Larger differences in fewer than about {1 - 0.05 ** (1 / num_checks):.0%} of windows could have been missed. Use a larger num_checks to find them."
-            return BorderSearch(border, errors, check, None, message)
+        if check.max() <= relative_tolerance:
+            message = f"A border of {border} points is wide enough for {names}. In {num_checks} new windows of {window.num_points} points, the {_describe(compare)} is {_format(check.max(), compare)} at most. Larger differences in fewer than about {1 - 0.05 ** (1 / num_checks):.0%} of windows could have been missed. Use a larger num_checks to find them."
+            return BorderSearch(border, errors, check, None, message, _to_list(label))
         errors[border] = np.append(errors.get(border, []), check)
         border += max(1, border // 8)
 
     return _explain_failure(
-        model, windows, label, tolerance, errors, sides, compare, seeds, seed_label
+        model,
+        windows,
+        label,
+        relative_tolerance,
+        errors,
+        sides,
+        compare,
+        seeds,
+        seed_label,
     )
 
 
@@ -258,7 +283,6 @@ def check_border(
     numpy.ndarray, shape (num_windows,)
         The difference in each window.
     """
-    compare = compare or _compare
     sides = _get_sides(sides)
     seeds = _new_seeds(window, seed_label)
     errors = []
@@ -268,7 +292,7 @@ def check_border(
         stand_in = _run_stand_in(
             model, window, label, border, sides, next(seeds), seed_label
         )
-        errors.append(compare(alone, stand_in))
+        errors.append(_compare(alone, stand_in, compare))
     return np.array(errors)
 
 
@@ -318,7 +342,7 @@ def _run_stand_in(model, window, label, border, sides, outer_seed, seed_label):
 
 
 def _explain_failure(
-    model, windows, label, tolerance, errors, sides, compare, seeds, seed_label
+    model, windows, label, relative_tolerance, errors, sides, compare, seeds, seed_label
 ):
     border = max(errors)
     error = errors[border].mean()
@@ -327,9 +351,10 @@ def _explain_failure(
         _get_values(window.run(Bordered(model, border * sides)), label)
         for _ in range(2)
     ]
-    if compare(*alone) > 0.1 * error:
+    labels = _to_list(label)
+    if _compare(*alone, compare) > 0.1 * error:
         message = "No border works, because the model gives different answers for the same material. Key its random numbers to place (see KeyedRandom)."
-        return BorderSearch(None, errors, None, None, message)
+        return BorderSearch(None, errors, None, None, message, labels)
 
     pairs = [
         [
@@ -338,33 +363,34 @@ def _explain_failure(
         ]
         for w in windows
     ]
-    between_stand_ins = np.mean([compare(*pair) for pair in pairs])
+    between_stand_ins = np.mean([_compare(*pair, compare) for pair in pairs])
     limit = between_stand_ins / 2
-    message = f"No border up to {border} points is wide enough. The difference is still {error:.2g}, on average, at {border} points"
+    message = f"No border up to {border} points is wide enough for {' and '.join(labels)}. At {border} points, the {_describe(compare)} is still {_format(error, compare)}, and {_format(errors[border].max(), compare)} in the worst window"
     rate = _get_rate(errors)
-    if rate > 0.25 and tolerance > 0:
-        needed = border * (errors[border].max() / tolerance) ** (1 / rate)
-        message += f" and is falling. If it keeps falling at this rate, a border of about {needed:.2g} points would reach {tolerance:.2g}."
+    if rate > 0.25 and relative_tolerance > 0:
+        needed = border * (errors[border].max() / relative_tolerance) ** (1 / rate)
+        message += f". It is falling. If it keeps falling at this rate, a border of about {needed:.2g} points would reach {_format(relative_tolerance, compare)}."
     elif rate > 0.25:
-        message += " and is falling. Try a larger max_border, or accept a small difference with tolerance."
+        message += ". It is falling. Try a larger max_border, or accept a small difference with relative_tolerance."
     elif between_stand_ins < 0.1 * error:
-        message += f", but only {between_stand_ins:.2g} when the size of the box stays the same. The answer depends on the box and not on the material around the window. Look for random numbers that are not keyed to place, and for totals that should be per point."
+        message += f", but only {_format(between_stand_ins, compare)} when the size of the box stays the same. The answer depends on the box and not on the material around the window. Look for random numbers that are not keyed to place, and for totals that should be per point."
     else:
-        message += f", and a wider border has stopped helping. The model does not forget what is far away. Any method that uses only this much of the surroundings is wrong by at least {limit:.2g} on average."
+        message += f", and a wider border has stopped helping. The model does not forget what is far away. Any method that uses only this much of the surroundings is wrong by at least {_format(limit, compare)} on average."
     if between_stand_ins >= 0.1 * error and _is_changed_everywhere(pairs):
         message += f" Changing only the material more than {border} points away changed the whole window, so a step uses the whole volume, such as a mean, a maximum, or a stress solver."
-    return BorderSearch(None, errors, None, limit, message)
+    return BorderSearch(None, errors, None, limit, message, labels)
 
 
 def _is_changed_everywhere(pairs):
     # A change far away reaches the whole window at once, in at least one of the pairs
     changed = []
-    for values, reference in pairs:
-        values, reference = [v.reshape(len(v), -1) for v in (values, reference)]
-        change = np.not_equal(values, reference)
-        if np.issubdtype(reference.dtype, np.floating):
-            change = np.abs(values - reference) > 1.0e-10 * np.abs(reference).max()
-        changed.append(change.any(axis=1).mean())
+    for fields, references in pairs:
+        for values, reference in zip(fields, references):
+            values, reference = [v.reshape(len(v), -1) for v in (values, reference)]
+            change = np.not_equal(values, reference)
+            if np.issubdtype(reference.dtype, np.floating):
+                change = np.abs(values - reference) > 1.0e-10 * np.abs(reference).max()
+            changed.append(change.any(axis=1).mean())
     return max(changed) > 0.9
 
 
@@ -393,17 +419,55 @@ def _new_seeds(window, seed_label):
         yield int(rng.integers(2**62))
 
 
+def _is_same_grid(result, material):
+    if not isinstance(result, Material):
+        raise TypeError(
+            f"The model returned {type(result).__name__}. It has to return a Material."
+        )
+    return np.array_equal(result.dimensions, material.dimensions) and np.allclose(
+        result.min_corner,
+        material.min_corner,
+        rtol=0,
+        atol=1.0e-3 * material.spacing.max(),
+    )
+
+
+def _describe(compare):
+    if compare is None:
+        return "average difference (of points for integers, and of the average size of the values otherwise)"
+    return "difference"
+
+
+def _format(difference, compare):
+    return f"{100 * difference:.2g}%" if compare is None else f"{difference:.2g}"
+
+
+def _to_list(label):
+    return [label] if isinstance(label, str) else list(label)
+
+
 def _get_values(material, label):
+    return [_get_components(material, k) for k in _to_list(label)]
+
+
+def _get_components(material, label):
     values = material.extract(label)
     values = getattr(values, "rotation_matrix", values)
     return np.asarray(getattr(values, "components", values))
 
 
-def _compare(values, reference):
+def _compare(fields, references, compare=None):
+    # The largest difference of any field
+    compare = compare or _compare_field
+    return max(compare(*values) for values in zip(fields, references))
+
+
+def _compare_field(values, reference):
     if not np.issubdtype(reference.dtype, np.floating):
         is_different = values != reference
         return np.mean(is_different.reshape(len(reference), -1).any(axis=1))
     difference = (values - reference).reshape(len(reference), -1)
     size = np.linalg.norm(reference.reshape(len(reference), -1), axis=1).mean()
     difference = np.linalg.norm(difference, axis=1).mean()
-    return difference / size if size > 0 else difference
+    # Differences this small are only rounding
+    return 0.0 if difference < 1.0e-12 * size else difference / max(size, 1.0e-300)

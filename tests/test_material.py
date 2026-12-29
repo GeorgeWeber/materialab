@@ -683,6 +683,26 @@ def test_export_to_vtk_puts_cells_at_the_points(tmp_path):
     assert_allclose(grid.cell_centers().points, points)
 
 
+def test_export_to_vtk_with_labels_that_leave_out_the_coordinates(tmp_path):
+    material = Material(dimensions=[2, 3, 4]).create_fields(
+        {"grain": np.arange(24), "other": np.arange(24) * 2.0}
+    )
+    material.export_to_vtk(output=tmp_path / "all.vtk")
+    material.export_to_vtk(output=tmp_path / "some.vtk", labels=["grain"])
+    everything = pv.read(tmp_path / "all.vtk")
+    chosen = pv.read(tmp_path / "some.vtk")
+
+    assert list(chosen.cell_data.keys()) == ["grain"]
+    assert chosen.dimensions == everything.dimensions
+    # the same order of points as when every field is exported
+    assert_array_equal(chosen.cell_data["grain"], everything.cell_data["grain"])
+    points = everything.cell_centers().points
+    expected = material.get_fields().set_index(["x", "y", "z"]).grain
+    assert_array_equal(
+        chosen.cell_data["grain"], expected.loc[list(map(tuple, points))]
+    )
+
+
 def test_export_to_vtk_single_layer_given_by_sizes(tmp_path):
     output_filename = tmp_path / "fields.vtk"
     material = Material(dimensions=[3, 4, 1], sizes=[2, 3, 0])

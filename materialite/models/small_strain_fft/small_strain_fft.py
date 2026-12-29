@@ -121,12 +121,13 @@ class SmallStrainFFT(Model):
         self._num_points = material.num_points
         time = self.start_time
         time_tolerance = self.min_time_increment / 2.0
+        time_increment = self.initial_time_increment
         if output_times is not None:
             time_idx = 0
             output_times = np.append(output_times, np.inf)
             next_output_time = output_times[time_idx]
-            if next_output_time < time + self.initial_time_increment:
-                self.initial_time_increment = next_output_time - time
+            if next_output_time < time + time_increment:
+                time_increment = next_output_time - time
         else:
             next_output_time = np.inf
         new_state = defaultdict(list)
@@ -171,7 +172,6 @@ class SmallStrainFFT(Model):
         old_max_strain_increment = 0.0
         summed_von_mises_stress = 0.0
         time_step_id = 0
-        time_increment = self.initial_time_increment
         control = None
         if stress_error_tolerance is not None:
             control = StepErrorControl(

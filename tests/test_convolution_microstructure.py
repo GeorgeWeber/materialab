@@ -1258,6 +1258,9 @@ def test_one_nucleation_site_in_every_voxel_is_allowed(model, material, laser):
     model._check_nucleation_settings()
 
 
+@pytest.mark.skipif(
+    not cupy_available, reason="cupy not installed or compatible device not available"
+)
 def test_z_range_warning_reads_a_path_given_as_pandas_series(model, material, laser):
     imported = LaserBeam(
         material,

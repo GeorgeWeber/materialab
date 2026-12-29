@@ -185,7 +185,7 @@ class GrainCoarseningModel(Model):
         recorded_energy = []
 
         for current_flip in range(num_flip_attempts):
-            if current_flip % record_frequency == 0:
+            if record_frequency > 0 and current_flip % record_frequency == 0:
                 recorded_energy.append(
                     _get_energy(num_points, neighbors, num_neighbors, spin_field)
                 )
@@ -221,7 +221,8 @@ class GrainCoarseningModel(Model):
             if test_energy <= current_energy:
                 spin_field[sample_point] = test_spin
                 successful_flip_attempts += 1
-            else:
+            elif kbTs > 0:
+                # With kbTs = 0 a flip that raises the energy is never accepted
                 dE = 0.5 * (test_energy - current_energy)
                 if (
                     np.exp(-dE / kbTs) * mobility_field[sample_point]
@@ -254,7 +255,7 @@ class GrainCoarseningModel(Model):
 
         for current_flip in range(num_flip_attempts):
 
-            if current_flip % record_frequency == 0:
+            if record_frequency > 0 and current_flip % record_frequency == 0:
                 recorded_energy.append(
                     _get_energy(num_points, neighbors, num_neighbors, spin_field)
                 )
@@ -298,7 +299,8 @@ class GrainCoarseningModel(Model):
             if test_energy <= current_energy:
                 spin_field[sample_point] = test_spin
                 successful_flip_attempts += 1
-            else:
+            elif kbTs > 0:
+                # With kbTs = 0 a flip that raises the energy is never accepted
                 dE = 0.5 * (test_energy - current_energy)
                 if (
                     np.exp(-dE / kbTs) * mobility_field[sample_point]

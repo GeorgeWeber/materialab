@@ -314,10 +314,12 @@ class RosenthalSolidificationModel(Model):
                         active_mask,
                     )
                 )
+                # Layers that are not deposited yet have no grains to pass on
+                deposited_status = np.where(active_mask, voxel_status, 0)
                 for _ in range(self.smoothing_steps):
                     grain_ids = _potts_monte_carlo_flips(
                         grain_ids,
-                        voxel_status,
+                        deposited_status,
                         neighbors,
                         np.ones(len(grain_ids)),
                         new_solid_indices,
@@ -325,7 +327,7 @@ class RosenthalSolidificationModel(Model):
 
                 eligible_mask = (voxel_status == 3) & active_mask
                 grain_ids = self._coarsen_microstructure(
-                    voxel_status, grain_ids, temperature, neighbors, eligible_mask
+                    deposited_status, grain_ids, temperature, neighbors, eligible_mask
                 )
 
             if self.output_times is not None:

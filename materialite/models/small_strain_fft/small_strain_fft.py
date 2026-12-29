@@ -79,7 +79,7 @@ class SmallStrainFFT(Model):
         self._num_points = material.num_points
         time = self.start_time
         time_tolerance = self.min_time_increment / 2.0
-        time_increment = self.initial_time_increment
+        time_increment = min(self.initial_time_increment, self.end_time - time)
         if output_times is not None:
             time_idx = 0
             output_times = np.append(output_times, np.inf)

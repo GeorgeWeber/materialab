@@ -100,14 +100,18 @@ def test_grain_growth_seed_gives_other_luck():
     assert np.any(grains[0] != grains[1]) and np.any(grains[1] != grains[2])
 
 
-def test_grains_much_larger_than_the_region():
-    # The first few borders don't reach another grain, which must not end the search
-    for seed in range(4):
-        part = Part(seed=seed).run(make_grains, size=20)
-        region = part.crop(*REGION)
-        np.testing.assert_array_equal(
-            region.extract("grain"), crop_whole(part, 50).extract("grain")
-        )
+@pytest.mark.parametrize(
+    "size, seed", [(20, 0), (20, 1), (20, 2), (11, 20093), (16, 20096)]
+)
+def test_grains_almost_as_large_as_the_region_or_larger(size, seed):
+    # With size 20, the first borders don't reach another grain. With 11 and 16, the
+    # region settles once and then changes again
+    part = Part(seed=seed).run(make_grains, size=size)
+    whole = part._calculate(np.full(3, -50), np.full(3, 61))
+    region = [[0, 11]] * 3
+    np.testing.assert_array_equal(
+        part.crop(*region).extract("grain"), whole.crop(*region).extract("grain")
+    )
 
 
 def test_seed_and_place_change_luck():
@@ -127,9 +131,12 @@ def test_error_if_grains_depend_on_the_size_of_the_box():
 
 def test_error_if_a_step_has_its_own_random_numbers():
     rng = np.random.default_rng(0)
-    part = Part().run(lambda m: m.create_voronoi(50, rng=rng, periodic=True))
-    with pytest.raises(ValueError, match="luck of the points"):
-        part.crop(*REGION)
+    for step in (
+        lambda m: m.create_voronoi(50, rng=rng, periodic=True),
+        lambda m: m.create_fields({"new_grain": rng.random(m.num_points) < 0.0005}),
+    ):
+        with pytest.raises(ValueError, match="luck of the points"):
+            Part().run(step).crop(*REGION)
 
 
 @pytest.mark.parametrize("size", [5, 40])

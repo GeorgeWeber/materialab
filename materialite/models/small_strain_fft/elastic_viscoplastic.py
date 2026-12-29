@@ -17,6 +17,10 @@ import numpy as np
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Vector
 
 
+class _StepTooLarge(Exception):
+    """A Newton matrix of the local solve was lost to overflow or rounding."""
+
+
 class ElasticViscoplastic:
     def __init__(
         self,
@@ -96,6 +100,14 @@ class ElasticViscoplastic:
         return self.stiffness.rotate(orientations)
 
     def calculate_stress_and_tangent(self, strains, guess_stresses, time_increment):
+        try:
+            return self._solve_local_problem(strains, guess_stresses, time_increment)
+        except _StepTooLarge:
+            # Report no convergence so that the solver halves the time step
+            self._logger.info("Singular matrix in material loop")
+            return None, None, False
+
+    def _solve_local_problem(self, strains, guess_stresses, time_increment):
         TOLERANCE = 2.0e-5
         MAX_ITERATIONS = 60
         orientations = self.state_variables["orientations"]
@@ -185,8 +197,8 @@ class ElasticViscoplastic:
             time_increment,
         )
         d_sigma_d_epsilon = Order4SymmetricTensor(
-            np.linalg.solve(
-                jacobians.components,
+            self._solve_jacobians(
+                jacobians,
                 np.broadcast_to(stiffnesses.components, jacobians.shape + (6, 6)),
             ),
             "p",
@@ -260,9 +272,7 @@ class ElasticViscoplastic:
         # Stress update
         residuals = stresses - stiffnesses @ (strains - plastic_strains)
         stresses = prev_stresses - Order2SymmetricTensor(
-            np.linalg.solve(jacobians.components, residuals.components[:, :, None])[
-                :, :, 0
-            ],
+            self._solve_jacobians(jacobians, residuals.components[:, :, None])[:, :, 0],
             "p",
         )
 
@@ -293,6 +303,17 @@ class ElasticViscoplastic:
             slip_increments,
             jacobians,
         )
+
+    def _solve_jacobians(self, jacobians, right_hand_sides):
+        try:
+            return np.linalg.solve(jacobians.components, right_hand_sides)
+        except np.linalg.LinAlgError as error:
+            # For a positive definite stiffness these matrices are invertible in
+            # exact arithmetic. They only come out singular when the entries are
+            # so large that the identity is lost to rounding, or overflow.
+            if np.all(np.abs(jacobians.components) < 1 / np.finfo(float).eps):
+                raise
+            raise _StepTooLarge from error
 
     def update_state_variables(self):
         reference_plastic_strains = self.state_variables["_plastic_strains"]

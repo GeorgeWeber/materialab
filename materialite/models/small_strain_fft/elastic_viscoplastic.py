@@ -17,6 +17,10 @@ import numpy as np
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Vector
 
 
+class _StepTooLarge(Exception):
+    """A Newton matrix of the local solve was lost to overflow or rounding."""
+
+
 class ElasticViscoplastic:
     def __init__(
         self,
@@ -96,6 +100,14 @@ class ElasticViscoplastic:
         return self.stiffness.rotate(orientations)
 
     def calculate_stress_and_tangent(self, strains, guess_stresses, time_increment):
+        try:
+            return self._solve_local_problem(strains, guess_stresses, time_increment)
+        except _StepTooLarge:
+            # Report no convergence so that the solver halves the time step
+            self._logger.info("Singular matrix in material loop")
+            return None, None, False
+
+    def _solve_local_problem(self, strains, guess_stresses, time_increment):
         TOLERANCE = 2.0e-5
         MAX_ITERATIONS = 60
         orientations = self.state_variables["orientations"]
@@ -229,12 +241,18 @@ class ElasticViscoplastic:
         )
 
         # Derivative for N-R Jacobian
-        jacobians_inv = (
-            Order4SymmetricTensor.identity()
-            + time_increment
-            * stiffnesses
-            @ (self.rate_exponent * prefactor * schmid_outer_schmid).sum("s")
-        ).inv
+        jacobians = Order4SymmetricTensor.identity() + time_increment * stiffnesses @ (
+            self.rate_exponent * prefactor * schmid_outer_schmid
+        ).sum("s")
+        try:
+            jacobians_inv = jacobians.inv
+        except np.linalg.LinAlgError as error:
+            # For a positive definite stiffness these matrices are invertible in
+            # exact arithmetic. They only come out singular when the entries are
+            # so large that the identity is lost to rounding, or overflow.
+            if np.all(np.abs(jacobians.components) < 1 / np.finfo(float).eps):
+                raise
+            raise _StepTooLarge from error
 
         # Stress update
         stresses = prev_stresses - jacobians_inv @ (

@@ -31,3 +31,4 @@ from .compare import compare_materials
 from .models import Crop
 from .mesh import Mesh
 from .part import Part
+from .part_stress import RegionStress, ShapeStress

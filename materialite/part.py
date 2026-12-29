@@ -18,7 +18,8 @@ from materialite.border import Bordered, BorderSearch, _get_components, find_bor
 from materialite.keyed_random import get_places
 from materialite.material import Feature, Material
 from materialite.mesh import Mesh
-from materialite.tensor import Vector
+from materialite.tensor import Order2SymmetricTensor, Vector
+from scipy.ndimage import distance_transform_edt, map_coordinates
 
 
 class Part:
@@ -88,6 +89,7 @@ class Part:
         self.border = border
         self.seed = seed
         self._border_labels = []
+        self._loads = None
 
     def __repr__(self):
         lines = ["Part"]
@@ -241,6 +243,30 @@ class Part:
         part.border, part._border_labels = border, labels
         return part
 
+    def with_loads(self, coarse):
+        """
+        Return the same part, with the loads that a coarse calculation found.
+
+        The material that the process receives then has two more fields, "part_strain"
+        and "part_stress": the smooth strain and stress at each point if there were no
+        grains. ``RegionStress`` uses them.
+
+        Parameters
+        ----------
+        coarse : Material
+            Material with a coarse grid that covers the part, and with the fields
+            "strain" and "stress", for one time or several. The field "solid" is the
+            fraction of each point that is inside the part. Get it from
+            ``ShapeStress``, or make it from the result of another program.
+
+        Returns
+        -------
+        Part
+        """
+        part = copy(self)
+        part._loads = _CoarseLoads(coarse)
+        return part
+
     def _calculate(self, first, dimensions):
         region = Material(dimensions, first * self.spacing, self.spacing)
         region = region.create_uniform_field("seed", self.seed)
@@ -250,8 +276,13 @@ class Part:
 
     def _run(self, material):
         # Whole numbers of spacings give the same rounding in every region
-        is_inside = self._check_inside(get_places(material) * self.spacing)
+        points = get_places(material) * self.spacing
+        is_inside = self._check_inside(points)
         material = material.create_fields({"inside": is_inside})
+        if self._loads is not None:
+            material = material.create_fields(
+                self._loads.interpolate(points, is_inside)
+            )
         if self.process is None:
             return material
         result = self.process(material)
@@ -260,9 +291,7 @@ class Part:
         return result
 
     def _check_inside(self, points):
-        if isinstance(self.shape, Feature):
-            return self.shape.check_inside(Vector(points))
-        return np.broadcast_to(np.asarray(self.shape(*points.T), bool), len(points))
+        return _check_inside(self.shape, points)
 
     def _get_grid_range(self, bounds):
         # Whole numbers of spacings from (0, 0, 0) to the first and last points
@@ -307,6 +336,60 @@ class Part:
 
 
 MAX_MISSES = 100_000
+
+# Strains in points with less metal than this are not used
+MIN_SOLID = 0.3
+
+
+class _CoarseLoads:
+    """Strain and stress between the points of a coarse grid."""
+
+    def __init__(self, coarse):
+        fields = coarse.get_fields().columns
+        for label in ("strain", "stress"):
+            if label not in fields:
+                raise ValueError(f"The coarse material has no field {label}.")
+        self.coarse = coarse
+        solid = np.ones(coarse.num_points)
+        if "solid" in fields:
+            solid = coarse.extract("solid")
+        is_solid = solid.reshape(coarse.dimensions) >= min(MIN_SOLID, solid.max())
+        # Give each other point the values of the closest point with metal
+        nearest = distance_transform_edt(
+            ~is_solid, coarse.spacing, return_distances=False, return_indices=True
+        )
+        self.values = {
+            f"part_{label}": self._get_grid(label)[tuple(nearest)]
+            for label in ("strain", "stress")
+        }
+
+    def interpolate(self, points, is_inside):
+        ids = (points - self.coarse.origin) / self.coarse.spacing
+        # A single layer of points stands for a part that is the same along that axis
+        last = self.coarse.dimensions - 1
+        misses = np.maximum(-ids, ids - last)[is_inside][:, last > 0]
+        if np.any(misses > 0.5 + 1.0e-6):
+            raise ValueError(
+                "The coarse calculation does not cover this region of the part."
+            )
+        return {k: self._interpolate(v, ids) for k, v in self.values.items()}
+
+    def _get_grid(self, label):
+        components = self.coarse.extract(label).components
+        return components.reshape(*self.coarse.dimensions, *components.shape[1:])
+
+    def _interpolate(self, values, ids):
+        shape = values.shape[3:]
+        columns = np.moveaxis(values.reshape(*values.shape[:3], -1), -1, 0)
+        result = [map_coordinates(c, ids.T, order=1, mode="nearest") for c in columns]
+        result = np.stack(result, axis=-1).reshape(-1, *shape)
+        return Order2SymmetricTensor(result, "pt" if len(shape) == 2 else "p")
+
+
+def _check_inside(shape, points):
+    if isinstance(shape, Feature):
+        return shape.check_inside(Vector(points))
+    return np.broadcast_to(np.asarray(shape(*points.T), bool), len(points))
 
 
 def _get_box(first, dimensions):

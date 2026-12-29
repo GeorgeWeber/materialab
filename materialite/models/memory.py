@@ -38,11 +38,11 @@ import zlib
 import numpy as np
 from materialite.tensor import Order2SymmetricTensor, Scalar
 
-# The memory of a point: strain, stress, stress-free strain (e.g., thermal strain), rotation
-# matrix, constitutive model (see ``identify``), and the state variables of that model, followed
-# by NaN if others have more
-_ENDS = [6, 12, 18, 27, 29]
-_ROTATION = slice(18, 27)
+# The memory of a point: strain, stress, thermal strain, birth strain (the strain, without the
+# thermal strain, at which the point became new material), rotation matrix, constitutive model
+# (see ``identify``), and the state variables of that model, followed by NaN if others have more
+_ENDS = [6, 12, 18, 24, 33, 35]
+_ROTATION = slice(24, 33)
 
 
 def write_memory(
@@ -52,14 +52,15 @@ def write_memory(
     orientations,
     strain,
     stress,
-    stress_free_strain,
+    thermal_strain,
+    birth_strain,
 ):
     parts = _get_parts(constitutive_model, material.num_points)
     states = [_get_state(model, len(points)) for model, points in parts]
     state = np.full((material.num_points, max(s.shape[1] for s in states)), np.nan)
     for (_, points), s in zip(parts, states):
         state[points, : s.shape[1]] = s
-    tensors = [t.components for t in (strain, stress, stress_free_strain)]
+    tensors = [t.components for t in (strain, stress, thermal_strain, birth_strain)]
     rotations = orientations.rotation_matrix.reshape(-1, 9)
     memory = np.hstack([*tensors, rotations, identities, state])
     return material.create_fields({"memory": Scalar(memory, "ps")})
@@ -68,8 +69,8 @@ def write_memory(
 def read_memory(material, constitutive_model, orientations, remember):
     """
     Give an initialized constitutive model the state that the Material remembers. Returns the last
-    strain, stress and stress-free strain, or None if the Material has no memory, and what
-    ``identify`` says about the model, or None if there is nothing to remember.
+    strain, stress, thermal strain and birth strain, or None if the Material has no memory, and
+    what ``identify`` says about the model, or None if there is nothing to remember.
     """
     if "memory" not in material.get_fields():
         if "strain" in material.get_fields():
@@ -81,9 +82,7 @@ def read_memory(material, constitutive_model, orientations, remember):
         return None, identify(constitutive_model, num_points) if remember else None
     identities = identify(constitutive_model, material.num_points)
     memory = material.extract("memory").components
-    strain, stress, stress_free_strain, rotations, last_identities, state = np.split(
-        memory, _ENDS, axis=1
-    )
+    *last, rotations, last_identities, state = np.split(memory, _ENDS, axis=1)
     changes = np.abs(rotations - orientations.rotation_matrix.reshape(-1, 9))
     is_same = np.all(changes < 1.0e-6, axis=1)
     # NaN fits everything: a model without phases can become one of several phases
@@ -108,9 +107,9 @@ def read_memory(material, constitutive_model, orientations, remember):
             "They start as new material, without stress or hardening. If they are the same crystals, give them "
             "the orientations of the last simulation."
         )
+    strain, stress, thermal_strain, birth_strain = last
     stress[~is_same] = 0.0
-    stress_free_strain[~is_same] = strain[~is_same]
-    last = (strain, stress, stress_free_strain)
+    birth_strain[~is_same] = (strain - thermal_strain)[~is_same]
     return [Order2SymmetricTensor(t, "p") for t in last], identities
 
 

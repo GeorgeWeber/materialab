@@ -146,6 +146,22 @@ def test_two_runs_equal_one_run_with_heating(material):
         assert_allclose(a, b, atol=tolerance)
 
 
+def test_new_material_expands_like_the_rest(material):
+    expansion = Order2SymmetricTensor.identity() * 1.2e-5
+    model = crystal(thermal_expansion_coefficients=expansion)
+    temperature_history = TemperatureHistory(
+        Scalar(np.tile([0.0, 400.0], (216, 1)), "pt"), np.array([0.0, 0.004])
+    )
+    heat = {"temperature_history": temperature_history}
+    result = material.run(pull(model, 0.002, **heat), remember=True)
+    result = forget(result, np.arange(216) < 100)
+    for start_time in (0.002, 0.003):
+        result = result.run(pull(model, start_time + 0.001, start_time, **heat))
+        expected = expansion.components * 100.0e3 * (start_time + 0.001)
+        thermal_strains = result.extract("thermal_strain").components
+        assert_allclose(thermal_strains, np.tile(expected, (216, 1)), atol=1.0e-12)
+
+
 @pytest.mark.parametrize("make_model", [crystal, isotropic])
 def test_unload_and_pull_again(material, make_model):
     model, zero = make_model(), Order2SymmetricTensor.zero()

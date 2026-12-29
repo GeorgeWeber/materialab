@@ -115,6 +115,7 @@ class SmallStrainFFT(Model):
         stress = Order2SymmetricTensor.zero().repeat(self._num_points)
         strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         thermal_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
+        birth_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         old_tangent = tangent.copy()
         old_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         old_stress = Order2SymmetricTensor.zero().repeat(self._num_points)
@@ -128,8 +129,8 @@ class SmallStrainFFT(Model):
         )
         if last is not None:
             # The last simulation counts as the first time step
-            strain, stress, thermal_strain = last
-            old_strain, old_stress, old_thermal_strain = (t.copy() for t in last)
+            strain, stress, thermal_strain, birth_strain = last
+            old_strain, old_stress, old_thermal_strain, _ = (t.copy() for t in last)
             summed_von_mises_stress = stress.dev.norm.mean().components * np.sqrt(1.5)
             time_step_id = 1
 
@@ -175,7 +176,9 @@ class SmallStrainFFT(Model):
                 if iteration == 1:
                     stress, tangent, constit_iters = (
                         self._constitutive_model.calculate_stress_and_tangent(
-                            strain - thermal_strain, guess_stress, time_increment
+                            strain - thermal_strain - birth_strain,
+                            guess_stress,
+                            time_increment,
                         )
                     )
                     if not constit_iters:
@@ -206,7 +209,9 @@ class SmallStrainFFT(Model):
 
                 stress, tangent, constit_iters = (
                     self._constitutive_model.calculate_stress_and_tangent(
-                        strain - thermal_strain, guess_stress, time_increment
+                        strain - thermal_strain - birth_strain,
+                        guess_stress,
+                        time_increment,
                     )
                 )
                 if not constit_iters:
@@ -308,6 +313,7 @@ class SmallStrainFFT(Model):
                 strain,
                 stress,
                 thermal_strain,
+                birth_strain,
             )
         outputs = self._constitutive_model.postprocess(output_variables)
         outputs.update({"stress": stress, "strain": strain})

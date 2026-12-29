@@ -98,6 +98,23 @@ def test_same_grains_everywhere_equal_the_grains_alone(has_pore):
     assert_close(get(pull(inside, model)), get(pull(grains, model)))
 
 
+def test_unequal_spacing_inside():
+    grains = make_grains()
+    grains = Material(
+        dimensions=grains.dimensions,
+        spacing=[1.0, 2.0, 4.0],
+        fields=grains.get_fields()[["grain", "orientation"]],
+    )
+    nested = Nested(grains, crystal(), tolerance=2.0e-5)
+    big = pull(make_uniform([2, 1, 1]), nested)
+    average = get(pull(grains, crystal())).mean(axis=0)
+    assert_close(get(big), np.tile(average, (2, 1)))
+
+    cubes = make_grains()
+    with pytest.raises(ValueError, match="spacings"):
+        Nested([grains, cubes], crystal())
+
+
 def test_nested_crystals_equal_a_polycrystal():
     polycrystal = make_grains()
     expected = get(pull(polycrystal, crystal()))
@@ -148,6 +165,7 @@ def test_nested_equals_both_scales_in_one_linear_system():
         """All points inside all points."""
 
         dimensions, sizes, num_points = big.dimensions, big.sizes, 6 * 64
+        spacing = big.spacing
         rotations = [g.extract("orientation").rotation_matrix for g in grains]
         get_fields = dict
         extract = lambda self, _: Orientation(np.concatenate(self.rotations), "p")

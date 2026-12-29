@@ -91,6 +91,13 @@ class Nested:
             raise ValueError(
                 "The Materials inside the points need the same dimensions."
             )
+        # They share one projection, which depends on the ratios of the spacings
+        active = self.materials[0].dimensions > 1
+        shapes = [m.spacing[active] / np.max(m.spacing[active]) for m in self.materials]
+        if not np.allclose(shapes, shapes[0]):
+            raise ValueError(
+                "The Materials inside the points need the same ratios of spacings."
+            )
         if len(self.materials) > 1 and isinstance(constitutive_model, Multiphase):
             raise ValueError(
                 "Multiphase knows the phases of one Material, so it can't be used with a list of Materials."
@@ -100,7 +107,8 @@ class Nested:
         solver = SmallStrainFFT(
             LoadSchedule.from_constant_rates(zero, zero, stress_mask=np.zeros(6))
         )
-        solver._dimensions = self._dimensions
+        solver._dimensions = self.materials[0].dimensions
+        solver._spacing = self.materials[0].spacing
         solver._G_type = "staggered"
         self._projection = solver._get_projection_operator()
         if any(np.any(solver.get_solid(m) < 1) for m in self.materials):

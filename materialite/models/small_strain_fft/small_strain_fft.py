@@ -59,6 +59,7 @@ class SmallStrainFFT(Model):
 
         self._sizes = None
         self._dimensions = None
+        self._spacing = None
         self._num_points = None
         self._projection = None
         self._G_type = None
@@ -96,6 +97,7 @@ class SmallStrainFFT(Model):
         self._G_type = G_type
         self._sizes = material.sizes
         self._dimensions = material.dimensions
+        self._spacing = material.spacing
         self._num_points = material.num_points
         time = self.start_time
         time_tolerance = self.min_time_increment / 2.0
@@ -201,6 +203,10 @@ class SmallStrainFFT(Model):
                 # left out if there is too little stiffness to make it
                 try:
                     estimate = tangent.mean().inv @ stress_increment
+                    # The iterations cannot correct strain-controlled components of the mean
+                    estimate = Order2SymmetricTensor(
+                        estimate.components * self.load_schedule.stress_mask
+                    )
                     if np.linalg.norm(estimate.components) <= largest_correction:
                         strain += estimate
                 except np.linalg.LinAlgError:
@@ -575,6 +581,12 @@ class SmallStrainFFT(Model):
             qz[-1] = -qz[-1]
         frequencies = np.array(np.meshgrid(qx, qy, qz, indexing="ij")) * 2 * np.pi
         new_frequencies = np.zeros_like(frequencies)
+        # Derivatives scale with 1 / spacing, but only the ratios of the spacings matter
+        spacing = np.ones((3, 1, 1, 1))
+        active = self._dimensions > 1
+        if np.any(active):
+            active_spacing = self._spacing[active]
+            spacing[active, 0, 0, 0] = active_spacing / np.max(active_spacing)
         q0 = frequencies[0, ...]
         q1 = frequencies[1, ...]
         q2 = frequencies[2, ...]
@@ -596,9 +608,10 @@ class SmallStrainFFT(Model):
             new_frequencies[0, ...] = np.exp(1j * q0) - 1
             new_frequencies[1, ...] = np.exp(1j * q1) - 1
             new_frequencies[2, ...] = np.exp(1j * q2) - 1
-            return new_frequencies
+            return new_frequencies / spacing
         else:
             raise ValueError(f"invalid G_type: {self._G_type}")
+        new_frequencies = new_frequencies / spacing
         new_frequency_norms = np.linalg.norm(new_frequencies, axis=0)
         normalized_new_frequencies = np.divide(
             new_frequencies,

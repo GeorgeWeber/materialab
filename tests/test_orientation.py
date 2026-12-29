@@ -189,6 +189,17 @@ def test_initialize_with_orientations_and_new_dims(seeded_rng):
     assert_array_equal(orientations2.rotation_matrix, orientations.rotation_matrix)
 
 
+def test_iteration_keeps_dims(seeded_rng):
+    orientations = Orientation.random((2, 3), rng=seeded_rng)
+    vectors = Vector([[1, 0, 0], [0, 1, 0], [0, 0, 1]], "s")
+    for i, orientation in enumerate(orientations):
+        assert orientation.dims_str == "s"
+        assert_array_equal(
+            vectors.rotate(orientation).components,
+            vectors.rotate(orientations[i]).components,
+        )
+
+
 def test_get_random_orientation(seeded_rng):
     orientation = Orientation.random(1, rng=seeded_rng)
     expected_euler_angles = np.array([1.42839436, 1.94602287, 5.00999493 - 2 * np.pi])

@@ -1,0 +1,335 @@
+# Copyright 2025 United States Government as represented by the Administrator of the
+# National Aeronautics and Space Administration.  All Rights Reserved.
+#
+# The Materialite platform is licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+"""
+The thermal conditions under which each point of a Material solidified.
+
+A temperature source gives the temperature of every point at a sequence of times.
+``SolidificationConditions`` watches it and writes down, for each point and each time
+the point freezes, when it cooled through the liquidus and how fast, and the thermal
+gradient there. These are the inputs of a solidification model, and by themselves they
+say which growth form and length scale to expect.
+"""
+
+import numpy as np
+from materialite.models.model import Model
+from materialite.tensor import Scalar, Vector
+
+
+class RosenthalTemperature:
+    """
+    Temperature around a moving point source on the surface of a thick plate.
+
+    The Rosenthal solution for a source at steady speed [1]_. It holds while the laser
+    moves along one scan. When a scan ends, the material is put back to the initial
+    temperature at once, which is a jump and not a cooling: ``SolidificationConditions``
+    records no conditions for points that were still liquid then. Points above the
+    height of the laser are not there yet and have no temperature (NaN).
+
+    Parameters
+    ----------
+    laser_path : LaserPath
+        Position and power of the laser over time.
+    time_step : float
+        Time between two temperatures, in s.
+    conductivity : float, default 10.0
+        Thermal conductivity in W/(m K). The default is a round number, not the
+        property of an alloy.
+    diffusivity : float, default 5.0e-6
+        Thermal diffusivity in m^2/s. The default is a round number, not the property
+        of an alloy.
+    absorptivity : float, default 0.5
+        Fraction of the laser power that heats the material.
+    initial_temperature : float, default 300.0
+        Temperature far from the laser, in K.
+
+    Notes
+    -----
+    ``RosenthalSolidificationModel`` shortens distances along z by its
+    ``z_scale_factor`` (0.6 unless set) and caps the temperature at the melt
+    temperature. This source does neither, so the two give different melt pools from
+    the same properties.
+
+    References
+    ----------
+    .. [1] D. Rosenthal, "The theory of moving sources of heat and its application to
+       metal treatments", Transactions of the ASME 68, 849-866, 1946.
+    """
+
+    def __init__(
+        self,
+        laser_path,
+        time_step,
+        conductivity=10.0,
+        diffusivity=5.0e-6,
+        absorptivity=0.5,
+        initial_temperature=300.0,
+    ):
+        self.laser_path = laser_path
+        self.time_step = time_step
+        self.conductivity = conductivity
+        self.diffusivity = diffusivity
+        self.absorptivity = absorptivity
+        self.initial_temperature = initial_temperature
+
+    def get_temperatures(self, material):
+        """
+        Give each time and the temperature of every point at that time, in turn.
+
+        The start and the end of a scan are given twice, with the laser off and with
+        it on, because the temperature jumps there.
+        """
+        path = self.laser_path
+        points = material.extract(["x", "y", "z"]).astype(float)
+        tolerance = 1.0e-6 * np.min(material.spacing)
+        for scan in range(path.n_scans):
+            start, end = path.start_times[scan], path.end_times[scan]
+            height = path.start_positions[scan][2]
+            off = np.where(
+                points[:, 2] <= height + tolerance, self.initial_temperature, np.nan
+            )
+            num_steps = int(np.ceil((end - start) / self.time_step - 1.0e-9))
+            times = start + np.arange(num_steps) * self.time_step
+            yield start, off
+            for time in [*times, end]:
+                yield time, self._get_temperature(points, scan, time, tolerance)
+            yield end, off
+
+    def _get_temperature(self, points, scan, time, tolerance):
+        path = self.laser_path
+        start, end = path.start_positions[scan], path.end_positions[scan]
+        duration = path.end_times[scan] - path.start_times[scan]
+        part = (time - path.start_times[scan]) / duration
+        speed = np.linalg.norm(end - start) / duration
+        offset = points - (start + part * (end - start))
+        ahead = offset @ ((end - start) / np.linalg.norm(end - start))
+        # A point exactly under the laser would be infinitely hot
+        distance = np.maximum(np.linalg.norm(offset, axis=1), 1.0e-12)
+        rise = (
+            self.absorptivity
+            * path.powers[scan]
+            / (2 * np.pi * self.conductivity * distance)
+            * np.exp(-speed * (ahead + distance) / (2 * self.diffusivity))
+        )
+        temperature = self.initial_temperature + rise
+        temperature[offset[:, 2] > tolerance] = np.nan
+        return temperature
+
+
+class FieldTemperature:
+    """
+    Temperature from a field of the Material with one column for each time.
+
+    Parameters
+    ----------
+    times : array_like
+        The time of each column, in s. Two columns at the same time mark a jump in
+        temperature.
+    label : str, default "temperature"
+        Name of the field, a Scalar with dimensions points by times ("pt"). NaN marks
+        a point that is not there yet.
+    """
+
+    def __init__(self, times, label="temperature"):
+        self.times = np.asarray(times, dtype=float)
+        self.label = label
+
+    def get_temperatures(self, material):
+        """Give each time and the temperature of every point at that time, in turn."""
+        temperatures = material.extract(self.label)
+        temperatures = np.asarray(getattr(temperatures, "components", temperatures))
+        if temperatures.ndim != 2 or temperatures.shape[1] != len(self.times):
+            raise ValueError(
+                f"The field '{self.label}' must have one column for each of the "
+                f"{len(self.times)} times, but its shape is {temperatures.shape}."
+            )
+        for step, time in enumerate(self.times):
+            yield time, temperatures[:, step].astype(float)
+
+
+class SolidificationConditions(Model):
+    """
+    Record when and how each point of a Material solidifies.
+
+    The model steps through the temperatures of a source. Whenever a point cools
+    through the liquidus temperature, it records the conditions at that moment. A point
+    that melts again gets a new record: one solidification event for each time it
+    freezes. The temperatures themselves are not kept.
+
+    Parameters
+    ----------
+    source : RosenthalTemperature, FieldTemperature or alike
+        Anything with ``get_temperatures(material)``, which gives pairs of a time in s
+        and the temperature of every point in K at that time, in the order of time. A
+        time given twice marks a jump in temperature, such as a laser that is turned
+        off in a source that has no cooling afterwards. NaN marks a point that is not
+        there yet, such as one above the layer being built.
+    liquidus_temperature : float
+        Temperature in K below which the material starts to solidify.
+
+    Notes
+    -----
+    The returned Material has these new fields.
+
+    - ``liquidus_time``: Scalar, points by events. Time in s at which the point cooled
+      through the liquidus in each of its solidification events.
+    - ``cooling_rate``: Scalar, points by events. Cooling rate in K/s at that time.
+    - ``thermal_gradient``: Vector. Temperature gradient in K/m at the last
+      solidification of the point. It points from cold to hot, so a solidification
+      front moves against it.
+    - ``front_speed``: Scalar. Speed in m/s of the liquidus isotherm at the last
+      solidification, which is the cooling rate divided by the size of the gradient.
+    - ``melt_count``: Scalar. Number of times the point was liquid.
+
+    Values are NaN where a point never solidified, and for an event in which the
+    point fell below the liquidus in a jump of the source, because the conditions of
+    that solidification are not known. A point that is still liquid at the end has
+    one event fewer than its melt count.
+
+    Between two temperatures, the temperature of a point is taken to change linearly
+    in time, and its gradient too. A point that melts and freezes again between two
+    temperatures is missed, so the time step should be shorter than the time a melt
+    pool takes to pass a point. Gradients are central differences on the grid, and
+    one-sided next to a point that is not there, so the pool should be several points
+    wide.
+
+    Examples
+    --------
+    A single track with the liquidus temperature of In718, 1609 K. The thermal
+    properties are the defaults of the source, not alloy data. The track ends inside
+    the material, so the points that were liquid when the laser turned off have NaN.
+
+    >>> from materialite import Material
+    >>> from materialite.models import LaserPath
+    >>> from materialite.models.solidification_conditions import (
+    ...     RosenthalTemperature,
+    ...     SolidificationConditions,
+    ... )
+    >>> material = Material(dimensions=[80, 40, 20], spacing=[5e-6, 5e-6, 5e-6])
+    >>> path = LaserPath.single_line_scan(
+    ...     start=[0, 1e-4, 95e-6], end=[4e-4, 1e-4, 95e-6], velocity=0.5, power=100
+    ... )
+    >>> source = RosenthalTemperature(path, time_step=2e-6)
+    >>> model = SolidificationConditions(source, liquidus_temperature=1609.0)
+    >>> material = model(material)
+    >>> speed = material.extract("front_speed")
+    """
+
+    def __init__(self, source, liquidus_temperature):
+        self.source = source
+        self.liquidus_temperature = liquidus_temperature
+
+    def run(self, material):
+        num_points = material.num_points
+        liquidus = self.liquidus_temperature
+        liquidus_time = np.full((num_points, 1), np.nan)
+        cooling_rate = np.full((num_points, 1), np.nan)
+        thermal_gradient = np.full((num_points, 3), np.nan)
+        front_speed = np.full(num_points, np.nan)
+        num_frozen = np.zeros(num_points, dtype=np.int64)
+        melt_count = np.zeros(num_points, dtype=np.int64)
+        liquid = np.zeros(num_points, dtype=bool)
+        old_time, old, old_gradient = None, None, None
+
+        for new_time, new in self.source.get_temperatures(material):
+            new = np.asarray(new, dtype=float)
+            if new.shape != (num_points,):
+                raise ValueError(
+                    "The source must give one temperature for each point of the Material."
+                )
+            if old_time is not None and new_time < old_time:
+                raise ValueError("The times of the source must not decrease.")
+            new_gradient = None
+            is_liquid = new >= liquidus
+            melt_count[~liquid & is_liquid] += 1
+            freezing = np.nonzero(liquid & ~is_liquid)[0]
+            liquid = is_liquid
+
+            if len(freezing):
+                event = num_frozen[freezing]
+                if event.max() >= liquidus_time.shape[1]:
+                    more = np.full((num_points, 1), np.nan)
+                    liquidus_time = np.hstack([liquidus_time, more])
+                    cooling_rate = np.hstack([cooling_rate, more])
+                num_frozen[freezing] += 1
+                thermal_gradient[freezing] = np.nan
+                front_speed[freezing] = np.nan
+                # In a jump, or where the point is no longer there, nothing is known
+                known = np.isfinite(new[freezing]) & (new_time > old_time)
+                freezing, event = freezing[known], event[known]
+
+            if len(freezing):
+                duration = new_time - old_time
+                if old_gradient is None:
+                    old_gradient = _get_gradient(material, old)
+                new_gradient = _get_gradient(material, new)
+                drop = old[freezing] - new[freezing]
+                # Part of the step that passed before the point reached the liquidus
+                part = (old[freezing] - liquidus) / drop
+                rate = drop / duration
+                gradient = old_gradient[freezing] + part[:, np.newaxis] * (
+                    new_gradient[freezing] - old_gradient[freezing]
+                )
+                liquidus_time[freezing, event] = old_time + part * duration
+                cooling_rate[freezing, event] = rate
+                thermal_gradient[freezing] = gradient
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    front_speed[freezing] = rate / np.linalg.norm(gradient, axis=1)
+
+            old_time, old, old_gradient = new_time, new, new_gradient
+
+        if old_time is None:
+            raise ValueError("The source gave no temperatures.")
+        return material.create_fields(
+            {
+                "liquidus_time": Scalar(liquidus_time, "pe"),
+                "cooling_rate": Scalar(cooling_rate, "pe"),
+                "thermal_gradient": Vector(thermal_gradient, "p"),
+                "front_speed": front_speed,
+                "melt_count": melt_count,
+            }
+        )
+
+
+def _get_gradient(material, temperature):
+    dimensions = np.asarray(material.dimensions).astype(int)
+    grid = temperature.reshape(dimensions)
+    gradient = np.zeros((*dimensions, 3))
+    for axis in range(3):
+        values = np.moveaxis(grid, axis, 0)
+        slope = _get_slope(values, material.spacing[axis])
+        gradient[..., axis] = np.moveaxis(slope, 0, axis)
+    return gradient.reshape(-1, 3)
+
+
+def _get_slope(values, spacing):
+    """
+    Slope along the first axis. Central where both neighbors are there, and one-sided
+    where one is missing: at the ends, and next to NaN.
+    """
+    missing = np.full((2, *values.shape[1:]), np.nan)
+    padded = np.concatenate([missing, values, missing])
+    here, after, after2 = padded[2:-2], padded[3:-1], padded[4:]
+    before, before2 = padded[1:-3], padded[:-4]
+    has_after, has_after2 = np.isfinite(after), np.isfinite(after2)
+    has_before, has_before2 = np.isfinite(before), np.isfinite(before2)
+    with np.errstate(invalid="ignore"):
+        choices = [
+            (has_after & has_before, (after - before) / 2),
+            (has_after & has_after2, (-3 * here + 4 * after - after2) / 2),
+            (has_before & has_before2, (3 * here - 4 * before + before2) / 2),
+            (has_after, after - here),
+            (has_before, here - before),
+        ]
+    conditions, slopes = zip(*choices)
+    # A direction with one point, or a point alone, has no slope
+    return np.select(conditions, slopes, default=0.0) / spacing

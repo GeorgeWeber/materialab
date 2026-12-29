@@ -19,3 +19,8 @@ from .memory import forget
 from .rosenthal_solidification_model import RosenthalSolidificationModel
 from .taylor_model import TaylorModel
 from .crop import Crop
+from .solidification_conditions import (
+    FieldTemperature,
+    RosenthalTemperature,
+    SolidificationConditions,
+)

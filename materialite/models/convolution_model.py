@@ -11,6 +11,8 @@
 # specific language governing permissions and limitations under the License.
 
 import copy
+import random
+import warnings
 
 import matplotlib.pyplot as plt
 import numba
@@ -24,6 +26,33 @@ from materialite.models import Model
 
 
 class ConvolutionModel(Model):
+    """
+    Temperature model for laser scanning using the convolution method (CPU).
+
+    Notes
+    -----
+    ``z_range`` sets the depth of the thermal window. Each step, heat conduction
+    is solved only in a window that extends ``z_range`` voxels below the current
+    layer. This is what keeps the run time down, so the window is normally
+    shallower than the domain.
+
+    - ``z_range`` is in voxels. The physical depth is ``z_range`` times the voxel
+      size: the default of 30 is 150 um at a 5 um voxel. If the voxel size
+      changes, scale ``z_range`` to keep the same physical depth (30 at 5 um
+      becomes 60 at 2.5 um).
+    - The window starts just below the current layer and extends ``z_range``
+      voxels down, or to the bottom of the domain if that is closer. With the
+      layer at voxel 20 and ``z_range`` = 30, the window is the 20 voxels below
+      the layer. Voxels at or above the current layer are not in the window.
+    - The bottom of the window reflects heat. Over a long run, heat that would
+      diffuse deeper stays in the window, so the material runs warmer than it
+      would with a deeper window. To see how much this matters for a result,
+      repeat the run with a larger ``z_range``.
+    - A warning is issued at the start of a run if the window is shallower than
+      about twice the depth heat penetrates while the beam passes, because the
+      reflection then affects the melt pool itself.
+    """
+
     def __init__(
         self,
         auto_assign_fields=False,
@@ -106,6 +135,14 @@ class ConvolutionModel(Model):
         return None
 
     def _initiate_temperature_simulation(self, material, laser, temperature_label):
+        # The model uses the x spacing for all three directions
+        spacing = np.asarray(material.spacing, dtype=float)
+        if not np.allclose(spacing, spacing[0], rtol=1e-9, atol=0.0):
+            raise ValueError(
+                f"The voxel spacing is {spacing.tolist()}, but this model needs cubic "
+                "voxels. Use a Material with the same spacing in x, y and z."
+            )
+
         if self.auto_assign_fields:
             material = material.create_uniform_field(
                 temperature_label, self.initial_temperature
@@ -130,6 +167,8 @@ class ConvolutionModel(Model):
         self.dx = material.spacing[0]
         self.origin = material.origin
         self.voxel_volume = np.prod(material.spacing)
+        self._warn_if_z_range_is_shallow(material, laser)
+
         self.time = 0.0
         self.previous_time = 0.0
         self.time_step = 0
@@ -395,6 +434,32 @@ class ConvolutionModel(Model):
         if self.enthalpy_method:
             self._enthalpy._update_sub_set()
 
+        return None
+
+    def _warn_if_z_range_is_shallow(self, material, laser):
+        dx = material.spacing[0]
+        # The window is the z_range voxels below the current layer, cut off at
+        # the bottom of the domain. Use the highest layer in the path.
+        top_layer = int(np.round((np.max(laser.z_pos) - material.origin[2]) / dx))
+        top_layer = min(top_layer, material.dimensions[2])
+        if self.z_range >= top_layer:
+            return None  # the window reaches the bottom of the domain
+
+        window_depth = self.z_range * dx
+        beam_diameter = 2 * max(laser.beam_x_radius, laser.beam_y_radius)
+        transit_time = beam_diameter / laser.laser_velocity
+        required_depth = 2 * np.sqrt(4 * self.thermal_diffusivity * transit_time)
+
+        if window_depth < required_depth:
+            suggested = min(int(np.ceil(required_depth / dx)), top_layer)
+            warnings.warn(
+                f"z_range={self.z_range} voxels gives a thermal window "
+                f"{window_depth * 1e6:.0f} um deep, but heat penetrates about "
+                f"{required_depth * 1e6:.0f} um while the beam passes. The window "
+                "bottom reflects heat, so the melt pool will run hot. "
+                f"Use z_range >= {suggested}.",
+                UserWarning,
+            )
         return None
 
 
@@ -913,10 +978,17 @@ class LaserBeam:
         )
 
     def _gaussian_beam(self, x, y, z):
+        # x, y and z are a regular 3D grid: x changes only along the first axis, y
+        # along the second and z along the third. Each term is worked out along
+        # its own axis and the sum fills the grid, which takes far fewer passes
+        # over the grid than working out every term at every point
+        x_offset = x[:, :1, :1] - self.x_pos[self.time_step]
+        y_offset = y[:1, :, :1] - self.y_pos[self.time_step]
+        z_offset = z[:1, :1, :] - self.z_pos[self.time_step]
         return np.exp(
-            -2 * ((x - self.x_pos[self.time_step]) ** 2) / self.beam_x_radius**2
-            + -2 * ((y - self.y_pos[self.time_step]) ** 2) / self.beam_y_radius**2
-            + -2 * ((z - self.z_pos[self.time_step]) ** 2) / self.beam_z_radius**2
+            -2 * x_offset**2 / self.beam_x_radius**2
+            + -2 * y_offset**2 / self.beam_y_radius**2
+            + -2 * z_offset**2 / self.beam_z_radius**2
         )
 
     def heat_input(self, x, y, z, voxel_volume=None):
@@ -1350,7 +1422,8 @@ class LaserScan:
     def generate_path_points(
         self, x_start, y_start, z, time_start, xy_coord_type="global"
     ):
-        path_points = np.arange(0, self._distance + self._path_step, self._path_step)
+        # As many points as num_points, so every array of the line has the same length
+        path_points = np.arange(self.num_points) * self._path_step
         self._rotate_and_shift_path_points(path_points, x_start, y_start, xy_coord_type)
         self._generate_time_points(time_start)
         self.z_points = z * np.ones((self.num_points,))

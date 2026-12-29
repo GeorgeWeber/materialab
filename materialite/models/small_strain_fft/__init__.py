@@ -13,7 +13,6 @@
 from .elastic import Elastic
 from .elastic_viscoplastic import ElasticViscoplastic
 from .hardening_laws import armstrong_frederick, linear, perfect_plasticity, voce
-from .history import forget_history
 from .isotropic_elastic_plastic import IsotropicElasticPlastic
 from .load_schedule import LoadSchedule
 from .multiphase import Multiphase

@@ -261,8 +261,8 @@ def test_thermal_loading_meets_the_tolerance(material):
 
 
 @pytest.mark.parametrize("name", ["crystal voce", "isotropic", "multiphase"])
-def test_a_continued_run_restores_the_history_it_started_with(material, name, mocker):
-    # Run to half the strain, keep the history, and continue to the full strain
+def test_a_continued_run_restores_the_memory_it_started_with(material, name, mocker):
+    # Run to half the strain, remember it, and continue to the full strain
     half = 2.0e-3
     reference = run(
         MODELS[name](material), material, 2 * half, initial_time_increment=half / 100
@@ -272,7 +272,7 @@ def test_a_continued_run_restores_the_history_it_started_with(material, name, mo
         MODELS[name](material),
         material,
         half,
-        tolerances={"stress_error_tolerance": 0.003, "keep_history": True},
+        tolerances={"stress_error_tolerance": 0.003, "remember": True},
     )
     spy = mocker.spy(StepErrorControl, "restore")
     result = run(

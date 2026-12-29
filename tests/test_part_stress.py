@@ -107,9 +107,8 @@ def test_solid_box_is_an_ordinary_calculation():
     np.testing.assert_array_equal(coarse.extract("solid"), 1)
     # A second calculation replaces the fields of the first
     coarse = coarse.create_uniform_field("strain", ZERO)
-    coarse = coarse.run(
-        ShapeStress(shape, Elastic(CUBIC), schedule), keep_history=False
-    )
+    with pytest.warns(UserWarning, match="already has strains"):
+        coarse = coarse.run(ShapeStress(shape, Elastic(CUBIC), schedule))
     for label in ("strain", "stress"):
         np.testing.assert_allclose(
             coarse.extract(label).components, expected.extract(label).components
@@ -283,18 +282,12 @@ def make_region():
 
 
 @pytest.mark.parametrize("name", ["ShapeStress", "RegionStress"])
-def test_error_for_the_history_of_an_earlier_simulation(name):
-    region = make_region()
+def test_error_for_the_memory_of_an_earlier_simulation(name):
     model = make_model(name)
-    deformed = region.create_fields({"history_strain": STRAIN.repeat(64)})
-    with pytest.raises(ValueError, match=f"history_strain.*{name}.*keep_history=False"):
+    deformed = make_region().create_uniform_field("memory", 0.0)
+    with pytest.raises(ValueError, match=f"{name} always starts from undeformed"):
         deformed.run(model)
-    result = deformed.run(model, keep_history=False)
-    assert "history_strain" not in result.get_fields().columns
-    np.testing.assert_array_equal(
-        result.extract("stress").components,
-        region.run(model).extract("stress").components,
-    )
+    result = deformed.remove_field("memory").run(model)
     # Running again starts over, and says so
     with pytest.warns(UserWarning, match=f"{name} starts from undeformed metal"):
         result.run(model)
@@ -304,8 +297,7 @@ def test_error_for_the_history_of_an_earlier_simulation(name):
 @pytest.mark.parametrize(
     "option, message",
     [
-        ({"keep_history": True}, "cannot continue from an earlier simulation"),
-        ({"changed_crystals": "soft"}, "cannot continue from an earlier simulation"),
+        ({"remember": True}, "cannot remember the simulation"),
         ({"stress_error_tolerance": 0.01}, "initial_time_increment"),
         ({"postprocessor": lambda outputs: outputs}, "output_times"),
     ],

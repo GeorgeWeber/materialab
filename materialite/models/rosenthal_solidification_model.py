@@ -20,6 +20,7 @@ from materialite import Material
 from materialite.keyed_random import KeyedRandom
 from materialite.models import Model
 from materialite.models.laser_path import LaserPath
+from materialite.models.memory import forget
 from materialite.tensor import Scalar, Vector
 from materialite.util import cartesian_grid
 
@@ -277,6 +278,7 @@ class RosenthalSolidificationModel(Model):
 
         # Initialize indices for liquid and mushy zone sites
         voxel_status = np.ones(material.num_points, dtype=np.int8) * 3
+        melted = np.zeros(material.num_points, dtype=bool)
 
         time_array = np.arange(self.time_steps) * self.time_step_duration
 
@@ -339,6 +341,7 @@ class RosenthalSolidificationModel(Model):
                 voxel_status = self._update_liquid_and_mushy_voxels(
                     voxel_status, temperature, active_mask
                 )
+                melted |= voxel_status == 2
                 voxel_status, grain_ids, capture_distances, new_solid_indices = (
                     self._solidify_voxels(
                         voxel_status,
@@ -399,7 +402,7 @@ class RosenthalSolidificationModel(Model):
                 grain_id_label: grain_ids,
             }
 
-        new_material = material.create_fields(new_fields)
+        new_material = forget(material, melted).create_fields(new_fields)
 
         if self.output_times is not None:
             new_material.state["time_history"] = self.output_times

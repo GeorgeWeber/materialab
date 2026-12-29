@@ -78,7 +78,7 @@ class ShapeStress(Model):
         self.options = _check_solver_options(self, options)
 
     def run(self, material, **options):
-        material, options = _start_from_undeformed(self, material, options)
+        options = _start_from_undeformed(self, material, options)
         solid, open_fraction = self._get_fractions(material)
         if not np.any(solid):
             raise ValueError("No point of the material is inside the shape.")
@@ -188,7 +188,7 @@ class RegionStress(Model):
         self.options = _check_solver_options(self, options)
 
     def run(self, material, **options):
-        material, options = _start_from_undeformed(self, material, options)
+        options = _start_from_undeformed(self, material, options)
         for label in ("part_strain", "part_stress"):
             if label not in material.get_fields().columns:
                 raise ValueError(
@@ -374,13 +374,12 @@ def _check_solver_options(model, options):
 
 
 def _start_from_undeformed(model, material, options):
-    """Refuse what would need an earlier state, and drop it if the user agrees."""
+    """Refuse what would need an earlier state."""
     name = type(model).__name__
     options = dict(options)
-    keep_history = options.pop("keep_history", None)
-    if keep_history or options.pop("changed_crystals", None) is not None:
+    if options.pop("remember", False):
         raise ValueError(
-            f"{name} cannot continue from an earlier simulation or save a history for a later one. It always starts from undeformed metal."
+            f"{name} cannot remember the simulation for a later one. It always starts from undeformed metal."
         )
     if options.pop("stress_error_tolerance", None) is not None:
         raise ValueError(
@@ -391,19 +390,15 @@ def _start_from_undeformed(model, material, options):
             f"{name} cannot use a postprocessor. Use output_times and output_variables, and process the fields of the result."
         )
     fields = material.get_fields().columns
-    history = [label for label in fields if label.startswith("history_")]
-    if keep_history is False:
-        for label in history:
-            material = material.remove_field(label)
-    elif history:
+    if "memory" in fields:
         raise ValueError(
-            f"This material has the history of an earlier simulation (the fields {history}), but {name} always starts from undeformed metal. To drop the history and start over, use keep_history=False."
+            f"This material remembers an earlier simulation, but {name} always starts from undeformed metal. Remove its field 'memory' to start over."
         )
-    elif "strain" in fields:
+    if "strain" in fields:
         warnings.warn(
-            f"This material already has strains. {name} starts from undeformed metal and replaces them. To hide this warning, use keep_history=False."
+            f"This material already has strains. {name} starts from undeformed metal and replaces them."
         )
-    return material, options
+    return options
 
 
 def _get_offset(size):

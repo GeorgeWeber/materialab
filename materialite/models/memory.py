@@ -23,6 +23,11 @@ point is new material: it has no stress in its present shape, and the starting v
 constitutive model, such as its yield stress. A model that makes new material without changing the
 crystal, such as one that melts it, says so with ``forget``.
 
+The same rule holds for metal that the field ``solid`` adds to a point, such as when a pore is
+filled: the metal that was there keeps its stress and hardening, and the new metal has none. A point
+has one state, so it is the average of the old and new metal, by their shares. That is exact for
+elasticity and approximate for hardening.
+
 A constitutive model is the same if it is of the same class, starts from the same values and
 belongs to the same phase. Its other properties may change, such as the stiffness if the next run
 is at another temperature.
@@ -45,8 +50,9 @@ from materialite.tensor import Order2SymmetricTensor, Scalar
 
 # The memory of a point: strain, stress, thermal strain, birth strain (the strain, without the
 # thermal strain, at which the point became new material), rotation matrix, constitutive model
-# (see ``identify``), and the state variables of that model, followed by NaN if others have more
-_ENDS = [6, 12, 18, 24, 33, 35]
+# (see ``identify``), solid share, and the state variables of that model, followed by NaN if
+# others have more
+_ENDS = [6, 12, 18, 24, 33, 35, 36]
 _ROTATION = slice(24, 33)
 
 
@@ -55,6 +61,7 @@ def write_memory(
     constitutive_model,
     identities,
     orientations,
+    solid,
     strain,
     stress,
     thermal_strain,
@@ -67,11 +74,11 @@ def write_memory(
         state[points, : s.shape[1]] = s
     tensors = [t.components for t in (strain, stress, thermal_strain, birth_strain)]
     rotations = orientations.rotation_matrix.reshape(-1, 9)
-    memory = np.hstack([*tensors, rotations, identities, state])
+    memory = np.hstack([*tensors, rotations, identities, solid[:, np.newaxis], state])
     return material.create_fields({"memory": Scalar(memory, "ps")})
 
 
-def read_memory(material, constitutive_model, orientations, remember):
+def read_memory(material, constitutive_model, orientations, solid, remember):
     """
     Give an initialized constitutive model the state that the Material remembers. Returns the last
     strain, stress, thermal strain and birth strain, or None if the Material has no memory, and
@@ -87,17 +94,25 @@ def read_memory(material, constitutive_model, orientations, remember):
         return None, identify(constitutive_model, num_points) if remember else None
     identities = identify(constitutive_model, material.num_points)
     memory = material.extract("memory").components
-    *last, rotations, last_identities, state = np.split(memory, _ENDS, axis=1)
+    *last, rotations, last_identities, last_solid, state = np.split(
+        memory, _ENDS, axis=1
+    )
+    last_solid = last_solid[:, 0]
     changes = np.abs(rotations - orientations.rotation_matrix.reshape(-1, 9))
     is_same = np.all(changes < 1.0e-6, axis=1)
     # NaN fits everything: a model without phases can become one of several phases
     changes = np.abs(identities / last_identities - 1.0)
     is_same &= ~np.any(changes > 1.0e-9, axis=1)
+    # The metal that is still there, as a share of each point, and of the metal in it now
+    kept = np.where(is_same, np.minimum(solid, last_solid), 0.0)
+    old = (kept / np.where(solid > 0, solid, 1.0))[:, np.newaxis]
     for model, points in _get_parts(constitutive_model, material.num_points):
         new_state = _get_state(model, len(points))
-        same = is_same[points]
-        if np.any(same):
-            new_state[same] = state[points[same], : new_state.shape[1]]
+        share = old[points]
+        stored = state[points, : new_state.shape[1]]
+        all_old, partly = share[:, 0] == 1, (share[:, 0] > 0) & (share[:, 0] < 1)
+        new_state[all_old] = stored[all_old]
+        new_state[partly] = (share * stored + (1.0 - share) * new_state)[partly]
         _set_state(model, new_state)
 
     if not np.any(is_same):
@@ -113,8 +128,9 @@ def read_memory(material, constitutive_model, orientations, remember):
             "the orientations of the last simulation."
         )
     strain, stress, thermal_strain, birth_strain = last
-    stress[~is_same] = 0.0
-    birth_strain[~is_same] = (strain - thermal_strain)[~is_same]
+    # Stress is an average over the point, so it only drops if metal was removed
+    stress *= (kept / np.where(last_solid > 0, last_solid, 1.0))[:, np.newaxis]
+    birth_strain[:] = old * birth_strain + (1.0 - old) * (strain - thermal_strain)
     return [Order2SymmetricTensor(t, "p") for t in last], identities
 
 

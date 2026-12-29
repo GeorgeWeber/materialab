@@ -19,6 +19,7 @@ from materialite.models import (
 from materialite.models.small_strain_fft import (
     Elastic,
     ElasticViscoplastic,
+    IsotropicElasticPlastic,
     LoadSchedule,
     Multiphase,
     SmallStrainFFT,
@@ -282,3 +283,49 @@ def test_grains_do_not_grow_across_or_into_empty_points(only_neighbors):
     # Filling the gap afterwards opens it to the grains again
     filled = result.create_uniform_field("solid", 1).run(model)
     assert np.any(filled.extract("grain")[height == 4] != 100)
+
+
+def test_added_metal_has_no_stress(elastic):
+    # A block that is strained while it is partly solid. Metal added later is not
+    # strained, and the metal that stayed keeps its stress
+    block = Material([3, 3, 3]).create_uniform_field(
+        "orientation", Orientation.identity()
+    )
+    block = block.create_uniform_field("solid", 1)
+    half = pull(block, elastic, strain=0.002, remember=True)
+    full_stress = get_stress(half)[:, 0, 0]
+
+    def next_run(material, solid, strain):
+        material = material.create_uniform_field("solid", solid)
+        return pull(material, elastic, strain=strain, num_steps=1, remember=True)
+
+    cut = next_run(half, 0.3, 1e-12)
+    filled = next_run(cut, 1.0, 1e-12)
+    for result in (cut, filled):
+        assert_allclose(get_stress(result)[:, 0, 0], 0.3 * full_stress, rtol=1e-4)
+
+    # From then on, all of it carries the load
+    pulled = next_run(filled, 1.0, 0.002)
+    assert_allclose(get_stress(pulled)[:, 0, 0], 1.3 * full_stress, rtol=1e-4)
+
+
+def test_filled_point_has_the_hardening_of_its_old_metal_only():
+    model = IsotropicElasticPlastic(
+        MODULUS, SHEAR_MODULUS, 100.0, linear, {"hardening_rate": 1000.0}
+    )
+    block = Material([2, 2, 2]).create_uniform_field(
+        "orientation", Orientation.identity()
+    )
+    block = block.create_uniform_field("solid", 0.25)
+    options = {"output_variables": ["eq_plastic_strains", "yield_stresses"]}
+    pulled = pull(block, model, strain=0.004, remember=True, **options)
+    filled = pulled.create_uniform_field("solid", 1.0)
+    filled = pull(filled, model, strain=1e-8, num_steps=1, **options)
+
+    old = pulled.extract("eq_plastic_strains").components
+    assert np.all(old > 0.001)
+    assert_allclose(filled.extract("eq_plastic_strains").components, 0.25 * old)
+    hardening = pulled.extract("yield_stresses").components - 100.0
+    assert_allclose(
+        filled.extract("yield_stresses").components, 100.0 + 0.25 * hardening
+    )

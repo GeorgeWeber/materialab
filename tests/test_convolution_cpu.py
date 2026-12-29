@@ -184,3 +184,15 @@ def test_the_laser_follows_a_material_that_does_not_start_at_zero():
     model = ConvolutionModel(time_steps=5, z_range=8, progress_bar=False)
     model.run(moved, moved_laser, "temperature")
     np.testing.assert_array_equal(model.get_material_from_snapshot(0).origin, origin)
+
+
+def test_a_laser_deposits_the_same_heat_on_a_finer_grid():
+    coarse = small_block()
+    fine = small_block(spacing=2.5e-6, points=(32, 32, 16))
+    laser = small_laser(coarse)
+
+    rise_coarse = small_run(coarse, laser).mean() - 300.0
+    # z_range is in points, so twice as many reach the same depth
+    rise_fine = small_run(fine, laser, z_range=16).mean() - 300.0
+
+    np.testing.assert_allclose(rise_fine, rise_coarse, rtol=0.05)

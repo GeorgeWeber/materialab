@@ -126,6 +126,7 @@ class ConvolutionModel(Model):
 
         self.dx = material.spacing[0]
         self.origin = material.origin
+        self.voxel_volume = np.prod(material.spacing)
         self.time = 0.0
         self.previous_time = 0.0
         self.time_step = 0
@@ -227,7 +228,10 @@ class ConvolutionModel(Model):
                     / self.volumetric_specific_heat
                     * self.power_absorptivity
                     * laser.heat_input(
-                        self._x.sub_set, self._y.sub_set, self._z.sub_set
+                        self._x.sub_set,
+                        self._y.sub_set,
+                        self._z.sub_set,
+                        self.voxel_volume,
                     )
                 )
             else:
@@ -262,7 +266,10 @@ class ConvolutionModel(Model):
                     / self.volumetric_specific_heat
                     * self.power_absorptivity
                     * laser.heat_input(
-                        self._x.sub_set, self._y.sub_set, self._z.sub_set
+                        self._x.sub_set,
+                        self._y.sub_set,
+                        self._z.sub_set,
+                        self.voxel_volume,
                     )
                 )
             else:
@@ -893,9 +900,13 @@ class LaserBeam:
             + -2 * ((z - self.z_pos[self.time_step]) ** 2) / self.beam_z_radius**2
         )
 
-    def heat_input(self, x, y, z):
+    def heat_input(self, x, y, z, voxel_volume=None):
+        # The volume of one point of the grid that x, y and z belong to. The
+        # spacing the laser was built with is only right for that grid.
+        if voxel_volume is None:
+            voxel_volume = self.dx**3
         q_beam = self.goldak_prefactor * self._gaussian_beam(x, y, z)
-        normalization_coeff = np.sum(q_beam * self.dx**3)
+        normalization_coeff = np.sum(q_beam * voxel_volume)
         if normalization_coeff == 0:
             q_beam = 0
         else:

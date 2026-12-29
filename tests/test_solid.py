@@ -19,6 +19,7 @@ from materialite.models import (
 from materialite.models.small_strain_fft import (
     Elastic,
     ElasticViscoplastic,
+    IsotropicElasticPlastic,
     LoadSchedule,
     Multiphase,
     Nested,
@@ -327,11 +328,10 @@ def test_two_runs_around_a_pore_equal_one(law, crystal, elastic):
     twice = pull(half, crystal, strain=0.002, num_steps=4)
     assert_allclose(get_stress(twice), get_stress(once), atol=0.2)
 
-    # Metal that fills the pore now has no stress until it is deformed. Partly solid
-    # points are left as they are: filling them up passes their strain to the new metal
+    # Metal that fills the pore, or the rest of a point, has no stress until it is
+    # deformed, and filling up leaves the stress at the other points about as it was
     was_empty = material.extract("solid") == 0
-    solid = np.where(was_empty, 1.0, material.extract("solid"))
-    filled = half.create_fields({"solid": solid})
+    filled = half.create_fields({"solid": np.ones(material.num_points)})
     stress = get_stress(pull(filled, crystal, strain=1e-6, num_steps=1))
     assert np.abs(stress[was_empty]).max() < 5
     assert np.abs(stress[~was_empty]).max() > 200
@@ -343,3 +343,49 @@ def test_pore_inside_a_nested_point_is_refused(elastic):
     material = material.insert_feature(Sphere(0.5, [1, 1, 1]), {"solid": 0})
     with pytest.raises(ValueError, match="pores"):
         Nested(material, elastic)
+
+
+def test_added_metal_has_no_stress(elastic):
+    # A block that is strained while it is partly solid. Metal added later is not
+    # strained, and the metal that stayed keeps its stress
+    block = Material([3, 3, 3]).create_uniform_field(
+        "orientation", Orientation.identity()
+    )
+    block = block.create_uniform_field("solid", 1)
+    half = pull(block, elastic, strain=0.002, remember=True)
+    full_stress = get_stress(half)[:, 0, 0]
+
+    def next_run(material, solid, strain):
+        material = material.create_uniform_field("solid", solid)
+        return pull(material, elastic, strain=strain, num_steps=1, remember=True)
+
+    cut = next_run(half, 0.3, 1e-12)
+    filled = next_run(cut, 1.0, 1e-12)
+    for result in (cut, filled):
+        assert_allclose(get_stress(result)[:, 0, 0], 0.3 * full_stress, rtol=1e-4)
+
+    # From then on, all of it carries the load
+    pulled = next_run(filled, 1.0, 0.002)
+    assert_allclose(get_stress(pulled)[:, 0, 0], 1.3 * full_stress, rtol=1e-4)
+
+
+def test_filled_point_has_the_hardening_of_its_old_metal_only():
+    model = IsotropicElasticPlastic(
+        MODULUS, SHEAR_MODULUS, 100.0, linear, {"hardening_rate": 1000.0}
+    )
+    block = Material([2, 2, 2]).create_uniform_field(
+        "orientation", Orientation.identity()
+    )
+    block = block.create_uniform_field("solid", 0.25)
+    options = {"output_variables": ["eq_plastic_strains", "yield_stresses"]}
+    pulled = pull(block, model, strain=0.004, remember=True, **options)
+    filled = pulled.create_uniform_field("solid", 1.0)
+    filled = pull(filled, model, strain=1e-8, num_steps=1, **options)
+
+    old = pulled.extract("eq_plastic_strains").components
+    assert np.all(old > 0.001)
+    assert_allclose(filled.extract("eq_plastic_strains").components, 0.25 * old)
+    hardening = pulled.extract("yield_stresses").components - 100.0
+    assert_allclose(
+        filled.extract("yield_stresses").components, 100.0 + 0.25 * hardening
+    )

@@ -249,6 +249,7 @@ class Nested:
             nested._model,
             identities,
             orientations,
+            np.ones(self._size),
             *fields.values(),
             no_strain,
             no_strain,

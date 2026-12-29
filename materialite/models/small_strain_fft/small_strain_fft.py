@@ -140,7 +140,7 @@ class SmallStrainFFT(Model):
         summed_von_mises_stress = 0.0
         time_step_id = 0
         last, identities = read_memory(
-            material, self._constitutive_model, orientations, remember
+            material, self._constitutive_model, orientations, solid, remember
         )
         if last is not None:
             # The last simulation counts as the first time step
@@ -426,6 +426,7 @@ class SmallStrainFFT(Model):
                 self._constitutive_model,
                 identities,
                 orientations,
+                solid,
                 strain,
                 stress,
                 thermal_strain,

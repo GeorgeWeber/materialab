@@ -180,6 +180,15 @@ def test_index_with_integer_and_list_keeps_order_of_dims(seeded_rng):
     assert_array_equal(orientations[1].rotation_matrix, orientations[0].rotation_matrix)
 
 
+def test_initialize_with_orientations_and_new_dims(seeded_rng):
+    orientations = Orientation.random(3, rng=seeded_rng)
+    orientations2 = Orientation(orientations, dims="s")
+    vectors = Vector([[1, 0, 0], [0, 1, 0], [0, 0, 1]])
+    assert orientations2.dims_str == "s"
+    assert vectors.rotate(orientations2).shape == (3, 3)
+    assert_array_equal(orientations2.rotation_matrix, orientations.rotation_matrix)
+
+
 def test_get_random_orientation(seeded_rng):
     orientation = Orientation.random(1, rng=seeded_rng)
     expected_euler_angles = np.array([1.42839436, 1.94602287, 5.00999493 - 2 * np.pi])
@@ -332,9 +341,7 @@ def test_compose_orientations_with_burgers_orientation_relationship_s_dimension(
     cubic_symmetry,
 ):
     euler_angles = [[135.0, 90.0, 324.74]] * 2
-    orientation = Orientation.from_euler_angles(
-        euler_angles, in_degrees=True, dims="s"
-    )
+    orientation = Orientation.from_euler_angles(euler_angles, in_degrees=True, dims="s")
     variants = (cubic_symmetry[:3] @ orientation).reorder("ps")
     alpha_plane = Vector([0, 0, 1])
     beta_planes = np.array(

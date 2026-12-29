@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pytest
 from materialite import (
@@ -37,7 +39,7 @@ TIGHT = {
 }
 
 
-def crystal(hardening_function=voce, properties=None, **kwargs):
+def crystal(hardening_function=voce, properties=None, slip_resistance=143.0, **kwargs):
     if properties is None:
         properties = {"tau_1": 50.0, "theta_0": 1450.0, "theta_1": 95.0}
     return ElasticViscoplastic(
@@ -45,7 +47,7 @@ def crystal(hardening_function=voce, properties=None, **kwargs):
         slip_systems=SlipSystem.octahedral(),
         reference_slip_rate=1.0,
         rate_exponent=10.0,
-        slip_resistance=143.0,
+        slip_resistance=slip_resistance,
         hardening_function=hardening_function,
         hardening_properties=properties,
         **kwargs,
@@ -222,6 +224,39 @@ def test_new_phase_is_new_material(material):
     in_hole = result.extract("phase") == 2
     assert_array_equal(result.extract("stress").components[in_hole], 0.0)
     result.run(pull(model, 0.001))
+
+
+@pytest.mark.parametrize(
+    "models",
+    [
+        (crystal(), crystal(slip_resistance=400.0)),
+        (Elastic(STIFFNESS), Elastic(2.0 * STIFFNESS)),
+    ],
+)
+def test_new_phase_with_the_same_kind_of_model_is_new_material(material, models):
+    # Both models remember the same number of values, and every crystal stays the same
+    x_id = np.arange(216) // 36
+    material = material.create_fields({"phase": np.where(x_id < 3, 1, 2)})
+    first = material.run(pull(two_phases(material, *models)), remember=True)
+    is_new = x_id == 0
+    first = first.create_fields({"phase": np.where((x_id < 3) & ~is_new, 1, 2)})
+    with pytest.warns(UserWarning, match="36 of 216 points have a new"):
+        result = first.run(pull(two_phases(first, *models), 1.0e-9))
+
+    before, after = (m.extract("stress").components[:, 2] for m in (first, result))
+    assert np.abs(after[is_new]).max() < 0.2 * before[is_new].min()
+    assert_allclose(after[~is_new], before[~is_new], rtol=0.2)
+
+
+def test_model_can_change_but_not_its_starting_values(material):
+    first = material.run(pull(crystal()), remember=True)
+    softer = crystal(properties={"tau_1": 50.0, "theta_0": 145.0, "theta_1": 9.5})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        result = first.run(pull(softer), output_variables=["slip_resistances"])
+    assert slip_resistances(result).min() > 143.0
+    with pytest.raises(ValueError, match="starts from the same values"):
+        first.run(pull(crystal(slip_resistance=400.0)))
 
 
 def test_forget(material):

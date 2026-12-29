@@ -1579,14 +1579,18 @@ class Material:
         else:
             fields = self.get_fields()[labels].sort_values(by=["z", "y", "x"])
 
+        # Material points are at the centers of the cells
+        # A single layer given by its sizes has no spacing and keeps a thickness of 1
+        spacing = np.where(self.spacing > 0, self.spacing, 1.0)
+        origin = self.origin - spacing / 2
         output_text = (
             "# vtk DataFile Version 2.0\n"
             + "Material Export\n"
             + "ASCII\n"
             + "DATASET STRUCTURED_POINTS\n"
             + f"DIMENSIONS {self.dimensions[0] + 1} {self.dimensions[1] + 1} {self.dimensions[2] + 1}\n"
-            + "ASPECT_RATIO 1 1 1\n"
-            + "ORIGIN 0 0 0\n"
+            + f"SPACING {spacing[0]} {spacing[1]} {spacing[2]}\n"
+            + f"ORIGIN {origin[0]} {origin[1]} {origin[2]}\n"
             + f"CELL_DATA {len(fields)}\n"
         )
 

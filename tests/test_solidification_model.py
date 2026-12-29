@@ -784,3 +784,196 @@ def test_finer_time_step_gives_nearly_the_same_answer():
         np.asarray(fine.extract("capture_undercooling"))[melted].mean(),
         rtol=0.02,
     )
+
+
+def nucleating_model(mean=5.0, spread=0.0, density=1.0e15, seed=1):
+    return SolidificationModel(
+        tip_speed,
+        site_density=density,
+        nucleation_undercooling=mean,
+        nucleation_spread=spread,
+        seed=seed,
+    )
+
+
+def run_quietly(model, material):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return model(material)
+
+
+def test_seed_starts_at_its_undercooling_if_it_is_still_liquid():
+    # A column that freezes upward at 0.05 m/s, with a front at about 45 K. One seed
+    # starts at 5 K, long before the front is there, and one would start at 500 K
+    dimensions = [3, 3, 60]
+    num_points = int(np.prod(dimensions))
+    z = np.unravel_index(np.arange(num_points), dimensions)[2] * SPACING
+    early = np.ravel_multi_index([1, 1, 30], dimensions)
+    late = np.ravel_multi_index([1, 1, 50], dimensions)
+    rate = 2.0e6 * PULL_SPEED
+    crystal, capture_time, undercooling = grow_grains(
+        dimensions,
+        [SPACING] * 3,
+        melted=z > 0.5 * SPACING,
+        liquidus_time=z / PULL_SPEED,
+        cooling_rate=np.full(num_points, rate),
+        rotations=np.tile(np.eye(3), (num_points, 1, 1)),
+        tip_speed=tip_speed,
+        seeds=[early, late],
+        seed_undercoolings=[5.0, 500.0],
+    )
+    assert crystal[early] == early
+    assert_allclose(undercooling[early], 5.0)
+    assert_allclose(capture_time[early], z[early] / PULL_SPEED + 5.0 / rate)
+    assert np.sum(crystal == early) > 1
+    # The front took the other seed before it could start
+    assert crystal[late] != late
+    assert undercooling[late] < 100.0
+
+
+def test_seed_cannot_start_above_the_liquidus():
+    with pytest.raises(ValueError, match="undercooling of 0 or more"):
+        grow_grains(
+            [2, 2, 2],
+            [SPACING] * 3,
+            melted=np.ones(8, dtype=bool),
+            liquidus_time=np.zeros(8),
+            cooling_rate=np.ones(8),
+            rotations=np.tile(np.eye(3), (8, 1, 1)),
+            tip_speed=tip_speed,
+            seeds=[0],
+            seed_undercoolings=[-1.0],
+        )
+
+
+def test_no_grains_nucleate_by_default():
+    material, melted = melted_bar()
+    result = SolidificationModel(tip_speed)(material)
+    assert set(np.asarray(result.extract("grain"))) == {1, 2}
+
+
+def test_grains_nucleate_at_as_many_sites_as_the_density_gives():
+    # The sites become active at 5 K, far below the undercooling of the front, so a
+    # grain forms at each. 37.5 sites are expected in the melt of this bar
+    material, melted = melted_bar(num_z=60, num_melted=50)
+    expected = 1.0e15 * np.sum(melted) * SPACING**3
+    counts = []
+    for seed in range(8):
+        result = run_quietly(nucleating_model(seed=seed), material)
+        grain = np.asarray(result.extract("grain"))
+        new = np.unique(grain[grain > 2])
+        counts.append(len(new))
+        assert_array_equal(new, 3 + np.arange(len(new)))
+        assert np.all(grain[~melted] <= 2)
+    # The mean of 8 Poisson numbers, to within 4 standard deviations
+    assert abs(np.mean(counts) - expected) < 4 * np.sqrt(expected / 8)
+
+
+def test_new_grain_forms_at_the_undercooling_of_its_site():
+    material, melted = melted_bar(num_z=60, num_melted=50)
+    result = run_quietly(nucleating_model(mean=5.0, spread=0.0), material)
+    grain = np.asarray(result.extract("grain"))
+    undercooling = np.asarray(result.extract("capture_undercooling"))
+    for new in np.unique(grain[grain > 2]):
+        # The first point of the grain is its site
+        assert_allclose(np.min(undercooling[grain == new]), 5.0, rtol=1e-9)
+
+    spread = run_quietly(nucleating_model(mean=5.0, spread=1.0), material)
+    grain = np.asarray(spread.extract("grain"))
+    undercooling = np.asarray(spread.extract("capture_undercooling"))
+    starts = [np.min(undercooling[grain == g]) for g in np.unique(grain[grain > 2])]
+    assert 0.5 < np.std(starts) < 1.5
+    assert_allclose(np.mean(starts), 5.0, atol=4 / np.sqrt(len(starts)))
+
+
+def test_no_grains_nucleate_if_the_front_is_there_first():
+    # The front is at about 45 K or below, and the sites become active at 200 K
+    material, melted = melted_bar(num_z=60, num_melted=50)
+    without = SolidificationModel(tip_speed)(material)
+    result = nucleating_model(mean=200.0, spread=1.0)(material)
+    assert_array_equal(result.extract("grain"), without.extract("grain"))
+    assert_allclose(result.extract("capture_time"), without.extract("capture_time"))
+
+
+def test_nucleation_is_the_same_for_the_same_seed_and_not_for_another():
+    material, melted = melted_bar(num_z=60, num_melted=50)
+    first = run_quietly(nucleating_model(seed=3), material)
+    again = run_quietly(nucleating_model(seed=3), material)
+    other = run_quietly(nucleating_model(seed=4), material)
+    assert_array_equal(first.extract("grain"), again.extract("grain"))
+    assert np.any(first.extract("grain") != other.extract("grain"))
+
+
+def test_new_grains_have_orientations_of_their_own():
+    material, melted = melted_bar(num_z=60, num_melted=50)
+    result = run_quietly(nucleating_model(), material)
+    grain = np.asarray(result.extract("grain"))
+    rotations = result.extract("orientation").rotation_matrix
+    new = np.unique(grain[grain > 2])
+    firsts = np.array([rotations[grain == g][0] for g in new])
+    for g, first in zip(new, firsts):
+        assert_allclose(rotations[grain == g] - first, 0.0, atol=1e-12)
+    # Rotations, and no two alike
+    products = firsts @ firsts.transpose(0, 2, 1)
+    assert_allclose(products - np.eye(3), 0.0, atol=1e-12)
+    assert_allclose(np.linalg.det(firsts), 1.0)
+    assert len(np.unique(np.round(firsts.reshape(len(new), 9), 6), axis=0)) == len(new)
+
+
+def test_new_grains_join_the_table_of_orientations_of_grains():
+    by_point, melted = melted_bar(num_z=60, num_melted=50)
+    by_grain = with_orientations_of_grains(by_point)
+    expected = run_quietly(nucleating_model(), by_point)
+    result = run_quietly(nucleating_model(), by_grain)
+    assert_array_equal(result.extract("grain"), expected.extract("grain"))
+    assert_allclose(
+        result.extract("orientation").rotation_matrix,
+        expected.extract("orientation").rotation_matrix,
+        atol=1e-12,
+    )
+    table = result.extract_regional_field("grain")
+    assert len(table) == len(np.unique(np.asarray(expected.extract("grain"))))
+
+
+def test_nucleation_follows_the_luck_of_the_points_and_uses_it_up():
+    material, melted = melted_bar(num_z=60, num_melted=50)
+    luck = np.random.default_rng(0).random(material.num_points)
+    material = material.create_fields({"luck": luck})
+    model = SolidificationModel(
+        tip_speed, site_density=1e15, nucleation_undercooling=5.0
+    )
+    first = run_quietly(model, material)
+    again = run_quietly(model, material)
+    assert_array_equal(first.extract("grain"), again.extract("grain"))
+    assert np.any(np.asarray(first.extract("grain")) > 2)
+    assert np.all(np.asarray(first.extract("luck")) != luck)
+    # Without nucleation the luck is left alone
+    plain = SolidificationModel(tip_speed)(material)
+    assert_array_equal(plain.extract("luck"), luck)
+
+
+def test_site_density_needs_an_undercooling_and_cannot_be_negative():
+    with pytest.raises(ValueError, match="give nucleation_undercooling"):
+        SolidificationModel(tip_speed, site_density=1e15)
+    with pytest.raises(ValueError, match="cannot be below 0"):
+        SolidificationModel(tip_speed, site_density=-1.0, nucleation_undercooling=5.0)
+
+
+def test_nucleating_model_obeys_the_laws_of_a_model():
+    material, _ = melted_bar(num_z=20, num_melted=10, tilts=(0, 10))
+    luck = np.random.default_rng(0).random(material.num_points)
+    material = material.create_fields({"luck": luck})
+    model = SolidificationModel(
+        tip_speed, site_density=3e15, nucleation_undercooling=5.0, nucleation_spread=1.0
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        report = check_model(
+            model,
+            material,
+            # The orientation of a new grain is drawn in the axes of the Material, so
+            # a turned Material gets another draw of the same distribution, and not
+            # the turned grains. For "grid" and "time" see the test without nucleation
+            skip=["grid", "time", "turn"],
+        )
+    report.assert_ok()

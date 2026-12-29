@@ -1640,7 +1640,7 @@ class Orientation:
             self.indices_str = rotation_matrix.indices_str
             self.dims_str = rotation_matrix.dims_str
             return
-        self.rotation_matrix = np.asarray(rotation_matrix)
+        self.rotation_matrix = np.asarray(rotation_matrix, dtype=np.float64)
         if dims is None:
             num_indices = len(self.rotation_matrix.shape) - 2
             dims = _default_dims(num_indices)

@@ -569,6 +569,7 @@ def grow_grains(
     seeds=(),
     seed_undercoolings=None,
     absent=None,
+    use_gpu=False,
 ):
     """
     Grow crystals into the melted points of a regular grid.
@@ -598,6 +599,8 @@ def grow_grains(
     absent : ndarray of bool, optional
         Whether each point has no metal, such as powder. No crystal grows from an
         absent point that did not melt. The default is that none is absent.
+    use_gpu : bool, default False
+        Whether to grow the crystals on the GPU, with CuPy.
 
     Returns
     -------
@@ -620,60 +623,24 @@ def grow_grains(
     # No envelope needs to reach further than the furthest neighbor
     reach = np.linalg.norm(spacing)
 
-    state = np.where(melted, _LIQUID, _SOLID).astype(np.int8)
+    xp = _get_array_module(use_gpu)
+    tip_speed_as_given = tip_speed
+    # What does not change during the growth is prepared with NumPy
+    host_grid = _Grid(dimensions, spacing)
+    host_state = np.where(melted, _LIQUID, _SOLID).astype(np.int8)
     if absent is not None:
-        state[np.asarray(absent, dtype=bool) & ~melted] = _ABSENT
-    crystal = np.where(melted, -1, np.arange(num_points))
-    centers = np.zeros((num_points, 3))
-    sizes = np.zeros(num_points)
-    capture_time = np.full(num_points, np.nan)
-    capture_undercooling = np.full(num_points, np.nan)
-    grid = _Grid(dimensions, spacing)
-
-    def undercooling(points, time):
-        return np.maximum(cooling_rate[points] * (time - liquidus_time[points]), 0.0)
-
-    slopes = _get_liquidus_slope(grid, liquidus_time)
-
-    slowness = np.linalg.norm(slopes, axis=1)
-    trial_speed = _for_trial_steps(tip_speed)
-    # Points with the same number have the same crystal orientation
-    kinds = np.unique(rotations.reshape(num_points, 9), axis=0, return_inverse=True)[1]
-    kinds = kinds.reshape(-1)
-    leading_time = np.full(num_points, -np.inf)
-    leading_kind = np.full(num_points, -1)
-
-    def get_tips(points, rank=0):
-        """
-        The corner of each envelope that is furthest ahead, where the liquid cools
-        latest: its position, seen from the centre of the envelope in crystal axes,
-        and the liquidus time there. Or the corner that is second (``rank`` 1) or
-        third (2) of the three that point along the direction of cooling.
-        """
-        slope = slopes[points]
-        along_axes = np.einsum("pji, pj -> pi", rotations[crystal[points]], slope)
-        rows = np.arange(len(points))
-        axis = np.argsort(-np.abs(along_axes), axis=1, kind="stable")[rows, rank]
-        tips = np.zeros((len(points), 3))
-        tips[rows, axis] = np.sign(along_axes[rows, axis]) * sizes[points]
-        later = np.sum(slope * (centers[points] - grid.get_positions(points)), axis=1)
-        later = later + sizes[points] * np.abs(along_axes[rows, axis])
-        return tips, liquidus_time[points] + later
-
-    def tip_liquidus_time(points):
-        return get_tips(points)[1]
-
-    def tip_undercooling(points, time):
-        # An envelope grows at the speed of its corner that is furthest ahead, which
-        # is in hotter liquid than the centre of its point. With the undercooling of
-        # the point, the front runs ahead by a part of the grid spacing, which is more
-        # than the distance by which a tilted grain trails an aligned one
-        at_corner = tip_liquidus_time(points)
-        return np.maximum(cooling_rate[points] * (time - at_corner), 0.0)
+        host_state[np.asarray(absent, dtype=bool) & ~melted] = _ABSENT
+    host_slopes = _get_liquidus_slope(host_grid, liquidus_time)
+    # Points with the same number have the same crystal orientation. The rotation
+    # matrix of each orientation is kept once
+    rotations = np.asarray(rotations, dtype=float).reshape(num_points, 9)
+    kind_rotations, kinds = np.unique(rotations, axis=0, return_inverse=True)
+    kind_rotations = xp.asarray(kind_rotations.reshape(-1, 3, 3))
+    kinds = xp.asarray(kinds.reshape(-1))
 
     # Melted points that start to grow when they reach the liquidus: those next to
     # material that did not melt, which take its crystal, and the seeds
-    edge, edge_parents = _find_edge_of_melt(grid, state)
+    edge, edge_parents = _find_edge_of_melt(host_grid, host_state)
     if seed_undercoolings is None:
         seed_undercoolings = np.zeros(len(seeds))
     seed_undercoolings = np.asarray(seed_undercoolings, dtype=float)
@@ -690,20 +657,80 @@ def grow_grains(
     starters, parents, start_times = starters[order], parents[order], start_times[order]
     start_undercoolings = start_undercoolings[order]
     num_started = 0
+    start_time = np.nanmin(liquidus_time) if np.any(melted) else 0.0
 
-    front = np.empty(0, dtype=int)
-    time = np.nanmin(liquidus_time) if np.any(melted) else 0.0
+    # What the growth reads and writes is on the GPU, if that is used
+    starters, parents = xp.asarray(starters), xp.asarray(parents)
+    start_undercoolings = xp.asarray(start_undercoolings)
+    liquidus_time, cooling_rate = xp.asarray(liquidus_time), xp.asarray(cooling_rate)
+    slopes = xp.asarray(host_slopes)
+    slowness = xp.linalg.norm(slopes, axis=1)
+    spacing_of_grid = xp.asarray(spacing)
+    grid = _Grid(dimensions, spacing, xp)
+    state = xp.asarray(host_state)
+    crystal = xp.where(xp.asarray(melted), -1, xp.arange(num_points))
+    centers = xp.zeros((num_points, 3))
+    sizes = xp.zeros(num_points)
+    capture_time = xp.full(num_points, np.nan)
+    capture_undercooling = xp.full(num_points, np.nan)
+    leading_time = xp.full(num_points, -np.inf)
+    leading_kind = xp.full(num_points, -1)
+    # For the choice between envelopes that reach the same point
+    best_depth = xp.full(num_points, -np.inf)
+    best_cover = xp.full(num_points, -np.inf)
+    first_entry = xp.full(num_points, np.iinfo(np.int64).max, dtype=np.int64)
+    offsets_of_neighbors = xp.asarray(_OFFSETS)
+    tip_speed = _for_arrays(tip_speed, xp)
+    trial_speed = _for_arrays(_for_trial_steps(tip_speed_as_given), xp)
+
+    def undercooling(points, time):
+        return xp.maximum(cooling_rate[points] * (time - liquidus_time[points]), 0.0)
+
+    def rotations_of(points):
+        """Rotation matrices of the crystals that points of the front have."""
+        return kind_rotations[kinds[crystal[points]]]
+
+    def get_tips(points, rank=0):
+        """
+        The corner of each envelope that is furthest ahead, where the liquid cools
+        latest: its position, seen from the centre of the envelope in crystal axes,
+        and the liquidus time there. Or the corner that is second (``rank`` 1) or
+        third (2) of the three that point along the direction of cooling.
+        """
+        slope = slopes[points]
+        along_axes = xp.einsum("pji, pj -> pi", rotations_of(points), slope)
+        rows = xp.arange(len(points))
+        axis = _get_axis_of_rank(xp.abs(along_axes), rank, xp)
+        tips = xp.zeros((len(points), 3))
+        tips[rows, axis] = xp.sign(along_axes[rows, axis]) * sizes[points]
+        later = xp.sum(slope * (centers[points] - grid.get_positions(points)), axis=1)
+        later = later + sizes[points] * xp.abs(along_axes[rows, axis])
+        return tips, liquidus_time[points] + later
+
+    def tip_liquidus_time(points):
+        return get_tips(points)[1]
+
+    def tip_undercooling(points, time):
+        # An envelope grows at the speed of its corner that is furthest ahead, which
+        # is in hotter liquid than the centre of its point. With the undercooling of
+        # the point, the front runs ahead by a part of the grid spacing, which is more
+        # than the distance by which a tilted grain trails an aligned one
+        at_corner = tip_liquidus_time(points)
+        return xp.maximum(cooling_rate[points] * (time - at_corner), 0.0)
+
+    front = xp.empty(0, dtype=int)
+    time = float(start_time)
     step = np.inf
     # When the next liquid neighbor of the front cools to the liquidus
     next_liquidus = np.inf
     while True:
         # Start the points that have reached the liquidus, or the undercooling at
         # which they start, if nothing has grown into them
-        end = np.searchsorted(start_times, time, side="right")
+        end = int(np.searchsorted(start_times, time, side="right"))
         new = starters[num_started:end]
         new_parents = parents[num_started:end]
         still = state[new] == _LIQUID
-        new_times = start_times[num_started:end][still]
+        new_times = xp.asarray(start_times[num_started:end])[still]
         new_undercoolings = start_undercoolings[num_started:end][still]
         num_started = end
         new, new_parents = new[still], new_parents[still]
@@ -713,18 +740,18 @@ def grow_grains(
         sizes[new] = 0.0
         capture_time[new] = new_times
         capture_undercooling[new] = new_undercoolings
-        front = np.concatenate([front, new])
+        front = xp.concatenate([front, new])
 
         if len(front) == 0:
             if num_started == len(starters):
                 break
-            time = start_times[num_started]
+            time = float(start_times[num_started])
             continue
 
         # An envelope that covers all neighbors of its point has no need to grow. It
         # waits for neighbors that are still above the liquidus, such as those that a
         # later track melted, and its undercooling would otherwise grow without end
-        offsets = np.linalg.norm(centers[front] - grid.get_positions(front), axis=1)
+        offsets = xp.linalg.norm(centers[front] - grid.get_positions(front), axis=1)
         growing = front[sizes[front] < np.sqrt(3) * (reach + offsets)]
         waiting = starters[num_started:]
         waiting = waiting[state[waiting] == _LIQUID]
@@ -732,7 +759,8 @@ def grow_grains(
         def fastest(time):
             # A trial step can overshoot, so this may ask past the end of a law
             at_front = tip_undercooling(growing, time)
-            return np.max(trial_speed(np.append(at_front, undercooling(waiting, time))))
+            at_start = undercooling(waiting, time)
+            return float(xp.max(trial_speed(xp.concatenate([at_front, at_start]))))
 
         if len(growing) + len(waiting) == 0:
             # Nothing happens until the next neighbor cools to the liquidus
@@ -747,7 +775,7 @@ def grow_grains(
                 step = step / 2
             if num_started < len(starters):
                 # Not far past the next point that starts to grow
-                next_start = start_times[num_started]
+                next_start = float(start_times[num_started])
                 step = min(step, max(next_start - time, 0.0) + 0.5 * step)
             if len(growing) == 0 and next_liquidus > time:
                 step = min(step, next_liquidus - time)
@@ -761,10 +789,8 @@ def grow_grains(
 
         # Liquid neighbors below the liquidus whose centre an envelope has reached
         captors, captured, depth, local, corners, cover = [], [], [], [], [], []
-        beside, beside_times, beside_kinds = [], [], []
-        has_liquid = np.zeros(len(front), dtype=bool)
         next_liquidus = np.inf
-        front_rotations = rotations[crystal[front]]
+        front_rotations = rotations_of(front)
 
         # The front of a grain is as far ahead as its tips. A liquid point that the
         # tip of an envelope has entered joins the grain when the tip has passed the
@@ -777,21 +803,21 @@ def grow_grains(
             # A crystal with two or three corners level, as at 45 degrees to the
             # direction of cooling, leads with each of them
             if rank == 0:
-                tied, level_tips, level_times = np.arange(len(front)), tips, tip_times
+                tied, level_tips, level_times = xp.arange(len(front)), tips, tip_times
             else:
                 level_tips, level_times = get_tips(front, rank)
                 margin = 1.0e-9 * slowness[front] * sizes[front]
-                tied = np.nonzero(level_times >= tip_times - margin)[0]
+                tied = xp.nonzero(level_times >= tip_times - margin)[0]
                 level_tips, level_times = level_tips[tied], level_times[tied]
                 if len(tied) == 0:
                     break
-            tip_positions = centers[front[tied]] + np.einsum(
+            tip_positions = centers[front[tied]] + xp.einsum(
                 "pij, pj -> pi", front_rotations[tied], level_tips
             )
-            steps = np.rint(tip_positions / spacing).astype(int)
+            steps = xp.rint(tip_positions / spacing_of_grid).astype(int)
             # Toward the tip, if it is further than the next point
-            steps = np.clip(steps - grid.get_ids(front[tied]), -1, 1)
-            moved = np.any(steps != 0, axis=1) & (slowness[front[tied]] > 0)
+            steps = xp.clip(steps - grid.get_ids(front[tied]), -1, 1)
+            moved = xp.any(steps != 0, axis=1) & (slowness[front[tied]] > 0)
             neighbors, exists = grid.get_neighbors(front[tied[moved]], steps[moved])
             entered, neighbors = tied[moved][exists], neighbors[exists]
             entered_tips = level_tips[moved][exists]
@@ -804,65 +830,61 @@ def grow_grains(
             captured.append(neighbors)
             depth.append(passed[joins] / slowness[front[entered]])
             local.append(
-                np.einsum("pji, pj -> pi", front_rotations[entered], separation)
+                xp.einsum("pji, pj -> pi", front_rotations[entered], separation)
             )
-            cover.append(sizes[front[entered]] - np.sum(np.abs(local[-1]), axis=1))
+            cover.append(sizes[front[entered]] - xp.sum(xp.abs(local[-1]), axis=1))
             # The point takes over the tip that entered it
             corners.append(entered_tips[joins])
 
-        for offset in _OFFSETS:
-            neighbors, exists = grid.get_neighbors(front, offset)
-            liquid = exists & (state[neighbors] == _LIQUID)
-            has_liquid |= liquid
-            index = np.nonzero(liquid)[0]
-            cooled = liquidus_time[neighbors[index]] <= time
-            if not np.all(cooled):
-                later = liquidus_time[neighbors[index[~cooled]]]
-                next_liquidus = min(next_liquidus, later.min())
-            index = index[cooled]
-            if len(index) == 0:
-                continue
-            beside.append(neighbors[index])
-            beside_times.append(tip_times[index])
-            beside_kinds.append(kinds[crystal[front[index]]])
-            separation = grid.get_positions(neighbors[index]) - centers[front[index]]
-            # In the axes of the crystal
-            in_crystal = np.einsum("pji, pj -> pi", front_rotations[index], separation)
-            inside = sizes[front[index]] - np.sum(np.abs(in_crystal), axis=1)
-            reached = inside > 0
-            index, neighbors = index[reached], neighbors[index[reached]]
-            # In a thermal gradient, the envelope whose tip is furthest ahead wins
-            points = front[index]
-            ahead = tip_times[index] - liquidus_time[neighbors]
-            ahead = ahead / np.where(slowness[points] > 0, slowness[points], 1.0)
-            captors.append(points)
-            captured.append(neighbors)
-            depth.append(np.where(slowness[points] > 0, ahead, inside[reached]))
-            local.append(in_crystal[reached])
-            corners.append(np.zeros((len(points), 3)))
-            cover.append(inside[reached])
+        # All neighbors of the front at once, offset by offset as rows
+        neighbors, exists = grid.get_all_neighbors(front, offsets_of_neighbors)
+        liquid = exists & (state[neighbors] == _LIQUID)
+        has_liquid = xp.any(liquid, axis=0)
+        index = xp.nonzero(liquid)
+        neighbors, index = neighbors[index], index[1]
+        cooled = liquidus_time[neighbors] <= time
+        later = liquidus_time[neighbors[~cooled]]
+        if len(later) > 0:
+            next_liquidus = float(later.min())
+        index, neighbors = index[cooled], neighbors[cooled]
+        beside, beside_times = neighbors, tip_times[index]
+        beside_kinds = kinds[crystal[front[index]]]
+        separation = grid.get_positions(neighbors) - centers[front[index]]
+        # In the axes of the crystal
+        in_crystal = xp.einsum("pji, pj -> pi", front_rotations[index], separation)
+        inside = sizes[front[index]] - xp.sum(xp.abs(in_crystal), axis=1)
+        reached = inside > 0
+        index, neighbors = index[reached], neighbors[reached]
+        # In a thermal gradient, the envelope whose tip is furthest ahead wins
+        points = front[index]
+        ahead = tip_times[index] - liquidus_time[neighbors]
+        ahead = ahead / xp.where(slowness[points] > 0, slowness[points], 1.0)
+        captors.append(points)
+        captured.append(neighbors)
+        depth.append(xp.where(slowness[points] > 0, ahead, inside[reached]))
+        local.append(in_crystal[reached])
+        corners.append(xp.zeros((len(points), 3)))
+        cover.append(inside[reached])
         # A point with no liquid left around it has done its growing
         state[front[~has_liquid]] = _SOLID
         front = front[has_liquid]
         if sum(len(points) for points in captured) == 0:
             continue
-        captors, captured = np.concatenate(captors), np.concatenate(captured)
-        depth, local = np.concatenate(depth), np.concatenate(local)
-        corners, cover = np.concatenate(corners), np.concatenate(cover)
+        captors, captured = xp.concatenate(captors), xp.concatenate(captured)
+        depth, local = xp.concatenate(depth), xp.concatenate(local)
+        corners, cover = xp.concatenate(corners), xp.concatenate(cover)
 
         # Where two grains grow apart, liquid opens between them. A grain does not
         # take a point of it by the side of an envelope while a grain whose tips are
         # further ahead lies next to that point: the grain that leads fills the
         # opening. A point that a tip has entered is taken in any case
-        beside, beside_times = np.concatenate(beside), np.concatenate(beside_times)
-        beside_kinds = np.concatenate(beside_kinds)
-        np.maximum.at(leading_time, beside, beside_times)
+        xp.maximum.at(leading_time, beside, beside_times)
         leads = beside_times == leading_time[beside]
         leading_kind[beside[leads]] = beside_kinds[leads]
         own_times = tip_liquidus_time(captors)
-        margin = 1.0e-9 * np.abs(leading_time[captured])
+        margin = 1.0e-9 * xp.abs(leading_time[captured])
         held_back = (
-            np.all(corners == 0, axis=1)
+            xp.all(corners == 0, axis=1)
             & (slowness[captors] > 0)
             & (leading_kind[captured] != kinds[crystal[captors]])
             & (own_times < leading_time[captured] - margin)
@@ -874,27 +896,91 @@ def grow_grains(
         if len(captured) == 0:
             continue
         # A point reached by several envelopes joins the one that reached it first:
-        # the one whose tip is furthest ahead, or the one it is deepest in
-        order = np.lexsort((captors, -cover, -depth, captured))
-        first = np.ones(len(order), dtype=bool)
-        first[1:] = captured[order][1:] != captured[order][:-1]
-        chosen = order[first]
+        # the one whose tip is furthest ahead, then the one it is deepest in, then the
+        # one of the point with the lowest number
+        xp.maximum.at(best_depth, captured, depth)
+        chosen = depth == best_depth[captured]
+        xp.maximum.at(best_cover, captured[chosen], cover[chosen])
+        chosen &= cover == best_cover[captured]
+        xp.minimum.at(first_entry, captured[chosen], captors[chosen])
+        chosen &= captors == first_entry[captured]
+        first_entry[captured] = np.iinfo(np.int64).max
+        # An envelope can reach a point with a corner and with a side at once
+        entries = xp.arange(len(captured))
+        xp.minimum.at(first_entry, captured[chosen], entries[chosen])
+        chosen &= entries == first_entry[captured]
+        best_depth[captured], best_cover[captured] = -np.inf, -np.inf
+        first_entry[captured] = np.iinfo(np.int64).max
+        chosen = xp.nonzero(chosen)[0]
+        chosen = chosen[xp.argsort(captured[chosen])]
         captors, captured, local = captors[chosen], captured[chosen], local[chosen]
 
         new_sizes, new_centers = _get_new_envelopes(
             local, sizes[captors], reach, corners[chosen]
         )
-        centers[captured] = centers[captors] + np.einsum(
-            "pij, pj -> pi", rotations[crystal[captors]], new_centers
+        centers[captured] = centers[captors] + xp.einsum(
+            "pij, pj -> pi", rotations_of(captors), new_centers
         )
         sizes[captured] = new_sizes
         crystal[captured] = crystal[captors]
         state[captured] = _FRONT
         capture_time[captured] = time
         capture_undercooling[captured] = undercooling(captured, time)
-        front = np.concatenate([front, captured])
+        front = xp.concatenate([front, captured])
 
-    return crystal, capture_time, capture_undercooling
+    return _to_numpy(crystal), _to_numpy(capture_time), _to_numpy(capture_undercooling)
+
+
+def _get_array_module(use_gpu):
+    """NumPy, or CuPy for the GPU."""
+    if not use_gpu:
+        return np
+    try:
+        import cupy
+    except ImportError as error:
+        raise ImportError("use_gpu=True needs CuPy and a GPU.") from error
+    return cupy
+
+
+def _get_module_of(array):
+    """The array module, NumPy or CuPy, that an array is of."""
+    return np if isinstance(array, np.ndarray) else _get_array_module(True)
+
+
+def _to_numpy(array):
+    return array if isinstance(array, np.ndarray) else array.get()
+
+
+def _for_arrays(tip_speed, xp):
+    """
+    A growth law for arrays of ``xp``.
+
+    A law that cannot take arrays on the GPU is given them as NumPy arrays, which
+    costs a copy to and from the GPU at each call.
+    """
+    if xp is np:
+        return tip_speed
+    try:
+        if isinstance(tip_speed(xp.ones(1)), xp.ndarray):
+            return tip_speed
+    except Exception:
+        pass
+    return lambda undercooling: xp.asarray(tip_speed(undercooling.get()))
+
+
+def _get_axis_of_rank(sizes, rank, xp):
+    """
+    For each row of three sizes, the column of the largest (``rank`` 0), the second
+    or the third. Of equal sizes the first column comes first.
+    """
+    ranks = xp.zeros(sizes.shape, dtype=np.int8)
+    for column in range(3):
+        for other in range(3):
+            ahead = sizes[:, other] > sizes[:, column]
+            if other < column:
+                ahead |= sizes[:, other] == sizes[:, column]
+            ranks[:, column] += ahead & (other != column)
+    return xp.argmax(ranks == rank, axis=1)
 
 
 def _get_new_envelopes(local, sizes, reach, corners=None):
@@ -910,30 +996,31 @@ def _get_new_envelopes(local, sizes, reach, corners=None):
     half diagonal of the new envelope and its centre, seen from the old centre in
     crystal axes.
     """
-    signs = np.where(local < 0, -1.0, 1.0)
+    xp = _get_module_of(local)
+    signs = xp.where(local < 0, -1.0, 1.0)
     # Fold into the octant with the face x + y + z = size, and drop onto that face
-    folded = np.abs(local)
-    on_face = folded + ((sizes - folded.sum(axis=1)) / 3)[:, np.newaxis]
-    nearest = np.argmax(on_face, axis=1)
-    rows = np.arange(len(local))
+    folded = xp.abs(local)
+    on_face = folded + ((sizes - folded.sum(axis=1)) / 3)[:, xp.newaxis]
+    nearest = xp.argmax(on_face, axis=1)
+    rows = xp.arange(len(local))
     if corners is not None:
-        given = np.any(corners != 0, axis=1)
-        axis = np.argmax(np.abs(corners), axis=1)
-        nearest = np.where(given, axis, nearest)
-        signs[given, axis[given]] = np.sign(corners[given, axis[given]])
-    edge = np.sqrt(2) * sizes
-    new_edge = np.zeros(len(local))
+        given = xp.any(corners != 0, axis=1)
+        axis = xp.argmax(xp.abs(corners), axis=1)
+        nearest = xp.where(given, axis, nearest)
+        signs[given, axis[given]] = xp.sign(corners[given, axis[given]])
+    edge = xp.sqrt(2) * sizes
+    new_edge = xp.zeros(len(local))
     for shift in (1, 2):
         other = (nearest + shift) % 3
         # Where the point on the face falls along the edge from the nearest corner
         part = (on_face[rows, other] - on_face[rows, nearest] + sizes) / (2 * sizes)
         # A point that the tip has entered may lie outside the envelope, beyond the edge
-        part = np.clip(part, 0.0, 1.0)
+        part = xp.clip(part, 0.0, 1.0)
         to_nearest, to_other = part * edge, (1 - part) * edge
-        half = 0.5 * (np.minimum(to_nearest, reach) + np.minimum(to_other, reach))
-        new_edge = np.maximum(new_edge, 2 * half)
-    new_sizes = new_edge / np.sqrt(2)
-    new_centers = np.zeros_like(local)
+        half = 0.5 * (xp.minimum(to_nearest, reach) + xp.minimum(to_other, reach))
+        new_edge = xp.maximum(new_edge, 2 * half)
+    new_sizes = new_edge / xp.sqrt(2)
+    new_centers = xp.zeros_like(local)
     new_centers[rows, nearest] = signs[rows, nearest] * (sizes - new_sizes)
     return new_sizes, new_centers
 
@@ -1003,13 +1090,15 @@ def _last_event(values):
 
 
 class _Grid:
-    def __init__(self, dimensions, spacing):
-        self.dimensions = dimensions
-        self.spacing = spacing
+    def __init__(self, dimensions, spacing, xp=np):
+        self._xp = xp
+        self.dimensions = xp.asarray(dimensions)
+        self.spacing = xp.asarray(spacing)
         num_points = int(np.prod(dimensions))
         ids = np.unravel_index(np.arange(num_points), dimensions)
-        self._ids = np.column_stack(ids).astype(np.int32)
-        self._strides = np.array([dimensions[1] * dimensions[2], dimensions[2], 1])
+        self._ids = xp.asarray(np.column_stack(ids).astype(np.int32))
+        strides = [dimensions[1] * dimensions[2], dimensions[2], 1]
+        self._strides = xp.asarray(np.array(strides, dtype=np.int64))
 
     def get_ids(self, points):
         return self._ids[points]
@@ -1019,6 +1108,16 @@ class _Grid:
 
     def get_neighbors(self, points, offset):
         """Neighbors at one offset, or one for each point, and whether they exist."""
+        xp = self._xp
+        offset = xp.asarray(offset)
         ids = self._ids[points] + offset
-        exists = np.all((ids >= 0) & (ids < self.dimensions), axis=1)
-        return np.where(exists, points + offset @ self._strides, 0), exists
+        exists = xp.all((ids >= 0) & (ids < self.dimensions), axis=1)
+        return xp.where(exists, points + offset @ self._strides, 0), exists
+
+    def get_all_neighbors(self, points, offsets):
+        """Neighbors of each point at each offset: a row for each offset."""
+        xp = self._xp
+        ids = self._ids[points][xp.newaxis] + offsets[:, xp.newaxis]
+        exists = xp.all((ids >= 0) & (ids < self.dimensions), axis=2)
+        neighbors = points[xp.newaxis] + (offsets @ self._strides)[:, xp.newaxis]
+        return xp.where(exists, neighbors, 0), exists

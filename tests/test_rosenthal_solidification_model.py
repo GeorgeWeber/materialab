@@ -334,3 +334,29 @@ def test_laser_off_time_handling(small_material):
     temperature = new_material.extract("temperature")
     assert isinstance(temperature, Scalar)
     assert_allclose(temperature.components, model.initial_temperature)
+
+
+def test_liquid_solidifies_while_laser_is_off():
+    """Test that melted voxels solidify after the end of the scan."""
+    d = 5.0e-6
+    material = Material(dimensions=[3, 1, 1], spacing=[d, d, d])
+    material = material.create_fields({"grain": np.array([1, 2, 3])})
+    dt = 1.0e-5
+    growth_speed = 0.005  # 100 time steps per voxel
+    # The scan melts the middle voxel
+    laser_path = LaserPath.single_line_scan([d, -1e-5, 0], [d, 1e-5, 0], 1.0, 0.5)
+
+    def run(time_steps):
+        model = RosenthalSolidificationModel(
+            laser_path=laser_path,
+            solidification_properties={
+                "prefactor": growth_speed / 1200**2,
+                "exponent": 2,
+            },
+            time_step_duration=dt,
+            time_steps=time_steps,
+        )
+        return model.run(material).extract("grain")
+
+    assert_array_equal(run(100), [1, 2, 3])
+    assert run(105)[1] in [1, 3]

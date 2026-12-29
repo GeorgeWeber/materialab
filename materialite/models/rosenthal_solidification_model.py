@@ -239,6 +239,8 @@ class RosenthalSolidificationModel(Model):
 
         # Initialize indices for liquid and mushy zone sites
         voxel_status = np.ones(material.num_points, dtype=np.int8) * 3
+        # Layers up to the last laser height, which stay active while the laser is off
+        active_mask = np.zeros(material.num_points, dtype=bool)
 
         time_array = np.arange(self.time_steps) * self.time_step_duration
 
@@ -268,7 +270,6 @@ class RosenthalSolidificationModel(Model):
                 temperature = Scalar(
                     self.initial_temperature * np.ones(material.num_points), dims="p"
                 )
-                active_mask = np.zeros(material.num_points, dtype=bool)
             else:
                 laser_position = laser_positions_array[time_step]
 
@@ -298,33 +299,33 @@ class RosenthalSolidificationModel(Model):
 
                 temperature[~active_mask] = self.initial_temperature
 
-                voxel_status = self._update_liquid_and_mushy_voxels(
-                    voxel_status, temperature, active_mask
+            voxel_status = self._update_liquid_and_mushy_voxels(
+                voxel_status, temperature, active_mask
+            )
+            voxel_status, grain_ids, capture_distances, new_solid_indices = (
+                self._solidify_voxels(
+                    voxel_status,
+                    grain_ids,
+                    temperature,
+                    capture_distances,
+                    neighbors,
+                    distances,
+                    active_mask,
                 )
-                voxel_status, grain_ids, capture_distances, new_solid_indices = (
-                    self._solidify_voxels(
-                        voxel_status,
-                        grain_ids,
-                        temperature,
-                        capture_distances,
-                        neighbors,
-                        distances,
-                        active_mask,
-                    )
+            )
+            for _ in range(self.smoothing_steps):
+                grain_ids = _potts_monte_carlo_flips(
+                    grain_ids,
+                    voxel_status,
+                    neighbors,
+                    np.ones(len(grain_ids)),
+                    new_solid_indices,
                 )
-                for _ in range(self.smoothing_steps):
-                    grain_ids = _potts_monte_carlo_flips(
-                        grain_ids,
-                        voxel_status,
-                        neighbors,
-                        np.ones(len(grain_ids)),
-                        new_solid_indices,
-                    )
 
-                eligible_mask = (voxel_status == 3) & active_mask
-                grain_ids = self._coarsen_microstructure(
-                    voxel_status, grain_ids, temperature, neighbors, eligible_mask
-                )
+            eligible_mask = (voxel_status == 3) & active_mask
+            grain_ids = self._coarsen_microstructure(
+                voxel_status, grain_ids, temperature, neighbors, eligible_mask
+            )
 
             if self.output_times is not None:
                 if time_array[time_step] >= self.output_times[output_idx]:

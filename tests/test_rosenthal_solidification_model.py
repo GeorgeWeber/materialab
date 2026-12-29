@@ -2,6 +2,9 @@ import numpy as np
 import pytest
 from materialite import Material
 from materialite.models import LaserPath, RosenthalSolidificationModel
+from materialite.models.rosenthal_solidification_model import (
+    _potts_monte_carlo_flips,
+)
 from materialite.tensor import Scalar
 from numpy.testing import assert_allclose, assert_array_equal
 
@@ -334,3 +337,60 @@ def test_laser_off_time_handling(small_material):
     temperature = new_material.extract("temperature")
     assert isinstance(temperature, Scalar)
     assert_allclose(temperature.components, model.initial_temperature)
+
+
+def flip_first_voxel(grain_ids, voxel_status):
+    """Make many flip attempts on voxel 0, whose neighbors are all the other voxels."""
+    num_points = len(grain_ids)
+    neighbors = np.tile(np.arange(1, num_points), (num_points, 1))
+    return _potts_monte_carlo_flips(
+        np.array(grain_ids),
+        np.array(voxel_status, dtype=np.int8),
+        neighbors,
+        np.ones(num_points),
+        np.zeros(100, dtype=np.int64),
+    )[0]
+
+
+@pytest.mark.parametrize("mushy_or_liquid", [1, 2])
+def test_grain_is_not_copied_from_unsolidified_neighbor(mushy_or_liquid):
+    voxel_status = [3, 3] + [mushy_or_liquid] * 3
+
+    assert flip_first_voxel([1, 1, 2, 2, 2], voxel_status) == 1
+
+
+@pytest.mark.parametrize("mushy_or_liquid", [1, 2])
+def test_unsolidified_neighbor_is_not_counted(mushy_or_liquid):
+    # Among solid neighbors grain 2 is in the majority. Counting the others would keep
+    # grain 1.
+    voxel_status = [3, 3, 3, 3] + [mushy_or_liquid] * 5
+
+    assert flip_first_voxel([1, 1, 2, 2, 1, 1, 1, 1, 1], voxel_status) == 2
+
+
+def test_layers_not_yet_deposited_pass_on_no_grains():
+    # The laser is at the height of the 7th plane, so the planes above don't exist yet
+    material = Material(dimensions=[20, 20, 12], spacing=[5.0e-6] * 3)
+    z_id = material.extract("z_id")
+    material = material.create_fields({"grain": np.where(z_id > 6, 2, 1)})
+    path = LaserPath.single_line_scan(
+        start=[0, 50.0e-6, 30.0e-6],
+        end=[95.0e-6, 50.0e-6, 30.0e-6],
+        velocity=0.96,
+        power=285.0,
+    )
+    model = RosenthalSolidificationModel(
+        path,
+        thermophysical_properties={
+            "conductivity": 29.6,
+            "diffusivity": 4.79e-6,
+            "absorptivity": 0.46,
+            "melt_temperature": 1609.0,
+        },
+        solidification_properties={"prefactor": 1.2e-5, "exponent": 2.6},
+        time_step_duration=5.2e-6,
+    )
+
+    result = model.run(material)
+
+    assert_array_equal(result.extract("grain")[z_id <= 6], 1)

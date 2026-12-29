@@ -42,6 +42,8 @@ def _potts_monte_carlo_flips(
 
         neighbor_list = neighbors[voxel_idx]
         valid_neighbors = neighbor_list[neighbor_list != -1]
+        # Liquid and mushy neighbors still hold their pre-melt grain ids
+        valid_neighbors = valid_neighbors[voxel_status[valid_neighbors] == 3]
 
         if len(valid_neighbors) == 0:
             continue
@@ -351,13 +353,15 @@ class RosenthalSolidificationModel(Model):
                 )
                 if self.keyed:
                     rng = smoothing_rng.at(time_step, new_solid_indices)
+                # Layers that are not deposited yet have no grains to pass on
+                deposited_status = np.where(active_mask, voxel_status, 0)
                 for _ in range(self.smoothing_steps):
                     chances = None
                     if self.keyed:
                         chances = rng.random((len(new_solid_indices), 2))
                     grain_ids = _potts_monte_carlo_flips(
                         grain_ids,
-                        voxel_status,
+                        deposited_status,
                         neighbors,
                         np.ones(len(grain_ids)),
                         new_solid_indices,
@@ -366,7 +370,7 @@ class RosenthalSolidificationModel(Model):
 
                 eligible_mask = (voxel_status == 3) & active_mask
                 grain_ids = self._coarsen_microstructure(
-                    voxel_status,
+                    deposited_status,
                     grain_ids,
                     temperature,
                     neighbors,

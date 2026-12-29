@@ -30,7 +30,10 @@ def grain_sizes_over_time(dimensions, times, seed):
     for i, time in enumerate(times):
         # A seed starts the same run of random numbers again, so every stretch
         # of time needs its own
-        model = GrainCoarseningModel(sweeps=time - now, seed=1000 * seed + i)
+        model = GrainCoarseningModel(
+            num_flip_attempts=(time - now) * material.num_points,
+            seed=1000 * seed + i,
+        )
         material = model(material)
         now = time
         counts = np.bincount(material.extract("grain").astype(int))

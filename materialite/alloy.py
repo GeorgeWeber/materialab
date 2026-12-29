@@ -35,6 +35,14 @@ Conventions:
   the solute raises it (k > 1).
 - Undercooling is counted from the liquidus of the alloy.
 
+Choices that change the result:
+
+- Solute drag is off by default. For Ni-5Nb at 2e6 K/m, going from ``drag=0`` to full drag
+  (24/35) raises the undercooling at 0.05 m/s from 29.3 to 32.9 K, moves the end of the law from
+  0.193 to 0.263 m/s, and lowers the speed at 30 K from 0.057 to 0.035 m/s.
+- The trapping speed of Nb in Ni-5Nb is the highest of three values in [3]_, 0.62 m/s. With the
+  others, 0.32 and 0.23 m/s, the law at 2e6 K/m ends at 0.144 and 0.128 m/s. See ``ALLOYS``.
+
 What the model leaves out:
 
 - The liquidus and solidus are straight lines, and solutes don't affect one another. An alloy far
@@ -61,7 +69,7 @@ References
 """
 
 import warnings
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.constants import R as GAS_CONSTANT
@@ -106,6 +114,17 @@ class Solute:
     trapping_speed: float | None = None
 
     def __post_init__(self):
+        numbers = (
+            self.content,
+            self.k,
+            self.slope,
+            self.diffusivity,
+            self.activation,
+        )
+        if not np.all(np.isfinite(numbers)):
+            raise ValueError(
+                f"The content, k, slope, diffusivity, and activation of {self.name} should be finite numbers"
+            )
         if self.content < 0 or self.k <= 0 or self.k == 1 or self.diffusivity <= 0:
             raise ValueError(
                 f"{self.name} needs a content of 0 or more, a k above 0 that isn't 1, and a diffusivity above 0"
@@ -114,7 +133,7 @@ class Solute:
             raise ValueError(
                 f"The slope {self.slope} and the k {self.k} of {self.name} contradict each other: the solidus would be above the liquidus"
             )
-        if self.trapping_speed is not None and self.trapping_speed <= 0:
+        if self.trapping_speed is not None and not self.trapping_speed > 0:
             raise ValueError(f"The trapping speed of {self.name} should be above 0")
 
     def get_diffusivity(self, temperature):
@@ -134,6 +153,7 @@ class DiluteAlloy:
     ----------
     name : str
     solutes : tuple of Solute
+        At least one needs a content and a slope that aren't 0. A pure metal is refused.
     solvent_melting : float
         Temperature in K at which the liquidus lines meet without solute. For an alloy that isn't
         very dilute, this is a fitted number and not the melting point of the pure metal. See
@@ -159,6 +179,28 @@ class DiluteAlloy:
     latent_heat: float | None = None
     heat_capacity: float | None = None
     thermal_diffusivity: float | None = None
+
+    def __post_init__(self):
+        if not any(s.slope * s.content for s in self.solutes):
+            raise ValueError(
+                f"{self.name} needs at least one solute with a content and a slope that aren't 0"
+            )
+        if not np.isfinite(self.solvent_melting):
+            raise ValueError(
+                f"The melting temperature of {self.name} should be a finite number"
+            )
+        if not 0 < self.gibbs_thomson < np.inf:
+            raise ValueError(
+                f"The Gibbs-Thomson coefficient of {self.name} should be above 0 and finite"
+            )
+        if not self.kinetic_coefficient > 0:
+            raise ValueError(
+                f"The kinetic coefficient of {self.name} should be above 0. It is infinite for an interface that needs no undercooling"
+            )
+        if not 0 < self.interface_width < np.inf:
+            raise ValueError(
+                f"The interface width of {self.name} should be above 0 and finite"
+            )
 
     @classmethod
     def from_liquidus(cls, name, solutes, liquidus, gibbs_thomson, **others):
@@ -272,11 +314,14 @@ def tip_kinetics(alloy, speed, gradient=0.0, free=False, trapping=True, drag=0.0
         Temperature gradient in K/m. It isn't used for free dendrites.
     free : bool, default False
         False for a columnar dendrite in a temperature gradient (KGT), and True for an equiaxed
-        dendrite that gives its latent heat to the undercooled melt around it (LKT).
+        dendrite that gives its latent heat to the undercooled melt around it (LKT). Free
+        dendrites are not validated: see the Notes.
     trapping : bool, default True
         Whether partition coefficients and slopes depend on the speed of the interface.
     drag : float, default 0
         Solute drag coefficient. In [1]_, it is 0 without solute drag and 24/35 with all of it.
+        The default is a choice that matters at high speeds. For Ni-5Nb at 2e6 K/m, 0 and 24/35
+        give undercoolings of 29.3 and 32.9 K at 0.05 m/s.
 
     Returns
     -------
@@ -306,7 +351,8 @@ def tip_kinetics(alloy, speed, gradient=0.0, free=False, trapping=True, drag=0.0
     undercooling has the additional part ``(L / c) Iv(P)``. [2]_ is for two dimensions. Here, the
     Ivantsov function and the 2 Gamma / R are those of three. The stability constant is
     1 / (4 pi^2), which is the one in the first equation above. Trapping and attachment, which
-    [2]_ doesn't consider, are the same as for a columnar tip.
+    [2]_ doesn't consider, are the same as for a columnar tip. That combination is this module's
+    own. It has not been validated against experiments or published results.
     """
     V = np.atleast_1d(np.asarray(speed, dtype=float))
     G = 0.0 if free else float(gradient)
@@ -448,11 +494,15 @@ class TabulatedLaw:
         Points of the law in K and m/s. Both must increase. Between them, the law is a straight
         line in the logarithms.
     above : str, default "warn"
-        What to do above the last point, where the law has no answer (see ``top``):
+        What a call does with undercoolings above the last point, where the law has no answer (see
+        ``top``):
 
-        - "warn": use the last point, and warn the first time that this happens;
-        - "hold": use the last point without a warning;
+        - "warn": use the last speed, and warn in every call in which this happens;
+        - "hold": use the last speed without a warning;
         - "raise": raise a ValueError.
+    complete : bool, default False
+        Whether the last point is where dendrite tips have their largest undercooling. If False,
+        the table just stops there, and faster tips may have a larger undercooling.
 
     Notes
     -----
@@ -460,9 +510,14 @@ class TabulatedLaw:
     undercooling. A columnar front that is driven faster than that falls further and further
     behind the liquidus, and its undercooling means nothing.
 
-    A model that searches for the undercooling of a given speed, or for the length of a time
-    step, may try undercoolings that it then doesn't use. ``SolidificationModel`` does both.
-    The warning can come from such a search, and "raise" stops it.
+    The law doesn't remember that it warned. The warning filters of Python decide how often it is
+    shown: by default, once for each line of code that calls the law, however many calls that line
+    makes. ``warnings.simplefilter("always")`` shows it for every call.
+
+    A model that searches for the undercooling of a given speed should use ``undercooling``, which
+    never warns or raises. A search that calls the law at undercoolings that it then doesn't use,
+    such as one for the length of a time step, can stay at or below ``top`` or use
+    ``dataclasses.replace(law, above="hold")``.
 
     Below the first point, the law goes on with the slope of the first interval, down to a speed
     of 0 at 0 K. In a steep temperature gradient, the first point is the smallest undercooling at
@@ -472,7 +527,7 @@ class TabulatedLaw:
     undercoolings: np.ndarray
     speeds: np.ndarray
     above: str = "warn"
-    _warned: bool = field(default=False, init=False, repr=False, compare=False)
+    complete: bool = False
 
     def __post_init__(self):
         if self.above not in ("warn", "hold", "raise"):
@@ -494,19 +549,43 @@ class TabulatedLaw:
         """
         Undercooling in K and speed in m/s of the last point.
 
-        For columnar dendrites, this is where tips have their largest undercooling. Faster tips,
-        up to absolute stability, have a smaller undercooling, so there is no speed for a larger
-        one. The undercooling of free dendrites can rise without end. Their law ends at the
-        highest speed that ``growth_law`` looked at.
+        If ``complete`` is True, this is where dendrite tips have their largest undercooling.
+        Faster tips, up to absolute stability, have a smaller undercooling, so there is no speed
+        for a larger one. If ``complete`` is False, it is only the end of the table, such as the
+        highest speed that ``growth_law`` looked at. The undercooling of free dendrites can rise
+        without end, and then their law ends in this way.
         """
         return float(self.undercoolings[-1]), float(self.speeds[-1])
 
     def __call__(self, undercooling):
-        return self._read(undercooling, self.undercoolings, self.speeds, "K")
+        undercooling = np.asarray(undercooling, dtype=float)
+        if self.above != "hold" and np.any(undercooling > self.undercoolings[-1]):
+            place = f"{self.top[0]:.3g} K and {self.top[1]:.3g} m/s"
+            if self.complete:
+                end = f"the largest undercooling of a dendrite tip, at {place}"
+            else:
+                end = f"the end of its table, at {place}. Dendrites may go on above it"
+            if self.above == "raise":
+                raise ValueError(
+                    f"The growth law was asked for {np.max(undercooling):.3g} K, which is above {end}."
+                )
+            # The same text in every call, so that Python can recognize a repeated warning
+            warnings.warn(
+                f"The growth law was asked for an undercooling above {end}. The speed at that point is used instead.",
+                stacklevel=2,
+            )
+        return _read(undercooling, self.undercoolings, self.speeds)
 
     def undercooling(self, speed):
-        """Undercooling in K at which tips grow at a speed in m/s."""
-        return self._read(speed, self.speeds, self.undercoolings, "m/s")
+        """
+        Undercooling in K at which tips grow at a speed in m/s.
+
+        It is infinite for speeds above the last point, which the law doesn't reach at any
+        undercooling. There is no warning or error for them, whatever ``above`` is.
+        """
+        speed = np.asarray(speed, dtype=float)
+        found = _read(speed, self.speeds, self.undercoolings)
+        return np.where(speed > self.speeds[-1], np.inf, found)[()]
 
     def fit(self, slowest, fastest=None):
         """
@@ -547,29 +626,6 @@ class TabulatedLaw:
             ),
         )
 
-    def _read(self, x, known, wanted, unit):
-        x = np.asarray(x, dtype=float)
-        if self.above != "hold" and np.any(x > known[-1]):
-            message = (
-                f"The growth law was asked for {np.max(x):.3g} {unit}, which is above its end at "
-                f"{self.top[0]:.3g} K and {self.top[1]:.3g} m/s."
-            )
-            if self.above == "raise":
-                raise ValueError(message)
-            if not self._warned:
-                self._warned = True
-                warnings.warn(
-                    f"{message} The last point is used instead. This warning is given once.",
-                    stacklevel=3,
-                )
-        with np.errstate(divide="ignore"):
-            log_x = np.log(np.maximum(x, 0.0))
-        log_known, log_wanted = np.log(known), np.log(wanted)
-        slope = (log_wanted[1] - log_wanted[0]) / (log_known[1] - log_known[0])
-        below = log_wanted[0] + slope * (log_x - log_known[0])
-        inside = np.interp(log_x, log_known, log_wanted)
-        return np.exp(np.where(log_x < log_known[0], below, inside))
-
 
 def growth_law(
     alloy, gradient, above="warn", speeds=(1.0e-6, 10.0), num_speeds=400, **options
@@ -579,7 +635,8 @@ def growth_law(
 
     The law is the part of the curve from ``tip_kinetics`` on which speed and undercooling rise
     together. In a temperature gradient, the undercooling first falls with speed, then rises, and
-    falls again near absolute stability. The law runs from the lowest to the highest point.
+    falls again near absolute stability. The law runs from the lowest to the highest point, with
+    more speeds around both.
 
     Parameters
     ----------
@@ -593,41 +650,79 @@ def growth_law(
     num_speeds : int, default 400
         Number of speeds, spaced evenly in the logarithm.
     **options
-        ``free``, ``trapping``, and ``drag`` of ``tip_kinetics``.
+        ``free``, ``trapping``, and ``drag`` of ``tip_kinetics``. The default ``drag=0`` matters:
+        for Ni-5Nb at 2e6 K/m, drags of 0 and 24/35 give 0.057 and 0.035 m/s at 30 K, and laws
+        that end at 0.193 and 0.263 m/s. ``free=True`` is not validated.
 
     Returns
     -------
     TabulatedLaw
         Undercoolings count from the liquidus of the alloy. Use that liquidus in the model that
-        the law is given to.
+        the law is given to. The law is ``complete`` if its end lies within ``speeds``.
+
+    Notes
+    -----
+    The law can be far from a power law that is used in its place. For Ni-5Nb at 2e6 K/m and an
+    undercooling of 30 K, it gives 0.057 m/s, which is about ten times the 0.0058 m/s of
+    ``1.09e-10 * undercooling ** 5.23``.
+
+    Between its points, the law is off from ``tip_kinetics`` by less than 0.5 % in speed at a given
+    undercooling, and by less than 0.002 K at a given speed. These are the largest errors for the
+    two alloys in ``ALLOYS`` with the default speeds, at gradients of 0, 1e5, 2e6, and 1e7 K/m.
     """
     grid = np.geomspace(*speeds, num_speeds)
     curve = tip_kinetics(alloy, grid, gradient, **options)
+    undercooling = np.where(curve.planar, np.nan, curve.undercooling)
     if not np.all(curve.planar):
-        # More speeds around the largest undercooling, which is the end of the law
-        i = int(np.argmax(np.where(curve.planar, -np.inf, curve.undercooling)))
-        around = grid[max(i - 1, 0)], grid[min(i + 1, num_speeds - 1)]
-        grid = np.union1d(grid, np.geomspace(*around, 42)[1:-1])
-        curve = tip_kinetics(alloy, grid, gradient, **options)
-    tips = np.flatnonzero(~curve.planar)
-    undercooling, speed = curve.undercooling[tips], curve.speed[tips]
-    if len(tips) > 0:
-        first = int(np.argmin(undercooling))
-        last = first + int(np.argmax(undercooling[first:]))
-        undercooling = undercooling[first : last + 1]
-        speed = speed[first : last + 1]
+        # The curve is flat at both ends of the law, so small errors of the undercooling are large
+        # ones of the speed there
+        more = [
+            np.geomspace(grid[max(i - 1, 0)], grid[min(i + 1, num_speeds - 1)], 42)
+            for i in _rising_part(undercooling)
+        ]
+        more = np.setdiff1d(np.concatenate([more[0][1:-1], more[1][1:-1]]), grid)
+        extra = tip_kinetics(alloy, more, gradient, **options)
+        grid = np.concatenate([grid, more])
+        undercooling = np.concatenate(
+            [undercooling, np.where(extra.planar, np.nan, extra.undercooling)]
+        )
+        order = np.argsort(grid)
+        grid, undercooling = grid[order], undercooling[order]
+        first, last = _rising_part(undercooling)
+        complete = last < len(grid) - 1
+        tips = first + np.flatnonzero(np.isfinite(undercooling[first : last + 1]))
+        undercooling, speed = undercooling[tips], grid[tips]
+    else:
+        speed = np.array([])
     if len(speed) < 3:
         raise ValueError(
             f"{alloy.name} has no dendrites that grow faster with undercooling at {gradient:.3g} K/m and {speeds[0]:.3g} to {speeds[1]:.3g} m/s"
         )
     rising = np.ones(len(speed), dtype=bool)
     rising[1:] = undercooling[1:] > np.maximum.accumulate(undercooling)[:-1]
-    return TabulatedLaw(undercooling[rising], speed[rising], above)
+    return TabulatedLaw(undercooling[rising], speed[rising], above, complete)
 
 
 # --------------------------------------------------------------------------------------------
 # Helpers
 # --------------------------------------------------------------------------------------------
+
+
+def _rising_part(undercooling):
+    """First and last point of the law on a curve that is NaN where the front is planar."""
+    first = int(np.nanargmin(undercooling))
+    return first, first + int(np.nanargmax(undercooling[first:]))
+
+
+def _read(x, known, wanted):
+    """Values on a table that is straight in the logarithms, and held above its last point."""
+    with np.errstate(divide="ignore"):
+        log_x = np.log(np.maximum(x, 0.0))
+    log_known, log_wanted = np.log(known), np.log(wanted)
+    slope = (log_wanted[1] - log_wanted[0]) / (log_known[1] - log_known[0])
+    below = log_wanted[0] + slope * (log_x - log_known[0])
+    inside = np.interp(log_x, log_known, log_wanted)
+    return np.exp(np.where(log_x < log_known[0], below, inside))
 
 
 def _interface(alloy, V, T, trapping=True, drag=0.0):
@@ -717,7 +812,8 @@ def _tip_radius(V, G, alloy, interface, free):
 _NI_NB = DiluteAlloy.from_liquidus(
     "Ni-5Nb",
     # Table 1 of [3], and Table 4 of [4]. The trapping speed was fitted in [3] to simulations
-    # and is also used in [4]
+    # of cells in three dimensions and is also used in [4]. It is the highest of three: [3] also
+    # has 0.32 m/s from cells in two dimensions and 0.23 m/s from a planar front
     [Solute("Nb", 5.0, k=0.48, slope=-10.5, diffusivity=3.0e-9, trapping_speed=0.62)],
     liquidus=1609.0,  # of Inconel 718, Table 2 of [4]. For Ni-5Nb, [3] has 1637 K
     gibbs_thomson=3.65e-7,  # Table 1 of [3], and Table 4 of [4]
@@ -750,4 +846,7 @@ _NI_MO_AL = DiluteAlloy(
 
 #: Two alloys with data from the references at the top of this module: "Ni-5Nb", a stand-in for
 #: Inconel 718, and "Ni-22.2Mo-2.8Al". The undercooling of the first doesn't depend on its liquidus.
+#: Its trapping speed of 0.62 m/s is the highest of three values in [3]: 0.62 m/s from simulated
+#: cells in three dimensions, 0.32 m/s in two, and 0.23 m/s for a planar front. At 2e6 K/m, its
+#: law ends at 0.193, 0.144, and 0.128 m/s with them.
 ALLOYS = {alloy.name: alloy for alloy in (_NI_NB, _NI_MO_AL)}

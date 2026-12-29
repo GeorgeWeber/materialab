@@ -64,6 +64,41 @@ def test_solutes_that_make_no_sense_are_refused():
         Solute("X", 1.0, k=1.0, slope=-3.0, diffusivity=1.0e-9)
     with pytest.raises(ValueError, match="trapping speed"):
         Solute("X", 1.0, 0.5, -3.0, 1.0e-9, trapping_speed=0.0)
+    with pytest.raises(ValueError, match="trapping speed"):
+        replace(NB, trapping_speed=np.nan)
+
+
+@pytest.mark.parametrize("name", ["content", "k", "slope", "diffusivity", "activation"])
+def test_solutes_need_finite_numbers(name):
+    for value in (np.nan, np.inf):
+        with pytest.raises(ValueError, match="finite numbers"):
+            replace(NB, **{name: value})
+
+
+@pytest.mark.parametrize(
+    "name, values, message",
+    [
+        ("gibbs_thomson", [0.0, -1.0e-7, np.nan, np.inf], "Gibbs-Thomson"),
+        ("kinetic_coefficient", [0.0, -0.7, np.nan], "kinetic coefficient"),
+        ("interface_width", [0.0, -1.0e-9, np.nan], "interface width"),
+        ("solvent_melting", [np.nan, np.inf], "melting temperature"),
+    ],
+)
+def test_alloys_that_make_no_sense_are_refused(name, values, message):
+    for value in values:
+        with pytest.raises(ValueError, match=message):
+            replace(NI_NB, **{name: value})
+
+
+def test_an_alloy_needs_a_solute():
+    with pytest.raises(ValueError, match="at least one solute"):
+        NI_NB.with_composition(Nb=0.0)
+    with pytest.raises(ValueError, match="at least one solute"):
+        replace(NI_NB, solutes=())
+    # One of two solutes can be absent
+    binary = NI_MO_AL.with_composition(Al=0.0)
+    alone = replace(NI_MO_AL, solutes=NI_MO_AL.solutes[:1])
+    assert absolute_stability(binary) == pytest.approx(absolute_stability(alone))
 
 
 def test_diffusivity_with_an_activation_energy():
@@ -158,6 +193,48 @@ def test_columnar_tip_solves_the_published_equation():
     assert_allclose(NI_NB.liquidus - tip.undercooling, temperature, rtol=1.0e-12)
 
 
+def trapped(solute, V, D, width, drag):
+    """k and slope from equations 11 to 13 of Tourret et al. 2023."""
+    k, limit = solute.k, solute.trapping_speed
+    if limit is None:
+        limit = 0.207 * np.log(1.0 / k) / (1.0 - k) * D / width
+    kv = (k + V / limit) / (1.0 + V / limit)
+    change = 1.0 - kv + (kv + (1.0 - kv) * drag) * np.log(kv / k)
+    return kv, solute.slope * change / (1.0 - k)
+
+
+@pytest.mark.parametrize(
+    "alloy, speeds, drag",
+    [
+        (NI_NB, (0.1, 0.13, 0.16, 0.19), 0.0),
+        (NI_NB, (0.1, 0.13, 0.16, 0.19), 24.0 / 35.0),
+        # Here, the diffusivity of Al also depends on the temperature of the tip
+        (NI_MO_AL, (0.02, 0.05, 0.08), 0.0),
+    ],
+    ids=["Ni-Nb", "Ni-Nb with drag", "Ni-Mo-Al"],
+)
+def test_tip_with_trapping_solves_the_published_equations(alloy, speeds, drag):
+    # Equations 5 to 13 of Tourret et al. 2023
+    V, G = np.array(speeds), 2.0e6
+    tip = tip_kinetics(alloy, V, G, drag=drag)
+    assert not np.any(tip.planar)
+    R, T = tip.radius, alloy.liquidus - tip.undercooling
+    solute, temperature = 0.0, alloy.solvent_melting
+    for s in alloy.solutes:
+        D = s.diffusivity * np.exp(-s.activation / (8.314462618 * T))
+        k, slope = trapped(s, V, D, alloy.interface_width, drag)
+        P = R * V / (2.0 * D)
+        xi = 1.0 - 2.0 * k / (np.sqrt(1.0 + (2.0 * np.pi / P) ** 2.0) - 1.0 + 2.0 * k)
+        build_up = 1.0 - (1.0 - k) * P * np.exp(P) * exp1(P)
+        solute = solute + 2.0 / R * P * slope * s.content * (1.0 - k) * xi / build_up
+        temperature = temperature + slope * s.content / build_up
+    capillarity = 4.0 * np.pi**2.0 * alloy.gibbs_thomson / R**2.0
+    assert_allclose(capillarity + G, -solute, rtol=1.0e-7)
+    curvature = 2.0 * alloy.gibbs_thomson / R
+    temperature = temperature - curvature - V / alloy.kinetic_coefficient
+    assert_allclose(T, temperature, atol=1.0e-5)
+
+
 def test_free_tip_solves_the_published_equation():
     # Equations 6 to 8 of Ramirez and Beckermann 2005
     V, k, s = np.geomspace(1.0e-5, 1.0e-2, 7), NB.k, 1.0 / (4.0 * np.pi**2.0)
@@ -225,6 +302,44 @@ def test_limits_of_a_binary():
     assert tip.solutal[0] == pytest.approx(freezing_range, rel=0.01)
 
 
+def test_limits_add_up_over_the_solutes():
+    # Equations 3 and 4 of Tourret et al. 2023
+    T, gibbs_thomson = NI_MO_AL.liquidus, NI_MO_AL.gibbs_thomson
+    D = [
+        s.diffusivity * np.exp(-s.activation / (8.314462618 * T))
+        for s in NI_MO_AL.solutes
+    ]
+    slowest = [
+        s.slope * (s.k - 1.0) * s.content / (s.k * d)
+        for s, d in zip(NI_MO_AL.solutes, D)
+    ]
+    assert constitutional_limit(NI_MO_AL, 1.0e6) == pytest.approx(1.0e6 / sum(slowest))
+    fastest = [
+        d * s.slope * (s.k - 1.0) * s.content / s.k**2.0 / gibbs_thomson
+        for s, d in zip(NI_MO_AL.solutes, D)
+    ]
+    assert absolute_stability(NI_MO_AL, trapping=False) == pytest.approx(sum(fastest))
+    limit, total = absolute_stability(NI_MO_AL), 0.0
+    for s, d in zip(NI_MO_AL.solutes, D):
+        k, slope = trapped(s, limit, d, NI_MO_AL.interface_width, 0.0)
+        total += d * slope * (k - 1.0) * s.content / k**2.0 / gibbs_thomson
+    assert limit == pytest.approx(total)
+
+
+@pytest.mark.parametrize("gradient", [1.0e6, 1.0e7])
+def test_front_is_planar_on_both_sides_of_the_tips(gradient):
+    # The diffusivity of Al falls with the temperature, and a planar front is colder than a tip
+    slowest, fastest = constitutional_limit(NI_MO_AL, gradient), 0.12
+    V = np.concatenate(
+        [np.linspace(0.8, 2.0, 200) * slowest, np.linspace(0.6, 1.2, 200) * fastest]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        planar = tip_kinetics(NI_MO_AL, V, gradient).planar
+    assert planar[0] and planar[-1] and not np.all(planar)
+    assert np.count_nonzero(np.diff(planar.astype(int))) == 2
+
+
 @pytest.mark.parametrize("speed, gradient", [(0.0, 0.0), (0.1, -1.0), (np.nan, 0.0)])
 def test_tips_need_a_speed_and_a_gradient(speed, gradient):
     with pytest.raises(ValueError, match="above 0"):
@@ -262,30 +377,93 @@ def test_law_ends_at_the_largest_undercooling():
     assert speed < absolute_stability(NI_NB)
 
 
-def test_law_warns_once_above_its_end():
+@pytest.mark.parametrize("gradient", [0.0, 2.0e6, 1.0e7])
+def test_end_of_the_law_is_found_between_the_speeds_it_starts_from(gradient):
+    for num_speeds in (100, 130):
+        law = growth_law(NI_NB, gradient, num_speeds=num_speeds)
+        V = np.linspace(0.15, 0.24, 2001)
+        undercooling = tip_kinetics(NI_NB, V, gradient).undercooling
+        assert law.top[0] == pytest.approx(np.max(undercooling), rel=1.0e-5)
+        assert law.top[1] == pytest.approx(V[np.argmax(undercooling)], rel=6.0e-3)
+
+
+@pytest.mark.parametrize("gradient", [1.0e5, 2.0e6, 1.0e7])
+@pytest.mark.parametrize("name", list(ALLOYS))
+def test_law_is_accurate_between_its_points(name, gradient):
+    law = growth_law(ALLOYS[name], gradient, above="hold")
+    middle = np.sqrt(law.speeds[1:] * law.speeds[:-1])
+    tip = tip_kinetics(ALLOYS[name], middle, gradient)
+    assert_allclose(law(tip.undercooling), middle, rtol=5.0e-3)
+    assert_allclose(law.undercooling(middle), tip.undercooling, atol=2.0e-3)
+
+
+def test_law_knows_whether_its_end_is_that_of_the_tips():
+    assert growth_law(NI_NB, 2.0e6).complete
+    cut = growth_law(NI_NB, 2.0e6, speeds=(1.0e-4, 0.1))
+    assert not cut.complete and cut.top[1] == pytest.approx(0.1)
+    assert not growth_law(NI_NB, 0.0, free=True, speeds=(1.0e-5, 0.1)).complete
+    with pytest.warns(UserWarning, match="end of its table.*may go on"):
+        cut(40.0)
+    with pytest.warns(UserWarning, match="largest undercooling of a dendrite tip"):
+        growth_law(NI_NB, 2.0e6)(40.0)
+
+
+def test_law_warns_in_every_call_above_its_end():
     law = straight_law()
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert_allclose(law([0.5, 1.0, 5.0, 10.0]), [0.25, 1.0, 25.0, 100.0])
-        assert law.undercooling(25.0) == pytest.approx(5.0)
-    with pytest.warns(UserWarning, match="end at 10 K and 100 m/s"):
-        assert_allclose(law([5.0, 20.0]), [25.0, 100.0])
+    for _ in range(2):
+        with pytest.warns(UserWarning, match="at 10 K and 100 m/s"):
+            assert_allclose(law([5.0, 20.0]), [25.0, 100.0])
+
+
+def test_repeated_warnings_are_shown_once_for_each_line_that_calls():
+    law = straight_law()
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("default")
+        for undercooling in (20.0, 30.0, 40.0):
+            law(undercooling)
+        assert len(shown) == 1
+        law(20.0)
+        assert len(shown) == 2
+    assert shown[0].filename == __file__
+
+
+def test_a_search_does_not_use_up_the_warning():
+    law = growth_law(NI_NB, 2.0e6)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        law(64.0)
+    with pytest.warns(UserWarning, match="undercooling above"):
+        assert law(64.0) == pytest.approx(law.top[1])
+
+
+@pytest.mark.parametrize("above", ["warn", "hold", "raise"])
+def test_undercooling_of_a_speed_never_warns_or_raises(above):
+    law = growth_law(NI_NB, 2.0e6, above=above)
+    undercooling, speed = law.top
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert law(1.0e6) == pytest.approx(100.0)
+        found = law.undercooling(0.1)
+        assert found == pytest.approx(
+            tip_kinetics(NI_NB, 0.1, 2.0e6).undercooling[0], rel=1.0e-4
+        )
+        assert law(found) == pytest.approx(0.1)
+        assert law(undercooling) == pytest.approx(speed)
+        assert law.undercooling(speed) == pytest.approx(undercooling)
+        assert_array_equal(law.undercooling([0.0, 2.0 * speed]), [0.0, np.inf])
 
 
 def test_law_can_hold_or_refuse_above_its_end():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert straight_law("hold")(20.0) == pytest.approx(100.0)
-        assert straight_law("hold").undercooling(200.0) == pytest.approx(10.0)
+        assert replace(straight_law("raise"), above="hold")(20.0) == pytest.approx(100)
     law = straight_law("raise")
     assert law(10.0) == pytest.approx(100.0)
     with pytest.raises(ValueError, match="asked for 20 K"):
         law([5.0, 20.0])
-    with pytest.raises(ValueError, match="asked for 200 m/s"):
-        law.undercooling(200.0)
     assert growth_law(NI_NB, 1.0e6).above == "warn"
     assert growth_law(NI_NB, 1.0e6, above="raise").above == "raise"
 

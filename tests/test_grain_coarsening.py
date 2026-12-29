@@ -164,7 +164,11 @@ def grow_with_every_turn(material, num_sweeps, distance, max_spin, kbTs):
                 test_spin = int(choice * max_spin)
             num_same = np.sum(grain[neighbors] == grain[point])
             energy_change = max(0, num_same - np.sum(grain[neighbors] == test_spin))
-            if np.exp(-0.5 * energy_change / kbTs) > chance:
+            if (
+                energy_change == 0
+                or kbTs
+                and np.exp(-0.5 * energy_change / kbTs) > chance
+            ):
                 grain[point] = test_spin
         luck = reroll(luck, 0)
     return grain, luck
@@ -172,7 +176,7 @@ def grow_with_every_turn(material, num_sweeps, distance, max_spin, kbTs):
 
 @pytest.mark.parametrize("distance", [1, np.sqrt(3), 2])
 @pytest.mark.parametrize("max_spin", [None, 3])
-@pytest.mark.parametrize("kbTs", [1e-8, 0.01, 1.0])
+@pytest.mark.parametrize("kbTs", [0, 0.01, 1.0])
 def test_skipped_turns_change_nothing(distance, max_spin, kbTs):
     material = Material(dimensions=[8, 5, 6])
     rng = np.random.default_rng(0)

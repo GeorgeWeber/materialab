@@ -406,7 +406,8 @@ def _do_flips_from_luck(
             energy_change = num_same - num_test
             if (
                 energy_change <= 0
-                or np.exp(-0.5 * energy_change / kbTs) * mobility_field[point]
+                or kbTs > 0
+                and np.exp(-0.5 * energy_change / kbTs) * mobility_field[point]
                 > probability_check
             ):
                 spin_field[point] = test_spin

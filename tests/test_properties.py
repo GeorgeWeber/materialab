@@ -16,7 +16,18 @@ from pathlib import Path
 import numpy as np
 import pytest
 from materialite import load_sheet
-from materialite.properties import ORIGINS, UNITS, Curve, Record
+import urllib.error
+
+from materialite import heat_sheet, properties
+from materialite.properties import (
+    ORIGINS,
+    UNITS,
+    Curve,
+    Record,
+    check_sources,
+    fingerprint,
+    stamp_sheet,
+)
 
 DATA = Path(__file__).parent.parent / "materialite" / "data"
 SHIPPED = sorted(p.stem for p in DATA.glob("*.json"))
@@ -385,6 +396,21 @@ def test_every_value_of_the_in718_sheet_is_pinned():
         "undercooling",
     )
     assert in718.record("liquid_thermal_conductivity").valid == (1609.0, 1873.0)
+    uncertainties = {name: in718.record(name).uncertainty for name in constants}
+    assert uncertainties == {
+        "liquidus_temperature": 1.0,
+        "solidus_temperature": 5.0,
+        "heat_of_fusion": 20000.0,
+        "density": 80.0,
+        "specific_heat": 10.0,
+        "liquid_specific_heat": 35.0,
+        "liquid_thermal_conductivity": 1.7,
+        "coarsening_activation_energy": None,
+        "coarsening_K_0": None,
+        "coarsening_K_MC": None,
+    }
+    # Every shipped record is stamped, and loading has compared the stamps
+    assert all(len(in718.record(name).sha256) == 64 for name in in718)
     origins = {name: in718.record(name).origin for name in in718}
     assert origins.pop("dendrite_growth_speed") == "calculated"
     assert {n for n, o in origins.items() if o == "assumed"} == {
@@ -609,9 +635,11 @@ def test_mean_of_a_polynomial_across_the_edge_of_its_range(sheet):
 
 def test_report_prints_the_notes_of_what_was_read():
     in718 = load_sheet("IN718")
-    in718["liquidus_temperature"]
+    in718["density"]
     text = str(in718.report())
-    assert "liquidus_temperature: Not checked against the printed table." in text
+    assert (
+        "density: At room temperature. Not checked against the printed table." in text
+    )
 
 
 def test_replace_takes_fitted_values_and_numpy_numbers(sheet):
@@ -650,3 +678,202 @@ def test_report_does_not_look_into_long_lists_or_loops(sheet):
         ("Model.loop['itself']", "dict that contains itself"),
     ]
     assert len(str(report).splitlines()) < 30
+
+
+def copy_in718(tmp_path, change):
+    contents = json.loads((DATA / "in718.json").read_text())
+    change(contents)
+    path = tmp_path / "in718_copy.json"
+    path.write_text(json.dumps(contents))
+    return path
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda c: c["properties"]["specific_heat"].update(value=4350.0),
+        lambda c: c["properties"]["coarsening_K_MC"].update(units="m2/s"),
+        lambda c: c["properties"]["specific_heat"].update(where="Table 5"),
+        lambda c: c["properties"]["specific_heat"].update(source="lian2019"),
+        lambda c: c["properties"]["specific_heat"].update(origin="measured"),
+        lambda c: c["properties"]["dendrite_growth_speed"].update(valid=[0.0, 330.0]),
+        lambda c: c["sources"]["valencia2008"].update(doi="10.1361/asmhba0005241"),
+    ],
+)
+def test_changed_record_no_longer_matches_its_fingerprint(tmp_path, change):
+    with pytest.raises(ValueError, match="no longer matches its fingerprint"):
+        load_sheet(copy_in718(tmp_path, change))
+
+
+def test_notes_can_change_without_a_new_fingerprint(tmp_path):
+    def change(contents):
+        contents["properties"]["specific_heat"].update(
+            note="Better words.", uncertainty=5.0
+        )
+        contents["sources"]["valencia2008"]["note"] = "Checked by eye."
+
+    assert load_sheet(copy_in718(tmp_path, change))["specific_heat"] == 435.0
+
+
+def test_stamp_renews_fingerprints_after_a_change_that_is_meant(tmp_path):
+    path = copy_in718(
+        tmp_path, lambda c: c["properties"]["specific_heat"].update(value=425.0)
+    )
+    assert stamp_sheet(path) == ["specific_heat"]
+    assert load_sheet(path)["specific_heat"] == 425.0
+    assert stamp_sheet(path) == []
+    assert heat_sheet.main(["stamp", str(path)]) == "Fingerprints renewed: none"
+    # The file that is written is the one that comes with the package, to the letter
+    original = copy_in718(tmp_path, lambda c: None)
+    stamp_sheet(original)
+    assert original.read_text() == (DATA / "in718.json").read_text()
+
+
+def test_fingerprint_does_not_depend_on_how_a_number_is_written(sheet):
+    record = sheet.record("liquidus_temperature")
+    sources = {"book": {"citation": "A. Author, A Book (2000)"}}
+    same = Record(**{**record.__dict__, "value": 1000})
+    other = Record(**{**record.__dict__, "value": 1000.5})
+    assert fingerprint(record, sources) == fingerprint(same, sources)
+    assert fingerprint(record, sources) != fingerprint(other, sources)
+    assert sheet.record("liquidus_temperature").sha256 is None
+
+
+def test_report_gives_links_and_the_source_that_was_quoted():
+    in718 = load_sheet("IN718")
+    in718["liquidus_temperature"]
+    text = str(in718.report())
+    assert (
+        "ASM Handbook 15: Casting, 468-481 (2008) https://doi.org/10.1361/asmhba0005240"
+        in text
+    )
+    assert "    which quotes mills2002: K. C. Mills, Recommended Values" in text
+    assert "ISBN 9781855735699 (not opened) https://shop.elsevier.com/" in text
+
+
+class Answer:
+    def __init__(self, content):
+        self.content = content
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def read(self):
+        return self.content
+
+
+def test_check_sources_tells_broken_from_could_not_check(tmp_path, monkeypatch):
+    import hashlib
+
+    sources = {
+        "good": {"citation": "A", "doi": "10.1/good"},
+        "gone": {
+            "citation": "B",
+            "doi": "10.1/gone",
+            "url": "https://example.org/gone",
+        },
+        "blocked": {"citation": "C", "url": "https://example.org/blocked"},
+        "offline": {"citation": "D", "url": "https://example.org/offline"},
+        "same_file": {
+            "citation": "E",
+            "file_url": "https://example.org/same.csv",
+            "file_sha256": hashlib.sha256(b"data").hexdigest(),
+        },
+        "other_file": {
+            "citation": "F",
+            "file_url": "https://example.org/other.csv",
+            "file_sha256": hashlib.sha256(b"data").hexdigest(),
+        },
+    }
+    properties = {
+        "density": {
+            "value": 1.0,
+            "units": "kg/m3",
+            "origin": "measured",
+            "source": "good",
+        }
+    }
+    path = write_sheet(tmp_path, properties, sources)
+    asked = []
+
+    def urlopen(request, timeout):
+        link = request.full_url
+        asked.append(link)
+        if "gone" in link:
+            raise urllib.error.HTTPError(link, 404, "Not Found", None, None)
+        if "blocked" in link:
+            raise urllib.error.HTTPError(link, 403, "Forbidden", None, None)
+        if "offline" in link:
+            raise urllib.error.URLError("no network")
+        return Answer(b"other" if "other" in link else b"data")
+
+    # Loading asks nothing of the network
+    monkeypatch.setattr(properties_module().urllib.request, "urlopen", urlopen)
+    load_sheet(path)
+    assert asked == []
+    results = {(key, link): status for key, link, status, _ in check_sources(path)}
+    assert results == {
+        ("good", "https://doi.org/10.1/good"): "ok",
+        ("gone", "https://doi.org/10.1/gone"): "broken",
+        ("gone", "https://example.org/gone"): "broken",
+        ("blocked", "https://example.org/blocked"): "could not check",
+        ("offline", "https://example.org/offline"): "could not check",
+        ("same_file", "https://example.org/same.csv"): "ok",
+        ("other_file", "https://example.org/other.csv"): "broken",
+    }
+    assert "https://doi.org/api/handles/10.1/good" in asked
+    text = heat_sheet.main(["check", str(path)])
+    assert (
+        "could not check  blocked  https://example.org/blocked  the site answered 403"
+        in text
+    )
+
+
+def properties_module():
+    return properties
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ({"doi": "https://doi.org/10.1/x"}, "starts with 10."),
+        ({"url": "http://example.org"}, "https link for url"),
+        ({"quotes": "nobody"}, "quotes 'nobody'"),
+        ({"quotes": "book"}, "quotes 'book'"),
+        ({"file_sha256": "abc"}, "file_url and file_sha256 together"),
+        ({"opened": "yes"}, "true or false for opened"),
+        ({"pages": "1-2"}, "unknown entries"),
+        ({"doi": ""}, "needs text for doi"),
+    ],
+)
+def test_incomplete_source_is_refused(tmp_path, change, message):
+    sources = {
+        "book": {"citation": "A. Author, A Book (2000)", "opened": True} | change
+    }
+    properties = {
+        "density": {
+            "value": 1.0,
+            "units": "kg/m3",
+            "origin": "measured",
+            "source": "book",
+        }
+    }
+    with pytest.raises(ValueError, match=message):
+        load_sheet(write_sheet(tmp_path, properties, sources))
+
+
+def test_many_single_reads_of_a_curve_are_counted_not_listed(sheet):
+    values = [sheet.at("thermal_conductivity", 300.0 + step) for step in range(600)]
+    assert values[-1] == pytest.approx(23.99)
+    # Asking again for a value that is listed adds nothing
+    sheet.at("thermal_conductivity", 300.0)
+    report = sheet.report(Model(first=values[0], late=values[500]))
+    assert len(report.rows) == 5
+    assert report.rows[0]["equal_to"] == ["Model.first"]
+    assert report.no_record == [("Model.late", values[500])]
+    note = "thermal_conductivity was read 595 more times at single values from 305 to 899 K"
+    assert any(note in n for n in report.notes)
+    assert len(sheet._reads) == 5

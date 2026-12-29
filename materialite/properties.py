@@ -49,10 +49,30 @@ assumed
 placeholder
     Stands in until a real value is found. It warns the first time it is read.
 
+A source has a citation, a ``doi`` or ``url`` that the report prints as a link, and
+may name the source that it ``quotes``, so that a value can be followed to where it
+was first published. ``opened`` says whether that source itself was read.
+
+A record may carry a ``sha256``, the fingerprint of its numbers, units, range,
+origin, source and the link of the source. Every record of the sheets that come with
+the package has one. A record that no longer matches its fingerprint stops the
+loading, because a constant that was changed without notice is the fault this module
+is for, and a warning in a long run is easily missed. After a change that is meant,
+``stamp_sheet`` or ``python -m materialite.heat_sheet stamp FILE`` renews it. The
+fingerprint shows that a record was changed, not that it was right to begin with.
+
+Loading a sheet never uses the network. ``check_sources``, or ``python -m
+materialite.heat_sheet check IN718``, asks whether each DOI is still registered and
+each link still opens.
+
 A sheet records where a number came from. It cannot show that the number is right.
 """
 
+import hashlib
 import json
+import re
+import urllib.error
+import urllib.request
 import warnings
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -107,6 +127,7 @@ class Record:
     applies_to: tuple = ()
     outside: str = "warn"
     note: str = ""
+    sha256: str = None
 
     @property
     def kind(self):
@@ -203,11 +224,13 @@ class Curve:
 class Sheet:
     """The records of one material. Make one with ``load_sheet``."""
 
-    def __init__(self, material, records):
+    def __init__(self, material, records, sources=None):
         self.material = material
+        self.sources = dict(sources or {})
         self._records = dict(records)
         self._curves = {}
-        self._reads = []
+        self._reads = {}
+        self._more = {}
         self._warned = set()
 
     def __contains__(self, name):
@@ -243,8 +266,15 @@ class Sheet:
         if not np.isscalar(argument):
             self._read(record, None, "at an array")
             return result
-        how = f"at {argument:g} {record.argument_units}"
-        return self._read(record, result, how + _mark(curve, argument))
+        how = f"at {argument:g} {record.argument_units}" + _mark(curve, argument)
+        if not self._has_read(record, result, how):
+            earlier = [r for r in self._reads.values() if r[0] == name and r[3]]
+            if len(earlier) >= _MOST_READS:
+                # A value at every time step: keep a count and the span, not each one
+                count, low, high = self._more.get(name, (0, argument, argument))
+                self._more[name] = (count + 1, min(low, argument), max(high, argument))
+                return result
+        return self._read(record, result, how, True)
 
     def mean(self, name, low, high):
         """The mean value between two temperatures (or other arguments), as a float."""
@@ -306,9 +336,10 @@ class Sheet:
             value = float(value)
         old = self._records.get(name)
         units = units or (old.units if old else UNITS.get(name))
-        sources = {}
+        key = f"{name}_source"
+        sources = dict(self.sources)
         if citation is not None:
-            sources = {"yours": {"citation": citation, "opened": True}}
+            sources[key] = {"citation": citation, "opened": True}
         record = Record(
             name,
             self.material,
@@ -317,12 +348,12 @@ class Sheet:
             value=value,
             note=note,
             applies_to=tuple(applies_to),
-            source="yours" if citation is not None else None,
+            source=key if citation is not None else None,
             citation=citation,
             opened=True if citation is not None else None,
         )
         _check(record, sources)
-        return Sheet(self.material, self._records | {name: record})
+        return Sheet(self.material, self._records | {name: record}, sources)
 
     def report(self, *models):
         """
@@ -346,7 +377,7 @@ class Sheet:
             self._curves[record.name] = Curve(record)
         return self._curves[record.name]
 
-    def _read(self, record, value, how):
+    def _read(self, record, value, how, is_at=False):
         if record.origin == "placeholder" and record.name not in self._warned:
             self._warned.add(record.name)
             warnings.warn(
@@ -354,10 +385,12 @@ class Sheet:
                 f"value. {record.note}",
                 stacklevel=3,
             )
-        read = (record.name, value, how)
-        if not any(_is_same_read(read, earlier) for earlier in self._reads):
-            self._reads.append(read)
+        if not self._has_read(record, value, how):
+            self._reads[_key(record, value, how)] = (record.name, value, how, is_at)
         return value
+
+    def _has_read(self, record, value, how):
+        return _key(record, value, how) in self._reads
 
 
 class Report:
@@ -372,13 +405,14 @@ class Report:
 
     def __init__(self, sheet, models):
         self.material = sheet.material
+        self._sources = sheet.sources
         settings, self.not_checked = [], []
         for model in models:
             _collect(type(model).__name__, model, settings, self.not_checked)
         matches = {}
         self.rows = []
         self.notes = []
-        for name, value, how in sheet._reads:
+        for name, value, how, _ in sheet._reads.values():
             record = sheet.record(name)
             is_law = isinstance(value, Curve)
             places = [
@@ -420,6 +454,13 @@ class Report:
                     f"{name} was asked at {curve.num_outside} of {curve.num_asked} "
                     f"values outside {low:g} to {high:g} {record.argument_units}."
                 )
+        for name, (count, low, high) in sheet._more.items():
+            units = sheet.record(name).argument_units
+            self.notes.append(
+                f"{name} was read {count} more times at single values from {low:g} "
+                f"to {high:g} {units}. They are not listed, and settings equal to "
+                "them are under no record."
+            )
         for i, names in matches.items():
             names = list(dict.fromkeys(names))
             if len(names) > 1:
@@ -464,11 +505,10 @@ class Report:
             lines += [f"  {label}: {kind}" for label, kind in self.not_checked]
         if self.notes:
             lines += ["", "Notes"] + [f"  {note}" for note in self.notes]
-        sources = {
-            r["source_key"]: r["source"] for r in self.rows if r["source"] != "none"
-        }
-        if sources:
-            lines += ["", "Sources"] + [f"  {k}: {v}" for k, v in sources.items()]
+        keys = dict.fromkeys(r["source_key"] for r in self.rows)
+        described = [_describe_chain(k, self._sources) for k in keys if k != "none"]
+        if described:
+            lines += ["", "Sources"] + [line for d in described for line in d]
         return "\n".join(lines)
 
 
@@ -495,8 +535,7 @@ def load_sheet(name_or_path):
             f"No sheet '{name_or_path}': it is not a file, and the sheets that come "
             f"with the package are {', '.join(shipped)}."
         )
-    with open(path) as file:
-        contents = json.load(file)
+    contents = _read_file(path)
     if not isinstance(contents, dict) or not isinstance(contents.get("material"), str):
         raise ValueError(f"The sheet {path} needs a 'material' with its name.")
     material = contents["material"]
@@ -508,8 +547,7 @@ def load_sheet(name_or_path):
             "be listed by name."
         )
     for key, source in sources.items():
-        if not isinstance(source, dict) or not isinstance(source.get("citation"), str):
-            raise ValueError(f"The source '{key}' of {material} needs a citation.")
+        _check_source(key, source, sources, material)
     records = {}
     for name, entry in properties.items():
         if not isinstance(entry, dict):
@@ -522,12 +560,183 @@ def load_sheet(name_or_path):
             )
         record = Record(name=name, material=material, **entry)
         _check(record, sources)
+        if record.sha256 is not None and record.sha256 != fingerprint(record, sources):
+            raise ValueError(
+                f"{name} of {material} no longer matches its fingerprint: its "
+                "value, units, range, origin, source, place in the source or the "
+                "link of the source was changed after it was stamped. If the change "
+                f"is meant, renew the fingerprint with stamp_sheet('{path}') or "
+                f"python -m materialite.heat_sheet stamp {path}"
+            )
         source = sources.get(record.source, {})
         records[name] = replace(
             record, citation=source.get("citation"), opened=source.get("opened")
         )
-    return Sheet(material, records)
+    return Sheet(material, records, sources)
 
+
+def fingerprint(record, sources):
+    """
+    SHA-256 of what a record claims: its numbers, units, valid range, origin, source,
+    place in the source and the link of the source. Notes and uncertainties are not
+    part of it. It shows that a record was changed, not that it is right.
+    """
+    source = sources.get(record.source) or {}
+    claim = {
+        "name": record.name,
+        "units": record.units,
+        "argument": [record.argument, record.argument_units],
+        "origin": record.origin,
+        "source": record.source,
+        "where": record.where,
+        "link": source.get("doi") or source.get("url"),
+    }
+    for entry in ("value", "temperatures", "values", "coefficients", "valid"):
+        numbers = getattr(record, entry)
+        if numbers is not None:
+            is_list = isinstance(numbers, (tuple, list))
+            numbers = [float(n) for n in numbers] if is_list else float(numbers)
+        claim[entry] = numbers
+    text = json.dumps(claim, sort_keys=True)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def stamp_sheet(path):
+    """
+    Write the fingerprint of every record into a sheet file of your own, after a
+    change that is meant. Gives the names of the records whose fingerprint changed.
+    """
+    contents = _read_file(path)
+    sources = contents.get("sources", {})
+    changed = []
+    for name, entry in contents["properties"].items():
+        values = {k: v for k, v in entry.items() if k != "sha256"}
+        record = Record(name=name, material=contents["material"], **values)
+        _check(record, sources)
+        new = fingerprint(record, sources)
+        if entry.get("sha256") != new:
+            changed.append(name)
+        entry["sha256"] = new
+    text = json.dumps(contents, indent=2, ensure_ascii=False)
+    # Short lists of numbers and names on one line
+    text = re.sub(
+        r"\[\s+([^\[\]{}]*?)\s+\]",
+        lambda match: "[" + re.sub(r"\s+", " ", match.group(1)) + "]",
+        text,
+    )
+    Path(path).write_text(text + "\n", encoding="utf-8")
+    return changed
+
+
+def check_sources(name_or_path, timeout=20.0):
+    """
+    Ask the network whether the links of a sheet still hold. Loading a sheet never
+    does this; it only happens when you call this function, or run
+    ``python -m materialite.heat_sheet check IN718``.
+
+    For every source it asks doi.org whether the DOI is registered, opens the url,
+    and, where the sheet has the SHA-256 of a file, downloads the file and compares.
+
+    Returns
+    -------
+    list of (source, link, status, detail)
+        The status is "ok", "broken" (the DOI is not registered, the page is gone, or
+        the file is not the one that was hashed) or "could not check" (no network, or
+        the site refused or failed, which says nothing about the source).
+    """
+    results = []
+    for key, source in load_sheet(name_or_path).sources.items():
+        if source.get("doi"):
+            link = f"https://doi.org/api/handles/{source['doi']}"
+            status, detail = _fetch(link, timeout)[:2]
+            results.append((key, _DOI + source["doi"], status, detail))
+        if source.get("url"):
+            status, detail = _fetch(source["url"], timeout)[:2]
+            results.append((key, source["url"], status, detail))
+        if source.get("file_sha256"):
+            status, detail, content = _fetch(source["file_url"], timeout)
+            if (
+                status == "ok"
+                and hashlib.sha256(content).hexdigest() != source["file_sha256"]
+            ):
+                status, detail = "broken", "the file is not the one that was hashed"
+            results.append((key, source["file_url"], status, detail))
+    return results
+
+
+def _fetch(link, timeout):
+    """Status, detail and content of a link. Only a clear "gone" counts as broken."""
+    request = urllib.request.Request(link, headers={"User-Agent": "materialite"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return "ok", "", response.read()
+    except urllib.error.HTTPError as error:
+        status = "broken" if error.code in (404, 410) else "could not check"
+        return status, f"the site answered {error.code}", b""
+    except Exception as error:
+        return "could not check", f"{type(error).__name__}: {error}", b""
+
+
+def _read_file(path):
+    with open(path, encoding="utf-8") as file:
+        return json.load(file)
+
+
+def _check_source(key, source, sources, material):
+    name = f"The source '{key}' of {material}"
+    if not isinstance(source, dict) or not isinstance(source.get("citation"), str):
+        raise ValueError(f"{name} needs a citation.")
+    unknown = set(source) - set(_SOURCE_ENTRIES)
+    if unknown:
+        raise ValueError(f"{name} has unknown entries: {sorted(unknown)}.")
+    for entry in ("doi", "url", "quotes", "note", "file_url", "file_sha256"):
+        if entry in source and not (isinstance(source[entry], str) and source[entry]):
+            raise ValueError(f"{name} needs text for {entry}.")
+    if source.get("doi", "10.").startswith("10.") is False:
+        raise ValueError(
+            f"{name} needs a doi that starts with 10., without a link in front."
+        )
+    for entry in ("url", "file_url"):
+        if not source.get(entry, "https://").startswith("https://"):
+            raise ValueError(f"{name} needs an https link for {entry}.")
+    if source.get("quotes", key) not in sources or source.get("quotes") == key:
+        raise ValueError(
+            f"{name} quotes '{source['quotes']}', which the sheet does not list."
+        )
+    if ("file_sha256" in source) != ("file_url" in source):
+        raise ValueError(f"{name} needs file_url and file_sha256 together.")
+    if not isinstance(source.get("opened", False), bool):
+        raise ValueError(f"{name} needs true or false for opened.")
+
+
+def _describe_chain(key, sources):
+    """A source for the report, and below it the sources that it quotes in turn."""
+    lines, seen, lead = [], set(), f"  {key}: "
+    while key in sources and key not in seen:
+        seen.add(key)
+        source = sources[key]
+        link = _DOI + source["doi"] if source.get("doi") else source.get("url", "")
+        opened = "" if source.get("opened") else " (not opened)"
+        lines.append(" ".join(filter(None, [lead + source["citation"] + opened, link])))
+        key = source.get("quotes")
+        lead = f"    which quotes {key}: "
+    return lines
+
+
+_DOI = "https://doi.org/"
+_SOURCE_ENTRIES = (
+    "citation",
+    "doi",
+    "url",
+    "opened",
+    "quotes",
+    "note",
+    "file_url",
+    "file_sha256",
+)
+
+# Single values of one curve that the report lists; later ones are counted
+_MOST_READS = 5
 
 # Dicts, lists and tuples of a model with more entries are not looked into
 _LONGEST = 50
@@ -550,6 +759,7 @@ _ENTRIES = (
     "applies_to",
     "outside",
     "note",
+    "sha256",
 )
 _TEXTS = ("units", "argument", "argument_units", "note")
 
@@ -693,16 +903,14 @@ def _collect(label, setting, settings, not_checked, is_model=True, seen=None):
             )
 
 
-def _is_same_read(read, earlier):
-    """Whether a value was read before in the same way. NaN counts as equal to NaN."""
-    (name, value, how), (earlier_name, earlier_value, _) = read, earlier
-    if (name, how) != (earlier_name, earlier[2]):
-        return False
-    if isinstance(value, float) and isinstance(earlier_value, float):
-        return value == earlier_value or (
-            value != value and earlier_value != earlier_value
-        )
-    return value is earlier_value
+def _key(record, value, how):
+    """What tells one read from another. A NaN is the same read as another NaN."""
+    is_nan = isinstance(value, float) and value != value
+    return (
+        record.name,
+        how,
+        "NaN" if is_nan else id(value) if callable(value) else value,
+    )
 
 
 def _attributes(model):

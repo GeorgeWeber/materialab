@@ -394,3 +394,53 @@ def test_layers_not_yet_deposited_pass_on_no_grains():
     result = model.run(material)
 
     assert_array_equal(result.extract("grain")[z_id <= 6], 1)
+
+
+def count_coarsening_attempts(model, mocker, num_solid, num_steps):
+    import materialite.models.rosenthal_solidification_model as module
+
+    counts = []
+
+    def counting_flips(grain_ids, voxel_status, neighbors, mobility, selected):
+        counts.append(len(selected))
+        return grain_ids
+
+    mocker.patch.object(module, "_potts_monte_carlo_flips", counting_flips)
+    num_points = 2 * num_solid
+    solid = np.arange(num_points) < num_solid
+    model._flip_attempts_carried = 0.0
+    for _ in range(num_steps):
+        model._coarsen_microstructure(
+            np.where(solid, 3, 1),
+            np.arange(num_points),
+            Scalar(np.full(num_points, 1000.0), dims="p"),
+            np.full((num_points, 1), -1),
+            solid,
+        )
+    return counts
+
+
+def test_coarsening_attempts_follow_the_time_step_and_the_solid_voxels(model, mocker):
+    # One sweep, an attempt for every solid voxel, takes
+    # dx^2 * K_MC / K_0 * exp(Q / (R * T_melt)) of real time, with dx = 5 um
+    sweeps_per_second = (
+        0.2994 / (5.0e-6**2 * 0.27695) * np.exp(-285000 / 8.314 / 1500.0)
+    )
+    for time_step_duration in [0.001, 0.004]:
+        model.time_step_duration = time_step_duration
+        counts = count_coarsening_attempts(model, mocker, num_solid=500, num_steps=40)
+        expected = 500 * 40 * time_step_duration * sweeps_per_second
+        assert expected > 40  # enough for the count to mean something
+        assert sum(counts) == pytest.approx(expected, abs=1.0)
+        # No step is more than one attempt away from its share
+        assert max(counts) - min(counts) <= 1
+
+    # Twice the solid voxels get twice the attempts
+    counts = count_coarsening_attempts(model, mocker, num_solid=1000, num_steps=40)
+    assert sum(counts) == pytest.approx(2 * expected, abs=1.0)
+
+
+def test_coarsening_is_off_when_K_0_is_zero(model, mocker):
+    model.potts_properties = {"Q": 285000, "K_0": 0.0, "K_MC": 0.27695}
+    counts = count_coarsening_attempts(model, mocker, num_solid=500, num_steps=5)
+    assert counts == [0] * 5

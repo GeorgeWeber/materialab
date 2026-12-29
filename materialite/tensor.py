@@ -413,12 +413,41 @@ class Tensor(ABC):
     def __getitem__(self, slice_):
 
         self._check_valid_slice(slice_)
-        components = self.components[slice_]
+        integers, others = self._separate_integers(slice_)
+        components = self.components[integers][others]
 
         # Figure out which dimensions remain after slicing
         dims = self._get_remaining_dims(slice_)
 
         return type(self)(components, dims)
+
+    @staticmethod
+    def _separate_integers(slice_):
+        """
+        Split an index into integers, which are applied first, and the rest.
+
+        If a slice separates an integer from a list or an array, numpy moves the
+        dimension of the list to the front, e.g., for tensor[0, :, [1, 2]].
+        """
+        is_mixed = (
+            isinstance(slice_, tuple)
+            and any(isinstance(s, (int, np.integer)) for s in slice_)
+            and any(isinstance(s, (list, np.ndarray)) for s in slice_)
+            and not any(s is None or s is ... for s in slice_)
+        )
+        if not is_mixed:
+            return (), slice_
+
+        integers = tuple(
+            s if isinstance(s, (int, np.integer)) else slice(None) for s in slice_
+        )
+        others = tuple(s for s in slice_ if not isinstance(s, (int, np.integer)))
+        return integers, others
+
+    def _set_components(self, key, item):
+        integers, others = self._separate_integers(key)
+        components = self.components[integers] if integers else self.components
+        components[others] = item.components
 
     def _get_remaining_dims(self, slice_):
         """
@@ -719,7 +748,7 @@ class Scalar(Tensor):
         elif not isinstance(item, Scalar):
             raise ValueError(f"cannot set Scalar with {type(item)}")
         else:
-            self.components[key] = item.components
+            self._set_components(key, item)
 
     def __pow__(self, tensor):
         if isinstance(tensor, Number):
@@ -849,7 +878,7 @@ class Vector(Tensor):
         elif not isinstance(item, Vector):
             raise ValueError(f"cannot set Vector with {type(item)}")
         else:
-            self.components[key] = item.components
+            self._set_components(key, item)
 
     def __add__(self, tensor):
         if isinstance(tensor, Number):
@@ -1056,7 +1085,7 @@ class Order2Tensor(Tensor):
         elif not isinstance(item, Order2Tensor):
             raise ValueError(f"tried to set Order2Tensor with {type(item)}")
         else:
-            self.components[key] = item.components
+            self._set_components(key, item)
 
     def __add__(self, tensor):
         if isinstance(tensor, Number):
@@ -1271,7 +1300,7 @@ class Order2SymmetricTensor(Tensor):
         elif not isinstance(item, Order2SymmetricTensor):
             raise ValueError(f"tried to set Order2SymmetricTensor with {type(item)}")
         else:
-            self.components[key] = item.components
+            self._set_components(key, item)
 
     def __add__(self, tensor):
         if isinstance(tensor, Number):
@@ -1507,7 +1536,7 @@ class Order4SymmetricTensor(Tensor):
         elif not isinstance(item, Order4SymmetricTensor):
             raise ValueError(f"tried to set Order4SymmetricTensor with {type(item)}")
         else:
-            self.components[key] = item.components
+            self._set_components(key, item)
 
     def __add__(self, tensor):
         if isinstance(tensor, Number):

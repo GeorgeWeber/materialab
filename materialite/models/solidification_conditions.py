@@ -30,10 +30,14 @@ class RosenthalTemperature:
     Temperature around a moving point source on the surface of a thick plate.
 
     The Rosenthal solution for a source at steady speed [1]_. It holds while the laser
-    moves along one scan. When a scan ends, the material is put back to the initial
-    temperature at once, which is a jump and not a cooling: ``SolidificationConditions``
-    records no conditions for points that were still liquid then. Points above the
-    height of the laser are not there yet and have no temperature (NaN).
+    moves along one scan. When a scan ends and the next does not start at the same
+    time, the material is put back to the initial temperature at once, which is a jump
+    and not a cooling: ``SolidificationConditions`` records no conditions for points
+    that were still liquid then. So a scan must go on for at least the length of the
+    melt pool past the points of interest. Where the next scan starts at the time the
+    last one ends, the temperature jumps from that of the one to that of the other, and
+    a point that is liquid in both stays liquid. Points above the height of the laser
+    are not there yet and have no temperature (NaN).
 
     Parameters
     ----------
@@ -85,24 +89,26 @@ class RosenthalTemperature:
         """
         Give each time and the temperature of every point at that time, in turn.
 
-        The start and the end of a scan are given twice, with the laser off and with
-        it on, because the temperature jumps there.
+        A time at which the temperature jumps is given twice, with the temperature
+        before and after: the end of a scan, with the laser on and off, or with the
+        end of the one scan and the start of the next if that starts at the same time.
         """
         path = self.laser_path
         points = material.extract(["x", "y", "z"]).astype(float)
         tolerance = 1.0e-6 * np.min(material.spacing)
         for scan in range(path.n_scans):
             start, end = path.start_times[scan], path.end_times[scan]
+            is_last = scan == path.n_scans - 1
             height = path.start_positions[scan][2]
             off = np.where(
                 points[:, 2] <= height + tolerance, self.initial_temperature, np.nan
             )
             num_steps = int(np.ceil((end - start) / self.time_step - 1.0e-9))
             times = start + np.arange(num_steps) * self.time_step
-            yield start, off
             for time in [*times, end]:
                 yield time, self._get_temperature(points, scan, time, tolerance)
-            yield end, off
+            if is_last or path.start_times[scan + 1] > end:
+                yield end, off
 
     def _get_temperature(self, points, scan, time, tolerance):
         path = self.laser_path
@@ -132,8 +138,8 @@ class FieldTemperature:
     Parameters
     ----------
     times : array_like
-        The time of each column, in s. Two columns at the same time mark a jump in
-        temperature.
+        The time of each column, in s. Two columns at exactly the same time mark a
+        jump in temperature.
     label : str, default "temperature"
         Name of the field, a Scalar with dimensions points by times ("pt"). NaN marks
         a point that is not there yet.
@@ -171,8 +177,10 @@ class SolidificationConditions(Model):
         Anything with ``get_temperatures(material)``, which gives pairs of a time in s
         and the temperature of every point in K at that time, in the order of time. A
         time given twice marks a jump in temperature, such as a laser that is turned
-        off in a source that has no cooling afterwards. NaN marks a point that is not
-        there yet, such as one above the layer being built.
+        off in a source that has no cooling afterwards. The two times must be exactly
+        equal: across a step of any length, however short, a fall below the liquidus
+        is a solidification. NaN marks a point that is not there yet, such as one
+        above the layer being built.
     liquidus_temperature : float
         Temperature in K below which the material starts to solidify.
 
@@ -200,13 +208,15 @@ class SolidificationConditions(Model):
     temperatures is missed, so the time step should be shorter than the time a melt
     pool takes to pass a point. Gradients are central differences on the grid, and
     one-sided next to a point that is not there, so the pool should be several points
-    wide.
+    wide. Along a direction in which the Material has one point, or in which a point
+    has no neighbor that is there, the gradient is taken as zero.
 
     Examples
     --------
     A single track with the liquidus temperature of In718, 1609 K. The thermal
-    properties are the defaults of the source, not alloy data. The track ends inside
-    the material, so the points that were liquid when the laser turned off have NaN.
+    properties are the defaults of the source, not alloy data. The melt pool is about
+    0.6 mm long, so the track goes on for 0.8 mm past the material: points that are
+    still liquid when the laser turns off have NaN.
 
     >>> from materialite import Material
     >>> from materialite.models import LaserPath
@@ -216,7 +226,7 @@ class SolidificationConditions(Model):
     ... )
     >>> material = Material(dimensions=[80, 40, 20], spacing=[5e-6, 5e-6, 5e-6])
     >>> path = LaserPath.single_line_scan(
-    ...     start=[0, 1e-4, 95e-6], end=[4e-4, 1e-4, 95e-6], velocity=0.5, power=100
+    ...     start=[0, 1e-4, 95e-6], end=[1.2e-3, 1e-4, 95e-6], velocity=0.5, power=100
     ... )
     >>> source = RosenthalTemperature(path, time_step=2e-6)
     >>> model = SolidificationConditions(source, liquidus_temperature=1609.0)

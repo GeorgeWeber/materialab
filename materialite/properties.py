@@ -286,14 +286,24 @@ class Sheet:
         return curve
 
     def replace(
-        self, name, value, note="", origin="assumed", units=None, citation=None
+        self,
+        name,
+        value,
+        note="",
+        origin="assumed",
+        units=None,
+        citation=None,
+        applies_to=(),
     ):
         """
         A new sheet with one constant set by you. This sheet is not changed.
 
         Give a note for a value that is assumed or a placeholder, and the citation
-        for any other origin.
+        for any other origin. A fitted value also needs ``applies_to``, the names of
+        the models it was fitted with.
         """
+        if _is_number(value):
+            value = float(value)
         old = self._records.get(name)
         units = units or (old.units if old else UNITS.get(name))
         sources = {}
@@ -306,6 +316,7 @@ class Sheet:
             origin,
             value=value,
             note=note,
+            applies_to=tuple(applies_to),
             source="yours" if citation is not None else None,
             citation=citation,
             opened=True if citation is not None else None,
@@ -343,8 +354,9 @@ class Sheet:
                 f"value. {record.note}",
                 stacklevel=3,
             )
-        if not any(r[0] == record.name and r[2] == how for r in self._reads):
-            self._reads.append((record.name, value, how))
+        read = (record.name, value, how)
+        if not any(_is_same_read(read, earlier) for earlier in self._reads):
+            self._reads.append(read)
         return value
 
 
@@ -399,6 +411,8 @@ class Report:
                 )
             if record.origin in _NEED_NOTE:
                 self.notes.append(f"{name} is {record.origin}. {record.note}")
+            elif record.note:
+                self.notes.append(f"{name}: {record.note}")
             curve = sheet._curves.get(name)
             if curve is not None and curve.num_outside:
                 low, high = record.range
@@ -515,6 +529,9 @@ def load_sheet(name_or_path):
     return Sheet(material, records)
 
 
+# Dicts, lists and tuples of a model with more entries are not looked into
+_LONGEST = 50
+
 # What a record in a file may have
 _ENTRIES = (
     "units",
@@ -612,7 +629,8 @@ def _check(record, sources):
 
 def _is_number(value):
     """A real, finite number. True, "1609" and NaN are not."""
-    is_real = isinstance(value, (int, float)) and not isinstance(value, bool)
+    is_real = isinstance(value, (int, float, np.integer, np.floating))
+    is_real = is_real and not isinstance(value, bool)
     return is_real and bool(np.isfinite(value))
 
 
@@ -641,28 +659,50 @@ def _equals(setting, value):
     return is_number and float(setting) == value
 
 
-def _collect(label, setting, settings, not_checked, is_model=True):
+def _collect(label, setting, settings, not_checked, is_model=True, seen=None):
     """
     Sort what a model keeps into numbers and sheet functions, which can be compared
     with the sheet, and everything else, which cannot. Looks into dicts, lists and
-    tuples.
+    tuples, but not into long ones, which hold data and not settings.
     """
+    seen = set() if seen is None else seen
     is_number = isinstance(setting, (int, float, np.number))
     if isinstance(setting, (bool, np.bool_, str, bytes, type(None))):
         return
     if isinstance(setting, Curve) or is_number:
         settings.append((label, setting))
+        return
+    if is_model and _attributes(setting) is not None:
+        entries = [(f"{label}.{k}", e) for k, e in _attributes(setting).items()]
     elif isinstance(setting, dict):
-        for key, entry in setting.items():
-            _collect(f"{label}[{key!r}]", entry, settings, not_checked, False)
+        entries = [(f"{label}[{k!r}]", e) for k, e in setting.items()]
     elif isinstance(setting, (list, tuple)):
-        for i, entry in enumerate(setting):
-            _collect(f"{label}[{i}]", entry, settings, not_checked, False)
-    elif is_model and _attributes(setting) is not None:
-        for attribute, entry in _attributes(setting).items():
-            _collect(f"{label}.{attribute}", entry, settings, not_checked, False)
+        entries = [(f"{label}[{i}]", e) for i, e in enumerate(setting)]
     else:
         not_checked.append((label, type(setting).__name__))
+        return
+    if id(setting) in seen:
+        not_checked.append((label, f"{type(setting).__name__} that contains itself"))
+    elif len(entries) > _LONGEST:
+        kind = f"{type(setting).__name__} of {len(entries)}"
+        not_checked.append((label, kind))
+    else:
+        for entry_label, entry in entries:
+            _collect(
+                entry_label, entry, settings, not_checked, False, seen | {id(setting)}
+            )
+
+
+def _is_same_read(read, earlier):
+    """Whether a value was read before in the same way. NaN counts as equal to NaN."""
+    (name, value, how), (earlier_name, earlier_value, _) = read, earlier
+    if (name, how) != (earlier_name, earlier[2]):
+        return False
+    if isinstance(value, float) and isinstance(earlier_value, float):
+        return value == earlier_value or (
+            value != value and earlier_value != earlier_value
+        )
+    return value is earlier_value
 
 
 def _attributes(model):

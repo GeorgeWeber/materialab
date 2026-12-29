@@ -580,3 +580,73 @@ def test_incomplete_sheet_is_refused(tmp_path, contents, message):
     path.write_text(json.dumps(contents))
     with pytest.raises(ValueError, match=message):
         load_sheet(path)
+
+
+def test_reads_that_look_alike_are_all_kept(sheet, tmp_path):
+    first = sheet.at("thermal_conductivity", 400.00001)
+    second = sheet.at("thermal_conductivity", 400.00002)
+    assert first != second
+    sheet.at("thermal_conductivity", 400.00002)
+    report = sheet.report(Model(conductivity=second))
+    assert [row["value"] for row in report.rows] == [first, second]
+    assert report.rows[1]["equal_to"] == ["Model.conductivity"]
+    assert report.no_record == []
+    # A NaN is one read, however often it is asked
+    nan_sheet = make_nan_sheet(tmp_path, "nan")
+    with pytest.warns(UserWarning):
+        nan_sheet.at("k", 600.0)
+    nan_sheet.at("k", 600.0)
+    assert len(nan_sheet.report().rows) == 1
+
+
+def test_mean_of_a_polynomial_across_the_edge_of_its_range(sheet):
+    # 1e-4 x^2 from 10 to 20, then held at 0.04 from 20 to 30
+    expected = (1.0e-4 * (20.0**3 - 10.0**3) / 3.0 + 0.04 * 10.0) / 20.0
+    with pytest.warns(UserWarning, match="outside 0 to 20 K"):
+        mean = sheet.mean("dendrite_growth_speed", 10.0, 30.0)
+    assert mean == pytest.approx(expected, rel=1.0e-12)
+
+
+def test_report_prints_the_notes_of_what_was_read():
+    in718 = load_sheet("IN718")
+    in718["liquidus_temperature"]
+    text = str(in718.report())
+    assert "liquidus_temperature: Not checked against the printed table." in text
+
+
+def test_replace_takes_fitted_values_and_numpy_numbers(sheet):
+    changed = sheet.replace(
+        "liquidus_temperature",
+        np.float32(990.0),
+        origin="fitted",
+        citation="Our lab, heat 7 (2026)",
+        applies_to=["SolidificationConditions"],
+    )
+    assert type(changed["liquidus_temperature"]) is float
+    assert changed.record("liquidus_temperature").applies_to == (
+        "SolidificationConditions",
+    )
+    assert (
+        sheet.replace("liquidus_temperature", np.int64(990), note="A guess.")[
+            "liquidus_temperature"
+        ]
+        == 990.0
+    )
+    with pytest.raises(ValueError, match="applies_to must name"):
+        sheet.replace(
+            "liquidus_temperature", 990.0, origin="fitted", citation="A paper"
+        )
+
+
+def test_report_does_not_look_into_long_lists_or_loops(sheet):
+    liquidus = sheet["liquidus_temperature"]
+    loop = {"liquidus": liquidus}
+    loop["itself"] = loop
+    model = Model(history=[liquidus] * 5000, loop=loop, short=[liquidus])
+    report = sheet.report(model)
+    assert report.rows[0]["equal_to"] == ["Model.loop['liquidus']", "Model.short[0]"]
+    assert report.not_checked == [
+        ("Model.history", "list of 5000"),
+        ("Model.loop['itself']", "dict that contains itself"),
+    ]
+    assert len(str(report).splitlines()) < 30

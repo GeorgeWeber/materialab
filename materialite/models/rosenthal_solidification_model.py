@@ -108,6 +108,11 @@ class RosenthalSolidificationModel(Model):
         - "Q" (float, default 285000): Activation energy for grain boundary mobility
         - "K_0" (float, default 0.2994): Reference mobility constant
         - "K_MC" (float, default 0.27695): Monte Carlo mobility constant
+
+        With these defaults coarsening is nearly off: a solid voxel gets about
+        5 flip attempts per second at the melt temperature (one Monte Carlo sweep
+        takes 0.19 s), and fewer where it is colder, so a scan that lasts
+        milliseconds changes few voxels. A lower Q or a higher K_0 gives more.
     time_step_duration : float, default 0.001
         Duration of each time step in seconds.
     time_steps : int, optional

@@ -108,30 +108,41 @@ class SolidificationModel(Model):
     With a grid spacing above this distance, the model decides a boundary by which
     grain leads, and not by how far. Where two grains grow toward each other, the
     boundary follows the <100> direction of the one that leads, to within about a
-    degree. Where they grow apart, the one that leads fills the opening: the
-    boundary lies between the line halfway between their <100> directions and the
-    direction of the other grain. The grain that trails does not widen, whatever the
-    direction of cooling is to the grid. Three limits:
+    degree. Where they grow apart, the one that leads fills the opening: with
+    cooling along the grid, the boundary lies near the line halfway between their
+    <100> directions or beyond it. The grain that trails does not widen, whatever
+    the direction of cooling is to the grid. The limits of this:
 
     - Where grains grow apart, the boundary depends on the angle between the
-      direction of cooling and the grid. With cooling at 20 degrees to the grid the
-      leader widens by 3 to 7 degrees less than with cooling along the grid: 7.1 in
-      place of 10.7 degrees for tilts of 0 and 20 degrees.
-    - A grain tilted by 45 degrees has two <100> directions that lead alike, and
-      the lead of a better grain over it is under-predicted: the boundary of grains
-      tilted by 30 and 45 degrees leans by 3 to 19 degrees in place of 30. Between
-      two grains of the same orientation at 45 degrees the boundary can follow
-      either direction.
+      direction of cooling and the grid, the more the coarser the grid. At a spacing
+      of 9 times the distance, the leader of grains tilted by 0 and 20 degrees
+      widens by 10.7 degrees with cooling along the grid and by 7.1 at 20 degrees
+      to it. At 13 times the distance, grains tilted by -15 and 40 degrees give
+      19.8 and 3.5 degrees, and by 0 and 30 degrees 20.8 and 12.4.
+    - A grain tilted by 45 degrees has two <100> directions that lead alike, one of
+      them toward its neighbor, and is not overgrown: next to an aligned grain the
+      boundary leans by 0.0 degrees, where a fine grid gives 19.0, and next to a
+      grain tilted by 15 degrees by 15.0 in place of 27.2. Between two grains of
+      the same orientation at 45 degrees the boundary can follow either direction.
     - A boundary can differ by a degree or two from that of the mirror image, since
-      a corner that lies between two points is given to one.
+      a corner that lies between two points is given to one, and by as much between
+      step fractions of 0.05 and 0.4.
 
     With a spacing below the distance, the grain that leads also grows sideways over
     the front of the one that trails, and the boundary of grains that grow toward
-    each other leans further to the trailing grain as the spacing shrinks: by 0, 0.6
-    and 5 degrees at 1, 0.5 and 0.25 times the distance for tilts of 0 and 20 degrees.
-    It was not seen to settle, so compare runs at one ratio of spacing to distance.
-    The model warns when the spacing is above twice the distance for 20 degrees,
-    where boundaries are those of the first case.
+    each other leans toward the trailing grain. The lean settles as the spacing
+    shrinks: for tilts of 0 and 20 degrees it is 0.0, 0.2, 2.1 and 3.0 degrees at 1,
+    0.5, 0.25 and 0.125 times the distance, and for 0 and 30 degrees 0.0, 0.3, 5.5
+    and 6.7. That fits a limit of tan(lean) = 1 / cos(psi) - 1, or 3.7 and 8.8
+    degrees: the leader grows sideways at the undercooling of the trailing front.
+    These are for grains at least 150 points wide. In narrower ones the lean is
+    larger: 5.5 in place of 2.4 degrees for grains 40 points wide. The model warns
+    when the spacing is above twice the distance for 20 degrees, where boundaries
+    are those of the first case.
+
+    Where two tracks overlap, the liquidus time jumps, and points next to the jump
+    can still be captured late: their capture undercooling has a tail, up to
+    several hundred K in a test of two tracks.
 
     ``capture_undercooling`` is the undercooling at the center of a point when it
     became solid. In a steady front it is that of the tips: of V / cos(psi) for a
@@ -266,7 +277,6 @@ class SolidificationModel(Model):
                 "the orientations by point or by grain."
             )
         return bool(owners)
-
 
     def _warn_of_unknown_conditions(self, material):
         if "melt_count" not in material.get_fields():

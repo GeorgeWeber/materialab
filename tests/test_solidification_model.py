@@ -173,14 +173,14 @@ def test_front_settles_where_its_tips_keep_up_with_the_isotherms(tilt, gradient)
     assert_allclose(measured, expected, rtol=0.03)
 
 
-def get_coarse_boundary_angle(pair):
+def get_coarse_boundary_angle(pair, gradient=1.0e7):
     """
     Angle in degrees by which the left of two grains widens at 1e7 K/m.
 
     There the better aligned grain is ahead by a hundredth of the spacing or less.
     """
     dimensions, _, grain, _ = grow_columns(
-        pair, width=80 * SPACING, height=120 * SPACING, gradient=1.0e7
+        pair, width=80 * SPACING, height=120 * SPACING, gradient=gradient
     )
     width_of_left = (grain.reshape(dimensions) == 0).sum(axis=0).mean(axis=0)
     z = np.arange(dimensions[2])
@@ -217,6 +217,28 @@ def test_grain_of_45_degrees_does_not_overgrow_a_better_one_on_a_coarse_grid(pai
     # grain. The boundary lies between the grid and the direction of the better
     # grain: its lead can be under-predicted, but is not turned around
     assert -0.5 <= get_coarse_boundary_angle(pair) <= pair[0] + 1.5
+
+
+@pytest.mark.parametrize("tilt", [0, 15])
+def test_tilts_of_45_and_minus_45_degrees_are_the_same_crystal(tilt):
+    # Both of its level corners lead. With only one, the boundary depends on which
+    angle = get_coarse_boundary_angle((tilt, 45), gradient=2.0e6)
+    assert_allclose(get_coarse_boundary_angle((tilt, -45), gradient=2.0e6), angle)
+    assert_allclose(angle, tilt, atol=0.5)
+
+
+def test_envelope_of_a_point_beyond_the_corner_that_entered_it_has_a_size():
+    # The point lies past the corner along z, outside of the old envelope. Without
+    # a limit on where it falls along the edges, the new envelope would be smaller
+    # than half the reach, or of a size below zero
+    reach, size = 1.0, 10.0
+    corner = np.array([[0.0, 0.0, size]])
+    new_sizes, new_centers = _get_new_envelopes(
+        np.array([[0.0, 0.0, 1.5 * size]]), np.array([size]), reach, corner
+    )
+    assert_allclose(new_sizes, reach / np.sqrt(2))
+    # It shares the corner
+    assert_allclose(new_centers[0], [0.0, 0.0, size - new_sizes[0]])
 
 
 @pytest.mark.parametrize("tilt", [15, 30])

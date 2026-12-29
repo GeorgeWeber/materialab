@@ -1,6 +1,7 @@
 import numpy as np
 import pytest  # Includes: tmp_path, mocker
 from materialite.models.small_strain_fft import (
+    Elastic,
     IsotropicElasticPlastic,
     LoadSchedule,
     SmallStrainFFT,
@@ -9,7 +10,7 @@ from materialite.models.small_strain_fft import (
 )
 from numpy.testing import assert_allclose
 
-from materialite import Box, Material, Orientation, Scalar
+from materialite import Box, Material, Order4SymmetricTensor, Orientation, Scalar
 
 
 @pytest.fixture
@@ -79,3 +80,38 @@ def test_with_linear_hardening(material, constitutive_model):
         mean_eq_plastic_strains, (len(eq_plastic_strains), 1)
     )
     assert_allclose(eq_plastic_strains.components, mean_eq_plastic_strains)
+
+
+def test_phases_with_the_same_model():
+    material = (
+        Material(dimensions=[4, 2, 2])
+        .create_uniform_field("orientation", Orientation.identity())
+        .create_uniform_field("phase", 0)
+        .insert_feature(
+            Box(max_corner=[1, None, None]),
+            fields={
+                "phase": 1,
+                "orientation": Orientation.from_euler_angles([0, np.pi / 4, 0]),
+            },
+        )
+    )
+    stiffness = Order4SymmetricTensor.from_cubic_constants(
+        C11=243300, C12=156700, C44=117800
+    )
+    load_schedule = LoadSchedule.from_constant_uniaxial_strain_rate(
+        direction="z", magnitude=0.001
+    )
+    elastic_model = Elastic(stiffness)
+    multiphase_model = Multiphase.from_material(
+        material,
+        phase_label="phase",
+        phases=[0, 1],
+        constitutive_models=[elastic_model, elastic_model],
+    )
+    expected_stress, stress = [
+        SmallStrainFFT(load_schedule=load_schedule, constitutive_model=m)(
+            material
+        ).extract("stress")
+        for m in [elastic_model, multiphase_model]
+    ]
+    assert_allclose(stress.components, expected_stress.components, atol=1.0e-9)

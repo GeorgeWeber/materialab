@@ -89,8 +89,13 @@ class Part:
         if border is not None:
             return _trim(self._calculate(first - border, last + border), border)
 
-        border, times_settled = 4, 0
+        border, times_settled, last_changes = 4, 0, {}
         box = self._calculate(first - border, last + border)
+        repeated = self._calculate(first - border, last + border)
+        if any(np.any(v > tolerance) for v in _get_changes(box, repeated).values()):
+            raise ValueError(
+                "A step gives another result each time it runs. Its random numbers have to come from the luck of the points (see reroll)."
+            )
         for new_border in (6, 9, 13, 19, 28, 42):
             new_box = self._calculate(first - new_border, last + new_border)
             changes = _get_changes(box, _trim(new_box, new_border - border))
@@ -102,16 +107,17 @@ class Part:
             )
             inner = (slice(border, -border),) * 3
             changes = {k: np.sqrt(np.mean(v[inner] ** 2)) for k, v in changes.items()}
-            is_settled = max(changes.values()) <= tolerance
+            changes = {k: f"{v:.2g}" for k, v in changes.items() if v > tolerance}
+            is_settled = not changes
             times_settled = times_settled + 1 if is_settled else 0
+            last_changes = changes or last_changes
             box, border = new_box, new_border
             if is_settled and reaches_all_sides:
                 return _trim(box, border)
         if times_settled >= 2:  # such as steps that don't look at the surroundings
             return _trim(box, border)
-        changes = {k: f"{v:.2g}" for k, v in changes.items() if v > tolerance}
         raise ValueError(
-            f"The region did not settle within a border of {border} points. Last changes: {changes}. Set tolerance if they are small enough. Otherwise, a step may depend on the whole box, such as on its mean, or use random numbers that do not come from the luck of the points."
+            f"The region did not settle within a border of {border} points. Last changes: {last_changes}. Set tolerance if they are small enough. Otherwise, a step may depend on the whole box, such as on its mean, or use the same random numbers in any box."
         )
 
     def _calculate(self, first, last):
@@ -154,7 +160,7 @@ def _get_changes(old, new):
     for label in new.get_fields().columns:
         a, b = [_get_array(m, label).reshape(m.num_points, -1) for m in (old, new)]
         if b.dtype.kind == "f":
-            a, b = np.nan_to_num(a), np.nan_to_num(b)
+            a, b = [np.nan_to_num(v, posinf=0.0, neginf=0.0) for v in (a, b)]
             size = np.sqrt(np.mean(np.sum(b**2, axis=1))) or 1.0
             change = np.linalg.norm(a - b, axis=1) / size
         else:

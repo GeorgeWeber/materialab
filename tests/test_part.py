@@ -121,6 +121,12 @@ def test_error_if_a_step_depends_on_the_whole_box(step):
         Part().run(step).crop([0, 5], [0, 5], [0, 5])
 
 
+def test_error_if_a_step_has_its_own_random_numbers():
+    part = Part().run(lambda m: m.create_fields({"a": np.random.rand(m.num_points)}))
+    with pytest.raises(ValueError, match="luck"):
+        part.crop(*REGION)
+
+
 def test_stress_within_tolerance():
     def pull(material):
         law = Elastic(Order4SymmetricTensor.from_cubic_constants(250, 140, 120))

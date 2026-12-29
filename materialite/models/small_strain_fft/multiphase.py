@@ -13,6 +13,11 @@
 import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor
+from materialite.models.small_strain_fft.history import (
+    get_history_variables,
+    get_state,
+    initialize_from_history,
+)
 
 
 class Multiphase:
@@ -35,12 +40,54 @@ class Multiphase:
             phases, constitutive_models, [phase_indices[p] for p in phases], material.num_points
         )
 
-    def initialize(self, orientations):
+    @property
+    def history_variables(self):
+        return {k: v for m in self.models for k, v in get_history_variables(m).items()}
+
+    def initialize(self, orientations, history=None):
         tangent = Order4SymmetricTensor.zero().repeat(self.num_points)
         for m, i in zip(self.models, self.indices):
-            tangent_i = m.initialize(orientations[i])
+            if history is None:
+                tangent_i = m.initialize(orientations[i])
+            else:
+                history_i = {
+                    k: _drop_unused(history[k][i]) for k in m.history_variables
+                }
+                tangent_i = initialize_from_history(m, orientations[i], history_i)
+                if np.any(tangent_i.components):
+                    self._check_unused(m, {k: v[i] for k, v in history.items()})
             tangent[i] = tangent_i
         return tangent
+
+    def _check_unused(self, model, history):
+        # E.g., a new elastic phase would take the plastic strains that were there for elastic
+        used = ["stress", "strain", "thermal_strain", *model.history_variables]
+        for name in [n for n in history if n not in used]:
+            values = history[name].components.reshape(len(history[name]), -1)
+            known = np.sum(~np.isnan(values).all(axis=1))
+            if known:
+                raise ValueError(
+                    f"Can't continue from the last simulation: {type(model).__name__} doesn't use history_{name}, "
+                    + f"but {known} of its points have it. They probably belonged to a different phase."
+                )
+
+    def get_state(self):
+        """
+        State variables that a later simulation needs to continue from this one. Values are
+        NaN at points where the constitutive model doesn't have a variable.
+        """
+        states = [get_state(m, len(i)) for m, i in zip(self.models, self.indices)]
+        combined = dict()
+        for name in self.history_variables:
+            values = [s[name] for s in states if name in s]
+            shape = np.max([v.components.shape[1:] for v in values], axis=0).astype(int)
+            components = np.full((self.num_points, *shape), np.nan)
+            for state, i in zip(states, self.indices):
+                if name in state:
+                    v = state[name].components
+                    components[(i, *[slice(n) for n in v.shape[1:]])] = v
+            combined[name] = type(values[0])(components, values[0].dims_str)
+        return combined
 
     def calculate_stress_and_tangent(self, strain, guess_stress, time_increment):
         stress = Order2SymmetricTensor.zero().repeat(self.num_points)
@@ -110,3 +157,11 @@ class Multiphase:
                     data_v[i, : data_vm.shape[-1]] = data_vm
             outputs[v] = data_v
         return outputs
+
+
+def _drop_unused(tensor):
+    # Phases can have different numbers of slip systems
+    if tensor.num_dims == 1:
+        return tensor
+    used = ~np.all(np.isnan(tensor.components), axis=0)
+    return tensor[:, used]

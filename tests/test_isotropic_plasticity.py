@@ -161,3 +161,27 @@ def test_with_voce_hardening(material, load_schedule):
     assert_allclose(mean_stress_norm, expected_mean_stress_norm)
     assert_allclose(stress[:, -1].components[:, 2], axial_stresses[-1])
     assert_allclose(axial_stresses[11:], integrated_voce(plastic_strains[10:-1]))
+
+
+def test_stiffness_is_elastic_when_the_load_stops_at_yield():
+    # After a plastic step the stress lies on the yield surface, give or take a
+    # rounding error. That error must not decide whether the point can unload
+    law = IsotropicElasticPlastic(
+        modulus=200e3,
+        shear_modulus=77e3,
+        yield_stress=300.0,
+        hardening_function=perfect_plasticity,
+        hardening_properties=None,
+    )
+    num_points = 200
+    strains = Order2SymmetricTensor(
+        np.random.default_rng(0).normal(scale=0.01, size=(num_points, 6))
+    )
+    stiffnesses = law.initialize(Orientation.identity().repeat(num_points))
+    stresses, _, _ = law.calculate_stress_and_tangent(strains, None, 1.0)
+    law.update_state_variables()
+
+    same_stresses, tangents, _ = law.calculate_stress_and_tangent(strains, None, 1.0)
+
+    assert_allclose(same_stresses.components, stresses.components, atol=1e-5)
+    assert_allclose(tangents.components, stiffnesses.components)

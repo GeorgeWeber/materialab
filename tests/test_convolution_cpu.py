@@ -167,3 +167,20 @@ def test_a_reused_laser_starts_again_at_the_beginning():
     # It used to carry on along the path, and then run off its end
     for _ in range(3):
         np.testing.assert_array_equal(small_run(material, laser), first)
+
+
+def test_the_laser_follows_a_material_that_does_not_start_at_zero():
+    origin = np.array([200e-6, -100e-6, 50e-6])
+    at_zero, moved = small_block(), small_block(origin=origin)
+    laser, moved_laser = small_laser(at_zero), small_laser(moved)
+
+    np.testing.assert_allclose(moved_laser.x_pos - origin[0], laser.x_pos, atol=1e-12)
+    np.testing.assert_allclose(moved_laser.y_pos - origin[1], laser.y_pos, atol=1e-12)
+    np.testing.assert_allclose(moved_laser.z_pos - origin[2], laser.z_pos, atol=1e-12)
+    np.testing.assert_allclose(
+        small_run(moved, moved_laser), small_run(at_zero, laser), rtol=1e-9
+    )
+
+    model = ConvolutionModel(time_steps=5, z_range=8, progress_bar=False)
+    model.run(moved, moved_laser, "temperature")
+    np.testing.assert_array_equal(model.get_material_from_snapshot(0).origin, origin)

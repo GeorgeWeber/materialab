@@ -69,7 +69,7 @@ def read_from_json(filename, decompress=False):
             origin = v["origin"]
             dimensions = v["dimensions"]
             spacing = v["spacing"]
-            continue
+            fields.update(v.get("fields", {}))
         elif k == "state":
             state = v
         elif k == "regional_fields":
@@ -111,7 +111,11 @@ def write_to_json(material, filename, compress=False):
                     material.extract_regional_field(k, l)
                 )
     for l in labels:
-        material_dict[l] = material.extract(l)
+        if l in ["metadata", "state", "regional_fields"]:
+            # these keys have another meaning at the top level of the file
+            material_dict["metadata"].setdefault("fields", {})[l] = material.extract(l)
+        else:
+            material_dict[l] = material.extract(l)
     json_material = json.dumps(material_dict, cls=MaterialEncoder)
     if compress:
         json_material = gzip.compress(json_material.encode("utf-8"))

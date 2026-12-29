@@ -1175,7 +1175,12 @@ class Order2SymmetricTensor(Tensor):
 
     @classmethod
     def from_cartesian(cls, matrices, dims=None):
-        if not np.allclose(matrices, np.einsum("...ij -> ...ji", matrices), atol=1e-13):
+        # Rounding errors grow with the size of the largest component, so that
+        # components which should be zero are not exactly symmetric
+        largest = np.max(np.abs(matrices), initial=1.0, where=np.isfinite(matrices))
+        if not np.allclose(
+            matrices, np.einsum("...ij -> ...ji", matrices), atol=1e-13 * largest
+        ):
             raise ValueError(
                 "tried to create Order2SymmetricTensor using non-symmetric input"
             )

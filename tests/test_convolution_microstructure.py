@@ -7,6 +7,8 @@ from materialite.tensor import Orientation
 
 from materialite import Material
 
+cupy_installed = importlib.util.find_spec("cupy") is not None
+
 # Modules that have cupy imports
 try:
     import cupy
@@ -102,6 +104,7 @@ def laser(material):
     return laser
 
 
+@pytest.mark.skipif(not cupy_installed, reason="cupy not installed")
 def test_laser_create_build_path(material, laser):
     laser.create_build_path(material, adjust_domain=True, domain_epsilon=5e-6)
 
@@ -125,6 +128,7 @@ def test_laser_create_build_path(material, laser):
     assert np.isnan(laser.layer_number).any() == np.False_
 
 
+@pytest.mark.skipif(not cupy_installed, reason="cupy not installed")
 def test_laser_adjust_build_path(material):
     laser = LaserBeam(
         material,

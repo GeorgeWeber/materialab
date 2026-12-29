@@ -6,7 +6,7 @@ import warnings
 import numpy as np
 import pytest
 from materialite import Material
-from materialite.model_laws import check_model
+from materialite.model_laws import TURN, check_model
 from materialite.models.solidification_model import (
     SolidificationModel,
     _get_liquidus_slope,
@@ -955,8 +955,138 @@ def test_nucleation_follows_the_luck_of_the_points_and_uses_it_up():
 def test_site_density_needs_an_undercooling_and_cannot_be_negative():
     with pytest.raises(ValueError, match="give nucleation_undercooling"):
         SolidificationModel(tip_speed, site_density=1e15)
-    with pytest.raises(ValueError, match="cannot be below 0"):
+    with pytest.raises(ValueError, match="numbers of 0 or more"):
         SolidificationModel(tip_speed, site_density=-1.0, nucleation_undercooling=5.0)
+
+
+@pytest.mark.parametrize(
+    "inputs",
+    [
+        {"site_density": np.nan, "nucleation_undercooling": 5.0},
+        {"site_density": 1e15, "nucleation_undercooling": np.nan},
+        {"site_density": 1e15, "nucleation_undercooling": -5.0},
+        {"site_density": 1e15, "nucleation_undercooling": 5.0, "nucleation_spread": -1},
+        {"site_density": 0.0, "nucleation_spread": np.nan},
+    ],
+)
+def test_nucleation_inputs_that_are_not_numbers_of_0_or_more_are_refused(inputs):
+    with pytest.raises(ValueError, match="of 0 or more"):
+        SolidificationModel(tip_speed, **inputs)
+
+
+def test_new_grain_does_not_take_the_number_of_a_grain_with_no_points_left():
+    # Grain 3 has a row in the table of the grains but no points, as after it was
+    # melted away in an earlier run
+    material, melted = melted_bar(num_z=60, num_melted=50)
+    rotations = material.extract("orientation").rotation_matrix[[0, -1, 0]]
+    material = material.remove_field("orientation")
+    grain = np.asarray(material.extract("grain")).copy()
+    grain[0] = 3
+    of_grains = {"grain": [1, 2, 3], "orientation": Orientation(rotations, "p")}
+    material = material.create_fields({"grain": grain})
+    material = material.create_regional_fields("grain", of_grains)
+    material = material.create_fields({"grain": np.where(grain == 3, 1, grain)})
+    assert 3 not in set(np.asarray(material.extract("grain")))
+
+    result = run_quietly(nucleating_model(), material)
+    new = np.unique(np.asarray(result.extract("grain")))
+    assert new[2] == 4
+    table = result.extract_regional_field("grain")
+    assert not table["grain"].duplicated().any()
+    assert result.extract("orientation").rotation_matrix.shape[1:] == (3, 3)
+
+
+def test_new_grains_get_rows_in_a_table_of_grains_without_orientations():
+    material, melted = melted_bar(num_z=60, num_melted=50)
+    material = material.create_regional_fields(
+        "grain", {"grain": [1, 2], "phase": ["a", "b"]}
+    )
+    result = run_quietly(nucleating_model(), material)
+    grain = np.asarray(result.extract("grain"))
+    assert np.max(grain) > 2
+    assert set(result.extract_regional_field("grain")["grain"]) >= set(grain)
+    assert len(np.asarray(result.extract("phase"))) == len(grain)
+
+
+def with_grain_labels_of_text(material):
+    labels = np.where(np.asarray(material.extract("grain")) == 1, "a", "b")
+    return material.create_fields({"grain": labels})
+
+
+def test_grain_labels_of_text_work_without_nucleation():
+    material, melted = melted_bar()
+    result = SolidificationModel(tip_speed)(with_grain_labels_of_text(material))
+    assert set(np.asarray(result.extract("grain"))) == {"a", "b"}
+
+
+def test_nucleation_needs_grain_labels_that_are_whole_numbers():
+    material, melted = melted_bar(num_z=60, num_melted=50)
+    with pytest.raises(ValueError, match="whole numbers as grain labels"):
+        run_quietly(nucleating_model(), with_grain_labels_of_text(material))
+
+
+def test_seed_changes_nucleation_with_luck_too():
+    material, melted = melted_bar(num_z=60, num_melted=50)
+    luck = np.random.default_rng(0).random(material.num_points)
+    material = material.create_fields({"luck": luck})
+    grains = [
+        np.asarray(run_quietly(nucleating_model(seed=seed), material).extract("grain"))
+        for seed in (None, 1, 2)
+    ]
+    assert np.any(grains[0] != grains[1])
+    assert np.any(grains[1] != grains[2])
+
+
+def get_many_sites(density, spread=1.0):
+    num_points, volume = 200000, SPACING**3
+    model = nucleating_model(mean=5.0, spread=spread, density=density)
+    luck = np.random.default_rng(0).random(num_points)
+    return model._get_sites(luck, np.ones(num_points, dtype=bool), volume), num_points
+
+
+def test_point_has_a_site_with_the_chance_of_one_or_more_in_its_volume():
+    # One site a point on average: 63.2% of the points have one or more, not all
+    (sites, _, _), num_points = get_many_sites(1.0 / SPACING**3)
+    assert_allclose(len(sites) / num_points, 1 - np.exp(-1.0), atol=0.005)
+    (sites, _, _), num_points = get_many_sites(0.05 / SPACING**3)
+    assert_allclose(len(sites) / num_points, 1 - np.exp(-0.05), atol=0.002)
+
+
+def test_undercoolings_of_the_sites_are_normally_distributed():
+    from scipy.stats import kstest
+
+    (_, undercoolings, _), _ = get_many_sites(0.2 / SPACING**3, spread=1.0)
+    assert len(undercoolings) > 30000
+    assert kstest(undercoolings - 5.0, "norm").pvalue > 0.001
+    assert_allclose(np.mean(undercoolings), 5.0, atol=0.03)
+    assert_allclose(np.std(undercoolings), 1.0, atol=0.03)
+
+
+class TurnedDraws(SolidificationModel):
+    """The model, with the orientations of its new grains turned as by the turn law."""
+
+    def _get_sites(self, luck, melted, volume):
+        sites, undercoolings, rotations = super()._get_sites(luck, melted, volume)
+        return sites, undercoolings, TURN.rotation_matrix @ rotations
+
+
+def test_turned_material_with_turned_draws_gives_the_turned_grains():
+    # A nucleating model fails the turn law only because the orientations of new
+    # grains are drawn in the axes of the Material. With the draws turned too, the
+    # grains are the same but for single points at ties
+    material, _ = melted_bar(num_z=20, num_melted=10, tilts=(0, 10))
+    luck = np.random.default_rng(0).random(material.num_points)
+    material = material.create_fields({"luck": luck})
+    inputs = dict(site_density=3e15, nucleation_undercooling=5.0, nucleation_spread=1.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        report = check_model(
+            SolidificationModel(tip_speed, **inputs),
+            material,
+            models={"turn": TurnedDraws(tip_speed, **inputs)},
+            skip=["grid", "time", "repeat", "keeps_inputs", "shift", "size"],
+        )
+    report.assert_ok()
 
 
 def test_nucleating_model_obeys_the_laws_of_a_model():

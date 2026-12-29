@@ -90,7 +90,9 @@ class IsotropicElasticPlastic:
         mises_predictor_stresses = np.sqrt(1.5) * dev_predictor_stresses.norm
         stress_ratios = dev_predictor_stresses / mises_predictor_stresses
         jacobians_inv = -1.0 / (3.0 * self.shear_modulus)
-        elastic_idx = mises_predictor_stresses.components <= yield_stresses.components
+        elastic_idx = mises_predictor_stresses.components <= (
+            yield_stresses.components * (1.0 + 1.0e-8)
+        )
         if np.all(elastic_idx):
             stresses = (
                 dev_predictor_stresses

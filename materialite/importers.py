@@ -112,8 +112,8 @@ def import_spparks(
 
     dimensions = [fields[dim].max() - fields[dim].min() + 1 for dim in ["x", "y", "z"]]
 
-    origin = [0, 0, 0]
     fields[["x", "y", "z"]] = voxel_size * fields[["x", "y", "z"]]
+    origin = fields[["x", "y", "z"]].min().to_list()
     spacing = [voxel_size, voxel_size, voxel_size]
 
     return Material(

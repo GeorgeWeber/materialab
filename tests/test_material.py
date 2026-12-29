@@ -3,6 +3,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest  # Includes: tmp_path
+import pyvista as pv
 from materialite.util import power_of_two_below
 from numpy.testing import assert_allclose, assert_array_equal
 from pandas.testing import assert_frame_equal
@@ -670,6 +671,52 @@ def test_export_to_vtk(small_material, tmp_path):
     with open(output_filename) as output_file:
         dimensions = output_file.read().split("\n")[4].split()[1:]
     assert dimensions == ["3", "4", "5"]
+
+
+def test_export_to_vtk_puts_cells_at_the_points(tmp_path):
+    output_filename = tmp_path / "fields.vtk"
+    material = Material(dimensions=[2, 3, 4], origin=[1, -2, 7], spacing=[0.5, 2, 3])
+    material.export_to_vtk(output=output_filename)
+    grid = pv.read(output_filename)
+    assert_allclose(grid.spacing, material.spacing)
+    points = np.c_[grid.cell_data["x"], grid.cell_data["y"], grid.cell_data["z"]]
+    assert_allclose(grid.cell_centers().points, points)
+
+
+def test_export_to_vtk_single_layer_given_by_sizes(tmp_path):
+    output_filename = tmp_path / "fields.vtk"
+    material = Material(dimensions=[3, 4, 1], sizes=[2, 3, 0])
+    material.export_to_vtk(output=output_filename)
+    grid = pv.read(output_filename)
+    assert_allclose(grid.spacing, [1, 1, 1])
+    points = np.c_[grid.cell_data["x"], grid.cell_data["y"], grid.cell_data["z"]]
+    assert_allclose(grid.cell_centers().points, points)
+
+
+def test_export_to_vtk_boolean_and_nan_fields(small_material, tmp_path):
+    output_filename = tmp_path / "fields.vtk"
+    x_id = small_material.extract("x_id")
+    material = small_material.create_fields(
+        {"mask": x_id == 1, "gaps": np.where(x_id == 1, np.nan, 2.5), "last": x_id}
+    )
+    material.export_to_vtk(output=output_filename)
+    grid = pv.read(output_filename)
+    assert_array_equal(grid.cell_data["mask"], np.tile([0, 1], 12))
+    assert_array_equal(grid.cell_data["gaps"], np.tile([2.5, np.nan], 12))
+    assert_array_equal(grid.cell_data["last"], np.tile([0, 1], 12))
+
+
+def test_export_to_vtk_skips_non_numeric_fields(small_material, tmp_path):
+    output_filename = tmp_path / "fields.vtk"
+    x_id = small_material.extract("x_id")
+    material = small_material.create_fields(
+        {"orientation": Orientation.random(24), "last": x_id}
+    )
+    with pytest.warns(UserWarning, match="orientation"):
+        material.export_to_vtk(output=output_filename)
+    grid = pv.read(output_filename)
+    assert "orientation" not in grid.cell_data
+    assert_array_equal(grid.cell_data["last"], np.tile([0, 1], 12))
 
 
 def test_export_to_evpfft(tmp_path, expected_evpfft_file_contents):

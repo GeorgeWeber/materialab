@@ -291,6 +291,8 @@ class RosenthalSolidificationModel(Model):
                 if scan_idx != old_scan_idx or laser_z != old_laser_z:
                     active_mask = positions.components[:, 2] <= laser_z + 1.0e-9
                     eligible_mask = active_mask.copy()
+                    # Layers that are not deposited yet have no grains to pass on
+                    deposited_status = np.where(active_mask, voxel_status, 0)
                     # Only these voxels can melt or solidify before the next scan
                     track_mask = self._find_track(positions, *laser)
                     track_mask |= voxel_status != 3
@@ -307,7 +309,7 @@ class RosenthalSolidificationModel(Model):
                 voxel_status = self._update_liquid_and_mushy_voxels(
                     voxel_status, track_temperature, track_indices
                 )
-                melted |= voxel_status == 2
+                melted[track_indices] |= voxel_status[track_indices] == 2
                 voxel_status, grain_ids, capture_distances, new_solid_indices = (
                     self._solidify_voxels(
                         voxel_status,
@@ -320,8 +322,7 @@ class RosenthalSolidificationModel(Model):
                         track_indices,
                     )
                 )
-                # Layers that are not deposited yet have no grains to pass on
-                deposited_status = np.where(active_mask, voxel_status, 0)
+                deposited_status[track_indices] = voxel_status[track_indices]
                 for _ in range(self.smoothing_steps):
                     grain_ids = _potts_monte_carlo_flips(
                         grain_ids,

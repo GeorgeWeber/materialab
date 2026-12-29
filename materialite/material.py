@@ -278,6 +278,13 @@ class Material:
             ["x" in provided_labels, "y" in provided_labels, "z" in provided_labels]
         ):
             # user provided at least one of x, y, and z
+            # the provided coordinates determine the origin
+            self._origin = np.array(
+                [
+                    fields[s].min() if s in provided_labels else self.origin[i]
+                    for i, s in enumerate(["x", "y", "z"])
+                ]
+            )
             # fill singleton dimensions with ones in fields
             singleton_dimensions = np.where(self.dimensions == 1)[0]
             xyz = np.array(["x", "y", "z"])

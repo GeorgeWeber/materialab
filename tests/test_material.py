@@ -271,6 +271,19 @@ def test_init_material_inconsistent_sizes():
         _ = Material(dimensions=dimensions, fields=fields)
 
 
+@pytest.mark.parametrize("dimensions", [[2, 2, 2], [2, 2, 1]])
+def test_init_material_origin_from_xyz(dimensions):
+    expected = Material(dimensions=dimensions, origin=[0, -1, 5])
+    material = Material(dimensions=dimensions, fields=expected.fields)
+    assert_array_equal(material.origin, [0, -1, 5])
+    assert_array_equal(material.center, expected.center)
+    assert_frame_equal(material.fields, expected.fields)
+    assert_frame_equal(
+        material.crop_by_id(x=(0, 1)).fields, expected.fields, check_like=True
+    )
+    assert_frame_equal(material.crop(x=(0, 1)).fields, expected.fields, check_like=True)
+
+
 def test_init_material_all_xyz(small_material):
     dimensions = small_material.dimensions
     expected_fields = small_material.fields

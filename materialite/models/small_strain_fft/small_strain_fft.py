@@ -87,8 +87,9 @@ class SmallStrainFFT(Model):
         ----------
         remember : bool, default False
             If True, the Material remembers how it was deformed: later simulations start where
-            this one ended, so that two runs equal one run. They remember too. The load schedule
-            adds to the average strain, and its stresses replace the earlier ones.
+            this one ended, so that two runs equal one run, if they take the same time steps.
+            They remember too. The load schedule adds to the average strain, and its stresses
+            replace the earlier ones. For limits, see ``materialite.models.memory``.
         stress_error_tolerance : float, optional
             The error accepted in stress, as a fraction of the stress (e.g., 0.01). The solver
             then chooses its load steps from an estimate of their error. It is a goal calibrated
@@ -129,6 +130,7 @@ class SmallStrainFFT(Model):
         strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         thermal_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         stiffness = tangent.copy()
+        birth_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         old_tangent = tangent.copy()
         old_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         old_stress = Order2SymmetricTensor.zero().repeat(self._num_points)
@@ -137,11 +139,13 @@ class SmallStrainFFT(Model):
         old_max_strain_increment = 0.0
         summed_von_mises_stress = 0.0
         time_step_id = 0
-        last = read_memory(material, self._constitutive_model, orientations, remember)
+        last, identities = read_memory(
+            material, self._constitutive_model, orientations, remember
+        )
         if last is not None:
             # The last simulation counts as the first time step
-            strain, stress, thermal_strain = last
-            old_strain, old_stress, old_thermal_strain = (t.copy() for t in last)
+            strain, stress, thermal_strain, birth_strain = last
+            old_strain, old_stress, old_thermal_strain, _ = (t.copy() for t in last)
             summed_von_mises_stress = stress.dev.norm.mean().components * np.sqrt(1.5)
             time_step_id = 1
         control = None
@@ -235,7 +239,9 @@ class SmallStrainFFT(Model):
                 if iteration == 1:
                     stress, tangent, constit_iters = (
                         self._calculate_stress_and_tangent(
-                            strain - thermal_strain, guess_stress, time_increment
+                            strain - thermal_strain - birth_strain,
+                            guess_stress,
+                            time_increment,
                         )
                     )
                     if not constit_iters:
@@ -278,7 +284,9 @@ class SmallStrainFFT(Model):
 
                 stress, tangent, constit_iters = (
                     self._calculate_stress_and_tangent(
-                        strain - thermal_strain, guess_stress, time_increment
+                        strain - thermal_strain - birth_strain,
+                        guess_stress,
+                        time_increment,
                     )
                 )
                 if not constit_iters:
@@ -411,10 +419,12 @@ class SmallStrainFFT(Model):
             material = write_memory(
                 material,
                 self._constitutive_model,
+                identities,
                 orientations,
                 strain,
                 stress,
-                thermal_strain * (1.0 - empty) + strain * empty,
+                thermal_strain,
+                birth_strain * (1.0 - empty) + (strain - thermal_strain) * empty,
             )
         outputs = self._constitutive_model.postprocess(output_variables)
         outputs.update({"stress": stress, "strain": strain})

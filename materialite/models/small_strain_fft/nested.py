@@ -32,7 +32,13 @@ from copy import deepcopy
 
 import numpy as np
 from materialite.material import Material
-from materialite.models.memory import _ENDS, get_state, set_state, write_memory
+from materialite.models.memory import (
+    _ENDS,
+    get_state,
+    identify,
+    set_state,
+    write_memory,
+)
 from materialite.models.small_strain_fft.load_schedule import LoadSchedule
 from materialite.models.small_strain_fft.minres import minres
 from materialite.models.small_strain_fft.multiphase import Multiphase
@@ -178,11 +184,6 @@ class Nested:
 
     def update_state_variables(self):
         inside = self.state_variables["inside"].components
-        if not np.allclose(inside[:, 0], self._fingerprints, rtol=0.0, atol=1.0e-6):
-            raise ValueError(
-                "The Materials inside the points aren't those of the last simulation. "
-                "Remove the field 'memory' of the bigger Material to start from undeformed material."
-            )
         inside = inside[:, 1:].reshape(len(inside) * self._size, -1)
         set_state(self._model, inside[:, 12:])
         strains, stresses = [
@@ -233,6 +234,7 @@ class Nested:
         inside = self.materials[np.argmax(matches)]
         nested = Nested(inside, self.constitutive_model, self.orientation_label)
         nested.initialize(Orientation.identity().repeat(1))
+        identities = identify(nested._model, self._size)
         set_state(nested, state)
         strains, stresses = nested._solutions[0][:2]
         fields = {
@@ -243,7 +245,13 @@ class Nested:
         orientations = inside.extract(self.orientation_label)
         no_strain = Order2SymmetricTensor.zero().repeat(self._size)
         return write_memory(
-            inside, nested._model, orientations, *fields.values(), no_strain
+            inside,
+            nested._model,
+            identities,
+            orientations,
+            *fields.values(),
+            no_strain,
+            no_strain,
         )
 
     def _get_fingerprint(self, material):

@@ -413,12 +413,41 @@ class Tensor(ABC):
     def __getitem__(self, slice_):
 
         self._check_valid_slice(slice_)
-        components = self.components[slice_]
+        integers, others = self._separate_integers(slice_)
+        components = self.components[integers][others]
 
         # Figure out which dimensions remain after slicing
         dims = self._get_remaining_dims(slice_)
 
         return type(self)(components, dims)
+
+    @staticmethod
+    def _separate_integers(slice_):
+        """
+        Split an index into integers, which are applied first, and the rest.
+
+        If a slice separates an integer from a list or an array, numpy moves the
+        dimension of the list to the front, e.g., for tensor[0, :, [1, 2]].
+        """
+        is_mixed = (
+            isinstance(slice_, tuple)
+            and any(isinstance(s, (int, np.integer)) for s in slice_)
+            and any(isinstance(s, (list, np.ndarray)) for s in slice_)
+            and not any(s is None or s is ... for s in slice_)
+        )
+        if not is_mixed:
+            return (), slice_
+
+        integers = tuple(
+            s if isinstance(s, (int, np.integer)) else slice(None) for s in slice_
+        )
+        others = tuple(s for s in slice_ if not isinstance(s, (int, np.integer)))
+        return integers, others
+
+    def _set_components(self, key, item):
+        integers, others = self._separate_integers(key)
+        components = self.components[integers] if integers else self.components
+        components[others] = item.components
 
     def _get_remaining_dims(self, slice_):
         """
@@ -559,7 +588,9 @@ class Tensor(ABC):
                 "Cannot create list from tensors that already have a points dimension"
             )
         dims = "p" + tensor[0].dims_str
-        components = np.array([t.components for t in tensor])
+        components = np.array(
+            [t.reorder(tensor[0].dims_str).components for t in tensor]
+        )
         return cls(components, dims)
 
     @classmethod
@@ -597,6 +628,13 @@ class Tensor(ABC):
         if new_dim in base_dims:
             raise ValueError(
                 f"Dimension '{new_dim}' already exists in tensor dimensions '{base_dims}'"
+            )
+        if axis < 0:
+            # Count from the last dimension instead of the last component
+            axis += len(base_dims) + 1
+        if axis < 0:
+            raise ValueError(
+                f"Negative axis is out of range for tensor dimensions `{base_dims}`"
             )
         if axis > len(base_dims):
             raise ValueError(
@@ -719,7 +757,7 @@ class Scalar(Tensor):
         elif not isinstance(item, Scalar):
             raise ValueError(f"cannot set Scalar with {type(item)}")
         else:
-            self.components[key] = item.components
+            self._set_components(key, item)
 
     def __pow__(self, tensor):
         if isinstance(tensor, Number):
@@ -796,15 +834,15 @@ class Vector(Tensor):
 
     @classproperty
     def X(cls):
-        return cls(np.array([1, 0, 0]))
+        return cls(np.array([1.0, 0, 0]))
 
     @classproperty
     def Y(cls):
-        return cls(np.array([0, 1, 0]))
+        return cls(np.array([0, 1.0, 0]))
 
     @classproperty
     def Z(cls):
-        return cls(np.array([0, 0, 1]))
+        return cls(np.array([0, 0, 1.0]))
 
     @classmethod
     def random(cls, shape=1, rng=np.random.default_rng(), dims=None):
@@ -849,7 +887,7 @@ class Vector(Tensor):
         elif not isinstance(item, Vector):
             raise ValueError(f"cannot set Vector with {type(item)}")
         else:
-            self.components[key] = item.components
+            self._set_components(key, item)
 
     def __add__(self, tensor):
         if isinstance(tensor, Number):
@@ -935,10 +973,10 @@ class Vector(Tensor):
         permutation[0, 1, 2] = permutation[1, 2, 0] = permutation[2, 0, 1] = 1
         permutation[1, 0, 2] = permutation[0, 2, 1] = permutation[2, 1, 0] = -1
         self_dims = self.dims_str + "j"
-        tensor_dims = tensor.dims_str + "k"
+        tensor_dims = tensor.dims_str + "m"
         output_dims = order_dims(self.dims_str, tensor.dims_str) + "i"
         components = np.einsum(
-            f"ijk, {self_dims}, {tensor_dims} -> {output_dims}",
+            f"ijm, {self_dims}, {tensor_dims} -> {output_dims}",
             permutation,
             self.components,
             tensor.components,
@@ -979,7 +1017,7 @@ class Order2Tensor(Tensor):
     _component_dims = 2
     _component_indices = "ij"
     _mul_lookup = {"n": "ij", "ij": "ij"}
-    _matmul_lookup = {"n": ["jk", "ik"], "ij": ["jk", "ik"], "j": ["j", "i"]}
+    _matmul_lookup = {"n": ["jm", "im"], "ij": ["jm", "im"], "j": ["j", "i"]}
 
     def __init__(self, components, dims=None):
         super().__init__(components, dims)
@@ -1056,7 +1094,7 @@ class Order2Tensor(Tensor):
         elif not isinstance(item, Order2Tensor):
             raise ValueError(f"tried to set Order2Tensor with {type(item)}")
         else:
-            self.components[key] = item.components
+            self._set_components(key, item)
 
     def __add__(self, tensor):
         if isinstance(tensor, Number):
@@ -1148,7 +1186,7 @@ class Order2SymmetricTensor(Tensor):
     _component_dims = 1
     _component_indices = "n"
     _mul_lookup = {"n": "n", "ij": "ij"}
-    _matmul_lookup = {"n": ["jk", "ik"], "ij": ["jk", "ik"], "j": ["j", "i"]}
+    _matmul_lookup = {"n": ["jm", "im"], "ij": ["jm", "im"], "j": ["j", "i"]}
 
     def __init__(self, components, dims=None):
         super().__init__(components, dims)
@@ -1276,7 +1314,7 @@ class Order2SymmetricTensor(Tensor):
         elif not isinstance(item, Order2SymmetricTensor):
             raise ValueError(f"tried to set Order2SymmetricTensor with {type(item)}")
         else:
-            self.components[key] = item.components
+            self._set_components(key, item)
 
     def __add__(self, tensor):
         if isinstance(tensor, Number):
@@ -1337,9 +1375,7 @@ class Order2SymmetricTensor(Tensor):
         )
         if other_indices is None:
             return NotImplemented
-        output_type = (
-            Order2SymmetricTensor.from_cartesian if len(output_indices) == 2 else Vector
-        )
+        output_type = Order2Tensor if len(output_indices) == 2 else Vector
         self_indices = self.dims_str + "ij"
         other_indices = tensor.dims_str + other_indices
         output_indices = u + output_indices
@@ -1349,10 +1385,13 @@ class Order2SymmetricTensor(Tensor):
             tensor.cartesian,
             optimize=True,
         )
-        try:
-            return output_type(components, u)
-        except ValueError:
-            return Order2Tensor(components, u)
+        if output_type is Order2Tensor:
+            # Only allow for rounding, which is proportional to the size of the factors
+            asymmetry = np.abs(components - np.swapaxes(components, -1, -2))
+            sizes = (self.norm * tensor.norm).components[..., np.newaxis, np.newaxis]
+            if np.all(asymmetry <= 1e-13 * sizes):
+                return Order2SymmetricTensor._from_cartesian(components, u)
+        return output_type(components, u)
 
     def outer(self, tensor):
         if not isinstance(tensor, Order2SymmetricTensor):
@@ -1400,8 +1439,8 @@ class Order4SymmetricTensor(Tensor):
     _mul_lookup = {"mn": "mn"}
     _matmul_lookup = {
         "n": ["mn", "n", "m", Order2SymmetricTensor],
-        "ij": ["ijkl", "kl", "ij", Order2SymmetricTensor._from_cartesian],
-        "mn": ["mn", "no", "mo", None],
+        "ij": ["ijmn", "mn", "ij", Order2SymmetricTensor._from_cartesian],
+        "mn": ["mn", "ni", "mi", None],
     }
 
     def __init__(self, components, dims=None):
@@ -1512,14 +1551,14 @@ class Order4SymmetricTensor(Tensor):
         elif not isinstance(item, Order4SymmetricTensor):
             raise ValueError(f"tried to set Order4SymmetricTensor with {type(item)}")
         else:
-            self.components[key] = item.components
+            self._set_components(key, item)
 
     def __add__(self, tensor):
         if isinstance(tensor, Number):
             return Order4SymmetricTensor(self.components + tensor, self.dims_str)
         if isinstance(tensor, Order4SymmetricTensor):
-            dims = order_dims(self.dims_str, tensor.dims_str)
-            return Order4SymmetricTensor(self.components + tensor.components, dims)
+            components1, components2, new_dims = _broadcast_components(self, tensor)
+            return Order4SymmetricTensor(components1 + components2, new_dims)
         return NotImplemented
 
     def __sub__(self, tensor):
@@ -1527,7 +1566,7 @@ class Order4SymmetricTensor(Tensor):
 
     def __truediv__(self, scalar):
         if isinstance(scalar, Number):
-            return Order4SymmetricTensor(self.components / scalar)
+            return Order4SymmetricTensor(self.components / scalar, self.dims_str)
         return NotImplemented
 
     def __mul__(self, tensor):
@@ -1559,7 +1598,7 @@ class Order4SymmetricTensor(Tensor):
         )
         if other_indices is None:
             return NotImplemented
-        self_values = self.cartesian if self_indices == "ijkl" else self.components
+        self_values = self.cartesian if self_indices == "ijmn" else self.components
         self_indices = self.dims_str + self_indices
         other_indices = tensor.dims_str + other_indices
         output_indices = u + output_indices

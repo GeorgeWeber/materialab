@@ -480,6 +480,18 @@ def test_from_list(vectors_p, vectors_s, vectors):
     assert vectors_new.dims_str == "ps"
 
 
+def test_from_list_matches_dims(rng):
+    scalars1 = Scalar(rng.random((3, 3)), "st")
+    scalars2 = Scalar(rng.random((3, 3)), "st")
+    combined = Scalar.from_list([scalars1, scalars2.reorder("ts")])
+    assert combined.dims_str == "pst"
+    assert_array_equal(combined[0].components, scalars1.components)
+    assert_array_equal(combined[1].components, scalars2.components)
+
+    with pytest.raises(ValueError, match="must contain the same dimensions"):
+        _ = Scalar.from_list([scalars1[0], scalars1[:, 0]])
+
+
 def test_from_stack(vectors_p, vectors):
     vectors_p_list = [Vector(v) for v in vectors_p]
     vectors_p_stacked = Vector.from_stack(vectors_p_list, new_dim="p")
@@ -496,6 +508,18 @@ def test_from_stack(vectors_p, vectors):
         np.moveaxis(vectors_stacked_t.components, 1, 0), vectors.components
     )
     assert vectors_stacked_t.dims_str == "st"
+
+
+def test_from_stack_negative_axis(scalars, vectors, minor_sym_tensors):
+    for tensors in [scalars, vectors, minor_sym_tensors]:
+        for axis, dims in [(-1, "pst"), (-2, "pts"), (-3, "tps")]:
+            stacked = type(tensors).from_stack([tensors, 2 * tensors], "t", axis)
+            assert stacked.dims_str == dims
+            reordered = stacked.reorder("tps")
+            assert_array_equal(reordered[0].components, tensors.components)
+            assert_array_equal(reordered[1].components, 2 * tensors.components)
+        with pytest.raises(ValueError, match="out of range"):
+            _ = type(tensors).from_stack([tensors, tensors], "t", axis=-4)
 
 
 def test_get_item(
@@ -591,6 +615,21 @@ def test_get_item(
     assert t3.dims_str == "pt"
 
 
+def test_index_with_integer_and_list(scalars_pst):
+    # the slip systems stay in front of the time, as for all other indices
+    expected = scalars_pst.components[0][:, [0, 2]]
+    for index in [[0, 2], np.array([0, 2]), np.array([True, False, True])]:
+        selected = scalars_pst[0, :, index]
+        assert selected.dims_str == "st"
+        assert_array_equal(selected.components, expected)
+
+    new_scalars = Scalar(np.zeros(scalars_pst.shape), "pst")
+    new_scalars[0, :, [0, 2]] = scalars_pst[0, :, [0, 2]]
+    assert_array_equal(new_scalars.components[0][:, [0, 2]], expected)
+    assert_array_equal(new_scalars.components[0][:, 1], 0)
+    assert_array_equal(new_scalars.components[1], 0)
+
+
 def test_broadcast_with_different_dims(scalars, scalars_p):
     scalars_sp = scalars.reorder("sp")
 
@@ -613,6 +652,15 @@ def test_repeat_and_writability(vectors):
     # Do not allow an already dimensioned tensor to be repeated
     with pytest.raises(ValueError, match="Cannot repeat.*already has dimensions"):
         vectors.repeat(5)
+
+
+def test_set_elements_of_repeated_unit_vectors():
+    new_vector = Vector([0.6, 0.8, 0.0])
+    for unit_vector in [Vector.X, Vector.Y, Vector.Z]:
+        directions = unit_vector.repeat(2)
+        directions[0] = new_vector
+        assert_allclose(directions[0].components, new_vector.components)
+        assert_allclose(directions[1].components, unit_vector.components)
 
 
 def test_reorder_dims(scalars_pst):
@@ -700,6 +748,27 @@ def test_add_broadcast(
 
     result_vector = vectors.components + vectors_p.components[:, np.newaxis, :]
     assert_allclose((vectors + vectors_p).components, result_vector)
+
+
+def test_add_sub_minor_sym_broadcast(rng):
+    # equal lengths, so that adding along the wrong dimension would not fail
+    all_components = rng.random((3, 3, 6, 6))
+    tensors_ps = Order4SymmetricTensor(all_components, "ps")
+    tensors_p = Order4SymmetricTensor(all_components[:, 0], "p")
+    tensors_s = Order4SymmetricTensor(all_components[0], "s")
+    c_ps, c_p, c_s = [t.components for t in (tensors_ps, tensors_p, tensors_s)]
+
+    result = tensors_ps + tensors_p
+    assert result.dims_str == "ps"
+    assert_allclose(result.components, c_ps + c_p[:, np.newaxis])
+
+    result = tensors_ps - tensors_ps.reorder("sp")
+    assert result.dims_str == "ps"
+    assert_allclose(result.components, 0.0, atol=1e-14)
+
+    result = tensors_p - tensors_s
+    assert result.dims_str == "ps"
+    assert_allclose(result.components, c_p[:, np.newaxis] - c_s)
 
 
 def test_sub(
@@ -958,6 +1027,29 @@ def test_matmul_r2_sym(
     check_matmul_cartesian(sym_tensors, vector, Vector, "psj", "psij, j -> psi")
 
 
+@pytest.mark.parametrize("scale", [1e-9, 1e-7, 1.0, 1e9])
+def test_matmul_symmetric_does_not_depend_on_scale(sym_tensors, sym_tensor, scale):
+    product = (scale * sym_tensors) @ (scale * sym_tensor)
+    expected = np.einsum(
+        "psik, kj -> psij", sym_tensors.cartesian, sym_tensor.cartesian
+    )
+    assert isinstance(product, Order2Tensor)
+    assert_allclose(product.components / scale**2, expected)
+
+    # products that are symmetric apart from rounding
+    for factor in [sym_tensors, sym_tensors.inv]:
+        product = (scale * sym_tensors) @ (scale * factor)
+        assert isinstance(product, Order2SymmetricTensor)
+
+
+def test_matmul_symmetric_keeps_small_asymmetry():
+    tensor1 = Order2SymmetricTensor.from_cartesian(np.diag([1.0, 1.0 + 1e-6, 1.0]))
+    tensor2 = Order2SymmetricTensor.from_stress_voigt([1.0, 1.0, 1.0, 0, 0, 0.5])
+    product = tensor1 @ tensor2
+    difference = product.cartesian[1, 0] - product.cartesian[0, 1]
+    assert_allclose(difference, 0.5e-6)
+
+
 def test_scalar_mul_div(
     scalars,
     sym_tensors,
@@ -973,6 +1065,14 @@ def test_scalar_mul_div(
     assert_allclose((o2_tensors / c).components, o2_tensors.components / c)
     assert_allclose((vectors * c).components, vectors.components * c)
     assert_allclose((vectors / c).components, vectors.components / c)
+
+
+def test_div_minor_sym_keeps_dims(minor_sym_tensors):
+    c = 2.0
+    for dims in ["ps", "sp", "st"]:
+        tensors = Order4SymmetricTensor(minor_sym_tensors, dims)
+        assert (tensors / c).dims_str == dims
+        assert_allclose((tensors / c).components, tensors.components / c)
 
 
 def test_div(
@@ -1120,6 +1220,30 @@ def test_cross_product(vectors, vectors_p, vectors_s, vector):
     assert_allclose(vectors_p.cross(vectors_s).components, vp_vs, atol=1.0e-14)
     assert_allclose(vector.cross(vectors).components, v_vall, atol=1.0e-14)
     assert vectors_p.cross(vectors_s).dims_str == "ps"
+
+
+@pytest.mark.parametrize("dim", ["k", "l", "o"])
+def test_products_with_custom_dimension_names(dim, rng):
+    # three elements, so that a clash with a component index would not fail
+    vectors = Vector(rng.random((3, 3)), dim)
+    o2_tensors = Order2Tensor(rng.random((3, 3, 3)), dim)
+    sym_tensors = Order2SymmetricTensor(rng.random((3, 6)), dim)
+    minor_sym_tensors = Order4SymmetricTensor(rng.random((3, 6, 6)), dim)
+
+    operations = [
+        lambda i: vectors[i].cross(vectors[i]),
+        lambda i: vectors[i].cross(vectors[0]),
+        lambda i: o2_tensors[i] @ o2_tensors[i],
+        lambda i: sym_tensors[i] @ o2_tensors[i],
+        lambda i: minor_sym_tensors[i] @ o2_tensors[i],
+        lambda i: minor_sym_tensors[i] @ o2_tensors[0],
+        lambda i: minor_sym_tensors[i] @ minor_sym_tensors[i],
+    ]
+    for operation in operations:
+        result = operation(slice(None))
+        assert result.dims_str == dim
+        expected = [operation(i).components for i in range(3)]
+        assert_allclose(result.components, expected, atol=1e-14)
 
 
 def test_outer_vectors(vectors, vectors_p, vectors_s, vector):

@@ -1,5 +1,7 @@
 """Stress in a whole part on a coarse grid, and in small regions of it with grains."""
 
+import warnings
+
 import numpy as np
 
 from materialite.material import Material
@@ -52,6 +54,9 @@ class ShapeStress(Model):
     ``run`` takes a Material with the coarse grid, and options of ``SmallStrainFFT.run``.
     It adds the fields "solid" (solid fraction), "strain", and "stress". The stress is
     that in the metal, and zero in points without metal.
+
+    The calculation always starts from undeformed metal. It cannot continue from an
+    earlier one, choose its own load steps, or include a temperature history.
     """
 
     def __init__(
@@ -70,17 +75,20 @@ class ShapeStress(Model):
         self.pressure = pressure
         self.cavity = cavity
         self.num_subpoints = num_subpoints
-        self.options = options
+        self.options = _check_solver_options(self, options)
 
     def run(self, material, **options):
+        material, options = _start_from_undeformed(self, material, options)
         solid, open_fraction = self._get_fractions(material)
         if not np.any(solid):
             raise ValueError("No point of the material is inside the shape.")
         label = options.setdefault("orientation_label", "orientation")
-        given = material
-        if label not in material.get_fields().columns:
-            identity = Orientation.identity().repeat(material.num_points)
-            given = material.create_fields({label: identity})
+        orientations = Orientation.identity().repeat(material.num_points)
+        if label in material.get_fields().columns:
+            orientations = material.extract(label)
+        box = Material(material.dimensions, spacing=material.spacing)
+        given = box.get_fields().columns.union([label])
+        box = box.create_fields({label: orientations})
 
         start = self.options.get("start_time", 0.0)
         end = self.options.get("end_time", 1.0)
@@ -100,10 +108,9 @@ class ShapeStress(Model):
             schedule.stress_mask,
         )
         model = SmallStrainFFT(schedule, constitutive_model=law, **self.options)
-        fields = dict(model.run(given, **options).get_fields())
+        fields = model.run(box, **options).get_fields().drop(columns=given)
+        fields = dict(fields)
         fields["stress"] = fields.pop("metal_stress")
-        if given is not material:
-            fields.pop(label)
         return material.create_fields(fields | {"solid": solid})
 
     def _get_fractions(self, material):
@@ -147,6 +154,9 @@ class RegionStress(Model):
     ``run`` takes options of ``SmallStrainFFT.run`` and adds the fields "strain" and
     "stress", which include the smooth part.
 
+    The calculation always starts from undeformed metal. It cannot continue from an
+    earlier one, choose its own load steps, or include a temperature history.
+
     Points outside the part are calculated as if the metal continued there, so the
     stress in the first grain below a surface is only approximate.
 
@@ -171,9 +181,14 @@ class RegionStress(Model):
     def __init__(self, constitutive_model, times=1.0, **options):
         self.constitutive_model = constitutive_model
         self.times = np.atleast_1d(np.asarray(times, dtype=float))
-        self.options = options
+        if {"start_time", "end_time"} & set(options):
+            raise ValueError(
+                "RegionStress runs from time zero to the last of the given times, so it doesn't take start_time or end_time."
+            )
+        self.options = _check_solver_options(self, options)
 
     def run(self, material, **options):
+        material, options = _start_from_undeformed(self, material, options)
         for label in ("part_strain", "part_stress"):
             if label not in material.get_fields().columns:
                 raise ValueError(
@@ -348,6 +363,47 @@ class _Loads:
         """Largest root-mean-square von Mises value over time."""
         norms = Order2SymmetricTensor(self.values, "pt").dev.norm.components
         return np.sqrt(1.5 * np.mean(norms**2, axis=0).max())
+
+
+def _check_solver_options(model, options):
+    if options.get("temperature_history") is not None:
+        raise ValueError(
+            f"{type(model).__name__} cannot use a temperature_history yet."
+        )
+    return options
+
+
+def _start_from_undeformed(model, material, options):
+    """Refuse what would need an earlier state, and drop it if the user agrees."""
+    name = type(model).__name__
+    options = dict(options)
+    keep_history = options.pop("keep_history", None)
+    if keep_history or options.pop("changed_crystals", None) is not None:
+        raise ValueError(
+            f"{name} cannot continue from an earlier simulation or save a history for a later one. It always starts from undeformed metal."
+        )
+    if options.pop("stress_error_tolerance", None) is not None:
+        raise ValueError(
+            f"{name} cannot choose its load steps from a stress_error_tolerance yet. Set initial_time_increment and max_time_increment instead, and repeat with half the step to see the error."
+        )
+    if options.pop("postprocessor", None) is not None:
+        raise ValueError(
+            f"{name} cannot use a postprocessor. Use output_times and output_variables, and process the fields of the result."
+        )
+    fields = material.get_fields().columns
+    history = [label for label in fields if label.startswith("history_")]
+    if keep_history is False:
+        for label in history:
+            material = material.remove_field(label)
+    elif history:
+        raise ValueError(
+            f"This material has the history of an earlier simulation (the fields {history}), but {name} always starts from undeformed metal. To drop the history and start over, use keep_history=False."
+        )
+    elif "strain" in fields:
+        warnings.warn(
+            f"This material already has strains. {name} starts from undeformed metal and replaces them. To hide this warning, use keep_history=False."
+        )
+    return material, options
 
 
 def _get_offset(size):

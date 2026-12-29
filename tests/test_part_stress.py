@@ -107,7 +107,9 @@ def test_solid_box_is_an_ordinary_calculation():
     np.testing.assert_array_equal(coarse.extract("solid"), 1)
     # A second calculation replaces the fields of the first
     coarse = coarse.create_uniform_field("strain", ZERO)
-    coarse = coarse.run(ShapeStress(shape, Elastic(CUBIC), schedule))
+    coarse = coarse.run(
+        ShapeStress(shape, Elastic(CUBIC), schedule), keep_history=False
+    )
     for label in ("strain", "stress"):
         np.testing.assert_allclose(
             coarse.extract(label).components, expected.extract(label).components
@@ -263,3 +265,61 @@ def test_whole_chain_with_two_phases():
     mean = region.extract("stress")[inside].mean("p").cartesian
     expected = solve_tube(region.extract(["x", "y", "z"])[inside]).mean(axis=0)
     np.testing.assert_allclose(mean, expected, atol=25)
+
+
+def make_model(name):
+    if name == "ShapeStress":
+        schedule = LoadSchedule.from_constant_uniaxial_strain_rate(1e-3, "z")
+        return ShapeStress(lambda x, y, z: x < 100, Elastic(CUBIC), schedule)
+    return RegionStress(Elastic(CUBIC))
+
+
+def make_region():
+    region = Material([4, 4, 4]).assign_random_orientations("x_id")
+    strain = STRAIN.repeat(64)
+    return region.create_fields(
+        {"part_strain": strain, "part_stress": ISOTROPIC @ strain}
+    )
+
+
+@pytest.mark.parametrize("name", ["ShapeStress", "RegionStress"])
+def test_error_for_the_history_of_an_earlier_simulation(name):
+    region = make_region()
+    model = make_model(name)
+    deformed = region.create_fields({"history_strain": STRAIN.repeat(64)})
+    with pytest.raises(ValueError, match=f"history_strain.*{name}.*keep_history=False"):
+        deformed.run(model)
+    result = deformed.run(model, keep_history=False)
+    assert "history_strain" not in result.get_fields().columns
+    np.testing.assert_array_equal(
+        result.extract("stress").components,
+        region.run(model).extract("stress").components,
+    )
+    # Running again starts over, and says so
+    with pytest.warns(UserWarning, match=f"{name} starts from undeformed metal"):
+        result.run(model)
+
+
+@pytest.mark.parametrize("name", ["ShapeStress", "RegionStress"])
+@pytest.mark.parametrize(
+    "option, message",
+    [
+        ({"keep_history": True}, "cannot continue from an earlier simulation"),
+        ({"changed_crystals": "soft"}, "cannot continue from an earlier simulation"),
+        ({"stress_error_tolerance": 0.01}, "initial_time_increment"),
+        ({"postprocessor": lambda outputs: outputs}, "output_times"),
+    ],
+)
+def test_errors_for_solver_options(name, option, message):
+    with pytest.raises(ValueError, match=f"^{name} .*{message}"):
+        make_region().run(make_model(name), **option)
+
+
+def test_errors_for_solver_settings():
+    law = Elastic(CUBIC)
+    with pytest.raises(ValueError, match="temperature_history"):
+        ShapeStress(tube, law, temperature_history=object())
+    with pytest.raises(ValueError, match="temperature_history"):
+        RegionStress(law, temperature_history=object())
+    with pytest.raises(ValueError, match="end_time"):
+        RegionStress(law, end_time=2.0)

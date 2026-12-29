@@ -37,7 +37,8 @@ class MaterialEncoder(json.JSONEncoder):
 
 def decoder_object_hook(dct):
     data = dct.get("data", None)
-    if data is None:
+    if data is None or not dct.keys() <= {"data", "type", "dims"}:
+        # not written by MaterialEncoder
         return dct
     data_type = dct.get("type", None)
     dims = dct.get("dims", None)

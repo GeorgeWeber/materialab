@@ -161,13 +161,12 @@ class GrainCoarseningModel(Model):
         if seed is not None:
             random.seed(seed)
         successful_flip_attempts = 0
+        energy = _get_energy(num_points, neighbors, num_neighbors, spin_field)
         recorded_energy = []
 
         for current_flip in range(num_flip_attempts):
             if record_frequency > 0 and current_flip % record_frequency == 0:
-                recorded_energy.append(
-                    _get_energy(num_points, neighbors, num_neighbors, spin_field)
-                )
+                recorded_energy.append(energy)
 
             sample_point = random.randrange(0, num_points, 1)
 
@@ -180,26 +179,18 @@ class GrainCoarseningModel(Model):
             # randrange excludes max_spin, matching the 0 to max_grain_id - 1
             # range used when the grain field is generated
             test_spin = random.randrange(0, max_spin)
-            neighbor_range = num_neighbors[sample_point]
-            current_energy = 0
-            test_energy = 0
-            for n in range(neighbor_range):
-                spin_to_check = spin_field[neighbors[sample_point, n]]
-                current_energy += spin_to_check != spin_field[sample_point]
-                test_energy += spin_to_check != test_spin
-
-            if test_energy <= current_energy:
+            energy_change = _get_energy_change(
+                sample_point, test_spin, neighbors, num_neighbors, spin_field
+            )
+            if (
+                energy_change <= 0
+                or kbTs > 0
+                and np.exp(-0.5 * energy_change / kbTs) * mobility_field[sample_point]
+                > probability_check
+            ):
                 spin_field[sample_point] = test_spin
                 successful_flip_attempts += 1
-            elif kbTs > 0:
-                # With kbTs = 0 a flip that raises the energy is never accepted
-                dE = 0.5 * (test_energy - current_energy)
-                if (
-                    np.exp(-dE / kbTs) * mobility_field[sample_point]
-                    > probability_check
-                ):
-                    spin_field[sample_point] = test_spin
-                    successful_flip_attempts += 1
+                energy += 2 * energy_change  # Each pair of neighbors counts twice
 
         return spin_field, successful_flip_attempts, recorded_energy
 
@@ -219,14 +210,13 @@ class GrainCoarseningModel(Model):
         if seed is not None:
             random.seed(seed)
         successful_flip_attempts = 0
+        energy = _get_energy(num_points, neighbors, num_neighbors, spin_field)
         recorded_energy = []
 
         for current_flip in range(num_flip_attempts):
 
             if record_frequency > 0 and current_flip % record_frequency == 0:
-                recorded_energy.append(
-                    _get_energy(num_points, neighbors, num_neighbors, spin_field)
-                )
+                recorded_energy.append(energy)
 
             sample_point = random.randrange(0, num_points, 1)
 
@@ -236,37 +226,26 @@ class GrainCoarseningModel(Model):
             if mobility_field[sample_point] < probability_check:
                 continue
 
-            neighbor_range = num_neighbors[sample_point]
-            eligible_spins = [
-                spin_field[neighbors[sample_point, n]] for n in range(neighbor_range)
-            ]
-            test_spin_idx = random.randrange(0, neighbor_range)
-            test_spin = eligible_spins[test_spin_idx]
+            test_neighbor = random.randrange(0, num_neighbors[sample_point])
+            test_spin = spin_field[neighbors[sample_point, test_neighbor]]
 
             # If new spin is previous spin, energy will be the same
             if test_spin == spin_field[sample_point]:
                 successful_flip_attempts += 1  # Not clear if this should count
                 continue
 
-            current_energy = 0
-            test_energy = 0
-            for n in range(neighbor_range):
-                spin_to_check = spin_field[neighbors[sample_point, n]]
-                current_energy += spin_to_check != spin_field[sample_point]
-                test_energy += spin_to_check != test_spin
-
-            if test_energy <= current_energy:
+            energy_change = _get_energy_change(
+                sample_point, test_spin, neighbors, num_neighbors, spin_field
+            )
+            if (
+                energy_change <= 0
+                or kbTs > 0
+                and np.exp(-0.5 * energy_change / kbTs) * mobility_field[sample_point]
+                > probability_check
+            ):
                 spin_field[sample_point] = test_spin
                 successful_flip_attempts += 1
-            elif kbTs > 0:
-                # With kbTs = 0 a flip that raises the energy is never accepted
-                dE = 0.5 * (test_energy - current_energy)
-                if (
-                    np.exp(-dE / kbTs) * mobility_field[sample_point]
-                    > probability_check
-                ):
-                    spin_field[sample_point] = test_spin
-                    successful_flip_attempts += 1
+                energy += 2 * energy_change  # Each pair of neighbors counts twice
 
         return spin_field, successful_flip_attempts, recorded_energy
 
@@ -296,11 +275,21 @@ def _get_neighbors(material, neighborhood_distance):
     )
     neighbors[distances == 0] = -1
     neighbors[np.isinf(distances)] = -1
-    neighbors = np.roll(neighbors, -1, axis=1)
-    distances = np.roll(distances, -1, axis=1)  # Not needed for this application
+    neighbors = np.roll(neighbors.astype(np.int32), -1, axis=1)
 
-    num_neighbors = np.sum(neighbors != -1, axis=1)
+    num_neighbors = np.sum(neighbors != -1, axis=1, dtype=np.int32)
     return neighbors, num_neighbors
+
+
+@jit(nopython=True)
+def _get_energy_change(sample_point, test_spin, neighbors, num_neighbors, spin_field):
+    spin = spin_field[sample_point]
+    energy_change = 0
+    for n in range(num_neighbors[sample_point]):
+        spin_to_check = spin_field[neighbors[sample_point, n]]
+        energy_change += (spin_to_check != test_spin) - (spin_to_check != spin)
+
+    return energy_change
 
 
 # This assumes that material has a grain, and will break if it does not

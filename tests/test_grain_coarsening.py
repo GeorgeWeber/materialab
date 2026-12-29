@@ -109,6 +109,30 @@ def test_get_energy():
     assert_array_equal(current_energy, expected_energy)
 
 
+@pytest.mark.parametrize("only_neighbors", [True, False])
+@pytest.mark.parametrize("neighborhood_distance", [np.sqrt(3), 2])
+def test_recorded_energy_is_energy_of_grains(only_neighbors, neighborhood_distance):
+    grain = np.random.default_rng(0).integers(0, 4, 216)
+    material = Material(dimensions=[6, 6, 6]).create_fields({"grain": grain})
+
+    def run(num_flip_attempts):
+        model = GrainCoarseningModel(
+            max_grain_id=4,
+            num_flip_attempts=num_flip_attempts,
+            neighborhood_distance=neighborhood_distance,
+            seed=1,
+            only_neighbors=only_neighbors,
+            record_frequency=100,
+            kbTs=1.0,
+        )
+        return model(material), model
+
+    recorded_energy = run(1000)[0].recorded_energy
+    energies = [calculate_potts_energy(*run(100 * i)) for i in range(10)]
+    assert_array_equal(recorded_energy, energies)
+    assert len(np.unique(recorded_energy)) > 5
+
+
 def test_calculate_potts_energy(model, material):
     current_energy = calculate_potts_energy(material, model)
     expected_energy = 14

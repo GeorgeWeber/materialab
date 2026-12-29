@@ -62,13 +62,9 @@ class GrainCoarseningModel(Model):
         except KeyError:
             temperature_field = np.ones(material.num_points, dtype=np.float32)
 
-        if hasattr(material, "neighbors") and hasattr(material, "num_neighbors"):
-            neighbors = material.neighbors
-            num_neighbors = material.num_neighbors
-        else:
-            neighbors, num_neighbors = _get_neighbors(
-                material, self.neighborhood_distance
-            )
+        neighbors, num_neighbors = _reuse_or_get_neighbors(
+            material, self.neighborhood_distance
+        )
 
         if callable(self.temperature_mobility_relationship):
             mobility_field = self.temperature_mobility_relationship(temperature_field)
@@ -114,6 +110,7 @@ class GrainCoarseningModel(Model):
         # Not a recommended way of attaching data to a Material - should be fields or state instead
         new_material.neighbors = neighbors
         new_material.num_neighbors = num_neighbors
+        new_material.neighborhood_distance = self.neighborhood_distance
         new_material.recorded_energy = recorded_energy
         new_material.successful_flip_attempts = successful_flip_attempts
 
@@ -244,6 +241,14 @@ class GrainCoarseningModel(Model):
         return spin_field, successful_flip_attempts, recorded_energy
 
 
+def _reuse_or_get_neighbors(material, neighborhood_distance):
+    # An earlier run leaves its neighbors on the material, which saves time if the
+    # distance is still the same
+    if getattr(material, "neighborhood_distance", None) == neighborhood_distance:
+        return material.neighbors, material.num_neighbors
+    return _get_neighbors(material, neighborhood_distance)
+
+
 def _get_neighbors(material, neighborhood_distance):
     points = material.extract(["x_id", "y_id", "z_id"])
     epsilon = 10 ** (-8)
@@ -264,11 +269,9 @@ def _get_neighbors(material, neighborhood_distance):
 
 # This assumes that material has a grain, and will break if it does not
 def calculate_potts_energy(material, model: GrainCoarseningModel):
-    if hasattr(material, "neighbors") and hasattr(material, "num_neighbors"):
-        neighbors = material.neighbors
-        num_neighbors = material.num_neighbors
-    else:
-        neighbors, num_neighbors = _get_neighbors(material, model.neighborhood_distance)
+    neighbors, num_neighbors = _reuse_or_get_neighbors(
+        material, model.neighborhood_distance
+    )
 
     num_points = material.num_points
     spin_field = material.extract("grain").astype(int)

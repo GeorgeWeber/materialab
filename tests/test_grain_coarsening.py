@@ -96,3 +96,30 @@ def test_calculate_potts_energy(model, material):
     current_energy = calculate_potts_energy(material, model)
     expected_energy = 14
     assert_array_equal(current_energy, expected_energy)
+
+
+def test_neighborhood_distance_changes_between_runs():
+    material = Material(dimensions=[6, 6, 6])
+    grains = np.random.default_rng(0).integers(0, 5, material.num_points)
+    material = material.create_fields({"grain": grains})
+    wide = GrainCoarseningModel(num_flip_attempts=0, neighborhood_distance=np.sqrt(3))
+    narrow = GrainCoarseningModel(
+        num_flip_attempts=2000, neighborhood_distance=1, seed=1
+    )
+    after_wide = wide(material)
+    assert calculate_potts_energy(after_wide, narrow) == calculate_potts_energy(
+        material, narrow
+    )
+    result = narrow(after_wide)
+    assert result.num_neighbors.max() == 6
+    assert_array_equal(result.extract("grain"), narrow(material).extract("grain"))
+
+
+def test_neighbors_are_kept_for_the_next_run(model, material, monkeypatch):
+    material = model(material)
+    # Looking for them again would raise an error
+    monkeypatch.setattr(
+        "materialite.models.grain_coarsening_model._get_neighbors", None
+    )
+    model(material)
+    calculate_potts_energy(material, model)

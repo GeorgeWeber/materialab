@@ -33,6 +33,8 @@ def _potts_monte_carlo_flips(
 
         neighbor_list = neighbors[voxel_idx]
         valid_neighbors = neighbor_list[neighbor_list != -1]
+        # Liquid and mushy neighbors still hold their pre-melt grain ids
+        valid_neighbors = valid_neighbors[voxel_status[valid_neighbors] == 3]
 
         if len(valid_neighbors) == 0:
             continue

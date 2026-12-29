@@ -10,6 +10,8 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+import copy
+
 import matplotlib.pyplot as plt
 import numba
 import numpy as np
@@ -70,6 +72,7 @@ class ConvolutionModel(Model):
         self.progress_bar = progress_bar
 
     def run(self, material, laser, temperature_label):
+        laser = laser._with_time_steps(material)
         self._initiate_temperature_simulation(material, laser, temperature_label)
         self._initiate_enthalpy_method()
         self._save_fields()
@@ -656,6 +659,7 @@ class LaserBeam:
         self.dt_short = self.dt_between_lines
 
         self.time_step = 0
+        self.dt_step = None
 
         self.goldak_prefactor = (
             6
@@ -724,6 +728,7 @@ class LaserBeam:
         self.beam_power = beam_power
         self.scan_number = scan_number
         self.layer_number = layer_number
+        self.dt_step = None
 
         if adjust_domain:
             # The path is still measured from the laser's own corner, so put the
@@ -846,6 +851,20 @@ class LaserBeam:
 
         return None
 
+    def _with_time_steps(self, material):
+        """The path as a model runs it, with the time spent at each point.
+
+        Trimming a path to the material works these out. For a path that was not
+        trimmed, return a copy that keeps every point where the laser is on and
+        waits between scans and layers in the same way. The path itself is left
+        as it was built.
+        """
+        if self.dt_step is not None:
+            return self
+        timed = copy.copy(self)
+        timed.adjust_beam_pathing_to_domain(material, np.inf)
+        return timed
+
     def plot_beam_path(self):
         fig, ax = plt.subplots(figsize=(10, 10))
         ax.plot(
@@ -948,6 +967,7 @@ class LaserBeam:
                 self.y_pos = y
                 self.z_pos = z
                 self.time = time
+                self.dt_step = np.diff(time, prepend=0.0)
                 self.beam_power = power
                 self.scan_number = scan
                 self.layer_number = layer

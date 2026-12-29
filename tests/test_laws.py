@@ -364,6 +364,19 @@ def test_shipped_model_obeys_its_laws(model, claims):
     check_laws(model, cases=3, **claims).assert_ok()
 
 
+def test_hexagonal_crystal_has_hexagonal_symmetry_and_not_cubic():
+    stiffness = Order4SymmetricTensor.from_transverse_isotropic_constants(
+        162e3, 92e3, 69e3, 181e3, 47e3
+    )
+    systems = SlipSystem.basal().concatenate(SlipSystem.prismatic())
+    model = ElasticViscoplastic(
+        stiffness, systems, 1.0, 20.0, 100.0, perfect_plasticity, None
+    )
+    check_laws(model, symmetry="hexagonal", plastic=True, cases=3).assert_ok()
+    claimed = check_laws(Elastic(stiffness), symmetry="cubic", only=["symmetry"])
+    assert claimed.failures == {"symmetry"}
+
+
 def test_armstrong_frederick_crystal_obeys_its_laws_up_to_solver_tolerance():
     model = crystal(
         armstrong_frederick, {"direct_hardening": 1000.0, "dynamic_recovery": 5.0}

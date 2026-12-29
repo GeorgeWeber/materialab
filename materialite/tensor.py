@@ -1680,11 +1680,9 @@ class Orientation:
 
     def __init__(self, rotation_matrix, dims=None):
         if isinstance(rotation_matrix, Orientation):
-            self.rotation_matrix = rotation_matrix.rotation_matrix.copy()
-            self.indices_str = rotation_matrix.indices_str
-            self.dims_str = rotation_matrix.dims_str
-            return
-        self.rotation_matrix = np.asarray(rotation_matrix)
+            dims = rotation_matrix.dims_str if dims is None else dims
+            rotation_matrix = rotation_matrix.rotation_matrix.copy()
+        self.rotation_matrix = np.asarray(rotation_matrix, dtype=np.float64)
         if dims is None:
             num_indices = len(self.rotation_matrix.shape) - 2
             dims = _default_dims(num_indices)
@@ -1775,12 +1773,13 @@ class Orientation:
             return len(self.rotation_matrix)
 
     def __iter__(self):
-        return OrientationIterator(self.rotation_matrix)
+        return OrientationIterator(self.rotation_matrix, self.dims_str[1:])
 
     def __getitem__(self, slice_):
 
         self._check_valid_slice(slice_)
-        components = self.rotation_matrix[slice_]
+        integers, others = Tensor._separate_integers(slice_)
+        components = self.rotation_matrix[integers][others]
 
         # Figure out which dimensions remain after slicing
         dims = self._get_remaining_dims(slice_)
@@ -1859,7 +1858,9 @@ class Orientation:
     def __setitem__(self, key, item):
         if not isinstance(item, Orientation):
             raise ValueError(f"tried to set Orientation with {type(item)}")
-        self.rotation_matrix[key] = item.rotation_matrix
+        integers, others = Tensor._separate_integers(key)
+        matrices = self.rotation_matrix[integers] if integers else self.rotation_matrix
+        matrices[others] = item.rotation_matrix
 
     @classmethod
     def identity(cls):
@@ -1921,7 +1922,7 @@ class Orientation:
         """
         euler_angles = np.asarray(euler_angles, dtype=np.float64)
         if in_degrees:
-            euler_angles *= np.pi / 180.0
+            euler_angles = euler_angles * np.pi / 180.0
 
         z1 = euler_angles[..., 0]
         x2 = euler_angles[..., 1]
@@ -2014,16 +2015,19 @@ class Orientation:
         Q = self.rotation_matrix
         n = self.shape
 
-        Q22_less_than_one = Q[..., 2, 2] < 1.0
-        Q22_equals_one = np.logical_not(Q22_less_than_one)
+        # Rounding can leave Q22 slightly above or below +/-1, so use sin(x2) to decide
+        # whether z1 and z3 can be told apart
+        Q22_default = np.hypot(Q[..., 0, 2], Q[..., 1, 2]) > 1e-8
+        Q22_equals_one = np.logical_and(~Q22_default, Q[..., 2, 2] > 0.0)
+        Q22_equals_negative_one = np.logical_and(~Q22_default, Q[..., 2, 2] <= 0.0)
 
-        Q22_greater_than_negative_one = Q[..., 2, 2] > -1.0
-        Q22_equals_negative_one = np.logical_not(Q22_greater_than_negative_one)
-
-        Q22_default = np.logical_and(Q22_less_than_one, Q22_greater_than_negative_one)
         z1 = np.arctan2(Q[..., 0, 2], -Q[..., 1, 2])
-        x2 = np.arccos(Q[..., 2, 2])
-        z3 = np.arctan2(Q[..., 2, 0], Q[..., 2, 1])
+        x2 = np.arccos(np.clip(Q[..., 2, 2], -1.0, 1.0))
+        # z3 from the first two rows and z1 is accurate even when sin(x2) is tiny
+        z3 = np.arctan2(
+            -np.cos(z1) * Q[..., 0, 1] - np.sin(z1) * Q[..., 1, 1],
+            np.cos(z1) * Q[..., 0, 0] + np.sin(z1) * Q[..., 1, 0],
+        )
         eulers_default = np.moveaxis(np.array([z1, x2, z3]), 0, -1)
 
         if np.all(Q22_default):
@@ -2071,11 +2075,8 @@ class Orientation:
         """
         Q = self.rotation_matrix
 
-        # Compute angle from trace: trace(Q) = 1 + 2*cos(θ)
+        # trace(Q) = 1 + 2*cos(θ)
         trace = self.trace.components
-
-        # Just letting AI do its thing below for now but there are better ways
-        angle = np.arccos(np.clip((trace - 1.0) / 2.0, -1.0, 1.0))
 
         # Extract axis from skew-symmetric part of Q
         # Q - Q^T = 2 * sin(θ) * K, where K is the skew-symmetric matrix of the axis
@@ -2083,6 +2084,9 @@ class Orientation:
         axis[..., 0] = Q[..., 2, 1] - Q[..., 1, 2]
         axis[..., 1] = Q[..., 0, 2] - Q[..., 2, 0]
         axis[..., 2] = Q[..., 1, 0] - Q[..., 0, 1]
+
+        # arctan2 stays accurate where arccos of the trace does not (θ ≈ 0 and θ ≈ π)
+        angle = np.arctan2(np.linalg.norm(axis, axis=-1), trace - 1.0)
 
         # Normalize axis (handle small angles where sin(θ) ≈ 0)
         sin_angle = np.sin(angle)
@@ -2110,12 +2114,12 @@ class Orientation:
 
             # Determine signs from off-diagonal elements
             # Q_ij = 2*k_i*k_j for i ≠ j when θ = π (Q is symmetric there, same as R)
-            diag_axis[..., 1] = np.where(
-                Q[..., 0, 1] < 0, -diag_axis[..., 1], diag_axis[..., 1]
-            )
-            diag_axis[..., 2] = np.where(
-                Q[..., 0, 2] < 0, -diag_axis[..., 2], diag_axis[..., 2]
-            )
+            # Use the row of the largest component, because the others can be zero
+            largest = np.argmax(diag_axis, axis=-1)[..., np.newaxis, np.newaxis]
+            row = np.take_along_axis(Q + np.eye(3), largest, axis=-2)[..., 0, :]
+            diag_axis = np.where(row < 0, -diag_axis, diag_axis)
+            # k and -k are the same rotation when θ = π, so choose k_0 >= 0
+            diag_axis = np.where(diag_axis[..., :1] < 0, -diag_axis, diag_axis)
 
             axis = np.where(near_pi[..., np.newaxis], diag_axis, axis)
 
@@ -2193,9 +2197,10 @@ class Orientation:
 
 
 class OrientationIterator:
-    def __init__(self, rotation_matrix):
+    def __init__(self, rotation_matrix, dims=None):
         self.idx = 0
         self.rotation_matrix = rotation_matrix
+        self.dims = dims
 
     def __iter__(self):
         return self
@@ -2203,7 +2208,7 @@ class OrientationIterator:
     def __next__(self):
         self.idx += 1
         try:
-            return Orientation(self.rotation_matrix[self.idx - 1])
+            return Orientation(self.rotation_matrix[self.idx - 1], self.dims)
         except IndexError:
             self.idx = 0
             raise StopIteration

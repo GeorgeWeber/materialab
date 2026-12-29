@@ -10,7 +10,9 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+import copy
 import random
+import warnings
 
 import cupy as cp
 import cupyx.scipy.ndimage
@@ -23,9 +25,37 @@ from scipy.interpolate import RegularGridInterpolator
 from tqdm import trange
 
 from materialite import Material
+from materialite.tensor import Orientation
 
 
 class ConvolutionMicrostructureGPUModel(Model):
+    """
+    Coupled temperature and microstructure model for laser scanning (GPU).
+
+    Notes
+    -----
+    ``z_range`` sets the depth of the thermal window. Each step, heat conduction
+    is solved only in a window that extends ``z_range`` voxels below the current
+    layer. This is what keeps the run time down, so the window is normally
+    shallower than the domain.
+
+    - ``z_range`` is in voxels. The physical depth is ``z_range`` times the voxel
+      size: the default of 30 is 150 um at a 5 um voxel. If the voxel size
+      changes, scale ``z_range`` to keep the same physical depth (30 at 5 um
+      becomes 60 at 2.5 um).
+    - The window starts just below the current layer and extends ``z_range``
+      voxels down, or to the bottom of the domain if that is closer. With the
+      layer at voxel 20 and ``z_range`` = 30, the window is the 20 voxels below
+      the layer. Voxels at or above the current layer are not in the window.
+    - The bottom of the window reflects heat. Over a long run, heat that would
+      diffuse deeper stays in the window, so the material runs warmer than it
+      would with a deeper window. To see how much this matters for a result,
+      repeat the run with a larger ``z_range``.
+    - A warning is issued at the start of a run if the window is shallower than
+      about twice the depth heat penetrates while the beam passes, because the
+      reflection then affects the melt pool itself.
+    """
+
     def __init__(
         self,
         auto_assign_fields=False,
@@ -54,13 +84,17 @@ class ConvolutionMicrostructureGPUModel(Model):
         seed=None,
         record_frequency=0,  # 0 = do not record the Potts energy (it is not returned)
         kbTs=0.00000001,
-        Q=128312.1,
+        Q=285000.0,
         orientations=[],
         a_dendrite=1.09 * 10 ** (-10),
         b_dendrite=5.23,
         K_MC=0.27695,
         K_0=0.2994,
         number_additional_flips=1,
+        nucleation_density=0.0,  # nucleation sites per m^3; 0 = no nucleation
+        nucleation_undercooling=0.0,  # mean undercooling at which a site nucleates [K]
+        nucleation_undercooling_std=0.0,  # its standard deviation from site to site [K]
+        texture_selection_exponent=0.0,  # 0 = alignment does not weight the choice
         progress_bar=False,
     ):
         self.save_frequency = save_frequency
@@ -94,6 +128,10 @@ class ConvolutionMicrostructureGPUModel(Model):
         self.K_MC = K_MC
         self.K_0 = K_0
         self.number_additional_flips = number_additional_flips
+        self.nucleation_density = nucleation_density
+        self.nucleation_undercooling = nucleation_undercooling
+        self.nucleation_undercooling_std = nucleation_undercooling_std
+        self.texture_selection_exponent = texture_selection_exponent
         self.a_dendrite = a_dendrite
         self.b_dendrite = b_dendrite
 
@@ -105,6 +143,7 @@ class ConvolutionMicrostructureGPUModel(Model):
                 "This model melts material, but can't tell its memory where. Remove the field 'memory'."
             )
         self._clear_gpu_fields()
+        laser = laser._with_time_steps(material)
         self._check_orientations(material, spin_label)
         if self.seed is not None:
             # Seed once per run, rather than at every call of the flip functions
@@ -141,14 +180,26 @@ class ConvolutionMicrostructureGPUModel(Model):
         return new_material
 
     def _check_orientations(self, material, spin_label):
-        # Every spin value (including the random spins outside the original
-        # domain) is used as an index into the orientations
         if not hasattr(self.orientations, "euler_angles"):
             raise ValueError(
                 "orientations must be an Orientation with one entry per spin value"
             )
+
+        # Spin 0 marks liquid, so a grain numbered 0 would never be treated as solid
+        spins = material.extract(spin_label)
+        num_zero_spins = int(np.count_nonzero(spins == 0))
+        if num_zero_spins > 0:
+            raise ValueError(
+                f"{num_zero_spins} points have spin 0, which this model reserves for "
+                "liquid. Renumber the grains so the smallest spin is 1 (orientations "
+                "are indexed by spin), or, if the material came from an earlier run, "
+                "let that run finish solidifying."
+            )
+
+        # Every spin value (including the random spins outside the original
+        # domain) is used as an index into the orientations
         num_orientations = self.orientations.euler_angles.shape[0]
-        largest_spin = max(self.max_spin - 1, int(material.extract(spin_label).max()))
+        largest_spin = max(self.max_spin - 1, int(spins.max()))
         if largest_spin >= num_orientations:
             raise ValueError(
                 f"Spin values go up to {largest_spin}, but only {num_orientations} "
@@ -157,13 +208,8 @@ class ConvolutionMicrostructureGPUModel(Model):
         return None
 
     def _initiate_microstructure_simulation(self, material, spin_label):
-        if hasattr(material, "neighbors") and hasattr(material, "num_neighbors"):
-            self.neighbors = material.neighbors
-            self.num_neighbors = material.num_neighbors
-        else:
-            self.neighbors, self.num_neighbors, self.neighbor_distances = (
-                _get_neighbors(material, self.neighborhood_distance)
-            )
+        # The neighbor table of the active window is built in _update_z_domain
+        self._neighbor_table_shape = None
 
         # Create mobility array
         mobility_temp = cp.copy(self._temperature.super_set)
@@ -171,6 +217,10 @@ class ConvolutionMicrostructureGPUModel(Model):
             self._temperature.super_set, self.melt_temperature, self.Q
         )
         self._mobility = Field(self.domain, mobility_temp)
+        # CPU copy of the mobility of the active window, for the flip kernel
+        self._mobility_on_cpu = np.empty(0)
+        # Fraction of a flip attempt carried from one time step to the next
+        self._flip_attempts_carried = 0.0
 
         # Create spin array
         original_spin_field = (
@@ -206,15 +256,71 @@ class ConvolutionMicrostructureGPUModel(Model):
             self.domain, cp.zeros(self._temperature.super_set.shape)
         )
 
-        # Get neighbors for super-set
-        (
-            self.super_neighbors,
-            self.super_num_neighbors,
-            self.super_neighbor_distances,
-        ) = _get_neighbors(material_temp, self.neighborhood_distance)
-
-        self.euler_angles = self.orientations.euler_angles
+        self._initiate_nucleation()
+        self.euler_angles = self._all_orientations.euler_angles
         return None
+
+    def _initiate_nucleation(self):
+        # Each voxel is a nucleation site with probability density * voxel volume.
+        # A site holds the spin of the grain it would start (0 = not a site). During
+        # the run that grain has a spin of its own, after the ones supplied, and its
+        # own undercooling at which it nucleates
+        self._all_orientations = self.orientations
+        self._num_nucleation_sites = 0
+        if self.nucleation_density <= 0:
+            return None
+
+        # Not the random numbers that filled the spins outside the original domain
+        seed = None if self.seed is None else self.seed + 1
+        self._nucleation_rng = np.random.default_rng(seed)
+        shape = self._spin.super_set.shape
+        site_probability = self.nucleation_density * self.dx**3
+        is_site = self._nucleation_rng.random(shape) < site_probability
+        num_sites = int(np.count_nonzero(is_site))
+        if num_sites == 0:
+            return None
+
+        self._num_nucleation_sites = num_sites
+        self._first_nucleus_spin = self.orientations.rotation_matrix.shape[0]
+        self._nucleus_spin = np.zeros(shape, dtype=int)
+        self._nucleus_spin[is_site] = self._first_nucleus_spin + np.arange(num_sites)
+        self._nucleation_undercoolings = self._nucleation_rng.normal(
+            self.nucleation_undercooling, self.nucleation_undercooling_std, num_sites
+        )
+        # Its orientation is that of a supplied spin drawn at random (never 0, which
+        # marks liquid), so the returned material needs no orientations but those
+        self._nucleus_supplied_spin = self._nucleation_rng.integers(
+            1, self._first_nucleus_spin, num_sites
+        )
+        supplied = self.orientations.rotation_matrix
+        self._all_orientations = Orientation(
+            np.concatenate([supplied, supplied[self._nucleus_supplied_spin]]),
+            self.orientations.dims_str,
+        )
+        return None
+
+    def _split_nucleated_spins(self, spins):
+        # Returns the spins with each nucleated grain given the supplied spin whose
+        # orientation it has, and the origin of the grain of each voxel: the number
+        # of its nucleation site (above 0), or 0 for a grain of the starting material.
+        # Values below 0 are kept free for other origins
+        origin = np.zeros(spins.shape, dtype=int)
+        if self._num_nucleation_sites == 0:
+            return spins, origin
+        is_nucleated = spins >= self._first_nucleus_spin
+        site = spins[is_nucleated].astype(int) - self._first_nucleus_spin
+        origin[is_nucleated] = site + 1
+        spins = spins.copy()
+        spins[is_nucleated] = self._nucleus_supplied_spin[site]
+        return spins, origin
+
+    def _add_grain_origin(self, material, spin_label):
+        # Gives each nucleated grain its supplied spin, in the material and in the
+        # saved history, and adds the field "grain_origin"
+        spins, origin = self._split_nucleated_spins(material.extract(spin_label))
+        for step, frame in self.spin_history.items():
+            self.spin_history[step] = self._split_nucleated_spins(frame)[0]
+        return material.create_fields({spin_label: spins, "grain_origin": origin})
 
     def _take_microstructure_time_step(self):
         # Update mobility
@@ -222,30 +328,41 @@ class ConvolutionMicrostructureGPUModel(Model):
             self._temperature.sub_set[:, :, :], self.melt_temperature, self.Q
         )
 
-        num_flips = int(
-            self.dx**2
-            * self.K_MC
-            / self.K_0
-            * np.exp(self.Q / 8.314 / self.melt_temperature)
-            * self._mobility.sub_set.size
+        # Monte Carlo sweeps per second at the melt temperature (Rodgers et al. 2021,
+        # Eq. 16); one sweep is one flip attempt per site
+        sweeps_per_second = (
+            self.K_0
+            / (self.dx**2 * self.K_MC)
+            * np.exp(-self.Q / 8.314 / self.melt_temperature)
         )
+        # Attempts for this time step; the fraction left over goes to the next step
+        attempts = (
+            self._mobility.sub_set.size * float(self.dt) * sweeps_per_second
+            + self._flip_attempts_carried
+        )
+        num_flips = int(attempts)
+        self._flip_attempts_carried = attempts - num_flips
+
+        # Send the mobility into the same CPU array at every step: allocating a new
+        # array of the window's size each time costs more than the transfer. The
+        # array is in page-locked memory, which the GPU copies into faster
+        if self._mobility_on_cpu.shape != self._mobility.sub_set.shape:
+            self._mobility_on_cpu = cupyx.empty_pinned(self._mobility.sub_set.shape)
+        cp.asnumpy(self._mobility.sub_set, out=self._mobility_on_cpu)
 
         # Flip sites based on number of steps
         domain_size = self._spin.sub_set.size
-        new_spin_vector, successful_flip_attempts, recorded_energy = (
-            self._do_neighbor_flips(
-                self._spin.sub_vector,
-                cp.asnumpy(self._mobility.sub_set).reshape(domain_size),
-                self.sub_neighbors,
-                self.sub_num_neighbors,
-                num_flips,
-                domain_size,
-                self.seed,
-                self.record_frequency,
-                self.kbTs,
-            )
+        # The kernel changes the spins in place
+        self._do_neighbor_flips(
+            self._spin.sub_vector,
+            self._mobility_on_cpu.reshape(domain_size),
+            self.sub_neighbors,
+            self.sub_num_neighbors,
+            num_flips,
+            domain_size,
+            self.record_frequency,
+            self.kbTs,
         )
-        self._spin.sub_vector[:] = new_spin_vector
 
         return None
 
@@ -253,18 +370,14 @@ class ConvolutionMicrostructureGPUModel(Model):
     @numba.jit(nopython=True)
     def _do_specified_site_flips(
         spin_field,
-        mobility_field,
         neighbors,
         num_neighbors,
         num_points,
-        seed,
         record_frequency,
         kbTs,
         site_ids,
         num_attempts,
     ):
-        if seed is not None:
-            random.seed(seed)
         successful_flip_attempts = 0
 
         # Loop over sites that need flip attempts
@@ -282,6 +395,10 @@ class ConvolutionMicrostructureGPUModel(Model):
                     potential_spin = spin_field[neighbors[sample_point, n]]
                     if potential_spin != 0:
                         eligible_spins.append(potential_spin)
+
+                # With no solid neighbor there is nothing to flip to: skip the site
+                if len(eligible_spins) == 0:
+                    break
 
                 test_spin_idx = random.randrange(0, len(eligible_spins))
                 test_spin = eligible_spins[test_spin_idx]
@@ -311,12 +428,9 @@ class ConvolutionMicrostructureGPUModel(Model):
         num_neighbors,
         num_monte_carlo_attempts,
         num_points,
-        seed,
         record_frequency,
         kbTs,
     ):
-        if seed is not None:
-            random.seed(seed)
         successful_flip_attempts = 0
         recorded_energy = []
 
@@ -366,7 +480,8 @@ class ConvolutionMicrostructureGPUModel(Model):
             if test_energy <= current_energy:
                 spin_field[sample_point] = test_spin
                 successful_flip_attempts += 1
-            else:
+            elif kbTs > 0:
+                # With kbTs = 0 a flip that raises the energy is never accepted
                 dE = 0.5 * (test_energy - current_energy)
                 if (
                     np.exp(-dE / kbTs) * mobility_field[sample_point]
@@ -408,6 +523,15 @@ class ConvolutionMicrostructureGPUModel(Model):
             indices_3d_to_1d(new_liquid_sites, domain_shape)
         )
 
+        # Update sites that are newly liquid to have a spin of 0
+        self._spin.sub_vector[new_liquid_1D_sites] = 0
+        # A site that melts again starts its capture distance from zero
+        self._grab_distance.sub_vector[new_liquid_1D_sites] = 0.0
+
+        # With no mushy site there is nothing to solidify in this step
+        if current_mushy_1D_sites.size == 0:
+            return None
+
         # Get temperature and temperature gradients of 1D sites
         dT = cp.gradient(self._temperature.sub_set, self.dx, edge_order=2)
         dTdx = dT[0]
@@ -425,17 +549,14 @@ class ConvolutionMicrostructureGPUModel(Model):
         # Calculate undercooling at local 1D sites
         undercooling = self.melt_temperature - T_mushy_1D
 
-        # Update sites that are newly liquid to have a spin of 0
-        self._spin.sub_vector[new_liquid_1D_sites] = 0
-
         new_spins, new_grab_distances, new_solid_status, successfully_solidified = (
             self._determine_solidifying_sites(
                 current_mushy_1D_sites,
                 self.sub_num_neighbors,
                 self.sub_neighbors,
-                np.copy(self._spin.sub_vector),
+                self._spin.sub_vector,
                 self.sub_neighbor_distances,
-                np.copy(self._grab_distance.sub_vector),
+                self._grab_distance.sub_vector,
                 undercooling,
                 self.euler_angles,
                 dTdx_mushy_1D,
@@ -446,9 +567,22 @@ class ConvolutionMicrostructureGPUModel(Model):
                 rotation_matrix,
                 self.a_dendrite,
                 self.b_dendrite,
+                float(self.dt),
                 self.dx,
+                float(self.texture_selection_exponent),
             )
         )
+
+        if self._num_nucleation_sites > 0:
+            self._nucleate_sites(
+                current_mushy_1D_sites,
+                domain_shape,
+                undercooling,
+                new_spins,
+                new_grab_distances,
+                new_solid_status,
+                successfully_solidified,
+            )
 
         self._spin.sub_vector[current_mushy_1D_sites] = new_spins
         self._grab_distance.sub_vector[current_mushy_1D_sites] = new_grab_distances
@@ -459,22 +593,50 @@ class ConvolutionMicrostructureGPUModel(Model):
         domain_size = self._spin.sub_set.size
 
         if (site_ids.size > 0) and (self.number_additional_flips != 0):
-            new_spin_vector, successful_flip_attempts = self._do_specified_site_flips(
-                np.copy(self._spin.sub_vector),
-                cp.asnumpy(self._mobility.sub_set).reshape(domain_size),
+            # The kernel changes the spins in place
+            self._do_specified_site_flips(
+                self._spin.sub_vector,
                 self.sub_neighbors,
                 self.sub_num_neighbors,
                 domain_size,
-                self.seed,
                 self.record_frequency,
                 self.kbTs,
                 site_ids,
                 self.number_additional_flips,
             )
 
-            if successful_flip_attempts > 0:
-                self._spin.sub_vector[:] = new_spin_vector
+        return None
 
+    def _nucleate_sites(
+        self,
+        mushy_sites,
+        domain_shape,
+        undercooling,
+        new_spins,
+        new_grab_distances,
+        new_solid_status,
+        successfully_solidified,
+    ):
+        # Spin of the grain each mushy site would start; 0 where it is not a site
+        ix, iy, iz = np.unravel_index(mushy_sites, domain_shape)
+        nucleus_spins = self._nucleus_spin[ix, iy, iz + self.domain.z_sub_adjustment[0]]
+        is_site = nucleus_spins > 0
+        needed_undercooling = self._nucleation_undercoolings[
+            nucleus_spins[is_site] - self._first_nucleus_spin
+        ]
+
+        # A site nucleates once its undercooling reaches the value drawn for it
+        nucleates = np.zeros(mushy_sites.size, dtype=bool)
+        nucleates[is_site] = undercooling[is_site] >= needed_undercooling
+        # A site that was also captured in this step: a coin flip decides
+        both = nucleates & successfully_solidified
+        nucleates[both] = self._nucleation_rng.random(np.count_nonzero(both)) < 0.5
+
+        new_spins[nucleates] = nucleus_spins[nucleates]
+        new_grab_distances[nucleates] = 0.0
+        new_solid_status[nucleates] = 0  # solid
+        # No smoothing flip for a new grain: it would usually be flipped to a neighbour
+        successfully_solidified[nucleates] = False
         return None
 
     @staticmethod
@@ -496,7 +658,9 @@ class ConvolutionMicrostructureGPUModel(Model):
         rotation_matrix,
         a_dendrite,
         b_dendrite,
+        dt,
         grab_distance,
+        texture_selection_exponent=0.0,
     ):
 
         max_size = 27
@@ -524,8 +688,9 @@ class ConvolutionMicrostructureGPUModel(Model):
 
             # If a neighbor is not zero, will be more than 0
             if np.sum(current_neighbors_spins) > 0:
-                grab_vector[current_site] += a_dendrite * (
-                    undercooling[i] ** b_dendrite
+                # Tip speed a * undercooling^b [m/s], times the duration of the step
+                grab_vector[current_site] += (
+                    a_dendrite * undercooling[i] ** b_dendrite * dt
                 )
                 current_distance = grab_vector[current_site]
 
@@ -567,7 +732,9 @@ class ConvolutionMicrostructureGPUModel(Model):
                             # Append to possible spins and relative probabilities
                             # which is weighted by misorientation distance
                             eligible_new_spins[count] = neighbor_spin
-                            relative_probability[count] = misorientation_distance**1
+                            relative_probability[count] = (
+                                misorientation_distance**texture_selection_exponent
+                            )
                             count += 1
 
                     if count == 0:
@@ -577,8 +744,19 @@ class ConvolutionMicrostructureGPUModel(Model):
                         new_solidification_status[i] = 1
                     else:
                         # Site successfully solidified
-                        # Can uses relative probability below
-                        solidified_spin = np.random.choice(eligible_new_spins[:count])
+                        if texture_selection_exponent == 0:
+                            # Every eligible neighboring voxel has the same chance
+                            solidified_spin = np.random.choice(
+                                eligible_new_spins[:count]
+                            )
+                        else:
+                            # Each eligible neighboring voxel is chosen by its weight
+                            solidified_spin = numba_weighted_random_choice(
+                                eligible_new_spins[:count],
+                                relative_probability[:count],
+                                1,  # size
+                                0,  # seed, which the function does not use
+                            )[0]
 
                         new_spins[i] = solidified_spin
                         successfully_solidified[i] = True
@@ -687,6 +865,14 @@ class ConvolutionMicrostructureGPUModel(Model):
         return None
 
     def _initiate_temperature_simulation(self, material, laser, temperature_label):
+        # The model uses the x spacing for all three directions
+        spacing = np.asarray(material.spacing, dtype=float)
+        if not np.allclose(spacing, spacing[0], rtol=1e-9, atol=0.0):
+            raise ValueError(
+                f"The voxel spacing is {spacing.tolist()}, but this model needs cubic "
+                "voxels. Use a Material with the same spacing in x, y and z."
+            )
+
         if self.auto_assign_fields:
             material = material.create_uniform_field(
                 temperature_label, self.initial_temperature
@@ -711,6 +897,8 @@ class ConvolutionMicrostructureGPUModel(Model):
         self.dx = material.spacing[0]
         self.origin = material.origin
         self.voxel_volume = np.prod(material.spacing)
+        self._warn_if_z_range_is_shallow(material, laser)
+
         self.time = 0.0
         self.previous_time = 0.0
         self.time_step = 0
@@ -729,12 +917,12 @@ class ConvolutionMicrostructureGPUModel(Model):
         if self.num_steps < self.time_steps:
             print("Too many steps. Adjusting total time steps to ", self.num_steps)
 
-        if self.save_history:
-            self.temperature_history = {}
-            self.phase_history = {}
-            self.spin_history = {}
-            self.dt_history = {}
-            self.time_history = {}
+        # Empty when save_history is off, so nothing from an earlier run is left
+        self.temperature_history = {}
+        self.phase_history = {}
+        self.spin_history = {}
+        self.dt_history = {}
+        self.time_history = {}
 
         return None
 
@@ -930,6 +1118,19 @@ class ConvolutionMicrostructureGPUModel(Model):
                 )
             }
         )
+        if self.nucleation_density > 0:
+            new_material = self._add_grain_origin(new_material, spin_label)
+
+        # Spin 0 marks a site that is still liquid or mushy
+        num_not_solid = int(np.count_nonzero(new_material.extract(spin_label) == 0))
+        if num_not_solid > 0:
+            warnings.warn(
+                f"{num_not_solid} points had not solidified when the run ended and are "
+                "returned with spin 0. To let the melt pool solidify, add time with the "
+                "laser off at the end of the path (for example a longer "
+                "time_between_scans).",
+                UserWarning,
+            )
 
         new_material.state["temperature_history"] = self.temperature_history
         new_material.state["phase_history"] = self.phase_history
@@ -983,11 +1184,15 @@ class ConvolutionMicrostructureGPUModel(Model):
         if self.enthalpy_method:
             self._enthalpy._update_sub_set()
 
-        # For neighbors
-        self.sub_material = Material(self._x.sub_set.shape)
-        self.sub_neighbors, self.sub_num_neighbors, self.sub_neighbor_distances = (
-            _get_neighbors(self.sub_material, self.neighborhood_distance)
-        )
+        # For neighbors: the table depends only on the shape of the window
+        if self._neighbor_table_shape != self._x.sub_set.shape:
+            self.sub_material = Material(self._x.sub_set.shape)
+            (
+                self.sub_neighbors,
+                self.sub_num_neighbors,
+                self.sub_neighbor_distances,
+            ) = _get_neighbors(self.sub_material, self.neighborhood_distance)
+            self._neighbor_table_shape = self._x.sub_set.shape
 
         # Relate 1D index in 3D coordinates
         self.index_neighbor_relation = cp.arange(
@@ -999,6 +1204,32 @@ class ConvolutionMicrostructureGPUModel(Model):
             self._x.sub_set.size
         )
 
+        return None
+
+    def _warn_if_z_range_is_shallow(self, material, laser):
+        dx = material.spacing[0]
+        # The window is the z_range voxels below the current layer, cut off at
+        # the bottom of the domain. Use the highest layer in the path.
+        top_layer = int(np.round((np.max(laser.z_pos) - material.origin[2]) / dx))
+        top_layer = min(top_layer, material.dimensions[2])
+        if self.z_range >= top_layer:
+            return None  # the window reaches the bottom of the domain
+
+        window_depth = self.z_range * dx
+        beam_diameter = 2 * max(laser.beam_x_radius, laser.beam_y_radius)
+        transit_time = beam_diameter / laser.laser_velocity
+        required_depth = 2 * np.sqrt(4 * self.thermal_diffusivity * transit_time)
+
+        if window_depth < required_depth:
+            suggested = min(int(np.ceil(required_depth / dx)), top_layer)
+            warnings.warn(
+                f"z_range={self.z_range} voxels gives a thermal window "
+                f"{window_depth * 1e6:.0f} um deep, but heat penetrates about "
+                f"{required_depth * 1e6:.0f} um while the beam passes. The window "
+                "bottom reflects heat, so the melt pool will run hot. "
+                f"Use z_range >= {suggested}.",
+                UserWarning,
+            )
         return None
 
 
@@ -1385,6 +1616,7 @@ class LaserBeam:
         self.dt_short = self.dt_between_lines
 
         self.time_step = 0
+        self.dt_step = None
 
         self.goldak_prefactor = (
             6
@@ -1453,6 +1685,7 @@ class LaserBeam:
         self.beam_power = beam_power
         self.scan_number = scan_number
         self.layer_number = layer_number
+        self.dt_step = None
 
         if adjust_domain:
             # The path is still measured from the laser's own corner, so put the
@@ -1575,6 +1808,20 @@ class LaserBeam:
 
         return None
 
+    def _with_time_steps(self, material):
+        """The path as a model runs it, with the time spent at each point.
+
+        Trimming a path to the material works these out. For a path that was not
+        trimmed, return a copy that keeps every point where the laser is on and
+        waits between scans and layers in the same way. The path itself is left
+        as it was built.
+        """
+        if self.dt_step is not None:
+            return self
+        timed = copy.copy(self)
+        timed.adjust_beam_pathing_to_domain(material, np.inf)
+        return timed
+
     def plot_beam_path(self):
         fig, ax = plt.subplots(figsize=(10, 10))
         ax.plot(
@@ -1623,10 +1870,17 @@ class LaserBeam:
         )
 
     def _gaussian_beam(self, x, y, z):
+        # x, y and z are a regular 3D grid: x changes only along the first axis, y
+        # along the second and z along the third. Each term is worked out along
+        # its own axis and the sum fills the grid, which takes far fewer passes
+        # over the grid than working out every term at every point
+        x_offset = x[:, :1, :1] - self.x_pos[self.time_step]
+        y_offset = y[:1, :, :1] - self.y_pos[self.time_step]
+        z_offset = z[:1, :1, :] - self.z_pos[self.time_step]
         return cp.exp(
-            -2 * ((x - self.x_pos[self.time_step]) ** 2) / self.beam_x_radius**2
-            + -2 * ((y - self.y_pos[self.time_step]) ** 2) / self.beam_y_radius**2
-            + -2 * ((z - self.z_pos[self.time_step]) ** 2) / self.beam_z_radius**2
+            -2 * x_offset**2 / self.beam_x_radius**2
+            + -2 * y_offset**2 / self.beam_y_radius**2
+            + -2 * z_offset**2 / self.beam_z_radius**2
         )
 
     def heat_input(self, x, y, z, voxel_volume=None):
@@ -1677,6 +1931,7 @@ class LaserBeam:
                 self.y_pos = y
                 self.z_pos = z
                 self.time = time
+                self.dt_step = np.diff(time, prepend=0.0)
                 self.beam_power = power
                 self.scan_number = scan
                 self.layer_number = layer
@@ -2059,7 +2314,8 @@ class LaserScan:
     def generate_path_points(
         self, x_start, y_start, z, time_start, xy_coord_type="global"
     ):
-        path_points = np.arange(0, self._distance + self._path_step, self._path_step)
+        # As many points as num_points, so every array of the line has the same length
+        path_points = np.arange(self.num_points) * self._path_step
         self._rotate_and_shift_path_points(path_points, x_start, y_start, xy_coord_type)
         self._generate_time_points(time_start)
         self.z_points = z * np.ones((self.num_points,))

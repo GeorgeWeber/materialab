@@ -194,20 +194,29 @@ def test_two_runs_equal_one_run_with_heating(material):
         assert_allclose(a, b, atol=tolerance)
 
 
-def test_new_material_expands_like_the_rest(material):
+def test_heat_after_new_material(material):
     expansion = Order2SymmetricTensor.identity() * 1.2e-5
     model = crystal(thermal_expansion_coefficients=expansion)
     temperature_history = TemperatureHistory(
         Scalar(np.tile([0.0, 400.0], (216, 1)), "pt"), np.array([0.0, 0.004])
     )
     heat = {"temperature_history": temperature_history}
-    result = material.run(pull(model, 0.002, **heat), remember=True)
-    result = forget(result, np.arange(216) < 100)
-    for start_time in (0.002, 0.003):
-        result = result.run(pull(model, start_time + 0.001, start_time, **heat))
-        expected = expansion.components * 100.0e3 * (start_time + 0.001)
-        thermal_strains = result.extract("thermal_strain").components
-        assert_allclose(thermal_strains, np.tile(expected, (216, 1)), atol=1.0e-12)
+    is_new = np.arange(216) < 108
+    first = material.run(pull(model, 0.002, **heat), remember=True)
+    first = forget(first, is_new)
+    half = first.run(pull(model, 0.003, 0.002, **heat), **TIGHT)
+    two = half.run(pull(model, 0.004, 0.003, **heat), **TIGHT)
+    one = first.run(pull(model, 0.004, 0.002, **heat), **TIGHT)
+    for label, tolerance in [("stress", 0.01), ("thermal_strain", 1.0e-12)]:
+        a, b = (m.extract(label).components for m in (one, two))
+        assert_allclose(a, b, atol=tolerance)
+
+    # New material expands like the rest, and has no stress in its present shape
+    expected = np.tile(expansion.components * 400.0, (216, 1))
+    assert_allclose(one.extract("thermal_strain").components, expected, atol=1.0e-12)
+    start = first.run(pull(model, 0.002 + 1.0e-8, 0.002, **heat))
+    stresses = [m.extract("stress").components[is_new, 2] for m in (first, start)]
+    assert np.abs(stresses[1]).max() < 0.2 * np.abs(stresses[0]).min()
 
 
 @pytest.mark.parametrize("make_model", [crystal, isotropic])
@@ -411,6 +420,13 @@ def test_error_if_constitutive_model_does_not_fit(material):
     first = material.run(pull(crystal(), 0.001), remember=True)
     with pytest.raises(ValueError, match="another constitutive model at every point"):
         first.run(pull(isotropic(), 0.001))
+
+    class AnotherModel(Elastic):
+        pass
+
+    first = material.run(pull(Elastic(STIFFNESS)), remember=True)
+    with pytest.raises(ValueError, match="another constitutive model at every point"):
+        first.run(pull(AnotherModel(STIFFNESS)))
 
     class NoMemory(Elastic):
         @property

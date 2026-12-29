@@ -310,10 +310,26 @@ class RosenthalSolidificationModel(Model):
                     old_laser_z = laser_z
 
                 track_temperature = self._get_temperature(track_positions, *laser)
+                temperature = _LazyTemperature(self, positions, laser)
+                update_voxels = True
+            else:
+                # While the laser is off, metal that is still liquid or mushy goes on
+                # freezing. Such metal is all in the track of the last scan
+                update_voxels = np.any((voxel_status == 1) | (voxel_status == 2))
+                if update_voxels:
+                    track_temperature, temperature = (
+                        Scalar(self.initial_temperature * np.ones(n), dims="p")
+                        for n in (len(track_indices), material.num_points)
+                    )
+
+            if update_voxels:
                 voxel_status = self._update_liquid_and_mushy_voxels(
                     voxel_status, track_temperature, track_indices
                 )
-                melted[track_indices] |= voxel_status[track_indices] == 2
+                liquid_indices = track_indices[voxel_status[track_indices] == 2]
+                melted[liquid_indices] = True
+                # Growth into a voxel starts over when it melts again
+                capture_distances[liquid_indices] = 0.0
                 voxel_status, grain_ids, capture_distances, new_solid_indices = (
                     self._solidify_voxels(
                         voxel_status,
@@ -338,7 +354,6 @@ class RosenthalSolidificationModel(Model):
 
                 eligible_mask[track_indices] = voxel_status[track_indices] == 3
 
-                temperature = _LazyTemperature(self, positions, laser)
                 grain_ids = self._coarsen_microstructure(
                     deposited_status, grain_ids, temperature, neighbors, eligible_mask
                 )

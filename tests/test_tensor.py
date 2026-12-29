@@ -1213,6 +1213,30 @@ def test_cross_product(vectors, vectors_p, vectors_s, vector):
     assert vectors_p.cross(vectors_s).dims_str == "ps"
 
 
+@pytest.mark.parametrize("dim", ["k", "l", "o"])
+def test_products_with_custom_dimension_names(dim, rng):
+    # three elements, so that a clash with a component index would not fail
+    vectors = Vector(rng.random((3, 3)), dim)
+    o2_tensors = Order2Tensor(rng.random((3, 3, 3)), dim)
+    sym_tensors = Order2SymmetricTensor(rng.random((3, 6)), dim)
+    minor_sym_tensors = Order4SymmetricTensor(rng.random((3, 6, 6)), dim)
+
+    operations = [
+        lambda i: vectors[i].cross(vectors[i]),
+        lambda i: vectors[i].cross(vectors[0]),
+        lambda i: o2_tensors[i] @ o2_tensors[i],
+        lambda i: sym_tensors[i] @ o2_tensors[i],
+        lambda i: minor_sym_tensors[i] @ o2_tensors[i],
+        lambda i: minor_sym_tensors[i] @ o2_tensors[0],
+        lambda i: minor_sym_tensors[i] @ minor_sym_tensors[i],
+    ]
+    for operation in operations:
+        result = operation(slice(None))
+        assert result.dims_str == dim
+        expected = [operation(i).components for i in range(3)]
+        assert_allclose(result.components, expected, atol=1e-14)
+
+
 def test_outer_vectors(vectors, vectors_p, vectors_s, vector):
     vall_vall = np.einsum("psi, psj -> psij", vectors.components, vectors.components)
     vp_vs = np.einsum("pi, sj -> psij", vectors_p.components, vectors_s.components)

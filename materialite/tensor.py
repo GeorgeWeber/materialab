@@ -973,10 +973,10 @@ class Vector(Tensor):
         permutation[0, 1, 2] = permutation[1, 2, 0] = permutation[2, 0, 1] = 1
         permutation[1, 0, 2] = permutation[0, 2, 1] = permutation[2, 1, 0] = -1
         self_dims = self.dims_str + "j"
-        tensor_dims = tensor.dims_str + "k"
+        tensor_dims = tensor.dims_str + "m"
         output_dims = order_dims(self.dims_str, tensor.dims_str) + "i"
         components = np.einsum(
-            f"ijk, {self_dims}, {tensor_dims} -> {output_dims}",
+            f"ijm, {self_dims}, {tensor_dims} -> {output_dims}",
             permutation,
             self.components,
             tensor.components,
@@ -1017,7 +1017,7 @@ class Order2Tensor(Tensor):
     _component_dims = 2
     _component_indices = "ij"
     _mul_lookup = {"n": "ij", "ij": "ij"}
-    _matmul_lookup = {"n": ["jk", "ik"], "ij": ["jk", "ik"], "j": ["j", "i"]}
+    _matmul_lookup = {"n": ["jm", "im"], "ij": ["jm", "im"], "j": ["j", "i"]}
 
     def __init__(self, components, dims=None):
         super().__init__(components, dims)
@@ -1186,7 +1186,7 @@ class Order2SymmetricTensor(Tensor):
     _component_dims = 1
     _component_indices = "n"
     _mul_lookup = {"n": "n", "ij": "ij"}
-    _matmul_lookup = {"n": ["jk", "ik"], "ij": ["jk", "ik"], "j": ["j", "i"]}
+    _matmul_lookup = {"n": ["jm", "im"], "ij": ["jm", "im"], "j": ["j", "i"]}
 
     def __init__(self, components, dims=None):
         super().__init__(components, dims)
@@ -1434,8 +1434,8 @@ class Order4SymmetricTensor(Tensor):
     _mul_lookup = {"mn": "mn"}
     _matmul_lookup = {
         "n": ["mn", "n", "m", Order2SymmetricTensor],
-        "ij": ["ijkl", "kl", "ij", Order2SymmetricTensor._from_cartesian],
-        "mn": ["mn", "no", "mo", None],
+        "ij": ["ijmn", "mn", "ij", Order2SymmetricTensor._from_cartesian],
+        "mn": ["mn", "ni", "mi", None],
     }
 
     def __init__(self, components, dims=None):
@@ -1593,7 +1593,7 @@ class Order4SymmetricTensor(Tensor):
         )
         if other_indices is None:
             return NotImplemented
-        self_values = self.cartesian if self_indices == "ijkl" else self.components
+        self_values = self.cartesian if self_indices == "ijmn" else self.components
         self_indices = self.dims_str + self_indices
         other_indices = tensor.dims_str + other_indices
         output_indices = u + output_indices

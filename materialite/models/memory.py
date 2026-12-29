@@ -91,7 +91,8 @@ def read_memory(material, constitutive_model, orientations, remember):
     if not np.all(is_same):
         warnings.warn(
             f"{np.sum(~is_same)} of {len(is_same)} points have a new crystal or constitutive model. "
-            "They start as new material, without stress or hardening."
+            "They start as new material, without stress or hardening. If they are the same crystals, give them "
+            "the orientations of the last simulation."
         )
     stress[~is_same] = 0.0
     stress_free_strain[~is_same] = strain[~is_same]

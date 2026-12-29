@@ -196,3 +196,15 @@ def test_a_laser_deposits_the_same_heat_on_a_finer_grid():
     rise_fine = small_run(fine, laser, z_range=16).mean() - 300.0
 
     np.testing.assert_allclose(rise_fine, rise_coarse, rtol=0.05)
+
+
+def test_a_short_path_does_not_shorten_later_runs():
+    material = small_block()
+    model = ConvolutionModel(
+        time_steps=40, z_range=8, save_frequency=1, progress_bar=False
+    )
+
+    model.run(material, small_laser(material, hatch_spacing=40), "temperature")
+    model.run(material, small_laser(material), "temperature")
+
+    assert max(model.temperature_history) == 40

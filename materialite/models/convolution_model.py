@@ -77,14 +77,14 @@ class ConvolutionModel(Model):
 
         progress_range = trange if self.progress_bar else range
         if self.enthalpy_method:
-            for i in progress_range(self.time_steps):
+            for i in progress_range(self.num_steps):
                 # Check and update the z-domain details
                 self._check_and_update_layer(laser)
                 self._take_enthalpy_time_step(laser)
                 self._update_time(laser)
                 self._save_fields()
         else:
-            for i in progress_range(self.time_steps):
+            for i in progress_range(self.num_steps):
                 self._check_and_update_layer(laser)
                 self._take_temperature_time_step(laser)
                 self._update_time(laser)
@@ -140,10 +140,10 @@ class ConvolutionModel(Model):
         self.current_layer = conditions["layer_number"]
         self.previous_layer = self.current_layer
 
-        maximum_time_steps = laser.x_pos.size - 2
-        if maximum_time_steps < self.time_steps:
-            print("Too many steps. Adjusting total time steps to ", maximum_time_steps)
-            self.time_steps = maximum_time_steps
+        # A short path limits this run only, not the model's setting
+        self.num_steps = min(self.time_steps, laser.x_pos.size - 2)
+        if self.num_steps < self.time_steps:
+            print("Too many steps. Adjusting total time steps to ", self.num_steps)
 
         if self.save_history:
             self.temperature_history = {}

@@ -412,3 +412,39 @@ def test_remelted_voxel_takes_full_time_to_solidify():
 
     first_solid_step = np.flatnonzero(grain_history != 2)[0]
     assert abs(first_solid_step - 92 - 100) <= 1
+
+
+@pytest.mark.parametrize(
+    "spacing, expected_steps",
+    [
+        ([5.0e-6, 5.0e-6, 5.0e-6], 100),
+        ([1.0e-5, 1.0e-5, 1.0e-5], 200),
+        ([5.0e-6, 1.5e-5, 5.0e-6], 300),
+    ],
+)
+def test_growth_speed_does_not_depend_on_voxel_size(spacing, expected_steps):
+    """Test the time to grow through one voxel between two solid voxels."""
+    material = Material(dimensions=[1, 3, 1], spacing=spacing)
+    material = material.create_fields({"grain": np.array([1, 2, 3])})
+    dt = 1.0e-5
+    growth_speed = 0.005
+    y = spacing[1]
+    # The first scan melts the middle voxel, the second is too far away to heat it
+    laser_path = LaserPath.from_list(
+        [
+            LaserPath.single_line_scan([-1e-5, y, 0], [1e-5, y, 0], 1.0, 0.5),
+            LaserPath.single_line_scan([1, 1, 1], [2, 1, 1], 1.0, 1e-9, 2.5 * dt),
+        ]
+    )
+    model = RosenthalSolidificationModel(
+        laser_path=laser_path,
+        solidification_properties={"prefactor": growth_speed / 1200**2, "exponent": 2},
+        time_step_duration=dt,
+        time_steps=400,
+        output_times=np.append((np.arange(400) - 0.5) * dt, 10.0),
+    )
+
+    grain_history = model.run(material).extract("grain_history").components[1, :400]
+
+    first_solid_step = np.flatnonzero(grain_history != 2)[0]
+    assert abs(first_solid_step - 2 - expected_steps) <= 1

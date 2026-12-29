@@ -98,6 +98,10 @@ class RosenthalSolidificationModel(Model):
         - "prefactor" (float, default 1.0e-5): Prefactor for capture distance calculation
         - "exponent" (float, default 2.0): Exponent for undercooling dependence in
           capture distance calculation
+
+        The growth speed in m/s is prefactor * undercooling**exponent, for voxels
+        of any size and shape. The rate of grain coarsening still assumes voxels
+        of 5 micrometers.
     potts_properties : dict, optional
         Dictionary containing Potts model parameters for grain coarsening with the
         following keys:
@@ -497,9 +501,7 @@ class RosenthalSolidificationModel(Model):
 
         # Update capture distances
         undercooling = self.melt_temperature - temperature.components[mushy_mask]
-        delta_capture = (
-            self.a * (undercooling**self.b) * self.time_step_duration / 5.0e-6
-        )
+        delta_capture = self.a * (undercooling**self.b) * self.time_step_duration
         capture_distances[mushy_mask] += delta_capture
         mushy_neighbors = neighbors[mushy_indices]  # (num_mushy, 27)
         mushy_distances = distances[mushy_indices]  # (num_mushy, 27)
@@ -568,6 +570,13 @@ def _get_neighbors(material, neighborhood_distance=np.sqrt(3)):
     )
     neighbors[distances == 0] = -1
     neighbors[np.isinf(distances)] = -1
+    # Distances in units of length, as the voxels can have any size and shape
+    distances = np.sqrt(
+        sum(
+            ((points[neighbors, i] - points[:, [i]]) * material.spacing[i]) ** 2
+            for i in range(3)
+        )
+    )
     neighbors = np.roll(neighbors, -1)
     distances = np.roll(distances, -1)
     return neighbors, distances

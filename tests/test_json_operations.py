@@ -4,7 +4,7 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 from pandas.testing import assert_frame_equal
 
-from materialite import Material, Scalar, read_from_json, write_to_json
+from materialite import Material, Orientation, Scalar, read_from_json, write_to_json
 
 
 @pytest.fixture
@@ -124,3 +124,14 @@ def test_read_and_write_simple_material(tmp_path):
     assert_frame_equal(loaded_material.get_fields(), material.get_fields())
     assert not loaded_material.state
     assert not loaded_material._regional_fields
+
+
+def test_orientation_in_state_keeps_dims(tmp_path):
+    fname = tmp_path / "test.txt"
+    material = Material(dimensions=[2, 2, 2])
+    orientation = Orientation.random(3, rng=np.random.default_rng(1), dims="t")
+    material.state = {"orientation": orientation}
+    write_to_json(material, fname)
+    loaded_orientation = read_from_json(fname).state["orientation"]
+    assert loaded_orientation.dims_str == "t"
+    assert_array_equal(loaded_orientation.rotation_matrix, orientation.rotation_matrix)

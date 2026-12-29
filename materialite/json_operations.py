@@ -29,7 +29,11 @@ class MaterialEncoder(json.JSONEncoder):
                 "dims": obj.dims_str,
             }
         elif isinstance(obj, Orientation):
-            return {"data": obj.rotation_matrix.tolist(), "type": type(obj).__name__}
+            return {
+                "data": obj.rotation_matrix.tolist(),
+                "type": type(obj).__name__,
+                "dims": obj.dims_str,
+            }
         elif isinstance(obj, (np.number, np.ndarray)):
             return {"data": obj.tolist()}
         return super().default(obj)

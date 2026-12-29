@@ -1731,7 +1731,7 @@ class Orientation:
             return len(self.rotation_matrix)
 
     def __iter__(self):
-        return OrientationIterator(self.rotation_matrix)
+        return OrientationIterator(self.rotation_matrix, self.dims_str[1:])
 
     def __getitem__(self, slice_):
 
@@ -2149,9 +2149,10 @@ class Orientation:
 
 
 class OrientationIterator:
-    def __init__(self, rotation_matrix):
+    def __init__(self, rotation_matrix, dims=None):
         self.idx = 0
         self.rotation_matrix = rotation_matrix
+        self.dims = dims
 
     def __iter__(self):
         return self
@@ -2159,7 +2160,7 @@ class OrientationIterator:
     def __next__(self):
         self.idx += 1
         try:
-            return Orientation(self.rotation_matrix[self.idx - 1])
+            return Orientation(self.rotation_matrix[self.idx - 1], self.dims)
         except IndexError:
             self.idx = 0
             raise StopIteration

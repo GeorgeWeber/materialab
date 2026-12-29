@@ -996,6 +996,14 @@ def test_scalar_mul_div(
     assert_allclose((vectors / c).components, vectors.components / c)
 
 
+def test_div_minor_sym_keeps_dims(minor_sym_tensors):
+    c = 2.0
+    for dims in ["ps", "sp", "st"]:
+        tensors = Order4SymmetricTensor(minor_sym_tensors, dims)
+        assert (tensors / c).dims_str == dims
+        assert_allclose((tensors / c).components, tensors.components / c)
+
+
 def test_div(
     sym_tensors,
     o2_tensors,

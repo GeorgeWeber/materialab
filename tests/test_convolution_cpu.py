@@ -129,3 +129,42 @@ def test_run_model(model, material, laser):
 
     assert np.isnan(new_material.state["temperature_history"][0]).any() == np.False_
     assert np.isnan(new_material.state["temperature_history"][50]).any() == np.False_
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+def test_a_slice_one_point_thick_is_padded_like_a_thicker_one(axis):
+    # The laser runs along the slice, and the model adds points on both sides of it.
+    # Both materials end up as the same block, so the temperatures are the same
+    def heat_slice(thickness, extra_voxels):
+        dimensions = [20, 20, 10]
+        dimensions[axis] = thickness
+        material = Material(dimensions, spacing=[5e-6, 5e-6, 5e-6])
+        material = material.create_uniform_field("temperature", 300.0)
+        middle = thickness // 2
+        laser = LaserBeam(
+            material,
+            beam_x_radius=20e-6,
+            beam_y_radius=20e-6,
+            hatch_spacing=100,
+            z_start=10,
+            first_rotation_angle=-np.pi / 2 * (1 - axis),
+            scan_offset_start=0,
+            hatch_offset_start=middle,
+            hatch_offset_end=-middle,
+        )
+        laser.create_build_path(material, adjust_domain=True, domain_epsilon=1e-6)
+        model = ConvolutionModel(
+            time_steps=15,
+            z_range=10,
+            adjust_xy_extra_voxels=extra_voxels,
+            progress_bar=False,
+        )
+        new_material = model.run(material, laser, "temperature")
+        temperature = new_material.extract("temperature").reshape(dimensions)
+        return np.take(temperature, middle, axis=axis)
+
+    # Far more padding than the heat can cross in this time
+    thin = heat_slice(1, 20)
+    thick = heat_slice(3, 20)
+    assert thick.max() > 1000
+    np.testing.assert_allclose(thin, thick, rtol=1e-3)

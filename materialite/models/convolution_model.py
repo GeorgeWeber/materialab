@@ -429,14 +429,6 @@ class Domain:
         y_id = np.unique(self.material.fields["y_id"].to_numpy())
         z_id = np.unique(self.material.fields["z_id"].to_numpy())
 
-        x_interp = RegularGridInterpolator(
-            (x_id, y_id, z_id), x, method="linear", bounds_error=False, fill_value=None
-        )
-
-        y_interp = RegularGridInterpolator(
-            (x_id, y_id, z_id), y, method="linear", bounds_error=False, fill_value=None
-        )
-
         z_interp = RegularGridInterpolator(
             (x_id, y_id, z_id), z, method="linear", bounds_error=False, fill_value=None
         )
@@ -472,8 +464,10 @@ class Domain:
         xv, yv, zv = np.meshgrid(x_new_id, y_new_id, z_new_id, indexing="ij")
         points = np.column_stack((xv.flatten(), yv.flatten(), zv.flatten()))
 
-        x_new = x_interp(points).reshape(self.super_dimensions)
-        y_new = y_interp(points).reshape(self.super_dimensions)
+        # The added points continue the grid, also where it is only one point thick
+        dx, dy, _ = self.material.spacing
+        x_new = x[0, 0, 0] + (xv - x_id[0]) * dx
+        y_new = y[0, 0, 0] + (yv - y_id[0]) * dy
         z_new = z_interp(points).reshape(self.super_dimensions)
         temp_new = temp_interp(points).reshape(self.super_dimensions)
 

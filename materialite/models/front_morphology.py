@@ -14,12 +14,13 @@ Where a solidification front has dendrites, and where it would not.
 
 A front grows as steady dendrites or cells between two speeds. Below the lower one,
 the limit of constitutional undercooling, which rises with the thermal gradient, a
-planar front is stable. Above the upper one, where the undercooling of dendrite tips
-stops rising with speed and a growth law ends, steady dendrites are not stable. A
-planar front is not steady there either, until its own temperature falls with speed:
-between the two the front can oscillate and leave bands. ``FrontMorphology``
-compares the speed of the front at each melted point with these limits and labels
-the point. It is a diagnostic: it changes no grain and no orientation.
+planar front is stable. A dendrite growth law ends where the undercooling of the
+tips stops rising with speed, and dendrites themselves end near absolute stability.
+A planar front is not steady there until its own temperature falls with speed:
+between absolute stability and that speed the front can oscillate and leave bands.
+``FrontMorphology`` compares the speed of the front at each melted point with these
+limits and labels the point. It is a diagnostic: it changes no grain and no
+orientation.
 """
 
 import warnings
@@ -32,11 +33,12 @@ KINDS = (
     "not melted",
     "dendritic",
     "slow",
+    "past the growth law",
     "banding possible",
     "fast planar",
     "unknown",
 )
-NOT_MELTED, DENDRITIC, SLOW, BANDED, PLANAR, UNKNOWN = range(6)
+NOT_MELTED, DENDRITIC, SLOW, PAST_LAW, BANDED, PLANAR, UNKNOWN = range(7)
 
 # Share of the melted points without a known label above which get_shares warns
 _LARGE_UNKNOWN_SHARE = 0.1
@@ -53,10 +55,14 @@ class FrontMorphology(Model):
         gradient: the limit of constitutional undercooling is this times the size of
         the gradient. In m^2/(K s).
     fast_limit : float
-        Speed in m/s above which steady dendrite tips end. Infinite for no such
+        Speed in m/s at which the dendrite growth law ends. Infinite for no such
         limit.
+    banding_limit : float, default infinity
+        Speed in m/s above which dendrites end, and bands can form: absolute
+        stability. Not below ``fast_limit``.
     planar_limit : float, default infinity
-        Speed in m/s above which a planar front is steady. Not below ``fast_limit``.
+        Speed in m/s above which a planar front is steady. Not below
+        ``banding_limit``.
     label : str, default "front_kind"
         Name of the new field.
 
@@ -70,24 +76,25 @@ class FrontMorphology(Model):
     - 1, dendritic: the speed of the front is between the slow and the fast limit.
     - 2, slow: below the limit of constitutional undercooling, as at the bottom of a
       melt pool, where the front starts from rest. A planar front is stable.
-    - 3, banding possible: above ``fast_limit``, up to ``planar_limit``. A growth
-      law that ends at the fast limit has no speed for dendrite tips here. The
-      undercooling of tips falls as their speed rises, and the temperature of a
-      planar front rises with its speed, so neither is steady: the front can
-      alternate between the two and leave bands across the growth direction [1]_
+    - 3, past the growth law: above ``fast_limit``, up to ``banding_limit``. Still
+      dendritic, but a growth law that ends at the fast limit has no speed for the
+      tips: their undercooling falls as their speed rises.
+    - 4, banding possible: above ``banding_limit``, up to ``planar_limit``. Above
+      absolute stability the front has no dendrites, and the temperature of a
+      planar front still rises with its speed, so that it is not steady. The front
+      can cycle between the two and leave bands across the growth direction [1]_
       [2]_. Possible, not certain: the latent heat and the thermal gradient, which
-      this model does not see, can make the range smaller or remove it.
-    - 4, fast planar: above ``planar_limit``, where a planar front is steady and
-      the solid has the composition of the liquid.
-    - 5, unknown: melted, but its last solidification has no known speed. Either
+      this model does not see, can make the range smaller or remove it. And the
+      authors of [2]_ know of no report of banding in an alloy of nickel or iron,
+      which the alloys of ``materialite.alloy`` are.
+    - 5, fast planar: above ``planar_limit``, where a planar front is steady and
+      the solid has nearly the composition of the liquid (the partition coefficient
+      of Ni-5Nb is 0.91 there).
+    - 6, unknown: melted, but its last solidification has no known speed. Either
       the point froze in a jump of the temperature source, or it was still liquid
       when the source ended.
 
-    The limit of absolute stability, above which a planar front has no cells, lies
-    inside the range of label 3 for the alloys of ``materialite.alloy``: for Ni-5Nb,
-    0.37 m/s between 0.26 and 3.0 m/s. Between the fast limit and absolute
-    stability, ``tip_kinetics`` still finds dendrite tips, on the falling part of
-    their curve.
+    For Ni-5Nb the three limits are 0.26, 0.37 and 3.0 m/s.
 
     The speed is that of the liquidus isotherm along the thermal gradient. A grain
     whose <100> direction is tilted from the gradient needs a higher tip speed, so
@@ -98,23 +105,28 @@ class FrontMorphology(Model):
 
     The labels are as good as the temperatures behind them. A conduction solution
     without latent heat, such as ``RosenthalTemperature``, is least reliable where
-    the front is fast: the latent heat that the front releases, as a flux, is
+    the front is fast. The latent heat that the front releases, as a flux, is
     (density x latent heat x speed) against (conductivity x gradient) for the
-    conducted one, and for a nickel alloy the first is larger at every point above
-    the fast limit of Ni-5Nb. The real front is slower there. Read the share of
-    points above the fast limit as the upper end of what to expect. It also moves
-    with the absorptivity: from 0.33 to 0.17 for 0.3 to 0.7 in that same track.
+    conducted one. In a single track of Ni-5Nb (285 W, 0.96 m/s) the ratio is 0.7
+    at the median point, 2.1 at 0.26 m/s and about 4 at 0.35 m/s: above the fast
+    limit the latent heat is the larger of the two, and the real front is slower.
+    Read the share of points above the fast limit as the upper end of what to
+    expect. It also moves with the absorptivity: from 0.33 to 0.17 for 0.3 to 0.7
+    in that track.
 
     A model of grain growth does not use these labels. A point with a label other
     than "dendritic" is one where its dendrite growth law does not hold.
 
     References
     ----------
-    .. [1] M. Carrard, M. Gremaud, M. Zimmermann and W. Kurz, "About the banded
-       structure in rapidly solidified dendritic and eutectic alloys", Acta
-       Metallurgica et Materialia 40 (1992) 983-996.
-    .. [2] W. Kurz and R. Trivedi, "Banded solidification microstructures",
-       Metallurgical and Materials Transactions A 27 (1996) 625-634.
+    .. [1] K. Ji, E. Dorari, A. J. Clarke and A. Karma, "Microstructural pattern
+       formation during far-from-equilibrium alloy solidification",
+       arXiv:2209.11352.
+    .. [2] "Mapping of microstructure transitions during rapid alloy solidification
+       using Bayesian-guided phase-field simulations", arXiv:2505.07752.
+
+    The model of banding goes back to Carrard, Gremaud, Zimmermann and Kurz, Acta
+    Metallurgica et Materialia 40 (1992) 983, which was not at hand for this.
 
     Examples
     --------
@@ -129,6 +141,7 @@ class FrontMorphology(Model):
         self,
         slow_limit_per_gradient,
         fast_limit,
+        banding_limit=np.inf,
         planar_limit=np.inf,
         label="front_kind",
     ):
@@ -136,10 +149,14 @@ class FrontMorphology(Model):
             raise ValueError(
                 "The slow limit cannot be below 0 and the fast limit must be above 0."
             )
-        if not planar_limit >= fast_limit:
-            raise ValueError("The planar limit cannot be below the fast limit.")
+        if not fast_limit <= banding_limit <= planar_limit:
+            raise ValueError(
+                "The banding limit cannot be below the fast limit, nor the planar "
+                "limit below the banding limit."
+            )
         self.slow_limit_per_gradient = slow_limit_per_gradient
         self.fast_limit = fast_limit
+        self.banding_limit = banding_limit
         self.planar_limit = planar_limit
         self.label = label
 
@@ -151,8 +168,8 @@ class FrontMorphology(Model):
         The slow limit is ``constitutional_limit``. The fast limit is the speed at
         which the growth law of the alloy ends, if that is the end of steady
         dendrite tips (the law is ``complete``), and infinite with a warning if the
-        law only ends where its table does. The planar limit is
-        ``get_planar_limit``.
+        law only ends where its table does. The banding limit is
+        ``absolute_stability`` and the planar limit is ``get_planar_limit``.
 
         Parameters
         ----------
@@ -164,9 +181,14 @@ class FrontMorphology(Model):
             K/m.
         label : str, default "front_kind"
         **options
-            Options of ``growth_law``, such as ``drag`` and ``speeds``.
+            Options of ``growth_law``, such as ``drag`` and ``speeds``. The solute
+            drag is also that of the other two limits.
         """
-        from materialite.alloy import constitutional_limit, growth_law
+        from materialite.alloy import (
+            absolute_stability,
+            constitutional_limit,
+            growth_law,
+        )
 
         law = growth_law(alloy, gradient, above="hold", **options)
         fast_limit = law.top[1]
@@ -178,8 +200,10 @@ class FrontMorphology(Model):
             )
             fast_limit = np.inf
         drag = {"drag": options["drag"]} if "drag" in options else {}
-        planar_limit = max(get_planar_limit(alloy, **drag), fast_limit)
-        return cls(constitutional_limit(alloy, 1.0), fast_limit, planar_limit, label)
+        banding_limit = max(absolute_stability(alloy, **drag), fast_limit)
+        planar_limit = max(get_planar_limit(alloy, **drag), banding_limit)
+        slow_limit = constitutional_limit(alloy, 1.0)
+        return cls(slow_limit, fast_limit, banding_limit, planar_limit, label)
 
     def run(self, material):
         self.verify_material(material, ["front_speed", "thermal_gradient"])
@@ -189,26 +213,32 @@ class FrontMorphology(Model):
         gradient = np.linalg.norm(gradient.reshape(len(speed), -1), axis=1)
         known = np.isfinite(speed) & np.isfinite(gradient)
         melted = known.copy()
-        num_events = None
+        times = None
         if "liquidus_time" in material.get_fields():
             times = material.extract("liquidus_time")
             times = np.asarray(getattr(times, "components", times), dtype=float)
-            num_events = np.sum(np.isfinite(times.reshape(len(speed), -1)), axis=1)
-            melted |= num_events > 0
+            times = times.reshape(len(speed), -1)
+            melted |= np.any(np.isfinite(times), axis=1)
         if "melt_count" in material.get_fields():
-            melt_count = np.asarray(material.extract("melt_count"))
+            melt_count = np.asarray(material.extract("melt_count")).astype(int)
             melted |= melt_count > 0
-            if num_events is not None:
-                # Liquid once more than it solidified with known conditions: the
-                # speed of the point is that of an earlier solidification
-                known &= melt_count <= num_events
+            if times is not None:
+                # The last time a point was liquid is its event number melt_count.
+                # If that one has no liquidus time, the point froze in a jump or is
+                # still liquid, and a speed it has is that of an earlier time
+                counted = melt_count > 0
+                last = np.clip(melt_count - 1, 0, times.shape[1] - 1)
+                has_last = np.isfinite(times[np.arange(len(speed)), last])
+                has_last &= melt_count <= times.shape[1]
+                known &= has_last | ~counted
 
         kind = np.full(len(speed), NOT_MELTED)
         kind[melted] = UNKNOWN
         kind[known] = DENDRITIC
         with np.errstate(invalid="ignore"):
             kind[known & (speed < self.slow_limit_per_gradient * gradient)] = SLOW
-            kind[known & (speed > self.fast_limit)] = BANDED
+            kind[known & (speed > self.fast_limit)] = PAST_LAW
+            kind[known & (speed > self.banding_limit)] = BANDED
             kind[known & (speed > self.planar_limit)] = PLANAR
         return material.create_fields({self.label: kind})
 
@@ -257,11 +287,14 @@ def get_planar_limit(alloy, drag=None, speeds=(1.0e-4, 1.0e3)):
     Speed in m/s at which the temperature of a steady planar front is highest.
 
     Above it the temperature of the front falls as its speed rises, which makes a
-    planar front steady. Below it, down to the end of steady dendrite tips, the
-    front can oscillate and leave bands [1]_ [2]_ (see ``FrontMorphology``).
+    planar front steady. Below it, down to absolute stability, the front can
+    oscillate and leave bands (see ``FrontMorphology``).
 
     For Ni-5Nb it is 3.0 m/s, and 2.2 and 1.9 m/s for trapping speeds of 0.32 and
     0.23 m/s in place of 0.62 m/s. Without solute drag it is about half of that.
+    It depends as much on the kinetic coefficient, which for the alloys of
+    ``materialite.alloy`` is that of pure nickel: 2.0 m/s with half of it and 4.4
+    m/s with twice.
 
     Parameters
     ----------
@@ -294,14 +327,14 @@ def get_shares(material, label="front_kind"):
     """
     The share of points with each label of ``FrontMorphology``.
 
-    The shares of "dendritic", "slow", "banding possible" and "fast planar" are of
-    the melted points whose label is known, and add up to 1. The share "unknown" is
-    of all melted points. The points without a known label are not a fair sample:
-    those that freeze in a jump when the source ends are mostly near the surface,
-    where the front is fastest. So shares of all melted points would understate the
-    fast ones, and with a large share of unknown points even these do. A warning
-    says so if more than a tenth of the melted points are unknown. To avoid it, let
-    the track run on well past the end of the Material.
+    The shares of "dendritic", "slow", "past the growth law", "banding possible" and
+    "fast planar" are of the melted points whose label is known, and add up to 1.
+    The share "unknown" is of all melted points. The points without a known label
+    are not a fair sample: those that freeze in a jump when the source ends are
+    mostly near the surface, where the front is fastest. So shares of all melted
+    points would understate the fast ones, and with a large share of unknown points
+    even these do. A warning says so if more than a tenth of the melted points are
+    unknown. To avoid it, let the track run on well past the end of the Material.
 
     Each point counts the same, also those of the top surface, which stand for
     half a spacing of material. In a single track at 5 micrometers this raises the

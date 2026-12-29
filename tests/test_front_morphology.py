@@ -22,6 +22,7 @@ from materialite.models.front_morphology import (
     BANDED,
     DENDRITIC,
     NOT_MELTED,
+    PAST_LAW,
     PLANAR,
     SLOW,
     UNKNOWN,
@@ -53,17 +54,20 @@ def make_material(speeds, gradients, liquidus_times=None):
 
 def test_points_are_labeled_by_their_speed_against_the_two_limits():
     # The slow limit is 1e-10 m^2/(K s) times 1e6 K/m, or 1e-4 m/s. The fast one 0.2
-    # and above 1.5 m/s a planar front is steady
-    speeds = [np.nan, 5.0e-5, 1.0e-4, 0.01, 0.2, 0.21, 1.5, 1.6]
-    material = make_material(speeds, np.full(8, 1.0e6))
-    result = FrontMorphology(1.0e-10, 0.2, 1.5)(material)
-    expected = [NOT_MELTED, SLOW, DENDRITIC, DENDRITIC, DENDRITIC, BANDED, BANDED]
-    assert_array_equal(result.extract("front_kind"), expected + [PLANAR])
+    # the growth law ends, above 0.3 dendrites end and above 1.5 m/s a planar front
+    # is steady
+    speeds = [np.nan, 5.0e-5, 1.0e-4, 0.01, 0.2, 0.21, 0.3, 0.31, 1.5, 1.6]
+    material = make_material(speeds, np.full(10, 1.0e6))
+    result = FrontMorphology(1.0e-10, 0.2, 0.3, 1.5)(material)
+    expected = [NOT_MELTED, SLOW, DENDRITIC, DENDRITIC, DENDRITIC, PAST_LAW, PAST_LAW]
+    assert_array_equal(result.extract("front_kind"), expected + [BANDED] * 2 + [PLANAR])
 
 
-def test_without_a_planar_limit_no_point_is_fast_planar():
+def test_without_the_upper_limits_every_fast_point_is_past_the_growth_law():
     material = make_material([0.01, 0.3, 50.0], np.full(3, 1.0e6))
     result = FrontMorphology(1.0e-10, 0.2)(material)
+    assert_array_equal(result.extract("front_kind"), [DENDRITIC, PAST_LAW, PAST_LAW])
+    result = FrontMorphology(1.0e-10, 0.2, 0.25)(material)
     assert_array_equal(result.extract("front_kind"), [DENDRITIC, BANDED, BANDED])
 
 
@@ -110,7 +114,48 @@ def test_point_that_was_liquid_again_after_its_last_known_event_is_unknown():
         {"liquidus_time": Scalar(times, "pe"), "melt_count": [2, 2]}
     )
     result = FrontMorphology(1.0e-10, 0.2)(material)
-    assert_array_equal(result.extract("front_kind"), [BANDED, UNKNOWN])
+    assert_array_equal(result.extract("front_kind"), [PAST_LAW, UNKNOWN])
+
+
+def test_point_whose_earlier_freeze_was_a_jump_keeps_the_label_of_its_last_one():
+    # Liquid twice. The first point froze in a jump first, which leaves no liquidus
+    # time, and then with known conditions. The second froze in a jump the last
+    # time. The third was liquid a third time, with no event for it at all
+    times = np.array([[np.nan, 2.0], [1.0, np.nan], [1.0, 2.0]])
+    material = make_material([0.3] * 3, [1.0e6] * 3).create_fields(
+        {"liquidus_time": Scalar(times, "pe"), "melt_count": [2, 2, 3]}
+    )
+    result = FrontMorphology(1.0e-10, 0.2)(material)
+    assert_array_equal(result.extract("front_kind"), [PAST_LAW, UNKNOWN, UNKNOWN])
+
+
+def test_labels_of_a_track_that_ends_and_is_scanned_again_are_those_of_its_speeds():
+    # The first track ends inside the Material, so that points freeze in a jump.
+    # The second runs back over it and on. Every point with a speed for its last
+    # solidification has a label
+    spacing = 10.0e-6
+    material = Material(dimensions=[30, 13, 8], spacing=[spacing] * 3)
+    top = 7 * spacing
+    segments = [
+        {"start": [-1.0e-3, 60.0e-6, top], "end": [0.2e-3, 60.0e-6, top]},
+        {"start": [1.5e-3, 60.0e-6, top], "end": [-1.0e-3, 60.0e-6, top]},
+    ]
+    for segment in segments:
+        segment |= {"velocity": 0.5, "power": 150.0, "time_delay": 1.0e-3}
+    source = RosenthalTemperature(LaserPath.from_segments(segments), 5.0e-6)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        conditions = SolidificationConditions(source, liquidus_temperature=1609.0)(
+            material
+        )
+    kind = np.asarray(FrontMorphology(1.0e-10, 0.3)(conditions).extract("front_kind"))
+    times = np.asarray(conditions.extract("liquidus_time").components)
+    twice = np.asarray(conditions.extract("melt_count")) == 2
+    jumped_first = twice & np.isnan(times[:, 0]) & np.isfinite(times[:, -1])
+    assert np.sum(jumped_first) > 20
+    speed = np.asarray(conditions.extract("front_speed"))
+    assert np.all(np.isfinite(speed[jumped_first]))
+    assert np.all(np.isin(kind[jumped_first], [DENDRITIC, PAST_LAW]))
 
 
 def test_label_is_that_of_the_last_solidification():
@@ -138,7 +183,7 @@ def test_label_is_that_of_the_last_solidification():
         warnings.simplefilter("ignore")
         first = get_kinds([track(1.0)])
         both = get_kinds([track(1.0), track(0.25, delay=1.0e-3)])
-    assert np.sum(first == BANDED) > 20
+    assert np.sum(first == PAST_LAW) > 20
     # No front of the second track is faster than its 0.25 m/s
     assert np.all(both[first != NOT_MELTED] == DENDRITIC)
 
@@ -146,10 +191,11 @@ def test_label_is_that_of_the_last_solidification():
 def test_shares_are_of_the_points_with_a_known_label_and_add_up_to_one():
     speeds = [np.nan, np.nan, 5.0e-5, 0.01, 0.02, 0.03, 0.3, 2.0]
     material = make_material(speeds, np.full(8, 1.0e6))
-    shares = get_shares(FrontMorphology(1.0e-10, 0.2, 1.0)(material))
+    shares = get_shares(FrontMorphology(1.0e-10, 0.2, 0.2, 1.0)(material))
     assert shares == {
         "dendritic": 0.5,
         "slow": 1 / 6,
+        "past the growth law": 0.0,
         "banding possible": 1 / 6,
         "fast planar": 1 / 6,
         "unknown": 0.0,
@@ -164,7 +210,7 @@ def test_unknown_points_are_left_out_of_the_shares_with_a_warning():
     result = FrontMorphology(1.0e-10, 0.2)(material)
     with pytest.warns(UserWarning, match="40% of the melted points"):
         shares = get_shares(result)
-    assert_allclose(shares["banding possible"], 2 / 3)
+    assert_allclose(shares["past the growth law"], 2 / 3)
     assert_allclose(shares["unknown"], 0.4)
     assert (shares["num_melted"], shares["num_known"]) == (5, 3)
 
@@ -211,7 +257,9 @@ def test_limits_of_an_alloy_are_those_of_its_module():
     # G D k / (m (k - 1) c) for one solute
     expected = 3.0e-9 * 0.48 / (-10.5 * (0.48 - 1.0) * 5.0)
     assert_allclose(model.slow_limit_per_gradient, expected, rtol=1e-6)
+    assert_allclose(model.banding_limit, absolute_stability(alloy))
     assert_allclose(model.planar_limit, get_planar_limit(alloy))
+    assert model.fast_limit < model.banding_limit < model.planar_limit
     assert model.label == "front_kind"
 
 
@@ -226,6 +274,8 @@ def test_limits_of_an_alloy_use_its_gradient_label_and_options():
     assert high.fast_limit < 0.8 * low.fast_limit
     without_drag = FrontMorphology.from_alloy(alloy, gradient=1.0e6, drag=0.0)
     assert_allclose(without_drag.fast_limit, growth_law(alloy, 1.0e6, drag=0.0).top[1])
+    assert_allclose(without_drag.banding_limit, absolute_stability(alloy, drag=0.0))
+    assert without_drag.banding_limit != low.banding_limit
     assert_allclose(without_drag.planar_limit, get_planar_limit(alloy, drag=0.0))
     assert without_drag.planar_limit < 0.7 * low.planar_limit
 
@@ -274,10 +324,55 @@ def test_limits_that_make_no_sense_are_refused(limits):
         FrontMorphology(*limits)
 
 
-@pytest.mark.parametrize("planar_limit", [0.1, np.nan])
-def test_planar_limit_below_the_fast_limit_is_refused(planar_limit):
-    with pytest.raises(ValueError, match="planar limit"):
-        FrontMorphology(1.0e-10, 0.2, planar_limit)
+@pytest.mark.parametrize(
+    "limits", [(0.1, 1.0), (np.nan, 1.0), (0.3, 0.25), (0.3, np.nan)]
+)
+def test_upper_limits_out_of_order_are_refused(limits):
+    with pytest.raises(ValueError, match="banding limit"):
+        FrontMorphology(1.0e-10, 0.2, *limits)
+
+
+def test_planar_limit_is_found_more_finely_than_its_first_grid():
+    # The first grid has steps of 0.6 % in speed
+    alloy = ALLOYS["Ni-5Nb"]
+    for drag in (None, 0.0, 0.3):
+        limit = get_planar_limit(alloy, drag)
+        at_limit = get_planar_front_temperature(alloy, limit, drag)
+        for factor in (0.9995, 1.0005):
+            assert get_planar_front_temperature(alloy, factor * limit, drag) < at_limit
+
+
+def test_planar_limit_moves_with_the_kinetic_coefficient():
+    alloy = ALLOYS["Ni-5Nb"]
+    half = dataclasses.replace(alloy, kinetic_coefficient=0.35)
+    double = dataclasses.replace(alloy, kinetic_coefficient=1.4)
+    assert_allclose(get_planar_limit(half), 1.97, rtol=0.01)
+    assert_allclose(get_planar_limit(double), 4.37, rtol=0.01)
+
+
+def test_planar_front_temperature_agrees_with_the_diffusivity_at_that_temperature():
+    # With an activation energy, the diffusivity, and with it the trapping, depends
+    # on the temperature of the front, which depends on the trapping
+    alloy = ALLOYS["Ni-5Nb"]
+    solute = dataclasses.replace(
+        alloy.solutes[0], activation=2.0e5, trapping_speed=None
+    )
+    alloy = dataclasses.replace(alloy, solutes=(solute,))
+    speed = 0.5
+    temperature = float(get_planar_front_temperature(alloy, speed))
+    diffusivity = solute.get_diffusivity(temperature)
+    limit = 0.207 * np.log(1.0 / solute.k) / (1.0 - solute.k)
+    limit = limit * diffusivity / alloy.interface_width
+    k = (solute.k + speed / limit) / (1.0 + speed / limit)
+    drag = 24.0 / 35.0
+    change = 1.0 - k + (k + (1.0 - k) * drag) * np.log(k / solute.k)
+    slope = solute.slope * change / (1.0 - solute.k)
+    expected = alloy.solvent_melting + slope * solute.content / k
+    expected -= speed / alloy.kinetic_coefficient
+    assert_allclose(temperature, expected, atol=1.0e-6)
+    # And it is not the temperature with the diffusivity at the liquidus
+    at_liquidus = solute.get_diffusivity(alloy.liquidus)
+    assert abs(diffusivity / at_liquidus - 1.0) > 0.05
 
 
 def test_obeys_the_laws_of_a_model():
@@ -293,5 +388,5 @@ def test_obeys_the_laws_of_a_model():
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        report = check_model(FrontMorphology(1.0e-10, 0.5, 0.9), material)
+        report = check_model(FrontMorphology(1.0e-10, 0.5, 0.7, 0.9), material)
     report.assert_ok()

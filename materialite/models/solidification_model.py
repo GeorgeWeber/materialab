@@ -136,8 +136,9 @@ class SolidificationModel(Model):
     and 6.7. That fits a limit of tan(lean) = 1 / cos(psi) - 1, or 3.7 and 8.8
     degrees: the leader grows sideways at the undercooling of the trailing front.
     These are for a trailing grain that is wider than the height of the melt times
-    the tangent of its tilt. In a narrower one the lean is larger: 5.5 in place of
-    2.4 degrees. The model warns
+    the tangent of its tilt. In a narrower one the lean is larger: for tilts of 0
+    and 20 degrees at 0.25 times the distance, 5.5 degrees in a grain a sixth as
+    wide as the melt is high, in place of 2.4 in one a third as wide. The model warns
     when the spacing is above twice the distance for 20 degrees, where boundaries
     are those of the first case.
 

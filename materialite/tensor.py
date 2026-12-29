@@ -796,15 +796,15 @@ class Vector(Tensor):
 
     @classproperty
     def X(cls):
-        return cls(np.array([1, 0, 0]))
+        return cls(np.array([1.0, 0, 0]))
 
     @classproperty
     def Y(cls):
-        return cls(np.array([0, 1, 0]))
+        return cls(np.array([0, 1.0, 0]))
 
     @classproperty
     def Z(cls):
-        return cls(np.array([0, 0, 1]))
+        return cls(np.array([0, 0, 1.0]))
 
     @classmethod
     def random(cls, shape=1, rng=np.random.default_rng(), dims=None):

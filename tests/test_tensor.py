@@ -615,6 +615,15 @@ def test_repeat_and_writability(vectors):
         vectors.repeat(5)
 
 
+def test_set_elements_of_repeated_unit_vectors():
+    new_vector = Vector([0.6, 0.8, 0.0])
+    for unit_vector in [Vector.X, Vector.Y, Vector.Z]:
+        directions = unit_vector.repeat(2)
+        directions[0] = new_vector
+        assert_allclose(directions[0].components, new_vector.components)
+        assert_allclose(directions[1].components, unit_vector.components)
+
+
 def test_reorder_dims(scalars_pst):
 
     reordered = scalars_pst.reorder("tps")

@@ -214,6 +214,7 @@ class RosenthalSolidificationModel(Model):
         self.smoothing_steps = smoothing_steps
         self.potts_properties = potts_properties
         self.z_scale_factor = z_scale_factor
+        self._flip_attempts_carried = 0.0
 
         if time_steps is None:
             self.time_steps = (
@@ -239,6 +240,8 @@ class RosenthalSolidificationModel(Model):
 
         neighbors, distances = _get_neighbors(material)
         capture_distances = np.zeros(material.num_points)
+        # Coarsening flip attempts that did not make a whole one yet
+        self._flip_attempts_carried = 0.0
 
         # Initialize indices for liquid and mushy zone sites
         voxel_status = np.ones(material.num_points, dtype=np.int8) * 3
@@ -373,17 +376,23 @@ class RosenthalSolidificationModel(Model):
             * (temperature - self.melt_temperature)
             / (8.314 * temperature * self.melt_temperature)
         ).apply(np.exp)
-        num_flips = int(
-            (5.0e-6) ** 2
-            * K_MC
-            / K_0
-            * np.exp(Q / 8.314 / self.melt_temperature)
-            / self.time_step_duration
-        )
-
         active_indices = np.where(active_mask)[0]
         if len(active_indices) == 0:
             return grain_ids
+
+        # Monte Carlo sweeps per second at the melt temperature; one sweep is one
+        # flip attempt per solid voxel. The time of one sweep is
+        # dx^2 * K_MC / K_0 * exp(Q / (R * T))
+        sweeps_per_second = (
+            K_0 / ((5.0e-6) ** 2 * K_MC) * np.exp(-Q / 8.314 / self.melt_temperature)
+        )
+        # Attempts for this time step; the fraction left over goes to the next step
+        attempts = (
+            len(active_indices) * self.time_step_duration * sweeps_per_second
+            + self._flip_attempts_carried
+        )
+        num_flips = int(attempts)
+        self._flip_attempts_carried = attempts - num_flips
         selected_voxels = active_indices[
             np.random.randint(0, len(active_indices), size=num_flips)
         ]

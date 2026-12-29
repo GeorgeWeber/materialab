@@ -271,15 +271,23 @@ def test_changed_crystals(material):
 @pytest.mark.parametrize("make_model", [crystal, isotropic])
 def test_unload_and_pull_again(material, make_model):
     model = make_model()
-    no_stress = lambda t, dt: Order2SymmetricTensor.zero()
-    release = SmallStrainFFT(
-        LoadSchedule(no_stress, no_stress, no_stress, np.ones(6)),
-        end_time=1.0e-3,
-        constitutive_model=model,
-    )
+    zero = Order2SymmetricTensor.zero()
+
+    def change_stress(first, last):
+        stresses = Order2SymmetricTensor(np.stack([first.components, last.components]))
+        ramp = LoadSchedule.from_ramp(
+            [0.0, 0.001], 0.0 * stresses, stresses, np.ones(6)
+        )
+        return SmallStrainFFT(
+            ramp,
+            end_time=0.001,
+            initial_time_increment=0.00025,
+            constitutive_model=model,
+        )
+
     pulled = material.run(pull(model), keep_history=True)
-    released = pulled.run(release)
-    held = released.run(release)
+    released = pulled.run(change_stress(pulled.extract("stress").mean(), zero))
+    held = released.run(change_stress(zero, zero))
     again = held.run(pull(model, end_time=0.0002, step=0.0002))
 
     strain = [m.extract("strain").mean().cartesian[2, 2] for m in (released, again)]

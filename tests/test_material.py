@@ -243,6 +243,15 @@ def test_init_material_no_xyz(expected_default_fields):
     assert_frame_equal(material.fields, expected_fields, check_dtype=False)
 
 
+def test_init_material_ignores_index_of_fields():
+    # rows of a filtered DataFrame keep their old labels
+    fields = pd.DataFrame({"a": np.arange(16), "region": np.tile([1, 2], 8)})
+    material = Material(dimensions=[2, 2, 2], fields=fields[fields["a"] >= 8])
+    assert_array_equal(material.fields.index, np.arange(8))
+    assert_array_equal(material.extract("a"), np.arange(8, 16))
+    assert material.get_region_indices() == {1: [0, 2, 4, 6], 2: [1, 3, 5, 7]}
+
+
 def test_init_material_missing_field():
     dimensions = np.array([2, 2, 2])
     fields = {"x": np.tile(np.arange(2), 4)}
@@ -269,6 +278,19 @@ def test_init_material_inconsistent_sizes():
     fields = pd.DataFrame(data=coords, columns=["x", "y", "z"])
     with pytest.raises(ValueError):
         _ = Material(dimensions=dimensions, fields=fields)
+
+
+@pytest.mark.parametrize("dimensions", [[2, 2, 2], [2, 2, 1]])
+def test_init_material_origin_from_xyz(dimensions):
+    expected = Material(dimensions=dimensions, origin=[0, -1, 5])
+    material = Material(dimensions=dimensions, fields=expected.fields)
+    assert_array_equal(material.origin, [0, -1, 5])
+    assert_array_equal(material.center, expected.center)
+    assert_frame_equal(material.fields, expected.fields)
+    assert_frame_equal(
+        material.crop_by_id(x=(0, 1)).fields, expected.fields, check_like=True
+    )
+    assert_frame_equal(material.crop(x=(0, 1)).fields, expected.fields, check_like=True)
 
 
 def test_init_material_all_xyz(small_material):
@@ -709,6 +731,26 @@ def test_insert_feature_with_phase(material):
     assert material.get_fields().phase.iloc[-1] == 1
 
 
+@pytest.mark.parametrize(
+    "old, new",
+    [(0, 0.7), ("Al", "steel"), (False, 3), (1, 2)],
+)
+def test_insert_feature_keeps_inserted_value(small_material, old, new):
+    sphere = Sphere(radius=0.5, centroid=[0, 0, 0])
+    material = small_material.create_uniform_field("a", old).insert_feature(
+        sphere, fields={"a": new}
+    )
+    assert material.extract("a").tolist() == [new] + [old] * 23
+
+
+def test_insert_multiple_features_keeps_inserted_values(small_material):
+    spheres = Sphere(radius=[0.5, 0.5], centroid=[[0, 0, 0], [0, 0, 1]])
+    material = small_material.create_uniform_field("a", 0).insert_feature(
+        spheres, fields={"a": [0.5, 1.5]}
+    )
+    assert material.extract("a").tolist() == [0.5, 1.5] + [0] * 22
+
+
 def test_power_of_two_below():
     assert (
         power_of_two_below(129) == 128
@@ -1117,6 +1159,18 @@ def test_getitem_equivalent_to_crop_by_id(material):
     assert_frame_equal(submaterial.fields, expected.fields, check_like=True)
 
 
+@pytest.mark.parametrize(
+    "key",
+    [slice(-2, None), slice(None, -1), slice(-3, -1), slice(-10, 2), slice(1, 10), -1],
+)
+def test_getitem_matches_numpy(key):
+    ids = np.arange(4 * 5 * 6).reshape(4, 5, 6)
+    material = Material(dimensions=[4, 5, 6], fields={"id": ids.ravel()})
+    assert_array_equal(material[key].extract("id"), ids[key].ravel())
+    assert_array_equal(material[:, key].extract("id"), ids[:, key].ravel())
+    assert_array_equal(material[1:3, 2, key].extract("id"), ids[1:3, 2, key].ravel())
+
+
 def test_getitem_too_many_dims(material):
     with pytest.raises(IndexError):
         material[0, 0, 0, 0]
@@ -1156,6 +1210,25 @@ def test_overwrite_old_regional_fields(small_material):
         "x", df
     ).create_regional_fields("x", df2)
     assert_frame_equal(new_material.get_fields(), expected_fields)
+
+
+def test_add_regional_field_to_unordered_regional_fields(small_material):
+    # row labels of a sorted or filtered DataFrame are not 0, 1, 2, ...
+    df = pd.DataFrame({"y": [2, 9, 0, 1], "new1": [2.5, 9.5, 0.5, 1.5]})
+    df = df[df["y"] != 9].sort_values(by="new1")
+    new_material = small_material.create_regional_fields(
+        "y", df
+    ).create_regional_fields("y", {"y": [0, 1, 2], "new2": [10, 11, 12]})
+    y = small_material.extract("y")
+    assert_array_equal(new_material.extract("new1"), y + 0.5)
+    assert_array_equal(new_material.extract("new2"), y + 10)
+
+
+def test_overwrite_old_regional_fields_with_nan(small_material):
+    new_material = small_material.create_regional_fields(
+        "x", {"x": [0, 1], "new1": [1.0, 2.0]}
+    ).create_regional_fields("x", {"x": [0, 1], "new1": [np.nan, 3.0]})
+    assert_array_equal(new_material.extract_regional_field("x", "new1"), [np.nan, 3.0])
 
 
 def test_extract_regional_field(small_material):
@@ -1460,3 +1533,25 @@ def test_apply_does_not_expose_methods(small_material):
     result = small_material.apply(lambda x: x, "copy", format_=None)
     # Should pass through as a string, not resolve to the method
     assert result == "copy"
+
+
+@pytest.mark.parametrize("output_type", [tuple, list, np.array])
+@pytest.mark.parametrize("format_", [None, "3d"])
+def test_apply_multiple_results(small_material, output_type, format_):
+    material = small_material.apply(
+        lambda z: output_type([z + 1, 2 * z]),
+        "z",
+        return_=["a", "b"],
+        format_=format_,
+    )
+    z = small_material.extract("z")
+    assert_array_equal(material.extract("a"), z + 1)
+    assert_array_equal(material.extract("b"), 2 * z)
+
+
+@pytest.mark.parametrize(
+    "func", [lambda z: z + 1, lambda z: (z,), lambda z: (z, z, z), lambda z: 1]
+)
+def test_apply_error_if_wrong_number_of_results(small_material, func):
+    with pytest.raises(ValueError, match="Cannot unpack result into 2 fields"):
+        _ = small_material.apply(func, "z", return_=["a", "b"])

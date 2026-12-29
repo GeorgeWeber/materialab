@@ -269,7 +269,7 @@ class Material:
 
     def _initialize_fields_from_user_input(self, fields, grid):
         """Process user-provided fields and validate against grid dimensions."""
-        fields = pd.DataFrame(fields)
+        fields = pd.DataFrame(fields).reset_index(drop=True)
         if len(fields) != self.num_points:
             raise ValueError(
                 "length of fields does not match number of points from dimensions"
@@ -279,6 +279,13 @@ class Material:
             ["x" in provided_labels, "y" in provided_labels, "z" in provided_labels]
         ):
             # user provided at least one of x, y, and z
+            # the provided coordinates determine the origin
+            self._origin = np.array(
+                [
+                    fields[s].min() if s in provided_labels else self.origin[i]
+                    for i, s in enumerate(["x", "y", "z"])
+                ]
+            )
             # fill singleton dimensions with ones in fields
             singleton_dimensions = np.where(self.dimensions == 1)[0]
             xyz = np.array(["x", "y", "z"])
@@ -669,6 +676,14 @@ class Material:
                 else:
                     new_values = np.zeros(num_points)
 
+            if isinstance(new_values, np.ndarray) and not hasattr(values, "dims_str"):
+                # Widen the field if its type cannot hold the inserted values
+                value_type = np.asarray(values).dtype
+                if (new_values.dtype.kind == "U") == (value_type.kind == "U"):
+                    new_values = new_values.astype(
+                        np.result_type(new_values.dtype, value_type)
+                    )
+
             indices = np.where(is_inside)
             rows = indices[0]  # Point indices
 
@@ -755,10 +770,9 @@ class Material:
                 raise ValueError(
                     f"Values of {region_label} do not match between new and existing regional field"
                 )
-            regional_fields = (
-                old_df[[region_label]]
-                .merge(regional_fields, on=region_label, how="left")
-                .combine_first(old_df)
+            overwritten = regional_fields.columns.drop(region_label)
+            regional_fields = old_df.drop(columns=overwritten, errors="ignore").merge(
+                regional_fields, on=region_label, how="left"
             )
         elif region_label not in list(self.fields):
             raise ValueError(
@@ -1279,18 +1293,20 @@ class Material:
         if return_ is None:
             return result
 
+        # Normalize return_ to list for uniform handling
+        return_labels = [return_] if isinstance(return_, str) else list(return_)
+
         # Format result back to flat arrays for Material storage
         # Handle both single outputs and tuple/list outputs
-        if isinstance(result, tuple):
+        if isinstance(result, tuple) or (
+            len(return_labels) > 1 and isinstance(result, (list, np.ndarray))
+        ):
             result = tuple(
                 formatter.format_result(r) if isinstance(r, np.ndarray) else r
                 for r in result
             )
         elif isinstance(result, np.ndarray):
             result = formatter.format_result(result)
-
-        # Normalize return_ to list for uniform handling
-        return_labels = [return_] if isinstance(return_, str) else list(return_)
 
         # Create fields dictionary
         if len(return_labels) == 1:
@@ -1299,8 +1315,8 @@ class Material:
         else:
             # Multiple outputs: unpack result and match to labels
             try:
-                fields = dict(zip(return_labels, result))
-            except TypeError as e:
+                fields = dict(zip(return_labels, result, strict=True))
+            except (TypeError, ValueError) as e:
                 raise ValueError(
                     f"Cannot unpack result into {len(return_labels)} fields. "
                     f"Result must be iterable with matching length. "
@@ -1474,11 +1490,11 @@ class Material:
                     )
                 if idx.start is None and idx.stop is None:
                     return None
-                start = idx.start if idx.start is not None else 0
-                stop = (idx.stop - 1) if idx.stop is not None else max_id
-                return (start, stop)
+                start, stop, _ = idx.indices(int(max_id) + 1)
+                return (start, stop - 1)
             elif isinstance(idx, (int, np.integer)):
-                return (int(idx), int(idx))
+                idx = int(idx) + (int(max_id) + 1 if idx < 0 else 0)
+                return (idx, idx)
             else:
                 raise TypeError(f"Unsupported index type: {type(idx)}")
 

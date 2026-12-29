@@ -327,10 +327,12 @@ def test_two_runs_around_a_pore_equal_one(law, crystal, elastic):
     twice = pull(half, crystal, strain=0.002, num_steps=4)
     assert_allclose(get_stress(twice), get_stress(once), atol=0.2)
 
-    # Metal that fills the pore now has no stress until it is deformed
-    filled = half.create_uniform_field("solid", 1)
-    stress = get_stress(pull(filled, crystal, strain=1e-6, num_steps=1))
+    # Metal that fills the pore now has no stress until it is deformed. Partly solid
+    # points are left as they are: filling them up passes their strain to the new metal
     was_empty = material.extract("solid") == 0
+    solid = np.where(was_empty, 1.0, material.extract("solid"))
+    filled = half.create_fields({"solid": solid})
+    stress = get_stress(pull(filled, crystal, strain=1e-6, num_steps=1))
     assert np.abs(stress[was_empty]).max() < 5
     assert np.abs(stress[~was_empty]).max() > 200
 

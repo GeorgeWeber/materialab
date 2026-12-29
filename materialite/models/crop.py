@@ -40,12 +40,14 @@ class Crop(Model):
         _dimensions = dimensions
 
         def crop(material):
-            c = material.center_id if _center_id is None else np.array(_center_id)
             sizes = [None, None, None] if _dimensions is None else list(_dimensions)
             kwargs = {}
             for i, (size, label) in enumerate(zip(sizes, _AXIS_LABELS)):
                 if size is not None:
-                    start = c[i] - size // 2
+                    if _center_id is None:
+                        start = (material.dimensions[i] - size) // 2
+                    else:
+                        start = _center_id[i] - size // 2
                     kwargs[label] = (start, start + size - 1)
             return material.crop_by_id(**kwargs) if kwargs else material
 

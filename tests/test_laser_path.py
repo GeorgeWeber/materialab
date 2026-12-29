@@ -4,6 +4,16 @@ from materialite.models.laser_path import LaserPath
 from numpy.testing import assert_allclose, assert_array_equal
 
 
+def test_docstring_examples_run():
+    import doctest
+
+    import materialite.models.laser_path as laser_path
+
+    results = doctest.testmod(laser_path)
+    assert results.attempted > 0
+    assert results.failed == 0
+
+
 def test_single_line_scan():
     """Test creating a single line scan."""
     path = LaserPath.single_line_scan(

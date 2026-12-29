@@ -55,22 +55,23 @@ class LaserPath:
     ...     start=[0, 0.005, 0.005],
     ...     end=[0.01, 0.005, 0.005],
     ...     velocity=0.5,
+    ...     power=100,
     ...     start_time=0.0
     ... )
 
     Multiple scans in different directions:
 
     >>> path = LaserPath.from_segments([
-    ...     {"start": [0, 0, 0], "end": [0.01, 0, 0], "velocity": 0.5},
-    ...     {"start": [0.01, 0.001, 0], "end": [0, 0.001, 0], "velocity": 0.5},
-    ...     {"start": [0, 0.002, 0], "end": [0.01, 0.002, 0], "velocity": 0.5},
+    ...     {"start": [0, 0, 0], "end": [0.01, 0, 0], "velocity": 0.5, "power": 100},
+    ...     {"start": [0.01, 0.001, 0], "end": [0, 0.001, 0], "velocity": 0.5, "power": 100},
+    ...     {"start": [0, 0.002, 0], "end": [0.01, 0.002, 0], "velocity": 0.5, "power": 100},
     ... ])
 
     Raster scan pattern:
 
     >>> path = LaserPath.raster_scan(
     ...     x_start=0, x_end=0.01, y_start=0, y_end=0.01,
-    ...     num_passes=10, velocity=0.5, z_height=0.0
+    ...     num_passes=10, velocity=0.5, power=100, z_height=0.0
     ... )
     """
 
@@ -279,12 +280,14 @@ class LaserPath:
         >>> path1 = LaserPath.single_line_scan(
         ...     start=[0, 0, 0],
         ...     end=[0.01, 0, 0],
-        ...     velocity=0.5
+        ...     velocity=0.5,
+        ...     power=100
         ... )
         >>> path2 = LaserPath.single_line_scan(
         ...     start=[0, 0, 0.001],
         ...     end=[0.01, 0, 0.001],
         ...     velocity=0.5,
+        ...     power=100,
         ...     start_time=0.02
         ... )
         >>> combined_path = LaserPath.from_list([path1, path2])
@@ -296,12 +299,14 @@ class LaserPath:
         >>> path1 = LaserPath.angled_raster_scan(
         ...     angle=0, hatch_spacing=0.001,
         ...     x_bounds=(0, 0.01), y_bounds=(0, 0.01),
-        ...     velocity=0.5
+        ...     velocity=0.5,
+        ...     power=100
         ... )
         >>> path2 = LaserPath.angled_raster_scan(
         ...     angle=90, hatch_spacing=0.001,
         ...     x_bounds=(0, 0.01), y_bounds=(0, 0.01),
         ...     velocity=0.5,
+        ...     power=100,
         ...     start_time=path1.total_time
         ... )
         >>> combined_path = LaserPath.from_list([path1, path2])
@@ -334,6 +339,8 @@ class LaserPath:
             Ending position [x, y, z].
         velocity : float
             Laser velocity.
+        power : float
+            Laser power.
         start_time : float, default 0.0
             Time at which the scan begins.
 
@@ -456,6 +463,8 @@ class LaserPath:
             Number of scan passes (lines) in the y direction.
         velocity : float
             Laser velocity.
+        power : float
+            Laser power.
         z_height : float, default 0.0
             Height (z coordinate) at which scanning occurs.
         start_time : float, default 0.0
@@ -473,7 +482,7 @@ class LaserPath:
         --------
         >>> path = LaserPath.raster_scan(
         ...     x_start=0, x_end=0.01, y_start=0, y_end=0.01,
-        ...     num_passes=10, velocity=0.5
+        ...     num_passes=10, velocity=0.5, power=100
         ... )
         """
         segments = []
@@ -533,6 +542,8 @@ class LaserPath:
             (y_min, y_max) bounds of the rectangular domain.
         velocity : float
             Laser scanning velocity.
+        power : float
+            Laser power.
         z_height : float, default 0.0
             Height (z-coordinate) at which all scans occur.
         start_time : float, default 0.0
@@ -572,6 +583,7 @@ class LaserPath:
         ...     x_bounds=(0.0, 0.01),
         ...     y_bounds=(0.0, 0.01),
         ...     velocity=0.5,
+        ...     power=100,
         ... )
 
         >>> # 45° diagonal scan with offsets extending beyond domain
@@ -581,6 +593,7 @@ class LaserPath:
         ...     x_bounds=(0.0, 0.01),
         ...     y_bounds=(0.0, 0.01),
         ...     velocity=0.5,
+        ...     power=100,
         ...     start_offset=0.001,  # Start 1mm before boundary
         ...     end_offset=0.001,    # End 1mm after boundary
         ... )
@@ -592,6 +605,7 @@ class LaserPath:
         ...     x_bounds=(0.0, 0.01),
         ...     y_bounds=(0.0, 0.01),
         ...     velocity=0.5,
+        ...     power=100,
         ...     bidirectional=False,
         ... )
         """

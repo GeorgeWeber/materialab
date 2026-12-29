@@ -239,6 +239,8 @@ class RosenthalSolidificationModel(Model):
 
         # Initialize indices for liquid and mushy zone sites
         voxel_status = np.ones(material.num_points, dtype=np.int8) * 3
+        # Layers up to the last laser height, which stay active while the laser is off
+        active_mask = np.zeros(material.num_points, dtype=bool)
 
         time_array = np.arange(self.time_steps) * self.time_step_duration
 
@@ -268,7 +270,6 @@ class RosenthalSolidificationModel(Model):
                 temperature = Scalar(
                     self.initial_temperature * np.ones(material.num_points), dims="p"
                 )
-                active_mask = np.zeros(material.num_points, dtype=bool)
             else:
                 laser_position = laser_positions_array[time_step]
 
@@ -298,6 +299,8 @@ class RosenthalSolidificationModel(Model):
 
                 temperature[~active_mask] = self.initial_temperature
 
+            # While the laser is off, only metal that is still liquid or mushy changes
+            if scan_idx >= 0 or np.any(voxel_status != 3):
                 voxel_status = self._update_liquid_and_mushy_voxels(
                     voxel_status, temperature, active_mask
                 )

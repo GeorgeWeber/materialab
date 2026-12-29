@@ -591,6 +591,21 @@ def test_get_item(
     assert t3.dims_str == "pt"
 
 
+def test_index_with_integer_and_list(scalars_pst):
+    # the slip systems stay in front of the time, as for all other indices
+    expected = scalars_pst.components[0][:, [0, 2]]
+    for index in [[0, 2], np.array([0, 2]), np.array([True, False, True])]:
+        selected = scalars_pst[0, :, index]
+        assert selected.dims_str == "st"
+        assert_array_equal(selected.components, expected)
+
+    new_scalars = Scalar(np.zeros(scalars_pst.shape), "pst")
+    new_scalars[0, :, [0, 2]] = scalars_pst[0, :, [0, 2]]
+    assert_array_equal(new_scalars.components[0][:, [0, 2]], expected)
+    assert_array_equal(new_scalars.components[0][:, 1], 0)
+    assert_array_equal(new_scalars.components[1], 0)
+
+
 def test_broadcast_with_different_dims(scalars, scalars_p):
     scalars_sp = scalars.reorder("sp")
 

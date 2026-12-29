@@ -181,11 +181,13 @@ def test_import_vgstudio(mocker):
     num_points = 24
     expected_dtype = np.float32
     expected_label = "xct"
-    expected_field = np.arange(num_points)
+    fromfile_field = np.arange(num_points)
+    # the file has x running fastest, a Material has z running fastest
+    expected_field = fromfile_field.reshape(4, 3, 2).T.ravel()
     expected_spacing = [1, 1, 1]
     expected_origin = [0, 0, 0]
 
-    fromfile_mock = mocker.Mock(return_value=expected_field)
+    fromfile_mock = mocker.Mock(return_value=fromfile_field)
     mocker.patch(UTIL_PATH + ".np.fromfile", new=fromfile_mock)
 
     material = import_vgstudio(file, dimensions)
@@ -208,7 +210,8 @@ def test_import_vgstudio_ranges(mocker):
     dtype = np.float64
     label = "xray_ct"
     fromfile_field = np.arange(num_points)
-    expected_field = np.array([6, 8, 12, 14, 18, 20])  # from slicing operations
+    # from slicing operations, in the order of the points (z runs fastest)
+    expected_field = np.array([6, 12, 18, 8, 14, 20])
     spacing = [1, 2, 3]
     origin = [4, 5, 6]
 
@@ -232,6 +235,43 @@ def test_import_vgstudio_ranges(mocker):
     assert_array_equal(material.spacing, spacing)
     assert_array_equal(material.origin, origin)
     assert_array_equal(material.fields[label], expected_field)
+
+
+def test_import_vgstudio_puts_values_at_their_points(tmp_path):
+    # A volume file as written by VGStudio: x runs fastest, z slowest.
+    # Each value says where it belongs: x + 10 y + 100 z.
+    nx, ny, nz = 2, 3, 4
+    z, y, x = np.meshgrid(np.arange(nz), np.arange(ny), np.arange(nx), indexing="ij")
+    file = tmp_path / "volume.vol"
+    (x + 10 * y + 100 * z).astype(np.float32).tofile(file)
+
+    fields = import_vgstudio(file, [nx, ny, nz]).get_fields()
+
+    assert_array_equal(
+        fields.xct, fields.x_id + 10 * fields.y_id + 100 * fields.z_id
+    )
+    at_z1 = fields.query("x_id == 0 and y_id == 0 and z_id == 1")
+    assert_array_equal(at_z1.xct, [100])
+    at_x1 = fields.query("x_id == 1 and y_id == 0 and z_id == 0")
+    assert_array_equal(at_x1.xct, [1])
+
+
+def test_import_vgstudio_ranges_put_values_at_their_points(tmp_path):
+    nx, ny, nz = 4, 3, 5
+    z, y, x = np.meshgrid(np.arange(nz), np.arange(ny), np.arange(nx), indexing="ij")
+    file = tmp_path / "volume.vol"
+    (x + 10 * y + 100 * z).astype(np.float32).tofile(file)
+
+    material = import_vgstudio(
+        file, [nx, ny, nz], x_range=[1, 4], y_range=[1, 3], z_range=[2, 4]
+    )
+    fields = material.get_fields()
+
+    assert_array_equal(material.dimensions, [3, 2, 2])
+    assert_array_equal(
+        fields.xct,
+        (fields.x_id + 1) + 10 * (fields.y_id + 1) + 100 * (fields.z_id + 2),
+    )
 
 
 def test_import_spparks(tmp_path, spparks_file_contents):

@@ -90,7 +90,7 @@ def test_time_incrementation_perfect_plasticity(material, load_schedule):
 
 
 def test_with_linear_hardening(material, load_schedule):
-    expected_mean_stress_norm = 150.3980086
+    expected_mean_stress_norm = 150.4966887
     modulus = 150000.0
     shear_modulus = 60000.0
     yield_stress = 150.0
@@ -120,12 +120,12 @@ def test_with_linear_hardening(material, load_schedule):
     assert_allclose(mean_stress_norm, expected_mean_stress_norm)
     assert_allclose(stress[:, -1].components[:, 2], axial_stresses[-1])
     assert_allclose(
-        axial_stresses[12:], hardening_rate * plastic_strains[11:-1] + yield_stress
+        axial_stresses[12:], hardening_rate * plastic_strains[12:] + yield_stress
     )
 
 
 def test_with_voce_hardening(material, load_schedule):
-    expected_mean_stress_norm = 171.694205
+    expected_mean_stress_norm = 171.9750207
     modulus = 150000.0
     shear_modulus = 60000.0
     yield_stress = 150.0
@@ -160,4 +160,104 @@ def test_with_voce_hardening(material, load_schedule):
     )
     assert_allclose(mean_stress_norm, expected_mean_stress_norm)
     assert_allclose(stress[:, -1].components[:, 2], axial_stresses[-1])
-    assert_allclose(axial_stresses[11:], integrated_voce(plastic_strains[10:-1]))
+    assert_allclose(axial_stresses[11:], integrated_voce(plastic_strains[11:]))
+
+
+def power_law(properties, old_accumulated_slip, old_slip_resistances, rates, dt):
+    # Infinitely steep at first yield, and written without any derivative
+    plastic_strains = old_accumulated_slip + rates.abs * dt
+    return Scalar(150.0 + 500.0 * plastic_strains.components**0.1, "p")
+
+
+@pytest.mark.parametrize(
+    "hardening_function, hardening_properties, law",
+    [
+        (linear, {"hardening_rate": 1.0e4}, lambda p: 150.0 + 1.0e4 * p),
+        (
+            voce,
+            {"tau_1": 30.0, "theta_0": 1.0e4, "theta_1": 100.0},
+            lambda p: 150.0 + (30.0 + 100.0 * p) * (1 - np.exp(-p * 1.0e4 / 30.0)),
+        ),
+        (power_law, None, lambda p: 150.0 + 500.0 * p**0.1),
+    ],
+)
+def test_one_increment_ends_on_the_hardened_yield_stress(
+    material, load_schedule, hardening_function, hardening_properties, law
+):
+    modulus = 150000.0
+    constitutive_model = IsotropicElasticPlastic(
+        modulus, 60000.0, 150.0, hardening_function, hardening_properties
+    )
+    model = SmallStrainFFT(
+        load_schedule=load_schedule,
+        end_time=0.02,
+        constitutive_model=constitutive_model,
+    )
+    material = model(
+        material,
+        output_variables=["eq_plastic_strains", "yield_stresses"],
+        global_tolerance=1.0e-10,
+        linear_solver_tolerance=1.0e-12,
+    )
+    axial_stresses = material.extract("stress").components[:, 2]
+    plastic_strains = material.extract("eq_plastic_strains").components
+    yield_stresses = material.extract("yield_stresses").components
+    assert_allclose(axial_stresses, law(plastic_strains), rtol=1.0e-8)
+    assert_allclose(yield_stresses, law(plastic_strains), rtol=1.0e-8)
+    assert_allclose(plastic_strains, 0.02 - axial_stresses / modulus, rtol=1.0e-8)
+
+
+def test_point_without_deviatoric_strain_next_to_a_yielding_point():
+    constitutive_model = IsotropicElasticPlastic(
+        150000.0, 60000.0, 150.0, linear, {"hardening_rate": 1000.0}
+    )
+    stiffnesses = constitutive_model.initialize(Orientation.identity().repeat(2))
+    strains = np.zeros((2, 6))
+    strains[0, :3] = 1.0e-3
+    strains[1, 5] = 1.0e-2
+    strains = Order2SymmetricTensor(strains, "p")
+
+    stresses, tangents, _ = constitutive_model.calculate_stress_and_tangent(
+        strains, strains, 1.0
+    )
+
+    assert_allclose(stresses.components[0], (stiffnesses @ strains).components[0])
+    assert_allclose(tangents.components[0], stiffnesses.components[0])
+    assert np.all(np.isfinite(stresses.components))
+    assert np.all(np.isfinite(tangents.components))
+    assert np.all(
+        np.isfinite(constitutive_model.state_variables["plastic_strains"].components)
+    )
+
+
+@pytest.mark.parametrize(
+    "hardening_function, hardening_properties",
+    [
+        (linear, {"hardening_rate": 1.0e4}),
+        (linear, {"hardening_rate": -1.0e4}),
+        (voce, {"tau_1": 30.0, "theta_0": 1.0e4, "theta_1": 100.0}),
+    ],
+)
+def test_tangent_is_the_derivative_of_the_stress(
+    hardening_function, hardening_properties
+):
+    constitutive_model = IsotropicElasticPlastic(
+        150000.0, 60000.0, 150.0, hardening_function, hardening_properties
+    )
+    constitutive_model.initialize(Orientation.identity().repeat(4))
+    strains = np.random.default_rng(0).uniform(-5.0e-3, 5.0e-3, (4, 6))
+
+    def stresses_and_tangents(x):
+        x = Order2SymmetricTensor(x, "p")
+        return constitutive_model.calculate_stress_and_tangent(x, x, 1.0)[:2]
+
+    tangents = stresses_and_tangents(strains)[1].components
+    step = 1.0e-7
+    differences = [
+        stresses_and_tangents(strains + step * direction)[0].components
+        - stresses_and_tangents(strains - step * direction)[0].components
+        for direction in np.eye(6)
+    ]
+    assert_allclose(
+        tangents, np.stack(differences, axis=2) / (2 * step), rtol=0, atol=0.1
+    )

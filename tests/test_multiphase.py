@@ -45,7 +45,7 @@ def constitutive_model(material):
 
 
 def test_with_linear_hardening(material, constitutive_model):
-    expected_mean_stress_norm = 150.3980086
+    expected_mean_stress_norm = 150.4966887
     yield_stress = 150.0
     hardening_rate = 1000.0
     load_schedule = LoadSchedule.from_constant_uniaxial_strain_rate(direction="z")
@@ -73,7 +73,7 @@ def test_with_linear_hardening(material, constitutive_model):
     assert_allclose(stress[:, -1].components[:, 2], axial_stresses[-1])
     assert_allclose(
         axial_stresses[12:],
-        hardening_rate * mean_eq_plastic_strains[11:-1] + yield_stress,
+        hardening_rate * mean_eq_plastic_strains[12:] + yield_stress,
     )
     mean_eq_plastic_strains = np.tile(
         mean_eq_plastic_strains, (len(eq_plastic_strains), 1)

@@ -14,6 +14,62 @@ import numpy as np
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar
 
 
+def _solve_yield_condition(
+    excess_stresses,
+    plastic,
+    first_slope,
+    upper_limits,
+    tolerances,
+    min_width,
+    max_iterations,
+):
+    """Find the plastic strain increment of every yielding point at once.
+
+    This is false position with the Illinois rule, so it needs values of the
+    hardening law but none of its derivatives. Returns the increments (None if
+    some point did not converge) and the number of iterations.
+    """
+    lower = np.zeros_like(upper_limits)
+    lower_excess = excess_stresses(lower)
+    unsolved = plastic & ~(lower_excess <= tolerances)
+    # Exact without hardening, and too large with it
+    upper = np.where(unsolved, lower_excess / first_slope, 0.0)
+    upper_excess = excess_stresses(upper)
+    iteration = 1
+    while True:
+        # The width test ends the search at a jump in the hardening law
+        unsolved &= ~(np.abs(upper_excess) <= tolerances)
+        unsolved &= ~(np.abs(upper - lower) <= min_width * np.abs(upper))
+        if not np.any(unsolved):
+            return upper, iteration
+        if iteration == max_iterations:
+            return None, iteration
+        iteration += 1
+
+        # A softening law can put the root beyond the first upper end
+        unbracketed = (lower_excess > 0.0) & (upper_excess > 0.0)
+        difference = upper_excess - lower_excess
+        secant = upper - upper_excess * (upper - lower) / np.where(
+            difference == 0.0, 1.0, difference
+        )
+        # False position is fast on smooth laws. Bisection finishes off a jump
+        inside = secant if iteration <= 20 else 0.5 * (lower + upper)
+        trial = np.where(unbracketed, np.maximum(2.0 * upper, upper_limits), inside)
+        trial = np.where(unsolved, trial, upper)
+        trial_excess = excess_stresses(trial)
+
+        # Keep the two ends on opposite sides of the root
+        move = unsolved & (unbracketed | (trial_excess * upper_excess < 0.0))
+        halve = unsolved & ~move
+        lower = np.where(move, upper, lower)
+        lower_excess = np.where(
+            move,
+            upper_excess,
+            np.where(halve, 0.5 * lower_excess, lower_excess),
+        )
+        upper, upper_excess = trial, trial_excess
+
+
 class IsotropicElasticPlastic:
     def __init__(
         self,
@@ -73,12 +129,16 @@ class IsotropicElasticPlastic:
         return stiffnesses
 
     def calculate_stress_and_tangent(self, strains, guess_stresses, time_increment):
-        TOLERANCE = 1.0e-7
+        # Yield condition tolerance, relative to the elastic predictor stress
+        TOLERANCE = 1.0e-10
         MAX_ITERATIONS = 100
+        # Narrowest interval of plastic strain worth searching, relative to its end
+        MIN_WIDTH = 1.0e-12
+        # Plastic strain step used to measure the slope of the hardening law
+        SLOPE_STEP = 1.0e-8
         old_plastic_strains = self.state_variables["old_plastic_strains"]
         old_eq_plastic_strains = self.state_variables["old_eq_plastic_strains"]
         old_yield_stresses = self.state_variables["old_yield_stresses"]
-        yield_stresses = old_yield_stresses.copy()
         stiffnesses = self.state_variables["stiffnesses"]
 
         elastic_predictor_strains = strains - old_plastic_strains
@@ -88,9 +148,12 @@ class IsotropicElasticPlastic:
         )
         mean_stresses = self.bulk_modulus * elastic_predictor_strains.trace
         mises_predictor_stresses = np.sqrt(1.5) * dev_predictor_stresses.norm
-        stress_ratios = dev_predictor_stresses / mises_predictor_stresses
-        jacobians_inv = -1.0 / (3.0 * self.shear_modulus)
-        elastic_idx = mises_predictor_stresses.components <= yield_stresses.components
+        dims = mises_predictor_stresses.dims_str
+        mises = mises_predictor_stresses.components
+        # A point with no deviatoric stress is divided by one instead of zero
+        nonzero_mises = Scalar(np.where(mises > 0.0, mises, 1.0), dims)
+        stress_ratios = dev_predictor_stresses / nonzero_mises
+        elastic_idx = mises <= old_yield_stresses.components
         if np.all(elastic_idx):
             stresses = (
                 dev_predictor_stresses
@@ -101,37 +164,48 @@ class IsotropicElasticPlastic:
             self.state_variables["yield_stresses"] = old_yield_stresses
             return stresses, stiffnesses, 1
 
-        eq_plastic_strain_increments = Scalar(0.0)
-
-        converged = False
-        iteration = 0
-        while not converged:
-            iteration += 1
-            residuals = (
-                mises_predictor_stresses
-                - 3.0 * self.shear_modulus * eq_plastic_strain_increments
-                - yield_stresses
-            )
-            residuals[residuals.components <= 0.0] = Scalar(0.0)
-            prev_eq_plastic_strain_increments = eq_plastic_strain_increments.copy()
-            eq_plastic_strain_increments = (
-                eq_plastic_strain_increments - jacobians_inv * residuals
-            )
-            yield_stresses = self.hardening_function(
+        def yield_stresses_after(increments):
+            return self.hardening_function(
                 self.hardening_properties,
                 old_eq_plastic_strains,
                 old_yield_stresses,
-                eq_plastic_strain_increments / time_increment,
+                Scalar(increments / time_increment, dims),
                 time_increment,
             )
-            strain_diff = (
-                eq_plastic_strain_increments - prev_eq_plastic_strain_increments
-            )
-            converged = np.all(strain_diff.abs.components < TOLERANCE)
 
-            if iteration == MAX_ITERATIONS and not converged:
-                print("Too many iterations in material loop")
-                return None, None, converged
+        def excess_stresses(increments):
+            # Von Mises stress left after the increment, minus the yield stress
+            # that the same increment hardens the material to
+            return (
+                mises
+                - 3.0 * self.shear_modulus * increments
+                - yield_stresses_after(increments).components
+            )
+
+        increments, iteration = _solve_yield_condition(
+            excess_stresses,
+            plastic=~elastic_idx,
+            first_slope=3.0 * self.shear_modulus,
+            upper_limits=mises / (3.0 * self.shear_modulus),
+            tolerances=TOLERANCE * mises,
+            min_width=MIN_WIDTH,
+            max_iterations=MAX_ITERATIONS,
+        )
+        if increments is None:
+            print("Too many iterations in material loop")
+            return None, None, False
+
+        eq_plastic_strain_increments = Scalar(increments, dims)
+        yield_stresses = yield_stresses_after(increments)
+        hardening_slopes = (
+            yield_stresses_after(increments + SLOPE_STEP).components
+            - yield_stresses.components
+        ) / SLOPE_STEP
+        # 1 / (3 mu + H) for the tangent. A law that drops faster than the stress
+        # can follow (a jump) has no usable slope H
+        slopes = 3.0 * self.shear_modulus + hardening_slopes + np.zeros_like(mises)
+        slopes = np.where(slopes > 0.0, slopes, 3.0 * self.shear_modulus)
+        compliances = Scalar(1.0 / slopes, dims)
         plastic_strains = (
             old_plastic_strains + 1.5 * stress_ratios * eq_plastic_strain_increments
         )
@@ -141,7 +215,7 @@ class IsotropicElasticPlastic:
         self.state_variables["plastic_strains"] = plastic_strains
         self.state_variables["yield_stresses"] = yield_stresses
 
-        ratio = 3.0 * self.shear_modulus / mises_predictor_stresses
+        ratio = 3.0 * self.shear_modulus / nonzero_mises
         dev_stresses = (
             1.0 - ratio * eq_plastic_strain_increments
         ) * dev_predictor_stresses
@@ -153,10 +227,7 @@ class IsotropicElasticPlastic:
         dev_identity = Order4SymmetricTensor.identity() - i_outer_i / 3.0
         stress_outer_stress = dev_predictor_stresses.outer(dev_predictor_stresses)
         term1 = 2.0 * self.shear_modulus * ratio * eq_plastic_strain_increments
-        term2 = ratio**2 * (
-            eq_plastic_strain_increments / mises_predictor_stresses
-            - 1 / (3 * self.shear_modulus)
-        )
+        term2 = ratio**2 * (eq_plastic_strain_increments / nonzero_mises - compliances)
         d_sigma_d_epsilon = (
             stiffnesses - term1 * dev_identity + term2 * stress_outer_stress
         )

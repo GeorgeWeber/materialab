@@ -489,7 +489,7 @@ def _scan_speed(laser):
 
 def _on_cpu(values):
     """A NumPy array of values that may be a CuPy array."""
-    return values.get() if hasattr(values, "get") else np.asarray(values)
+    return cp.asnumpy(values)
 
 
 class Domain:

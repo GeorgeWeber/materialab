@@ -1,6 +1,7 @@
 import warnings
 
 import numpy as np
+import pandas as pd
 import pytest  # Includes: tmp_path, mocker
 from materialite import Material
 from materialite.models.convolution_model import (
@@ -494,3 +495,30 @@ def test_scan_speed_is_taken_where_the_beam_is_on():
 
     # A beam that never moves has no speed of its own
     assert speed(0 * ones, np.arange(9) * 1e-6, 100 * ones) == laser.laser_velocity
+
+
+def test_z_range_warning_reads_a_path_given_as_pandas_series(model, material, laser):
+    imported = LaserBeam(
+        material,
+        beam_x_radius=50.0e-6,
+        beam_y_radius=50.0e-6,
+        beam_z_radius=30.0e-6,
+        z_start=30,
+    )
+    imported.import_beam_path(
+        *(
+            pd.Series(values)
+            for values in (
+                laser.x_pos,
+                laser.y_pos,
+                laser.z_pos,
+                laser.time,
+                laser.beam_power,
+                laser.scan_number,
+                laser.layer_number,
+            )
+        )
+    )
+    model.z_range = 5
+    with pytest.warns(UserWarning, match="z_range=5.*about 139 um"):
+        model._warn_if_z_range_is_shallow(material, imported)

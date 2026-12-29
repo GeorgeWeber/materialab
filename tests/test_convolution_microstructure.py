@@ -1256,3 +1256,30 @@ def test_one_nucleation_site_in_every_voxel_is_allowed(model, material, laser):
         model._check_nucleation_settings()
     model.nucleation_density = 7.99e15
     model._check_nucleation_settings()
+
+
+def test_z_range_warning_reads_a_path_given_as_pandas_series(model, material, laser):
+    imported = LaserBeam(
+        material,
+        beam_x_radius=50.0e-6,
+        beam_y_radius=50.0e-6,
+        beam_z_radius=30.0e-6,
+        z_start=30,
+    )
+    imported.import_beam_path(
+        *(
+            pd.Series(values)
+            for values in (
+                laser.x_pos,
+                laser.y_pos,
+                laser.z_pos,
+                laser.time,
+                laser.beam_power,
+                laser.scan_number,
+                laser.layer_number,
+            )
+        )
+    )
+    model.z_range = 5
+    with pytest.warns(UserWarning, match="z_range=5.*about 139 um"):
+        model._warn_if_z_range_is_shallow(material, imported)

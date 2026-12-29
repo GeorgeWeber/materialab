@@ -2,6 +2,7 @@ import importlib.util
 import warnings
 
 import numpy as np
+import pandas as pd
 import pytest  # Includes: tmp_path, mocker
 from cupy_stand_in import load_gpu_model
 from materialite import Material
@@ -494,6 +495,33 @@ def test_z_range_warning_reads_a_path_held_on_the_gpu(model, material, laser):
     imported.import_beam_path(
         *(
             gpu_module.cp.asarray(values)
+            for values in (
+                laser.x_pos,
+                laser.y_pos,
+                laser.z_pos,
+                laser.time,
+                laser.beam_power,
+                laser.scan_number,
+                laser.layer_number,
+            )
+        )
+    )
+    model.z_range = 5
+    with pytest.warns(UserWarning, match="z_range=5.*about 139 um"):
+        model._warn_if_z_range_is_shallow(material, imported)
+
+
+def test_z_range_warning_reads_a_path_given_as_pandas_series(model, material, laser):
+    imported = LaserBeam(
+        material,
+        beam_x_radius=50.0e-6,
+        beam_y_radius=50.0e-6,
+        beam_z_radius=30.0e-6,
+        z_start=30,
+    )
+    imported.import_beam_path(
+        *(
+            pd.Series(values)
             for values in (
                 laser.x_pos,
                 laser.y_pos,

@@ -471,9 +471,8 @@ def _scan_speed(laser):
     Taken from the path itself, because an imported path need not move at the
     laser_velocity the LaserBeam was made with.
     """
-    # An imported path may be held on the GPU
     x, y, time, power = (
-        _on_cpu(values)
+        np.asarray(values)
         for values in (laser.x_pos, laser.y_pos, laser.time, laser.beam_power)
     )
     distance = np.hypot(np.diff(x), np.diff(y))
@@ -488,11 +487,6 @@ def _scan_speed(laser):
         # The beam mostly stays in place and hops on: take its speed overall
         speed = float(distance[beam_on].sum() / duration[beam_on].sum())
     return speed
-
-
-def _on_cpu(values):
-    """A NumPy array of values that may be a CuPy array."""
-    return values.get() if hasattr(values, "get") else np.asarray(values)
 
 
 class Domain:

@@ -283,7 +283,11 @@ class RosenthalSolidificationModel(Model):
                     track_mask = self._find_track(positions, *laser)
                     track_mask |= voxel_status != 3
                     track_indices = np.where(track_mask & active_mask)[0]
-                    track_positions = positions[track_indices]
+                    # Keeping the memory layout of positions makes calculations faster
+                    track_positions = Vector(
+                        np.asfortranarray(positions.components[track_indices]),
+                        dims="p",
+                    )
                     old_scan_idx = scan_idx
                     old_laser_z = laser_z
 

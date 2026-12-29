@@ -328,19 +328,14 @@ def _explain_failure(
         message = "No border works, because the model gives different answers for the same material. Key its random numbers to place (see KeyedRandom)."
         return BorderSearch(None, errors, None, None, message)
 
-    between_stand_ins = np.mean(
+    pairs = [
         [
-            compare(
-                *[
-                    _run_stand_in(
-                        model, w, label, border, sides, next(seeds), seed_label
-                    )
-                    for _ in range(2)
-                ]
-            )
-            for w in windows
+            _run_stand_in(model, w, label, border, sides, next(seeds), seed_label)
+            for _ in range(2)
         ]
-    )
+        for w in windows
+    ]
+    between_stand_ins = np.mean([compare(*pair) for pair in pairs])
     limit = between_stand_ins / 2
     message = f"No border up to {border} points is wide enough. The difference is still {error:.2g}, on average, at {border} points"
     rate = _get_rate(errors)
@@ -353,7 +348,21 @@ def _explain_failure(
         message += f", but only {between_stand_ins:.2g} when the size of the box stays the same. The answer depends on the box and not on the material around the window. Look for random numbers that are not keyed to place, and for totals that should be per point."
     else:
         message += f", and a wider border has stopped helping. The model does not forget what is far away. Any method that uses only this much of the surroundings is wrong by at least {limit:.2g} on average."
+    if between_stand_ins >= 0.1 * error and _is_changed_everywhere(pairs):
+        message += f" Changing only the material more than {border} points away changed the whole window, so a step uses the whole volume, such as a mean, a maximum, or a stress solver."
     return BorderSearch(None, errors, None, limit, message)
+
+
+def _is_changed_everywhere(pairs):
+    # A change far away reaches the whole window at once, in at least one of the pairs
+    changed = []
+    for values, reference in pairs:
+        values, reference = [v.reshape(len(v), -1) for v in (values, reference)]
+        change = np.not_equal(values, reference)
+        if np.issubdtype(reference.dtype, np.floating):
+            change = np.abs(values - reference) > 1.0e-10 * np.abs(reference).max()
+        changed.append(change.any(axis=1).mean())
+    return max(changed) > 0.9
 
 
 def _get_rate(errors):

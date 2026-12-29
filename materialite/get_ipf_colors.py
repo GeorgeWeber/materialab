@@ -95,7 +95,8 @@ def _get_ipf_colors_from_fundamental_points(points, unit_cell):
 
 def _adjust_colors(uvw):
     uvw = uvw / np.max(np.abs(uvw), axis=1, keepdims=True)
-    return np.sqrt(uvw)
+    # rounding can make a color slightly negative on an edge of the triangle
+    return np.sqrt(np.maximum(uvw, 0.0))
 
 
 def _get_stereographic_projection(ipf_points):

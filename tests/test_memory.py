@@ -8,9 +8,11 @@ from materialite import (
     SlipSystem,
 )
 from materialite.models import (
+    DecoupledCrystalElasticity,
     GrainCoarseningModel,
     LaserPath,
     RosenthalSolidificationModel,
+    TaylorModel,
     forget,
 )
 from materialite.models.small_strain_fft import (
@@ -236,6 +238,18 @@ def test_forget(material):
     assert_array_equal(
         again.extract("stress").components, first.extract("stress").components
     )
+
+
+def test_warning_from_models_without_memory(material):
+    strain = Order2SymmetricTensor.from_strain_voigt([-0.0005, -0.0005, 0.001, 0, 0, 0])
+    first = material.run(pull(crystal(), 0.001), remember=True)
+    first = first.create_uniform_field("stiffness", STIFFNESS)
+    for model in [TaylorModel(strain), DecoupledCrystalElasticity(strain)]:
+        with pytest.warns(UserWarning, match="results are for undeformed material"):
+            result = first.run(model)
+        assert_array_equal(
+            result.extract("memory").components, first.extract("memory").components
+        )
 
 
 def test_error_if_constitutive_model_does_not_fit(material):

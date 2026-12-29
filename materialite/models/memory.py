@@ -107,6 +107,13 @@ def forget(material, points):
     return material.create_fields({"memory": memory})
 
 
+def warn_if_unused(model, material):
+    if "memory" in material.get_fields():
+        warnings.warn(
+            f"{type(model).__name__} doesn't use the memory of the Material. Its results are for undeformed material."
+        )
+
+
 def _get_parts(constitutive_model, num_points):
     """Constitutive models with their points. Multiphase has one for each phase."""
     models = getattr(constitutive_model, "models", [constitutive_model])

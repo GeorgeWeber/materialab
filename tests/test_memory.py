@@ -1,0 +1,253 @@
+import numpy as np
+import pytest
+from materialite import (
+    Material,
+    Order2SymmetricTensor,
+    Order4SymmetricTensor,
+    Scalar,
+    SlipSystem,
+)
+from materialite.models import (
+    GrainCoarseningModel,
+    LaserPath,
+    RosenthalSolidificationModel,
+    forget,
+)
+from materialite.models.small_strain_fft import (
+    Elastic,
+    ElasticViscoplastic,
+    IsotropicElasticPlastic,
+    LoadSchedule,
+    Multiphase,
+    SmallStrainFFT,
+    armstrong_frederick,
+    linear,
+    voce,
+)
+from materialite.models.small_strain_fft.temperature_history import TemperatureHistory
+from numpy.testing import assert_allclose, assert_array_equal
+
+STIFFNESS = Order4SymmetricTensor.from_cubic_constants(C11=250e3, C12=140e3, C44=120e3)
+TIGHT = {
+    "global_tolerance": 1.0e-6,
+    "strain_correction_tolerance": 1.0e-5,
+    "linear_solver_tolerance": 1.0e-8,
+}
+
+
+def crystal(hardening_function=voce, properties=None, **kwargs):
+    if properties is None:
+        properties = {"tau_1": 50.0, "theta_0": 1450.0, "theta_1": 95.0}
+    return ElasticViscoplastic(
+        stiffness=STIFFNESS,
+        slip_systems=SlipSystem.octahedral(),
+        reference_slip_rate=1.0,
+        rate_exponent=10.0,
+        slip_resistance=143.0,
+        hardening_function=hardening_function,
+        hardening_properties=properties,
+        **kwargs,
+    )
+
+
+def isotropic():
+    return IsotropicElasticPlastic(
+        modulus=200.0e3,
+        shear_modulus=77.0e3,
+        yield_stress=300.0,
+        hardening_function=linear,
+        hardening_properties={"hardening_rate": 5000.0},
+    )
+
+
+def two_phases(material, model_1, model_2):
+    return Multiphase.from_material(material, "phase", [1, 2], [model_1, model_2])
+
+
+def pull(model, end_time=0.002, start_time=0.0, direction="z", **kwargs):
+    return SmallStrainFFT(
+        LoadSchedule.from_constant_uniaxial_strain_rate(1.0, direction),
+        start_time=start_time,
+        end_time=end_time,
+        initial_time_increment=0.001,
+        constitutive_model=model,
+        **kwargs,
+    )
+
+
+def change_stress(model, first, last):
+    stresses = Order2SymmetricTensor(np.stack([first.components, last.components]))
+    return SmallStrainFFT(
+        LoadSchedule.from_ramp([0.0, 0.001], 0.0 * stresses, stresses, np.ones(6)),
+        end_time=0.001,
+        initial_time_increment=0.00025,
+        constitutive_model=model,
+    )
+
+
+def slip_resistances(material):
+    return material.extract("slip_resistances").components
+
+
+@pytest.fixture
+def material():
+    rng = np.random.default_rng(0)
+    return (
+        Material(dimensions=[6, 6, 6])
+        .create_voronoi(num_regions=5, rng=rng)
+        .assign_random_orientations(rng=rng)
+        .create_fields({"phase": np.where(np.arange(216) % 6 < 3, 1, 2)})
+    )
+
+
+@pytest.mark.parametrize(
+    "make_model",
+    [
+        lambda m: Elastic(STIFFNESS),
+        lambda m: isotropic(),
+        lambda m: crystal(),
+        lambda m: crystal(
+            armstrong_frederick,
+            {"direct_hardening": 10000.0, "dynamic_recovery": 15.0},
+        ),
+        lambda m: two_phases(m, crystal(), isotropic()),
+        lambda m: two_phases(m, Elastic(STIFFNESS), crystal()),
+    ],
+)
+def test_two_runs_equal_one_run(material, make_model):
+    model = make_model(material)
+    one = material.run(pull(model, 0.004), remember=True, **TIGHT)
+    half = material.run(pull(model, 0.002), remember=True, **TIGHT)
+    two = half.run(pull(model, 0.004, start_time=0.002), **TIGHT)
+
+    for label, tolerance in [("stress", 0.01), ("strain", 1.0e-7), ("memory", 0.01)]:
+        a, b = (m.extract(label).components for m in (one, two))
+        assert_allclose(a, b, atol=tolerance)
+
+
+def test_two_runs_equal_one_run_with_heating(material):
+    model = crystal(
+        thermal_expansion_coefficients=Order2SymmetricTensor.identity() * 1.2e-5
+    )
+    temperature_history = TemperatureHistory(
+        Scalar(np.tile([0.0, 40.0], (216, 1)), "pt"), np.array([0.0, 0.004])
+    )
+    heat = {"temperature_history": temperature_history}
+    one = material.run(pull(model, 0.004, **heat), remember=True, **TIGHT)
+    half = material.run(pull(model, 0.002, **heat), remember=True, **TIGHT)
+    two = half.run(pull(model, 0.004, start_time=0.002, **heat), **TIGHT)
+
+    for label, tolerance in [("stress", 0.01), ("thermal_strain", 1.0e-12)]:
+        a, b = (m.extract(label).components for m in (one, two))
+        assert_allclose(a, b, atol=tolerance)
+
+
+@pytest.mark.parametrize("make_model", [crystal, isotropic])
+def test_unload_and_pull_again(material, make_model):
+    model, zero = make_model(), Order2SymmetricTensor.zero()
+    pulled = material.run(pull(model, 0.004), remember=True)
+    released = pulled.run(change_stress(model, pulled.extract("stress").mean(), zero))
+    again = released.run(change_stress(model, zero, zero)).run(pull(model, 0.001))
+
+    strains = [m.extract("strain").mean().cartesian[2, 2] for m in (released, again)]
+    assert 0.001 < strains[0] < 0.004
+    assert_allclose(strains[1] - strains[0], 0.001, rtol=1.0e-4)
+    assert_allclose(released.extract("stress").mean().components, 0.0, atol=1.0e-3)
+
+
+def test_remember_changes_nothing_else(material):
+    without = material.run(pull(crystal()))
+    remembered = material.run(pull(crystal()), remember=True)
+    at_times = material.run(pull(crystal()), output_times=[0.001, 0.002], remember=True)
+    copy = remembered.copy()
+    results = [remembered.run(pull(crystal())) for _ in range(2)]
+
+    assert "memory" not in without.get_fields()
+    for a, b, label in [
+        (without, remembered, "stress"),
+        (remembered, at_times, "memory"),
+        (remembered, copy, "memory"),
+        (*results, "memory"),
+    ]:
+        assert_array_equal(a.extract(label).components, b.extract(label).components)
+
+
+def test_cropping_crops_the_memory(material):
+    remembered = material.run(pull(crystal()), remember=True)
+    region = remembered[1:5, 1:5, 1:5]
+    result = region.run(pull(crystal(), 0.001))
+
+    expected_strain = region.extract("strain").mean().cartesian[2, 2] + 0.001
+    assert_allclose(result.extract("strain").mean().cartesian[2, 2], expected_strain)
+
+
+def test_new_crystals_are_new_material(material):
+    first = material.run(pull(crystal(), 0.004), remember=True)
+    grown = first.run(
+        GrainCoarseningModel(num_flip_attempts=2000, seed=0), grain_label="region"
+    )
+    is_new = grown.extract("region") != first.extract("region")
+    zero = Order2SymmetricTensor.zero()
+    hold = change_stress(crystal(), zero, zero)
+    with pytest.warns(UserWarning, match=f"{is_new.sum()} of 216 points have a new"):
+        result = grown.run(hold, output_variables=["slip_resistances"])
+
+    old = first.run(hold, output_variables=["slip_resistances"])
+    assert_allclose(slip_resistances(result)[is_new], 143.0, atol=1.0)
+    assert_allclose(
+        slip_resistances(result)[~is_new], slip_resistances(old)[~is_new], atol=1.0
+    )
+
+    # They keep their shape: without any load, nothing moves much, and there's little stress
+    strains = [m.extract("strain").mean().cartesian[2, 2] for m in (result, old)]
+    assert_allclose(*strains, atol=5.0e-4)
+    assert np.max(np.abs(result.extract("stress").components)) < 400.0
+
+
+def test_melted_points_are_new_material(material):
+    first = material.run(pull(crystal(), 0.004), remember=True)
+    path = LaserPath.single_line_scan([0, 3, 5], [5, 3, 5], velocity=1000.0, power=3e5)
+    laser = RosenthalSolidificationModel(path)
+    with pytest.warns(UserWarning, match="points have a new crystal"):
+        first.run(laser, grain_id_label="region").run(pull(crystal(), 0.001))
+
+
+def test_new_phase_is_new_material(material):
+    first = material.run(pull(crystal()), remember=True)
+    model = two_phases(first, crystal(), Elastic(0.0 * STIFFNESS))
+    with pytest.warns(UserWarning, match="108 of 216 points have a new"):
+        result = first.run(pull(model, 0.001))
+    in_hole = result.extract("phase") == 2
+    assert_array_equal(result.extract("stress").components[in_hole], 0.0)
+    result.run(pull(model, 0.001))
+
+
+def test_forget(material):
+    first = material.run(pull(isotropic(), 0.004), remember=True)
+    points = np.arange(216) < 100
+    with pytest.warns(UserWarning, match="100 of 216 points have a new"):
+        forget(first, points).run(pull(isotropic(), 0.001))
+    with pytest.raises(ValueError, match="other crystals .* at every point"):
+        forget(first, points | True).run(pull(isotropic(), 0.001))
+    assert forget(material, points) is material
+
+    with pytest.warns(UserWarning, match="was deformed before, but doesn't remember"):
+        again = first.remove_field("memory").run(pull(isotropic(), 0.004))
+    assert_array_equal(
+        again.extract("stress").components, first.extract("stress").components
+    )
+
+
+def test_error_if_constitutive_model_does_not_fit(material):
+    first = material.run(pull(crystal(), 0.001), remember=True)
+    with pytest.raises(ValueError, match="another constitutive model at every point"):
+        first.run(pull(isotropic(), 0.001))
+
+    class NoMemory(Elastic):
+        @property
+        def memory(self):
+            raise AttributeError
+
+    material.run(pull(NoMemory(STIFFNESS), 0.001))
+    with pytest.raises(ValueError, match="NoMemory can't be remembered"):
+        material.run(pull(NoMemory(STIFFNESS), 0.001), remember=True)

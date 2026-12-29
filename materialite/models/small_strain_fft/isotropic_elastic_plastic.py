@@ -12,15 +12,10 @@
 
 import numpy as np
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar
-from materialite.models.history import HARDENING, SHAPE
 
 
 class IsotropicElasticPlastic:
-    history_variables = {
-        "plastic_strains": SHAPE,
-        "eq_plastic_strains": HARDENING,
-        "yield_stresses": HARDENING,
-    }
+    memory = ["plastic_strains", "eq_plastic_strains", "yield_stresses"]
 
     def __init__(
         self,
@@ -61,21 +56,22 @@ class IsotropicElasticPlastic:
             )
         )
 
-    def initialize(self, orientations, history=None):
+    def initialize(self, orientations):
         num_points = len(orientations)
-        if history is None:
-            history = {
-                "plastic_strains": Order2SymmetricTensor.zero().repeat(num_points),
-                "eq_plastic_strains": Scalar(0.0).repeat(num_points),
-                "yield_stresses": self.yield_stress,
-            }
         stiffnesses = Order4SymmetricTensor(
             np.tile(self.stiffness.components, (num_points, 1, 1))
         )
         self.state_variables["stiffnesses"] = stiffnesses
-        for name, value in history.items():
-            self.state_variables[name] = value.copy()
-            self.state_variables["old_" + name] = value.copy()
+        self.state_variables["plastic_strains"] = Order2SymmetricTensor.zero().repeat(
+            num_points
+        )
+        self.state_variables["old_plastic_strains"] = (
+            Order2SymmetricTensor.zero().repeat(num_points)
+        )
+        self.state_variables["eq_plastic_strains"] = Scalar(0.0).repeat(num_points)
+        self.state_variables["old_eq_plastic_strains"] = Scalar(0.0).repeat(num_points)
+        self.state_variables["yield_stresses"] = self.yield_stress
+        self.state_variables["old_yield_stresses"] = self.yield_stress
         return stiffnesses
 
     def calculate_stress_and_tangent(self, strains, guess_stresses, time_increment):

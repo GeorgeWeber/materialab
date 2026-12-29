@@ -15,16 +15,15 @@ import logging
 import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Vector
-from materialite.models.history import HARDENING, SHAPE
 
 
 class ElasticViscoplastic:
-    history_variables = {
-        "plastic_strains": SHAPE,
-        "slip_resistances": HARDENING,
-        "slip_system_shear_strains": HARDENING,
-        "accumulated_slip": HARDENING,
-    }
+    memory = [
+        "_plastic_strains",
+        "slip_resistances",
+        "slip_system_shear_strains",
+        "accumulated_slip",
+    ]
 
     def __init__(
         self,
@@ -59,7 +58,7 @@ class ElasticViscoplastic:
         self._orientations = None
         self._logger = logging.getLogger("ElasticViscoplastic")
 
-    def initialize(self, orientations, history=None):
+    def initialize(self, orientations):
         schmid_tensor = self.slip_systems.schmid_tensor.sym
         num_points = orientations.shape[0]
         num_slip_systems = schmid_tensor.shape[0]
@@ -73,19 +72,13 @@ class ElasticViscoplastic:
                 ],
             )
         )
-        if history is None:
-            no_slip = Scalar.zero().repeat((num_points, num_slip_systems))
-            history = {
-                "plastic_strains": Order2SymmetricTensor.zero().repeat(num_points),
-                "slip_resistances": no_slip + self.initial_slip_resistance,
-                "slip_system_shear_strains": no_slip,
-                "accumulated_slip": Scalar.zero().repeat(num_points),
-            }
-        plastic_strains = history["plastic_strains"]
-        slip_resistances = history["slip_resistances"]
-        slip_system_shear_strains = history["slip_system_shear_strains"]
-        accumulated_slip = history["accumulated_slip"]
-        crystal_plastic_strains = plastic_strains.rotate(orientations.inv)
+        slip_resistances = (
+            Scalar.zero().repeat((num_points, num_slip_systems))
+            + self.initial_slip_resistance
+        )
+        plastic_strains = Order2SymmetricTensor.zero().repeat(num_points)
+        slip_system_shear_strains = Scalar.zero().repeat((num_points, num_slip_systems))
+        accumulated_slip = Scalar.zero().repeat(num_points)
         self.state_variables["orientations"] = orientations
         self.state_variables["stiffnesses"] = self.stiffness
         self.state_variables["schmid_tensors"] = schmid_tensor
@@ -93,8 +86,8 @@ class ElasticViscoplastic:
         self.state_variables["slip_resistances"] = slip_resistances
         self.state_variables["old_slip_resistances"] = slip_resistances.copy()
         self.state_variables["plastic_strains"] = plastic_strains
-        self.state_variables["_plastic_strains"] = crystal_plastic_strains
-        self.state_variables["_old_plastic_strains"] = crystal_plastic_strains.copy()
+        self.state_variables["_plastic_strains"] = plastic_strains.copy()
+        self.state_variables["_old_plastic_strains"] = plastic_strains.copy()
         self.state_variables["slip_system_shear_strains"] = slip_system_shear_strains
         self.state_variables["old_slip_system_shear_strains"] = (
             slip_system_shear_strains.copy()

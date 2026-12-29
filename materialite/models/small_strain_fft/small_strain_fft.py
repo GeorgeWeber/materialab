@@ -22,10 +22,7 @@ import numpy as np
 
 from scipy.sparse.linalg import LinearOperator
 from materialite.models import Model
-from materialite.models.history import (
-    start_constitutive_model,
-    update_history,
-)
+from materialite.models.memory import read_memory, write_memory
 from materialite.models.small_strain_fft.minres import minres
 from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor
 from scipy.fft import fftfreq, rfftfreq, rfftn, irfftn
@@ -76,26 +73,17 @@ class SmallStrainFFT(Model):
         linear_solver_tolerance=1.0e-5,
         postprocessor=None,
         G_type="staggered",
-        keep_history=None,
-        changed_crystals=None,
+        remember=False,
     ):
         """
         Run the simulation.
 
         Parameters
         ----------
-        keep_history : bool, optional
-            If True, the returned Material also holds the history (fields named ``history_...``):
-            everything a later simulation needs to continue from this one. A Material with a
-            history is always continued, and its history is kept up to date. If False, the
-            simulation starts from undeformed material and any history is removed. By default,
-            the simulation continues if there is a history and doesn't start one if there isn't.
-            In a continued simulation, strains include those from before, the load schedule adds
-            to the average strain, and its stresses replace the earlier ones from the first step.
-        changed_crystals : {"soft", "keep"}, optional
-            What to do where the orientation changed since the last simulation. ``"soft"``: a new
-            crystal grew there, which keeps the change of shape and loses the hardening.
-            ``"keep"``: it is the same crystal and keeps both. By default, this is an error.
+        remember : bool, default False
+            If True, the Material remembers how it was deformed: later simulations start where
+            this one ended, so that two runs equal one run. They remember too. The load schedule
+            adds to the average strain, and its stresses replace the earlier ones.
         """
         self._G_type = G_type
         self._sizes = material.sizes
@@ -119,13 +107,7 @@ class SmallStrainFFT(Model):
         ndof = self._num_points * 6
 
         # Initialize
-        tangent, history = start_constitutive_model(
-            self._constitutive_model,
-            material,
-            orientations,
-            keep_history,
-            changed_crystals,
-        )
+        tangent = self._constitutive_model.initialize(orientations)
         ref_stress = (
             tangent.mean("p") @ Order2SymmetricTensor([1.0e-10, 0, 0, 0, 0, 0])
         ).components[0]
@@ -141,10 +123,11 @@ class SmallStrainFFT(Model):
         summed_von_mises_stress = 0.0
         time_step_id = 0
         time_increment = self.initial_time_increment
-        if history is not None:
+        last = read_memory(material, self._constitutive_model, orientations, remember)
+        if last is not None:
             # The last simulation counts as the first time step
-            strain, stress, thermal_strain = history
-            old_strain, old_stress, old_thermal_strain = (t.copy() for t in history)
+            strain, stress, thermal_strain = last
+            old_strain, old_stress, old_thermal_strain = (t.copy() for t in last)
             summed_von_mises_stress = stress.dev.norm.mean().components * np.sqrt(1.5)
             time_step_id = 1
 
@@ -314,13 +297,15 @@ class SmallStrainFFT(Model):
                 if time_increment < self.min_time_increment:
                     raise ValueError("min time increment reached")
 
-        material = update_history(
-            material,
-            self._constitutive_model,
-            orientations,
-            (strain, stress, thermal_strain),
-            keep_history,
-        )
+        if remember or last is not None:
+            material = write_memory(
+                material,
+                self._constitutive_model,
+                orientations,
+                strain,
+                stress,
+                thermal_strain,
+            )
         outputs = self._constitutive_model.postprocess(output_variables)
         outputs.update({"stress": stress, "strain": strain})
         if self.temperature_history is not None:

@@ -12,7 +12,6 @@
 
 import numpy as np
 from materialite.models import Model
-from materialite.models.history import warn_if_history_is_ignored
 from materialite.tensor import Order2SymmetricTensor
 
 
@@ -31,7 +30,6 @@ class TaylorModel(Model):
     def run(self, material, orientation_label="orientation"):
         # Input
         material = self.verify_material(material, [orientation_label])
-        warn_if_history_is_ignored(self, material)
         self._orientations = material.extract(orientation_label)
         self._mask = (
             np.ones(material.num_points)

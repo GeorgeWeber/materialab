@@ -13,6 +13,7 @@
 import random
 
 import numpy as np
+from materialite.luck import reroll, take_turns
 from materialite.models import Model
 from numba import jit
 from scipy import spatial
@@ -48,11 +49,23 @@ class GrainCoarseningModel(Model):
         mobility_label="mobility",
         temperature_label="temperature",
     ):
+        luck = None
+        if "luck" in material.get_fields():
+            # The material is from a Part, so chance has to follow from the luck
+            luck = material.extract("luck")
+            if self.seed is not None:
+                luck = reroll(luck, self.seed)
         try:
             spin_field = material.extract(grain_label).astype(int)
         except KeyError:
-            rng = np.random.default_rng(self.seed)
-            spin_field = rng.integers(0, self.max_grain_id, size=material.num_points)
+            if luck is None:
+                rng = np.random.default_rng(self.seed)
+                spin_field = rng.integers(
+                    0, self.max_grain_id, size=material.num_points
+                )
+            else:
+                spin_field = (reroll(luck, 1) * self.max_grain_id).astype(int)
+                luck = reroll(luck, 0)
         try:
             mobility_field = material.extract(mobility_label).astype(np.float32)
         except KeyError:
@@ -73,7 +86,13 @@ class GrainCoarseningModel(Model):
         if callable(self.temperature_mobility_relationship):
             mobility_field = self.temperature_mobility_relationship(temperature_field)
 
-        if self.only_neighbors:
+        if luck is not None:
+            new_spin_field, successful_flip_attempts, recorded_energy, luck = (
+                self._do_flips_from_luck(
+                    spin_field, mobility_field, neighbors, num_neighbors, luck
+                )
+            )
+        elif self.only_neighbors:
             new_spin_field, successful_flip_attempts, recorded_energy = (
                 self._do_neighbor_flips(
                     spin_field,
@@ -109,6 +128,9 @@ class GrainCoarseningModel(Model):
             }
         )
 
+        if luck is not None:
+            new_material = new_material.create_fields({"luck": luck})
+
         new_material.state["successful_flip_attempts"] = successful_flip_attempts
 
         # Not a recommended way of attaching data to a Material - should be fields or state instead
@@ -118,6 +140,28 @@ class GrainCoarseningModel(Model):
         new_material.successful_flip_attempts = successful_flip_attempts
 
         return new_material
+
+    def _do_flips_from_luck(
+        self, spin_field, mobility_field, neighbors, num_neighbors, luck
+    ):
+        num_points = len(luck)
+        # Same order of neighbors at every point, however the part is cropped
+        neighbors = np.sort(np.where(neighbors == -1, num_points, neighbors))
+        num_successful = 0
+        recorded_energy = []
+        attempts_per_point = self.num_flip_attempts / num_points
+        for start in range(int(np.ceil(attempts_per_point))):
+            turns, chances = take_turns(luck, min(1.0, attempts_per_point - start))
+            luck = reroll(luck, 0)
+            args = [spin_field, mobility_field, neighbors, num_neighbors, len(turns)]
+            if not self.only_neighbors:
+                args.append(self.max_grain_id)
+            args += [num_points, None, self.record_frequency, self.kbTs, turns, chances]
+            flip = self._do_neighbor_flips if self.only_neighbors else self._do_flips
+            spin_field, successful, energies = flip(*args)
+            num_successful += successful
+            recorded_energy += energies
+        return spin_field, num_successful, recorded_energy, luck
 
     @staticmethod
     @jit(nopython=True)
@@ -132,6 +176,8 @@ class GrainCoarseningModel(Model):
         seed,
         record_frequency,
         kbTs,
+        turns=None,
+        chances=None,
     ):
         if seed is not None:
             random.seed(seed)
@@ -144,17 +190,26 @@ class GrainCoarseningModel(Model):
                     _get_energy(num_points, neighbors, num_neighbors, spin_field)
                 )
 
-            sample_point = random.randrange(0, num_points, 1)
+            if turns is None:
+                sample_point = random.randrange(0, num_points, 1)
+            else:
+                sample_point = turns[current_flip]
 
             # Check if mobility is greater than random value. If not, will
             # not accept so skip
-            probability_check = random.random()
+            if chances is None:
+                probability_check = random.random()
+            else:
+                probability_check = chances[current_flip, 0]
             if mobility_field[sample_point] < probability_check:
                 continue
 
             # randrange excludes max_spin, matching the 0 to max_grain_id - 1
             # range used when the grain field is generated
-            test_spin = random.randrange(0, max_spin)
+            if chances is None:
+                test_spin = random.randrange(0, max_spin)
+            else:
+                test_spin = int(chances[current_flip, 1] * max_spin)
             neighbor_range = num_neighbors[sample_point]
             current_energy = 0
             test_energy = 0
@@ -189,6 +244,8 @@ class GrainCoarseningModel(Model):
         seed,
         record_frequency,
         kbTs,
+        turns=None,
+        chances=None,
     ):
         if seed is not None:
             random.seed(seed)
@@ -202,11 +259,17 @@ class GrainCoarseningModel(Model):
                     _get_energy(num_points, neighbors, num_neighbors, spin_field)
                 )
 
-            sample_point = random.randrange(0, num_points, 1)
+            if turns is None:
+                sample_point = random.randrange(0, num_points, 1)
+            else:
+                sample_point = turns[current_flip]
 
             # Check if mobility is greater than random value. If not, will
             # not accept so skip
-            probability_check = random.random()
+            if chances is None:
+                probability_check = random.random()
+            else:
+                probability_check = chances[current_flip, 0]
             if mobility_field[sample_point] < probability_check:
                 continue
 
@@ -214,7 +277,10 @@ class GrainCoarseningModel(Model):
             eligible_spins = [
                 spin_field[neighbors[sample_point, n]] for n in range(neighbor_range)
             ]
-            test_spin_idx = random.randrange(0, neighbor_range)
+            if chances is None:
+                test_spin_idx = random.randrange(0, neighbor_range)
+            else:
+                test_spin_idx = int(chances[current_flip, 1] * neighbor_range)
             test_spin = eligible_spins[test_spin_idx]
 
             # If new spin is previous spin, energy will be the same

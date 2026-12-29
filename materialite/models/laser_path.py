@@ -372,8 +372,10 @@ class LaserPath:
             - "end": [x, y, z] end position
             - "velocity": scanning velocity
             - "power": laser power
-            - "time_delay": delay between the end of the previous segment and the
-              start of the current scan
+            - "time_delay": optional delay between the end of the previous
+              segment and the start of the current scan (default 0). The key
+              "delay" is accepted as another name for it; giving both raises
+              a ValueError.
         start_time : float, default 0.0
             Time at which the first scan begins.
 
@@ -385,8 +387,10 @@ class LaserPath:
         Examples
         --------
         >>> segments = [
-        ...     {"start": [0, 0, 0], "end": [0.01, 0, 0], "velocity": 0.5},
-        ...     {"start": [0.01, 0.001, 0], "end": [0, 0.001, 0], "velocity": 0.5},
+        ...     {"start": [0, 0, 0], "end": [0.01, 0, 0], "velocity": 0.5,
+        ...      "power": 100},
+        ...     {"start": [0.01, 0.001, 0], "end": [0, 0.001, 0], "velocity": 0.5,
+        ...      "power": 100, "time_delay": 0.01},
         ... ]
         >>> path = LaserPath.from_segments(segments)
         """
@@ -402,7 +406,11 @@ class LaserPath:
             start = np.array(seg["start"])
             end = np.array(seg["end"])
             velocity = seg["velocity"]
-            current_time += seg.get("delay", 0.0)
+            if "time_delay" in seg and "delay" in seg:
+                raise ValueError(
+                    'a segment has both "time_delay" and "delay"; give only one'
+                )
+            current_time += seg.get("time_delay", seg.get("delay", 0.0))
 
             distance = np.linalg.norm(end - start)
             duration = distance / velocity

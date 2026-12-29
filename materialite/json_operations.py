@@ -34,7 +34,8 @@ class MaterialEncoder(json.JSONEncoder):
                 "type": type(obj).__name__,
                 "dims": obj.dims_str,
             }
-        elif isinstance(obj, (np.number, np.ndarray)):
+        elif isinstance(obj, (np.generic, np.ndarray)):
+            # np.generic is every NumPy scalar; np.bool_ is not an np.number
             return {"data": obj.tolist()}
         return super().default(obj)
 

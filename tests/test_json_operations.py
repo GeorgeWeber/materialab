@@ -159,6 +159,29 @@ def test_labels_and_state_keys_can_be_named_data(tmp_path):
     assert loaded_material.state == material.state
 
 
+def test_numpy_scalars_in_state(tmp_path):
+    residual, tolerance = np.float64(1e-9), 1e-6
+    state = {
+        "converged": residual < tolerance,  # a NumPy boolean
+        "failed": np.bool_(False),
+        "steps": np.int64(3),
+        "residual": residual,
+        "flags": np.array([True, False]),
+    }
+    material = Material(dimensions=[2, 2, 2])
+    material.state = state
+    file = tmp_path / "material.json"
+
+    write_to_json(material, file)
+    new_state = read_from_json(file).state
+
+    assert new_state["converged"] is True
+    assert new_state["failed"] is False
+    assert new_state["steps"] == 3
+    assert new_state["residual"] == 1e-9
+    assert new_state["flags"] == [True, False]
+
+
 def test_orientation_in_state_keeps_dims(tmp_path):
     fname = tmp_path / "test.txt"
     material = Material(dimensions=[2, 2, 2])

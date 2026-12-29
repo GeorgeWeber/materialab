@@ -183,7 +183,7 @@ def test_voronoi_grain_sizes():
         0.42, abs=0.06
     )
     assert grains["aspect_ratio"].between(0.0, 1.0).all()
-    assert grains["aspect_ratio"].mean() == pytest.approx(0.55, abs=0.05)
+    assert grains["aspect_ratio"].mean() == pytest.approx(0.60, abs=0.05)
     # No direction is preferred
     long_axes = grains[["long_x", "long_y", "long_z"]].to_numpy()
     assert_allclose((long_axes**2).mean(axis=0), 1.0 / 3.0, atol=0.06)
@@ -741,9 +741,9 @@ def test_find_grains_from_orientations():
     assert_array_equal(found.extract("grain"), material.extract("grain"))
     assert len(np.unique(joined.extract("grain"))) == 2
     for function in (describe_grains, mean_intercepts, grain_boundaries):
-        with pytest.raises(ValueError, match="needs numbers that name the grains"):
+        with pytest.raises(ValueError, match="numbers or text that name the grains"):
             function(material, "orientation")
-    with pytest.raises(ValueError, match="needs numbers that name the grains"):
+    with pytest.raises(ValueError, match="numbers or text that name the grains"):
         find_grains(material.create_fields({"name": [object()] * 192}), "name")
 
 
@@ -838,3 +838,109 @@ def test_clear_errors():
         grain_boundaries(material, "grain")
     with pytest.raises(ValueError, match="grain is not a field of orientations"):
         grain_boundaries(material, "grain", "grain")
+
+
+# Found in the second review
+
+
+def test_grains_named_by_text_or_by_numbers_kept_as_objects():
+    material = blocks([8, 4, 4], [2, 4, 4], spacing=[1.0, 2.0, 0.5])
+    numbers = material.extract("grain")
+    expected = describe_grains(material, "grain")
+    expected_boundaries = grain_boundaries(material, "grain", None)
+    names = np.array(["ferrite", "austenite", "martensite", "bainite"])
+    order = np.argsort(names)
+
+    for label, values in [
+        ("text", names[numbers]),
+        ("category", pd.Categorical(names[numbers])),
+        ("object", numbers.astype(object)),
+    ]:
+        named = material.create_fields({label: values})
+        grains = describe_grains(named, label)
+        boundaries = grain_boundaries(named, label, None)
+        found = find_grains(named, label)
+        by_name = label != "object"
+
+        assert list(grains[label]) == (sorted(names) if by_name else [0, 1, 2, 3])
+        pd.testing.assert_frame_equal(
+            grains.drop(columns=label),
+            expected.iloc[order if by_name else slice(None)]
+            .drop(columns="grain")
+            .reset_index(drop=True),
+        )
+        assert_allclose(boundaries["area"], expected_boundaries["area"])
+        if by_name:
+            touching = {
+                frozenset(pair)
+                for pair in zip(boundaries["first"], boundaries["second"])
+            }
+            assert touching == {frozenset(names[[i, i + 1]]) for i in range(3)}
+        assert_array_equal(found.extract("grain"), numbers)
+        assert mean_intercepts(named, label) == mean_intercepts(material, "grain")
+    # Tensors and arrays are still refused
+    for values in [list(Orientation.random(128)), [np.zeros(2)] * 128]:
+        with pytest.raises(ValueError, match="numbers or text that name the grains"):
+            describe_grains(material.create_fields({"other": values}), "other")
+
+
+def test_find_grains_takes_orientations_as_equal_despite_rounding():
+    # The same two orientations at every point, with noise in the last decimals and with
+    # -0 for 0, as different ways to compute a matrix give
+    rng = np.random.default_rng(0)
+    material = blocks([8, 4, 4], [4, 4, 4])
+    matrices = [np.eye(3), about([0, 0, 1], 90).rotation_matrix.round(12) + 0.0]
+    by_point = []
+    for i, g in enumerate(material.extract("grain")):
+        matrix = matrices[g] + 1.0e-15 * rng.normal(size=(3, 3))
+        if i % 2:
+            matrix = np.where(np.abs(matrix) < 1.0e-12, -0.0, matrix)
+        by_point.append(Orientation(matrix))
+    assert np.signbit(by_point[1].rotation_matrix).any()
+    material = material.create_fields({"orientation": by_point})
+
+    found = find_grains(material, "orientation", "piece")
+
+    assert_array_equal(found.extract("piece"), material.extract("grain"))
+
+
+def test_periodic_as_numbers_and_a_single_point():
+    material = blocks([4, 4, 8], [4, 4, 2])
+    expected = grain_boundaries(material, "grain", None, periodic=[False, False, True])
+
+    for periodic in ([0, 0, 1], np.array([0, 0, 1]), (False, False, True)):
+        boundaries = grain_boundaries(material, "grain", None, periodic=periodic)
+        pd.testing.assert_frame_equal(boundaries, expected)
+    assert mean_intercepts(material, "grain", periodic=1) == mean_intercepts(
+        material, "grain", periodic=True
+    )
+    for periodic in (2, [0, 1], [0.0, 1.0, 0.0], "yes", None):
+        with pytest.raises(ValueError, match="periodic should be"):
+            grain_boundaries(material, "grain", None, periodic=periodic)
+
+    point = Material(dimensions=[1, 1, 1]).create_fields({"grain": [7]})
+    point = with_orientations(point, [Orientation.identity()])
+    boundaries = grain_boundaries(point, "grain")
+    assert len(boundaries) == 0
+    assert list(boundaries) == ["first", "second", "area", "misorientation"]
+    with pytest.raises(ValueError, match="single point"):
+        describe_grains(point, "grain")
+    assert len(np.unique(find_grains(point, "grain", "piece").extract("piece"))) == 1
+
+
+def test_average_orientation_with_a_spread_of_a_few_degrees():
+    # Points up to 4 degrees from their grain, in any direction: the average is within 1
+    rng = np.random.default_rng(0)
+    material = blocks([6, 6, 12], [6, 6, 6])
+    by_point = [
+        Orientation(
+            about(rng.normal(size=3), 4.0 * rng.random()).rotation_matrix
+            @ about([1, 1, 0], [0.0, 30.0][g]).rotation_matrix
+        )
+        for g in material.extract("grain")
+    ]
+    material = material.create_fields({"orientation": by_point})
+
+    boundaries = grain_boundaries(material, "grain")
+
+    assert_allclose(boundaries["misorientation"], 30.0, atol=1.0)

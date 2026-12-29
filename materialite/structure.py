@@ -45,6 +45,7 @@ can't be picked out yet.
 """
 
 from itertools import product
+from numbers import Number
 
 import numpy as np
 import pandas as pd
@@ -550,7 +551,10 @@ def grain_boundaries(
         Field with the orientations, by grain or by point. If the orientation varies inside a
         grain, the average orientation of the grain is used: each point is first written the
         way symmetry allows that is nearest to the first point of the grain, so it doesn't
-        matter how symmetry writes the points. Use None to skip the angles.
+        matter how symmetry writes the points. The average is good for a spread of a few
+        degrees inside a grain. For a spread of 40 degrees, it can be more than 10 degrees
+        off, because points far from the first one are written the wrong way: cut such
+        grains into subgrains first. Use None to skip the angles.
     unit_cell : str, default "cubic"
     periodic : bool or list of bool, default False
         Whether grains continue across the faces of the Material, for all or for each of x, y, z.
@@ -576,7 +580,9 @@ def grain_boundaries(
         pairs.append(np.minimum(a, b) * num_grains + np.maximum(a, b))
         others = used & (np.arange(3) != axis)
         areas.append(np.full(len(a), np.prod(spacing[others])))
-    pairs, areas = np.concatenate(pairs), np.concatenate(areas)
+    # A Material with a single point has no axes, and no boundaries
+    pairs = np.concatenate([np.zeros(0, dtype=int), *pairs])
+    areas = np.concatenate([np.zeros(0), *areas])
     pairs, inverse = np.unique(pairs, return_inverse=True)
     first, second = pairs // num_grains, pairs % num_grains
     table = {
@@ -610,13 +616,15 @@ def _grid(material, label, any_values=False):
             )
         raise ValueError(f"{label} is not a field")
     values = fields[label].to_numpy()
-    if values.dtype == object:
-        # Objects such as orientations are only equal to themselves: number their values
+    names = (str, bytes, Number, np.generic)
+    if values.dtype == object and not all(isinstance(v, names) for v in values):
+        # Orientations, tensors, and arrays are only equal to themselves, or not in one piece
         if not any_values or not all(isinstance(v, Orientation) for v in values):
             raise ValueError(
-                f"{label} needs numbers that name the grains, not objects such as orientations or tensors"
+                f"{label} needs numbers or text that name the grains, not objects such as orientations or tensors"
             )
-        matrices = np.round([v.rotation_matrix for v in values], 8) + 0.0
+        # Rounded, so that matrices that are equal up to the last decimals are equal
+        matrices = np.round([v.rotation_matrix for v in values], 8)
         _, values = np.unique(
             matrices.reshape(len(values), -1), axis=0, return_inverse=True
         )
@@ -642,6 +650,8 @@ def _spacing(material):
 
 def _periodic_axes(periodic, shape):
     periodic = np.asarray(periodic)
+    if periodic.dtype.kind in "iu" and np.isin(periodic, (0, 1)).all():
+        periodic = periodic.astype(bool)
     if periodic.dtype != bool or periodic.shape not in ((), (3,)):
         raise ValueError(
             f"periodic should be True, False, or one of them for each of x, y, z, not {periodic.tolist()}"

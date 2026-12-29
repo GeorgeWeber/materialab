@@ -34,6 +34,13 @@ def test_from_box_by_id(material):
     assert_array_equal(result.dimensions, [4, 2, 6])
 
 
+@pytest.mark.parametrize("size", range(1, 9))
+def test_from_box_by_id_default_is_centered(material, size):
+    result = Crop.from_box_by_id(dimensions=[size, None, None]).run(material)
+    assert_array_equal(result.dimensions, [size, 8, 8])
+    assert_array_equal(result.origin, [(8 - size) // 2, 0, 0])
+
+
 def test_from_box_by_id_explicit_center(material):
     result = Crop.from_box_by_id(dimensions=[4, 2, 6], center_id=[4, 4, 4]).run(
         material

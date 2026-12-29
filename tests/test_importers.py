@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
@@ -163,6 +164,49 @@ def test_dream3d_importer_fields_only(expected_dream3d_import):
         material2.get_fields()[euler_labels],
         expected_dream3d_import["fields"][euler_labels],
     )
+
+
+def _write_small_dream3d(file, feature_ids):
+    with h5py.File(file, "w") as f:
+        f["geometry/DIMENSIONS"] = [2, 2, 1]
+        f["geometry/ORIGIN"] = [0.0, 0.0, 0.0]
+        f["geometry/SPACING"] = [1.0, 1.0, 1.0]
+        f["cells/FeatureIds"] = np.array(feature_ids).reshape(1, 2, 2, 1)
+        f["features/Size"] = np.array([[0.0], [10.0], [20.0], [30.0]])
+        f["features/Center"] = np.array(
+            [[0.0, 0.5], [1.0, 1.5], [2.0, 2.5], [3.0, 3.5]]
+        )
+
+
+@pytest.mark.parametrize(
+    "feature_ids",
+    [
+        [1, 1, 3, 3],  # feature 2 is not in the volume, as after cropping
+        [0, 1, 3, 3],  # nor here, and feature 0 is
+        [3, 3, 3, 3],
+        [1, 2, 3, 3],  # every feature but 0
+        [0, 1, 2, 3],
+    ],
+)
+def test_dream3d_importer_takes_the_rows_of_the_features_in_the_volume(
+    tmp_path, feature_ids
+):
+    file = tmp_path / "small.dream3d"
+    _write_small_dream3d(file, feature_ids)
+
+    material = import_dream3d(
+        file,
+        "geometry",
+        region_id_path="cells/FeatureIds",
+        region_field_paths=["features/Size", "features/Center"],
+    )
+    fields = material.get_fields()
+
+    # the table has size 10 n and center (n, n + 0.5) for feature n
+    assert_array_equal(np.sort(fields.feature_ids), np.sort(feature_ids))
+    assert_allclose(fields["size"], 10.0 * fields.feature_ids)
+    assert_allclose(fields.center_1, fields.feature_ids)
+    assert_allclose(fields.center_2, fields.feature_ids + 0.5)
 
 
 def test_dream3d_importer_error_if_region_id_label_must_be_specified():

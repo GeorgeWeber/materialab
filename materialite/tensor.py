@@ -1332,9 +1332,7 @@ class Order2SymmetricTensor(Tensor):
         )
         if other_indices is None:
             return NotImplemented
-        output_type = (
-            Order2SymmetricTensor.from_cartesian if len(output_indices) == 2 else Vector
-        )
+        output_type = Order2Tensor if len(output_indices) == 2 else Vector
         self_indices = self.dims_str + "ij"
         other_indices = tensor.dims_str + other_indices
         output_indices = u + output_indices
@@ -1344,10 +1342,13 @@ class Order2SymmetricTensor(Tensor):
             tensor.cartesian,
             optimize=True,
         )
-        try:
-            return output_type(components, u)
-        except ValueError:
-            return Order2Tensor(components, u)
+        if output_type is Order2Tensor:
+            # Only allow for rounding, which is proportional to the size of the factors
+            asymmetry = np.abs(components - np.swapaxes(components, -1, -2))
+            sizes = (self.norm * tensor.norm).components[..., np.newaxis, np.newaxis]
+            if np.all(asymmetry <= 1e-13 * sizes):
+                return Order2SymmetricTensor._from_cartesian(components, u)
+        return output_type(components, u)
 
     def outer(self, tensor):
         if not isinstance(tensor, Order2SymmetricTensor):

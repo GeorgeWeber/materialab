@@ -307,6 +307,11 @@ class SmallStrainFFT(Model):
                     time_step_id,
                 )
                 equilibrium_error = np.max(np.abs(b)) / stress_normalizer
+                # The linear solver leaves a b that is only rounding error as it is,
+                # so it counts as balanced, however tight the tolerance is
+                balanced = equilibrium_error < global_tolerance or np.linalg.norm(
+                    b
+                ) <= self._get_rounding_error(stress, stiffness, strain)
 
                 # Strain correction (mapped to stress to filter out zero-stiffness points)
                 max_stress_increment = np.max(
@@ -322,7 +327,7 @@ class SmallStrainFFT(Model):
                     scaled_strain_error * equilibrium_error / old_equilibrium_error
                 )
 
-                if equilibrium_error < global_tolerance and (
+                if balanced and (
                     scaled_strain_error < strain_correction_tolerance
                     or projected_scaled_strain_error < strain_correction_tolerance
                     or time_step_id == 0
@@ -500,7 +505,9 @@ class SmallStrainFFT(Model):
         scale = np.linalg.norm(stress.components) + np.linalg.norm(
             (stiffness @ strain).components
         )
-        return np.finfo(float).eps * max(10.0 * scale, 1.0)
+        # The smallest number stands for zero stress, where the linear solver needs
+        # a limit above zero
+        return max(10.0 * np.finfo(float).eps * scale, np.finfo(float).tiny)
 
     def _get_fluctuation_strain(
         self, tangent, ndof, b, linear_solver_tolerance, rounding_error

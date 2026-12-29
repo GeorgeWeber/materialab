@@ -20,18 +20,16 @@ class TemperatureHistory:
         self.temperatures = temperatures
 
     def temperature_increment(self, time, time_increment):
-        new_time = time + time_increment
-        if new_time <= self.times[0]:
+        # Temperature is held constant outside the range of the history
+        start, end = np.clip(
+            [time, time + time_increment], self.times[0], self.times[-1]
+        )
+        if start == end:
             return Scalar(0.0)
-        elif time >= self.times[-1]:
-            return Scalar(0.0)
-        else:
-            T_start = self.interpolate(time)
-            T_end = self.interpolate(new_time)
-            return T_end - T_start
+        return self.interpolate(end) - self.interpolate(start)
 
     def interpolate(self, time):
-        idx = np.searchsorted(self.times, time)
+        idx = max(np.searchsorted(self.times, time), 1)
         t0 = self.times[idx - 1]
         t1 = self.times[idx]
         T0 = self.temperatures[:, idx - 1]

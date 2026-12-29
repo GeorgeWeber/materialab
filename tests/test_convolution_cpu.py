@@ -129,3 +129,82 @@ def test_run_model(model, material, laser):
 
     assert np.isnan(new_material.state["temperature_history"][0]).any() == np.False_
     assert np.isnan(new_material.state["temperature_history"][50]).any() == np.False_
+
+
+def small_block(spacing=5e-6, points=(16, 16, 8), origin=(0.0, 0.0, 0.0)):
+    material = Material(list(points), origin=list(origin), spacing=[spacing] * 3)
+    return material.create_uniform_field("temperature", 300.0)
+
+
+def small_laser(material, hatch_spacing=6):
+    laser = LaserBeam(
+        material,
+        laser_power=50,
+        hatch_spacing=hatch_spacing,
+        beam_x_radius=20e-6,
+        beam_y_radius=20e-6,
+        beam_z_radius=15e-6,
+        num_layers=1,
+        scan_offset_start=0,
+        hatch_offset_start=2,
+        hatch_offset_end=-2,
+        z_start=8,
+        time_between_scans=0.0,
+    )
+    laser.create_build_path(material, adjust_domain=True, domain_epsilon=5e-6)
+    return laser
+
+
+def small_run(material, laser, z_range=8):
+    model = ConvolutionModel(time_steps=20, z_range=z_range, progress_bar=False)
+    return model.run(material, laser, "temperature").extract("temperature")
+
+
+def test_a_reused_laser_starts_again_at_the_beginning():
+    material = small_block()
+    laser = small_laser(material)
+    first = small_run(material, laser)
+    # It used to carry on along the path, and then run off its end
+    for _ in range(3):
+        np.testing.assert_array_equal(small_run(material, laser), first)
+
+
+def test_the_laser_follows_a_material_that_does_not_start_at_zero():
+    origin = np.array([200e-6, -100e-6, 50e-6])
+    at_zero, moved = small_block(), small_block(origin=origin)
+    laser, moved_laser = small_laser(at_zero), small_laser(moved)
+
+    np.testing.assert_allclose(moved_laser.x_pos - origin[0], laser.x_pos, atol=1e-12)
+    np.testing.assert_allclose(moved_laser.y_pos - origin[1], laser.y_pos, atol=1e-12)
+    np.testing.assert_allclose(moved_laser.z_pos - origin[2], laser.z_pos, atol=1e-12)
+    np.testing.assert_allclose(
+        small_run(moved, moved_laser), small_run(at_zero, laser), rtol=1e-9
+    )
+
+    model = ConvolutionModel(time_steps=5, z_range=8, progress_bar=False)
+    model.run(moved, moved_laser, "temperature")
+    np.testing.assert_array_equal(model.get_material_from_snapshot(0).origin, origin)
+
+
+def test_a_laser_deposits_the_same_heat_on_a_finer_grid():
+    coarse = small_block()
+    fine = small_block(spacing=2.5e-6, points=(32, 32, 16))
+    laser = small_laser(coarse)
+
+    rise_coarse = small_run(coarse, laser).mean() - 300.0
+    # z_range is in points, so twice as many reach the same depth
+    rise_fine = small_run(fine, laser, z_range=16).mean() - 300.0
+
+    np.testing.assert_allclose(rise_fine, rise_coarse, rtol=0.05)
+
+
+def test_a_short_path_does_not_shorten_later_runs():
+    material = small_block()
+    model = ConvolutionModel(
+        time_steps=40, z_range=8, save_frequency=1, progress_bar=False
+    )
+
+    model.run(material, small_laser(material, hatch_spacing=40), "temperature")
+    model.run(material, small_laser(material), "temperature")
+
+    assert max(model.temperature_history) == 40

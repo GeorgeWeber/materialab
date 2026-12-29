@@ -403,8 +403,8 @@ def test_every_value_of_the_in718_sheet_is_pinned():
         "heat_of_fusion": 20000.0,
         "density": 80.0,
         "specific_heat": 10.0,
-        "liquid_specific_heat": 35.0,
-        "liquid_thermal_conductivity": 1.7,
+        "liquid_specific_heat": 8.0,
+        "liquid_thermal_conductivity": None,
         "coarsening_activation_energy": None,
         "coarsening_K_0": None,
         "coarsening_K_MC": None,
@@ -697,7 +697,14 @@ def copy_in718(tmp_path, change):
         lambda c: c["properties"]["specific_heat"].update(source="lian2019"),
         lambda c: c["properties"]["specific_heat"].update(origin="measured"),
         lambda c: c["properties"]["dendrite_growth_speed"].update(valid=[0.0, 330.0]),
-        lambda c: c["sources"]["valencia2008"].update(doi="10.1361/asmhba0005241"),
+        lambda c: c["sources"]["valencia2008"].update(
+            doi="10.31399/asm.hb.v15.a0005241"
+        ),
+        lambda c: c["sources"]["valencia2008"].update(citation="Someone else (2008)"),
+        lambda c: c["sources"]["valencia2008"].update(quotes="pottlacher2002"),
+        lambda c: c["sources"]["valencia2008"].pop("quotes"),
+        lambda c: c["properties"]["coarsening_K_0"].update(applies_to=["Crop"]),
+        lambda c: c["properties"]["dendrite_growth_speed"].update(outside="nan"),
     ],
 )
 def test_changed_record_no_longer_matches_its_fingerprint(tmp_path, change):
@@ -744,7 +751,7 @@ def test_report_gives_links_and_the_source_that_was_quoted():
     in718["liquidus_temperature"]
     text = str(in718.report())
     assert (
-        "ASM Handbook 15: Casting, 468-481 (2008) https://doi.org/10.1361/asmhba0005240"
+        "ASM Handbook 15: Casting, 468-481 (2008) https://doi.org/10.31399/asm.hb.v15.a0005240"
         in text
     )
     assert "    which quotes mills2002: K. C. Mills, Recommended Values" in text
@@ -877,3 +884,17 @@ def test_many_single_reads_of_a_curve_are_counted_not_listed(sheet):
     note = "thermal_conductivity was read 595 more times at single values from 305 to 899 K"
     assert any(note in n for n in report.notes)
     assert len(sheet._reads) == 5
+
+
+@pytest.mark.parametrize("name", SHIPPED)
+def test_every_record_of_a_shipped_sheet_has_a_fingerprint(name, tmp_path, monkeypatch):
+    contents = json.loads((DATA / f"{name}.json").read_text())
+    for label, entry in contents["properties"].items():
+        assert len(entry.get("sha256", "")) == 64, label
+    # A shipped sheet whose record lost its fingerprint does not load
+    first = next(iter(contents["properties"]))
+    del contents["properties"][first]["sha256"]
+    (tmp_path / f"{name}.json").write_text(json.dumps(contents))
+    monkeypatch.setattr(properties, "_DATA", tmp_path)
+    with pytest.raises(ValueError, match=f"{first} of .* has no fingerprint"):
+        load_sheet(name)

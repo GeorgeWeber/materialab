@@ -1,14 +1,13 @@
 {
   "material": "IN718",
-  "note": "Nickel alloy 718. All sources marked as opened were read through a tool that takes the text out of the page or PDF, not by eye. The handbook values (valencia2008) could not be checked against the printed tables, so each was compared with other sources that could be opened; the notes say what those give. An uncertainty here is the largest difference from the measured and handbook values found in those sources, not a measurement uncertainty. A solid thermal conductivity and a full specific heat curve are still missing.",
+  "note": "Nickel alloy 718. All sources marked as opened were read through a tool that takes the text out of the page or PDF, not by eye. The handbook values (valencia2008) could not be checked against the printed tables, so each was compared with other sources that could be opened; the notes say what those give. An uncertainty here is the largest difference from a measured value, or a value traced to a measurement, in those sources. It is not a measurement uncertainty and does not cover the variation between heats of the alloy. Values that papers use as inputs of simulations without a traceable origin are named in the notes and do not count. A solid thermal conductivity and a full specific heat curve are still missing.",
   "sources": {
     "valencia2008": {
       "citation": "J. J. Valencia and P. N. Quested, Thermophysical Properties, ASM Handbook 15: Casting, 468-481 (2008)",
-      "doi": "10.1361/asmhba0005240",
-      "url": "https://materialsdata.nist.gov/bitstream/handle/11115/166/Thermophysical%20Properties.pdf",
+      "doi": "10.31399/asm.hb.v15.a0005240",
       "opened": true,
       "quotes": "mills2002",
-      "note": "The numbers were not checked against the printed tables. The chapter calls its data representative and not for design."
+      "note": "The copy that was read was held by the NIST materials data repository (hdl.handle.net/11115/166) and no longer opens there. Its numbers were not checked against the printed tables. The chapter calls its data representative and not for design."
     },
     "mills2002": {
       "citation": "K. C. Mills, Recommended Values of Thermophysical Properties for Selected Commercial Alloys, Woodhead (2002), ISBN 9781855735699",
@@ -66,8 +65,8 @@
       "origin": "recommended",
       "source": "valencia2008",
       "where": "Table 4",
-      "note": "Wei et al. 2019 give the same value from Mills (2002), and Knapp et al. 2019 and Lian et al. 2019 use it too. Soffel et al. 2021 quote 1610 from the measurements of Pottlacher et al. (2002).",
-      "sha256": "70095acfd379915323ef4876396db023a9b1aff797ffdd6eb6e51ef490d1b985"
+      "note": "Wei et al. 2019 give the same value from Mills (2002), which confirms the number as Mills printed it and is not an independent measurement. Soffel et al. 2021 quote 1610 from the measurements of Pottlacher et al. (2002). The uncertainty of 1 is the spread of these two numbers, which may rest on one measurement, and does not cover the variation between heats. Knapp et al. 2019 and Lian et al. 2019 use 1609 as an input.",
+      "sha256": "82083e0f8247b73cd06a3a20ba3882c69a0d7dd4afe4f60b85e7ef9561f8f6f7"
     },
     "solidus_temperature": {
       "value": 1533.0,
@@ -76,8 +75,8 @@
       "origin": "recommended",
       "source": "valencia2008",
       "where": "Table 4",
-      "note": "Wei et al. 2019 give the same value from Mills (2002), and Knapp et al. 2019 and Lian et al. 2019 use it too. Soffel et al. 2021 quote 1528 from Pottlacher et al. (2002), and Agazhanov et al. 2019 measured the start of melting at 1537.65.",
-      "sha256": "fffa5726074be8cd9c98fa0e948da6394a6a8036b5e2c7ff75826d2f21886c7e"
+      "note": "Wei et al. 2019 give the same value from Mills (2002), which confirms the number as Mills printed it and is not an independent measurement. Soffel et al. 2021 quote 1528 from the measurements of Pottlacher et al. (2002), and Agazhanov et al. 2019 measured the start of melting at 1537.65. Knapp et al. 2019 and Lian et al. 2019 use 1533 as an input.",
+      "sha256": "f10e9b9dcbaf21fc516dd82187d945dd3a190d797d2b2f64559bcd17c6b5dc96"
     },
     "heat_of_fusion": {
       "value": 210000.0,
@@ -86,8 +85,8 @@
       "origin": "recommended",
       "source": "valencia2008",
       "where": "Table 4",
-      "note": "Wei et al. 2019 give the same value from Mills (2002), and Knapp et al. 2019 give 209200. Agazhanov et al. 2019 measured 196850, and Soffel et al. 2021 quote 227000 from Pottlacher et al. (2002). Simulations also use 270000 and 290000 (Lian et al. 2019), whose origin could not be traced.",
-      "sha256": "79569287b3aefaa12b8128fc44ffeef8d2c7e63d2197258a4cd9306799610491"
+      "note": "Wei et al. 2019 give the same value from Mills (2002), which confirms the number as Mills printed it and is not an independent measurement. Agazhanov et al. 2019 measured 196850, and Soffel et al. 2021 quote 227000 from the measurements of Pottlacher et al. (2002). Knapp et al. 2019 give 209200, citing Brooks et al. (1996). Simulations also use 270000 and 290000 (Lian et al. 2019), whose origin could not be traced.",
+      "sha256": "f7a631382f59cb899c474d8aacaf962585c7871bd95bba6de8a0e8a23ce066ab"
     },
     "density": {
       "value": 8190.0,
@@ -96,8 +95,8 @@
       "origin": "recommended",
       "source": "valencia2008",
       "where": "Table 9",
-      "note": "At room temperature. Not checked against the printed table. Soffel et al. 2021 quote the same value from Pottlacher et al. (2002). Agazhanov et al. 2019 measured 8170 with an uncertainty of 80. Wei et al. 2019 and Knapp et al. 2019 use 8100.",
-      "sha256": "214d0a69ce68d0795642f2cf84c2b3a44b0a9112313722dea1ed2d903bb8c0c3"
+      "note": "At room temperature. Not checked against the printed table. Soffel et al. 2021 quote the same value from Pottlacher et al. (2002). Agazhanov et al. 2019 measured 8170 with an uncertainty of 80, which is the uncertainty here. Wei et al. 2019 and Knapp et al. 2019 use 8100 as an input.",
+      "sha256": "47793d23a74b88d3e114c8b21ff78f3998b1e5feb88660e89d602b2231ba1874"
     },
     "specific_heat": {
       "value": 435.0,
@@ -106,29 +105,28 @@
       "origin": "recommended",
       "source": "valencia2008",
       "where": "Table 4",
-      "note": "At 298 K. It rises with temperature, and no curve is here yet. Not checked against the printed table. Agazhanov et al. 2019 measured 425 with an uncertainty of 2 to 3 %. Lian et al. 2019 and Wolff et al. 2019 use 435 for the solid.",
-      "sha256": "e09660a86216317ce452827927421a3d126055ba10e15428c0a77f36a8c2788f"
+      "note": "At 298 K. It rises with temperature, and no curve is here yet. Not checked against the printed table. Agazhanov et al. 2019 measured 425 with an uncertainty of 2 to 3 %. Lian et al. 2019 and Wolff et al. 2019 use 435 for the solid as an input.",
+      "sha256": "bba1fe3a99b924abc4280276378ce5e9969c5c4b4f4645db9ef0a91d155386a4"
     },
     "liquid_specific_heat": {
       "value": 720.0,
       "units": "J/(kg K)",
-      "uncertainty": 35.0,
+      "uncertainty": 8.0,
       "origin": "recommended",
       "source": "valencia2008",
       "where": "Table 4",
-      "note": "At the liquidus. Not checked against the printed table. Knapp et al. 2019 give 728 at the liquidus, citing Brooks et al. (1996). Wolff et al. 2019 use 755 and Lian et al. 2019 use 775; both may come from the measurements of Hosaeus et al. (2001), which could not be opened. No measurement of the liquid was opened directly.",
-      "sha256": "c32a331e79bd696eb95125baaa38a0ac306d9e7b99ae8c4ed04867e6ba908d83"
+      "note": "At the liquidus. Not checked against the printed table. Knapp et al. 2019 give 728 at the liquidus, citing the measurements of Brooks et al. (1996), which were not opened; the uncertainty is the difference from that. Wolff et al. 2019 use 755 and Lian et al. 2019 use 775 as inputs, whose origin could not be traced. No measurement of the liquid was opened directly.",
+      "sha256": "987a797a443bcdcb1302ef3d2138f111087a563e1aaecb7ced946c9ad43ae594"
     },
     "liquid_thermal_conductivity": {
       "value": 29.6,
       "units": "W/(m K)",
       "valid": [1609.0, 1873.0],
-      "uncertainty": 1.7,
       "origin": "recommended",
       "source": "valencia2008",
       "where": "Table 9",
-      "note": "Not checked against the printed table. That holds for the range too. Knapp et al. 2019 print 0.296 at the liquidus, citing Brooks et al. (1996), with units of W/(m K) that must be W/(cm K). Lian et al. 2019 and Wolff et al. 2019 use 31.3. No measurement of the liquid was opened directly.",
-      "sha256": "058c81532aed7677724e6edf162a73f5030550d65232b5fce5d98629bec0b155"
+      "note": "Not checked against the printed table. That holds for the range too. No independent value was found, so there is no uncertainty. Knapp et al. 2019 print the same number, 0.296 at the liquidus, citing Brooks et al. (1996), with units of W/(m K) that must be W/(cm K). Lian et al. 2019 and Wolff et al. 2019 use 31.3 as an input, whose origin could not be traced.",
+      "sha256": "f0fb73780a5f7a9204b88e9ba01ae43af4e3ad7b4e416274f116fc982f2da698"
     },
     "dendrite_growth_speed": {
       "coefficients": [0.0, 1.77e-05, 1.58e-05, 2.29e-06],
@@ -140,7 +138,7 @@
       "source": "lian2019",
       "where": "Eq. 16 and Table 4",
       "note": "A cubic that the authors fitted to the Lipton-Glicksman-Kurz model of a dendrite tip, with the alloy taken as Ni-Nb. Their Fig. B.24 plots the fit from about 2.4 to 33 K of undercooling, and the range here follows that.",
-      "sha256": "40d4b0a642574d33cde26108a051738cd019ff281da4783f1c3fde02331824b7"
+      "sha256": "eeab8343b4a002f6cc24b401e9efeaa806ed22effb8658364169e7b7f2a51784"
     },
     "coarsening_activation_energy": {
       "value": 285000.0,
@@ -150,7 +148,7 @@
       "where": "Table 3",
       "applies_to": ["RosenthalSolidificationModel", "ConvolutionMicrostructureModel"],
       "note": "The default Q of both models. It matches the activation enthalpy for grain growth of this alloy in Wei et al. 2019. Where the default came from is not confirmed.",
-      "sha256": "05f3b013e7192c6b874fe87f7ee0555e0d84b0d91d64f968b46bffe744c60b26"
+      "sha256": "527cd595bfb9fffff65744dcbde0d162884eb930f21a08fde73b988c2f836f7c"
     },
     "coarsening_K_0": {
       "value": 0.2994,
@@ -158,7 +156,7 @@
       "origin": "assumed",
       "applies_to": ["RosenthalSolidificationModel", "ConvolutionMicrostructureModel"],
       "note": "The default K_0 of both models. No source or record of a calibration is known. The units follow from how the models use it.",
-      "sha256": "b1710423470a9fbd1deff0d63d1731f3a916c0a7e7153bc9310ee44f4933fd89"
+      "sha256": "8158277051c9425fb107dd800d656279d30b063ab6fc4a710f9c844aa591cc73"
     },
     "coarsening_K_MC": {
       "value": 0.27695,
@@ -166,7 +164,7 @@
       "origin": "assumed",
       "applies_to": ["RosenthalSolidificationModel", "ConvolutionMicrostructureModel"],
       "note": "The default K_MC of both models. No source or record of a calibration is known.",
-      "sha256": "2dfbdb397602b9d48d91f9303d3cc9b0f558d6a4971483f45d6d4b8350145920"
+      "sha256": "b80474273b6f2e113223f8ae2cf3597720ea4ade3c5a2db7cf73bc4732a7b7b2"
     }
   }
 }

@@ -54,7 +54,7 @@ may name the source that it ``quotes``, so that a value can be followed to where
 was first published. ``opened`` says whether that source itself was read.
 
 A record may carry a ``sha256``, the fingerprint of its numbers, units, range,
-origin, source and the link of the source. Every record of the sheets that come with
+origin, source and the citation and link of the source. Every record of the sheets that come with
 the package has one. A record that no longer matches its fingerprint stops the
 loading, because a constant that was changed without notice is the fault this module
 is for, and a warning in a long run is easily missed. After a change that is meant,
@@ -560,6 +560,12 @@ def load_sheet(name_or_path):
             )
         record = Record(name=name, material=material, **entry)
         _check(record, sources)
+        if record.sha256 is None and path.parent == _DATA:
+            raise ValueError(
+                f"{name} of {material} has no fingerprint, which every record of a "
+                "sheet that comes with the package needs. Stamp it with python -m "
+                f"materialite.heat_sheet stamp {path}"
+            )
         if record.sha256 is not None and record.sha256 != fingerprint(record, sources):
             raise ValueError(
                 f"{name} of {material} no longer matches its fingerprint: its "
@@ -577,9 +583,10 @@ def load_sheet(name_or_path):
 
 def fingerprint(record, sources):
     """
-    SHA-256 of what a record claims: its numbers, units, valid range, origin, source,
-    place in the source and the link of the source. Notes and uncertainties are not
-    part of it. It shows that a record was changed, not that it is right.
+    SHA-256 of what a record claims: its numbers, units, valid range, origin, what
+    it applies to, what happens outside the range, its source and place in it, and
+    the citation, link and quoted source of that source. Notes and uncertainties are
+    not part of it. It shows that a record was changed, not that it is right.
     """
     source = sources.get(record.source) or {}
     claim = {
@@ -589,7 +596,11 @@ def fingerprint(record, sources):
         "origin": record.origin,
         "source": record.source,
         "where": record.where,
+        "applies_to": list(record.applies_to),
+        "outside": record.outside,
+        "citation": source.get("citation"),
         "link": source.get("doi") or source.get("url"),
+        "quotes": source.get("quotes"),
     }
     for entry in ("value", "temperatures", "values", "coefficients", "valid"):
         numbers = getattr(record, entry)

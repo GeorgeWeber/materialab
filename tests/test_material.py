@@ -1479,3 +1479,25 @@ def test_apply_does_not_expose_methods(small_material):
     result = small_material.apply(lambda x: x, "copy", format_=None)
     # Should pass through as a string, not resolve to the method
     assert result == "copy"
+
+
+@pytest.mark.parametrize("output_type", [tuple, list, np.array])
+@pytest.mark.parametrize("format_", [None, "3d"])
+def test_apply_multiple_results(small_material, output_type, format_):
+    material = small_material.apply(
+        lambda z: output_type([z + 1, 2 * z]),
+        "z",
+        return_=["a", "b"],
+        format_=format_,
+    )
+    z = small_material.extract("z")
+    assert_array_equal(material.extract("a"), z + 1)
+    assert_array_equal(material.extract("b"), 2 * z)
+
+
+@pytest.mark.parametrize(
+    "func", [lambda z: z + 1, lambda z: (z,), lambda z: (z, z, z), lambda z: 1]
+)
+def test_apply_error_if_wrong_number_of_results(small_material, func):
+    with pytest.raises(ValueError, match="Cannot unpack result into 2 fields"):
+        _ = small_material.apply(func, "z", return_=["a", "b"])

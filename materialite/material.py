@@ -1260,18 +1260,20 @@ class Material:
         if return_ is None:
             return result
 
+        # Normalize return_ to list for uniform handling
+        return_labels = [return_] if isinstance(return_, str) else list(return_)
+
         # Format result back to flat arrays for Material storage
         # Handle both single outputs and tuple/list outputs
-        if isinstance(result, tuple):
+        if isinstance(result, tuple) or (
+            len(return_labels) > 1 and isinstance(result, (list, np.ndarray))
+        ):
             result = tuple(
                 formatter.format_result(r) if isinstance(r, np.ndarray) else r
                 for r in result
             )
         elif isinstance(result, np.ndarray):
             result = formatter.format_result(result)
-
-        # Normalize return_ to list for uniform handling
-        return_labels = [return_] if isinstance(return_, str) else list(return_)
 
         # Create fields dictionary
         if len(return_labels) == 1:
@@ -1280,8 +1282,8 @@ class Material:
         else:
             # Multiple outputs: unpack result and match to labels
             try:
-                fields = dict(zip(return_labels, result))
-            except TypeError as e:
+                fields = dict(zip(return_labels, result, strict=True))
+            except (TypeError, ValueError) as e:
                 raise ValueError(
                     f"Cannot unpack result into {len(return_labels)} fields. "
                     f"Result must be iterable with matching length. "

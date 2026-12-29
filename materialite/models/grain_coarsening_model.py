@@ -73,13 +73,19 @@ class GrainCoarseningModel(Model):
         if callable(self.temperature_mobility_relationship):
             mobility_field = self.temperature_mobility_relationship(temperature_field)
 
+        solid = self.get_solid(material)
+        solid_mobility = mobility_field * (solid > 0)
+        solid_neighbors, num_solid_neighbors = _drop_empty_neighbors(
+            neighbors, num_neighbors, solid
+        )
+
         if self.only_neighbors:
             new_spin_field, successful_flip_attempts, recorded_energy = (
                 self._do_neighbor_flips(
                     spin_field,
-                    mobility_field,
-                    neighbors,
-                    num_neighbors,
+                    solid_mobility,
+                    solid_neighbors,
+                    num_solid_neighbors,
                     self.num_flip_attempts,
                     material.num_points,
                     self.seed,
@@ -90,9 +96,9 @@ class GrainCoarseningModel(Model):
         else:
             new_spin_field, successful_flip_attempts, recorded_energy = self._do_flips(
                 spin_field,
-                mobility_field,
-                neighbors,
-                num_neighbors,
+                solid_mobility,
+                solid_neighbors,
+                num_solid_neighbors,
                 self.num_flip_attempts,
                 self.max_grain_id,
                 material.num_points,
@@ -260,6 +266,16 @@ def _get_neighbors(material, neighborhood_distance):
 
     num_neighbors = np.sum(neighbors != -1, axis=1)
     return neighbors, num_neighbors
+
+
+def _drop_empty_neighbors(neighbors, num_neighbors, solid):
+    if np.all(solid):
+        return neighbors, num_neighbors
+    is_solid = np.append(solid > 0, False)  # the last one is for neighbor -1
+    keep = is_solid[neighbors] & is_solid[:-1, np.newaxis]
+    order = np.argsort(~keep, axis=1, kind="stable")
+    neighbors = np.take_along_axis(np.where(keep, neighbors, -1), order, axis=1)
+    return neighbors, np.sum(keep, axis=1)
 
 
 # This assumes that material has a grain, and will break if it does not

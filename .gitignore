@@ -2,6 +2,7 @@
 !tests/*.txt
 *.ph
 *.json
+!materialite/data/*.json
 output
 __pycache__*
 *.vtk

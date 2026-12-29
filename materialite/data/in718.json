@@ -1,0 +1,103 @@
+{
+  "material": "IN718",
+  "note": "Nickel alloy 718. Only values whose source was read are here. A solid thermal conductivity and a full specific heat curve are still missing.",
+  "sources": {
+    "valencia2008": {
+      "citation": "J. J. Valencia and P. N. Quested, Thermophysical Properties, ASM Handbook 15: Casting, 468-481 (2008), doi:10.1361/asmhba0005240",
+      "opened": true,
+      "note": "Its values for this alloy are quoted from K. C. Mills, Recommended Values of Thermophysical Properties for Selected Commercial Alloys, Woodhead (2002), which was not opened. The chapter calls its data representative and not for design."
+    },
+    "lian2019": {
+      "citation": "Y. Lian, Z. Gan, C. Yu, D. Kats, W. K. Liu and G. J. Wagner, Materials & Design 169, 107672 (2019), doi:10.1016/j.matdes.2019.107672",
+      "opened": true,
+      "note": "The main text was read. Its Appendix B, with the inputs of the growth law, was not."
+    }
+  },
+  "properties": {
+    "liquidus_temperature": {
+      "value": 1609.0,
+      "units": "K",
+      "origin": "recommended",
+      "source": "valencia2008",
+      "where": "Table 4"
+    },
+    "solidus_temperature": {
+      "value": 1533.0,
+      "units": "K",
+      "origin": "recommended",
+      "source": "valencia2008",
+      "where": "Table 4"
+    },
+    "heat_of_fusion": {
+      "value": 210000.0,
+      "units": "J/kg",
+      "origin": "recommended",
+      "source": "valencia2008",
+      "where": "Table 4",
+      "note": "Published simulations of this alloy also use 270000 and 290000."
+    },
+    "density": {
+      "value": 8190.0,
+      "units": "kg/m3",
+      "origin": "recommended",
+      "source": "valencia2008",
+      "where": "Table 9",
+      "note": "At room temperature."
+    },
+    "specific_heat": {
+      "value": 435.0,
+      "units": "J/(kg K)",
+      "origin": "recommended",
+      "source": "valencia2008",
+      "where": "Table 4",
+      "note": "At 298 K. It rises with temperature, and no curve is here yet."
+    },
+    "liquid_specific_heat": {
+      "value": 720.0,
+      "units": "J/(kg K)",
+      "origin": "recommended",
+      "source": "valencia2008",
+      "where": "Table 4",
+      "note": "At the liquidus."
+    },
+    "liquid_thermal_conductivity": {
+      "value": 29.6,
+      "units": "W/(m K)",
+      "valid": [1609.0, 1873.0],
+      "origin": "recommended",
+      "source": "valencia2008",
+      "where": "Table 9"
+    },
+    "dendrite_growth_speed": {
+      "coefficients": [0.0, 1.77e-5, 1.58e-5, 2.29e-6],
+      "argument": "undercooling",
+      "argument_units": "K",
+      "units": "m/s",
+      "origin": "calculated",
+      "source": "lian2019",
+      "where": "Eq. 16 and Table 4",
+      "note": "A cubic that the authors fitted to the Lipton-Glicksman-Kurz model of a dendrite tip, with the alloy taken as Ni-Nb. No range of undercooling is stated where it was read, so none is checked."
+    },
+    "coarsening_activation_energy": {
+      "value": 285000.0,
+      "units": "J/mol",
+      "origin": "assumed",
+      "applies_to": ["RosenthalSolidificationModel", "ConvolutionMicrostructureModel"],
+      "note": "The default Q of both models. No source or record of a calibration is known."
+    },
+    "coarsening_K_0": {
+      "value": 0.2994,
+      "units": "m2/s",
+      "origin": "assumed",
+      "applies_to": ["RosenthalSolidificationModel", "ConvolutionMicrostructureModel"],
+      "note": "The default K_0 of both models. No source or record of a calibration is known. The units follow from how the models use it."
+    },
+    "coarsening_K_MC": {
+      "value": 0.27695,
+      "units": "-",
+      "origin": "assumed",
+      "applies_to": ["RosenthalSolidificationModel", "ConvolutionMicrostructureModel"],
+      "note": "The default K_MC of both models. No source or record of a calibration is known."
+    }
+  }
+}

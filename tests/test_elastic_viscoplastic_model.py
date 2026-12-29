@@ -266,20 +266,57 @@ def test_retried_step_drops_failed_corrections(
     assert_allclose(retry_guess, first_guess / 2)
 
 
-def test_large_increment_recovers_by_halving(material_no_defect, load_schedule):
-    constitutive_model = ElasticViscoplastic(
+def rate_insensitive_model(slip_resistance=100.0):
+    return ElasticViscoplastic(
         stiffness=Order4SymmetricTensor.from_cubic_constants(168e3, 121e3, 75e3),
         slip_systems=SlipSystem.octahedral(),
         reference_slip_rate=1.0,
         rate_exponent=30.0,
-        slip_resistance=100.0,
+        slip_resistance=slip_resistance,
         hardening_function=perfect_plasticity,
         hardening_properties=None,
     )
+
+
+def test_large_increment_recovers_by_halving(material_no_defect, load_schedule):
     model = SmallStrainFFT(
         load_schedule=load_schedule,
         end_time=4.0e-3,
-        constitutive_model=constitutive_model,
+        constitutive_model=rate_insensitive_model(),
     )
     material = model(material_no_defect)
     assert_allclose(material.extract("strain").mean().components[2], 4.0e-3)
+
+
+def test_singular_matrix_is_only_absorbed_when_the_step_is_too_large(
+    material_no_defect, mocker
+):
+    # Whether LAPACK raises on an ill-conditioned matrix depends on the processor,
+    # so force it
+    constitutive_model = rate_insensitive_model()
+    constitutive_model.initialize(material_no_defect.extract("orientation"))
+    num_points = material_no_defect.num_points
+    strain = Order2SymmetricTensor([0, 0, 1.0e-3, 0, 0, 0]).repeat(num_points)
+    small_stress = Order2SymmetricTensor([0, 0, 1.0e2, 0, 0, 0]).repeat(num_points)
+    large_stress = Order2SymmetricTensor([0, 0, 1.0e4, 0, 0, 0]).repeat(num_points)
+    mocker.patch("materialite.tensor.inv", side_effect=np.linalg.LinAlgError)
+
+    result = constitutive_model.calculate_stress_and_tangent(
+        strain, large_stress, 1.0e-3
+    )
+    assert result == (None, None, False)
+    with pytest.raises(np.linalg.LinAlgError):
+        constitutive_model.calculate_stress_and_tangent(strain, small_stress, 1.0e-3)
+
+
+def test_singular_matrix_at_every_step_size_ends_with_an_error(
+    material_no_defect, load_schedule, mocker
+):
+    model = SmallStrainFFT(
+        load_schedule=load_schedule,
+        end_time=4.0e-3,
+        constitutive_model=rate_insensitive_model(slip_resistance=0.0),
+    )
+    mocker.patch("materialite.tensor.inv", side_effect=np.linalg.LinAlgError)
+    with pytest.raises(ValueError, match="min time increment reached"):
+        model(material_no_defect)

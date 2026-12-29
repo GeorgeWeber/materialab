@@ -1023,6 +1023,15 @@ def test_dimensions_and_origin_of_cropped_material(material):
     assert_array_equal(submaterial.origin, [1, 2, 5])
 
 
+@pytest.mark.parametrize("last_id", range(11))
+def test_crop_includes_endpoints_with_inexact_coordinates(last_id):
+    # 3 * 0.1 is slightly larger than 0.3
+    material = Material(dimensions=[11, 11, 11], spacing=[0.1, 0.1, 0.1])
+    end = last_id / 10
+    cropped = material.crop(x=(0, end), y=(end, 1), z=(end, end))
+    assert_array_equal(cropped.dimensions, [last_id + 1, 11 - last_id, 1])
+
+
 def test_dimensions_and_origin_of_submaterial_chopped_by_point_count(material):
     submaterial = material.chop_by_point_count(x=(1, 14), y=(2, 10), z=(5, 9))
     assert_array_equal(submaterial.dimensions, [1, 4, 2])

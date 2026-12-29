@@ -1357,8 +1357,10 @@ class Material:
         x_range = (self.origin[0], np.inf) if x is None else x
         y_range = (self.origin[1], np.inf) if y is None else y
         z_range = (self.origin[2], np.inf) if z is None else z
+        # Allow for rounding in the coordinates of points at the endpoints
+        tol = 1.0e-6 * np.abs(self.spacing)
         fields = fields.query(
-            f"x >= {x_range[0]} and x <= {x_range[1]} and y >= {y_range[0]} and y <= {y_range[1]} and z >= {z_range[0]} and z <= {z_range[1]}"
+            f"x >= {x_range[0] - tol[0]} and x <= {x_range[1] + tol[0]} and y >= {y_range[0] - tol[1]} and y <= {y_range[1] + tol[1]} and z >= {z_range[0] - tol[2]} and z <= {z_range[1] + tol[2]}"
         )
         dimensions = [
             fields.x_id.max() - fields.x_id.min() + 1,

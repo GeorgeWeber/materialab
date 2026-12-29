@@ -14,6 +14,7 @@ from materialite.tensor import Scalar
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.optimize import brentq
 
+# Round numbers, not the properties of an alloy
 CONDUCTIVITY = 10.0
 DIFFUSIVITY = 5.0e-6
 ABSORPTIVITY = 0.5
@@ -202,11 +203,161 @@ def test_wrong_number_of_times_is_refused():
         SolidificationConditions(FieldTemperature(times[:-1]), 1590.0)(material)
 
 
-def test_laser_off_is_initial_temperature():
-    source = rosenthal(time_step=1.0e-6)
-    material = slab()
-    last = len(source.get_times(material)) + 5
-    assert_allclose(source.get_temperature(material, last), INITIAL)
+def test_spacing_may_differ_along_each_axis():
+    material = Material(dimensions=[6, 5, 4], spacing=[1.0e-5, 2.0e-5, 4.0e-5])
+    slope = np.array([2.0e5, -1.0e5, 0.5e5])
+    times = np.linspace(0.0, 4.0e-3, 9)
+    start = 1650.0 + material.extract(["x", "y", "z"]) @ slope
+    temperatures = start[:, np.newaxis] - 2.0e4 * times[np.newaxis, :]
+    material = material.create_fields({"temperature": Scalar(temperatures, "pt")})
+    result = SolidificationConditions(FieldTemperature(times), 1600.0)(material)
+    frozen = ~np.isnan(result.extract("front_speed"))
+    assert frozen.sum() > 50
+    gradient = result.extract("thermal_gradient").components[frozen]
+    assert_allclose(gradient, np.tile(slope, (frozen.sum(), 1)), rtol=1e-9)
+    assert_allclose(
+        result.extract("front_speed")[frozen], 2.0e4 / np.linalg.norm(slope)
+    )
+
+
+def test_gradient_is_the_one_at_the_time_of_freezing():
+    # The slope along x grows in time, and the temperature of each point is linear in
+    # time, so linear interpolation is exact
+    material = Material(dimensions=[8, 3, 3], spacing=[1.0e-5] * 3)
+    x = material.extract("x")
+    times = np.linspace(0.0, 1.0e-2, 6)
+    slope = 1.0e5 + 4.0e7 * times
+    temperatures = 1700.0 - 2.0e4 * times[np.newaxis, :] + np.outer(x, slope)
+    material = material.create_fields({"temperature": Scalar(temperatures, "pt")})
+    result = SolidificationConditions(FieldTemperature(times), 1600.0)(material)
+    time = result.extract("liquidus_time").components[:, 0]
+    assert_allclose(time, (100.0 + 1.0e5 * x) / (2.0e4 - 4.0e7 * x), rtol=1e-9)
+    assert_allclose(
+        result.extract("thermal_gradient").components[:, 0],
+        1.0e5 + 4.0e7 * time,
+        rtol=1e-9,
+    )
+
+
+def test_gradient_and_speed_are_those_of_the_last_freezing():
+    material = Material(dimensions=[6, 3, 3], spacing=[1.0e-5] * 3)
+    x = material.extract("x")
+    times = np.arange(5.0)
+    hot, cold = 1700.0 + 1.0e6 * x, 1500.0 + 1.0e6 * x
+    cold_again = 1400.0 - 3.0e6 * x
+    temperatures = np.column_stack([hot, cold, hot, hot, cold_again])
+    material = material.create_fields({"temperature": Scalar(temperatures, "pt")})
+    result = SolidificationConditions(FieldTemperature(times), 1600.0)(material)
+    assert_array_equal(result.extract("melt_count"), 2)
+    part = (100.0 + 1.0e6 * x) / (300.0 + 4.0e6 * x)
+    assert_allclose(result.extract("liquidus_time").components[:, 1], 3 + part)
+    gradient = result.extract("thermal_gradient").components
+    assert_allclose(gradient[:, 0], 1.0e6 - 4.0e6 * part, rtol=1e-9)
+    assert_allclose(
+        result.extract("front_speed"),
+        (300.0 + 4.0e6 * x) / np.abs(1.0e6 - 4.0e6 * part),
+    )
+
+
+def test_a_jump_in_temperature_is_not_a_solidification():
+    material = Material(dimensions=[3, 3, 3], spacing=[1.0e-5] * 3)
+    times = np.array([0.0, 1.0, 1.0, 2.0, 3.0, 4.0])
+    jumps = np.array([1700, 1650, 300, 300, 300, 300.0])
+    cools = np.array([1700, 1650, 1650, 1500, 300, 300.0])
+    twice = np.array([1700, 1650, 300, 1700, 1500, 300.0])
+    temperatures = np.tile(np.full(6, 300.0), (27, 1))
+    temperatures[0], temperatures[1], temperatures[2] = jumps, cools, twice
+    material = material.create_fields({"temperature": Scalar(temperatures, "pt")})
+    result = SolidificationConditions(FieldTemperature(times), 1600.0)(material)
+    time = result.extract("liquidus_time").components
+    assert_array_equal(result.extract("melt_count")[:3], [1, 1, 2])
+    assert np.all(np.isnan(time[0]))
+    assert np.isnan(result.extract("front_speed")[0])
+    assert_allclose(time[1, 0], 1 + 1 / 3)
+    assert np.isnan(time[2, 0])
+    assert_allclose(time[2, 1], 2.5)
+
+
+def ending_track(time_step, extra_height=0):
+    # The scan ends in the middle of the material, with part of the pool still liquid
+    material = Material(dimensions=[60, 21, 10 + extra_height], spacing=[SPACING] * 3)
+    surface, middle = 9 * SPACING, 10 * SPACING
+    path = LaserPath.single_line_scan(
+        start=[-1.0e-4, middle, surface],
+        end=[2.0e-4, middle, surface],
+        velocity=SPEED,
+        power=POWER / 4,  # a pool short enough to freeze behind the laser
+    )
+    source = RosenthalTemperature(
+        path, time_step, CONDUCTIVITY, DIFFUSIVITY, ABSORPTIVITY, INITIAL
+    )
+    return SolidificationConditions(source, LIQUIDUS)(material)
+
+
+def test_end_of_a_scan_is_not_a_solidification():
+    speeds = {}
+    for time_step in (2.0e-6, 1.0e-6):
+        result = ending_track(time_step)
+        melted = result.extract("melt_count") > 0
+        speed = result.extract("front_speed")
+        unknown = melted & np.isnan(speed)
+        # Liquid when the laser turned off: the pool at the end of the scan
+        x = result.extract("x")
+        assert unknown.sum() > 20
+        assert (melted & ~unknown).sum() > 20
+        assert x[unknown].max() <= 2.0e-4 + 5 * SPACING
+        assert x[melted & ~unknown].max() < x[unknown].max()
+        assert np.nanmax(speed) < 1.05 * SPEED
+        speeds[time_step] = speed
+    both = ~np.isnan(speeds[2.0e-6]) & ~np.isnan(speeds[1.0e-6])
+    assert both.sum() > 0.95 * np.sum(~np.isnan(speeds[1.0e-6]))
+    assert_allclose(speeds[2.0e-6][both], speeds[1.0e-6][both], rtol=0.1)
+
+
+def test_material_above_the_laser_does_not_change_the_answer():
+    below = ending_track(1.0e-6)
+    with_more = ending_track(1.0e-6, extra_height=4)
+    deposited = with_more.extract("z") <= 9 * SPACING + 1.0e-12
+    assert_array_equal(with_more.extract("melt_count")[~deposited], 0)
+    for name in ("front_speed", "melt_count"):
+        assert_allclose(
+            with_more.extract(name)[deposited], below.extract(name), equal_nan=True
+        )
+    assert_allclose(
+        with_more.extract("thermal_gradient").components[deposited],
+        below.extract("thermal_gradient").components,
+        equal_nan=True,
+    )
+
+
+def test_scan_direction_does_not_matter():
+    # The same track along -y on a material with x and y exchanged
+    along_x = run_rosenthal(time_step=1.0e-6)
+    dimensions = slab().dimensions[[1, 0, 2]]
+    material = Material(dimensions=dimensions, spacing=[SPACING] * 3)
+    far = (dimensions[1] - 1) * SPACING
+    path = LaserPath.single_line_scan(
+        start=[TRACK_Y, far + 2.0e-4, SURFACE],
+        end=[TRACK_Y, far - 1.2e-3, SURFACE],
+        velocity=SPEED,
+        power=POWER,
+    )
+    source = RosenthalTemperature(
+        path, 1.0e-6, CONDUCTIVITY, DIFFUSIVITY, ABSORPTIVITY, INITIAL
+    )
+    along_y = SolidificationConditions(source, LIQUIDUS)(material)
+
+    def on_grid(result, name):
+        return np.asarray(result.extract(name)).reshape(*result.dimensions)
+
+    speed = on_grid(along_y, "front_speed").transpose(1, 0, 2)[::-1]
+    assert_allclose(speed, on_grid(along_x, "front_speed"), rtol=1e-6, equal_nan=True)
+    gradient = along_y.extract("thermal_gradient").components
+    gradient = gradient.reshape(*along_y.dimensions, 3).transpose(1, 0, 2, 3)[::-1]
+    expected = along_x.extract("thermal_gradient").components
+    expected = expected.reshape(*along_x.dimensions, 3)
+    assert_allclose(gradient[..., 1], -expected[..., 0], rtol=1e-6, equal_nan=True)
+    assert_allclose(gradient[..., 0], expected[..., 1], rtol=1e-6, equal_nan=True)
 
 
 def test_obeys_the_laws_of_a_model():
@@ -229,8 +380,7 @@ def test_obeys_the_laws_of_a_model():
         model,
         material,
         models={"time": run_finer},
-        # A repeated box has a jump in temperature where the copies meet, and a
-        # refined one has steps in place of a slope
-        skip=["size", "grid"],
+        # A refined grid has steps in temperature in place of a slope
+        skip=["grid"],
     )
     report.assert_ok()

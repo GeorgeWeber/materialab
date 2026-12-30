@@ -73,10 +73,12 @@ class AutomatonSolidification(Rule):
       grains was the same to within 2 % with 17 and 19 runs. With 38 it was 171 against
       179 in one test and 189 against 190 in another.
     - **Ties.** The model gets a block with the melt and one layer of points around it.
-      Where envelopes reach a point equally deep, round-off picks the grain, and that
-      depends on where the block starts. In tests it changed 0 to 2 % of the melted
-      points under a laser, and 10 to 12 % where a flat front reaches whole layers at
-      once, with the same number of grains.
+      Where envelopes reach a point equally deep, a number made from the places of
+      the points in space picks the grain, and the block says where it is, so the
+      choice is that of the whole Material. In tests with one melt, under a laser
+      and where a flat front reaches whole layers at once, every point got the grain
+      of the model called by itself. Before the block said where it was, 0 to 6 % of
+      the melted points under a laser differed, and 10 to 12 % with a flat front.
     - **Nucleation.** The sites are other random ones, and a field ``luck`` is neither
       read nor renewed.
     """
@@ -173,7 +175,14 @@ class AutomatonSolidification(Rule):
         num_grains = len(rotations)
         # New grains are numbered on from the largest number
         given = np.where(grain >= 0, grain, num_grains - 1)
-        material = Material(dimensions=dimensions, spacing=[state.spacing] * 3)
+        # With where the block starts in space, so that envelopes that reach a point
+        # equally deep are told apart as in the whole Material
+        start = np.array([x[0], y[0], z[0]]) - RIM
+        material = Material(
+            dimensions=dimensions,
+            spacing=[state.spacing] * 3,
+            origin=np.asarray(state.origin) + start * state.spacing,
+        )
         material = material.create_fields(
             {
                 "grain": given,

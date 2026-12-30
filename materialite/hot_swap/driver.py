@@ -95,6 +95,8 @@ class State:
         Distance in the flat arrays between neighbors along x, y and z.
     spacing : float
         Distance between points in m.
+    origin : tuple of float
+        Place of the first point of the Material in m.
     liquidus_temperature : float
         In K.
     rng : numpy.random.Generator
@@ -118,6 +120,7 @@ class State:
     rng: np.random.Generator
     capture_time: object = None
     last_grain: object = None
+    origin: tuple = (0.0, 0.0, 0.0)
 
     def add_grains(self, rotations):
         """New grains with these rotation matrices, which get the next rows."""
@@ -396,6 +399,7 @@ class HotSwap(Model):
             spacing=float(spacing[0]),
             liquidus_temperature=self.liquidus_temperature,
             rng=np.random.default_rng(self.seed),
+            origin=tuple(float(x) for x in material.origin),
         )
 
     def _get_inside(self, state):

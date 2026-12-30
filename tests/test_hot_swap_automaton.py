@@ -21,6 +21,7 @@ from materialite.hot_swap import (
 )
 from materialite.models import (
     LaserPath,
+    RosenthalTemperature,
     SolidificationConditions,
     SolidificationModel,
 )
@@ -67,6 +68,37 @@ def test_one_melt_grows_as_in_the_model_by_itself(source):
         new.extract("orientation").rotation_matrix,
         expected.extract("orientation").rotation_matrix,
     )
+
+
+@pytest.mark.parametrize("origin", [(0, 0, 0), (5, 3, 7)])
+def test_block_of_the_melt_breaks_ties_as_the_whole_material_does(origin):
+    # The model gets the melt with one layer of points around it, here a block that
+    # starts at (0, 6, 3). Envelopes that reach a point equally deep are told apart
+    # by a number made from places in space, so the block has to say where it is,
+    # and that includes where the Material itself starts
+    start = np.multiply(origin, SPACING)
+    material = Material(dimensions=[36, 36, 16], spacing=[SPACING] * 3, origin=start)
+    material = material.create_voronoi(
+        num_regions=120, label="grain", rng=np.random.default_rng(1)
+    ).assign_random_orientations(region_label="grain", rng=np.random.default_rng(2))
+
+    def source():
+        x, y, z = start + np.multiply([0, 17.5, 15], SPACING)
+        path = LaserPath.single_line_scan(
+            start=[x - 4e-4, y, z],
+            end=[x + 35 * SPACING + 4e-4, y, z],
+            velocity=0.5,
+            power=40,
+        )
+        return RosenthalTemperature(path, time_step=2e-6)
+
+    conditions = SolidificationConditions(source(), LIQUIDUS)
+    expected = SolidificationModel(tip_speed)(conditions(material))
+    new = HotSwap(source(), LIQUIDUS, automaton())(material)
+    melted = np.isfinite(expected.extract("capture_time"))
+    ids = np.column_stack(np.unravel_index(np.flatnonzero(melted), [36, 36, 16]))
+    np.testing.assert_array_equal(np.maximum(ids.min(axis=0) - 1, 0), [0, 6, 3])
+    np.testing.assert_array_equal(new.extract("grain"), expected.extract("grain"))
 
 
 @pytest.mark.parametrize("source", ALL_SOURCES)

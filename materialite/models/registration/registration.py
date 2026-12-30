@@ -68,17 +68,18 @@ class Registration(Model):
     pores:
 
     - Strain that varies over a short distance is smoothed away. A wave of strain five or six
-      pore spacings long came back within about 15% of its size. One three spacings long
-      could be lost altogether.
+      pore spacings long came back within about 15% of its size, and a swirl of seven
+      spacings, varying in both directions, within 40%. A wave three spacings long could be
+      lost altogether.
     - Shifts up to half the scan and uniform stretches up to 20% were found. Larger ones were
       not tested.
     - In 3D, a 48-point cube took about 1 minute on one core, 96 points 1.5 minutes, and 128
       points 3 minutes and 3 GB. Larger volumes have not been run.
 
     On a real bending test (an example shipped with SUN-DIC), small loads agreed with patch
-    tracking to a tenth of a point, but the largest deflection, about 40 points, was missed by
-    about 19. On clean scans a carefully tuned elastix registration was more accurate than
-    this model.
+    tracking to a tenth of a point. At the largest deflection, about 40 points, part of the
+    specimen was lost, and the warning said so. On clean scans a carefully tuned elastix
+    registration was slightly more accurate than this model.
 
     The method is global digital image correlation (Besnard, Hild and Roux, Exp. Mech. 46,
     2006) on a B-spline free-form deformation (Rueckert et al., IEEE TMI 18, 1999), solved by

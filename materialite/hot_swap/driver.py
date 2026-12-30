@@ -164,7 +164,7 @@ class HotSwap(Model):
         ``ConvolutionTemperature`` on a CPU or a GPU, a ``RosenthalTemperature``, a
         ``DirectionalTemperature``, a ``FieldTemperature`` with a recorded history, or
         your own. NaN marks a point that is not there yet. A time given twice marks a
-        jump.
+        jump, in which no metal freezes.
     liquidus_temperature : float
         Temperature in K from which on a point is liquid.
     solidification : Rule, optional
@@ -183,12 +183,14 @@ class HotSwap(Model):
     Notes
     -----
     The returned Material has the new grains, the orientations that belong to them, and
-    ``capture_time``: the time in s at which each point last became solid. It is NaN
-    where the material did not melt.
+    ``capture_time``: the time in s at which each point last became solid, by the clock
+    of the run in which it did. A second run keeps it for the points that it does not
+    melt. It is NaN where the material never melted.
 
-    A point that is still liquid at the end, or that falls below the liquidus in a
-    jump, has no known way of freezing. It gets back the grain it had before it melted,
-    its ``capture_time`` is NaN, and a warning says how many there are.
+    A point that is still liquid at the end, or that falls from the liquidus or above to
+    below it in a jump, has no known way of freezing. It gets back the grain it had
+    before it melted, its ``capture_time`` is NaN, and a warning says how many there
+    are.
 
     No grains grow in from outside of the Material. The melt should stay away from its
     sides, or the grains near them are too few. ``ConvolutionMicrostructureGPUModel``
@@ -284,6 +286,8 @@ class HotSwap(Model):
         has_metal = xp.zeros(len(last), dtype=bool)
         has_metal[inside] = xp.asarray(self.get_solid(material) > 0)
         capture_time = xp.full(len(last), np.nan)
+        if "capture_time" in material.get_fields():
+            capture_time[inside] = xp.asarray(material.extract("capture_time"))
         melted = xp.zeros(len(last), dtype=bool)
         history = _History(last, capture_time, melted, xp.zeros(0, dtype=int), 0)
 
@@ -306,7 +310,7 @@ class HotSwap(Model):
             if old is not None and time > old_time:
                 self._cross(state, history, Step(old_time, time, old, new), parts)
             else:
-                self._jump(state, history, new)
+                self._jump(state, history, old, new)
             old_time, old = time, new
         if old is None:
             raise ValueError("The source gave no temperatures.")
@@ -433,22 +437,33 @@ class HotSwap(Model):
             grain[melting] = LIQUID
             history.liquid = xp.sort(xp.concatenate([history.liquid, melting]))
 
-    def _jump(self, state, history, temperature):
+    def _jump(self, state, history, before, temperature):
         """The temperature changes and no time passes, also at the start."""
         self._update_presence(state, history, temperature)
         self._melt(state, history, temperature)
-        frozen = self._get_undercooled(history, temperature)
+        if before is None:
+            return
+        # Liquid that was below the liquidus before goes on freezing from there
+        cold = self._get_undercooled(history, temperature)
+        frozen = cold[before[cold] >= self.liquidus_temperature]
         state.grain[frozen] = history.last[frozen]
         history.liquid = history.liquid[state.grain[history.liquid] == LIQUID]
-        history.num_unknown += len(frozen)
+        history.num_jumped += len(frozen)
 
     def _finish(self, material, state, history, inside, numbers, rotations):
         xp, grain = state.xp, state.grain
-        num_unknown = history.num_unknown + len(history.liquid)
-        if num_unknown:
+        if history.num_jumped:
             warnings.warn(
-                f"{num_unknown} points were still liquid when the temperatures ended "
-                "or jumped. They have the grains they had before they melted. Let the "
+                f"{history.num_jumped} points fell from the liquidus or above to below "
+                "it in no time, where the source gives one time twice. They have the "
+                "grains they had before they melted. Let the source cool them over "
+                "some time, so that they can freeze.",
+                stacklevel=3,
+            )
+        if len(history.liquid):
+            warnings.warn(
+                f"{len(history.liquid)} points were still liquid when the temperatures "
+                "ended. They have the grains they had before they melted. Let the "
                 "source go on until the metal is solid.",
                 stacklevel=3,
             )
@@ -476,7 +491,8 @@ class _History:
     melted: object
     # The points that are liquid now, in order
     liquid: object
-    num_unknown: int
+    # How many points went from liquid to undercooled in a jump
+    num_jumped: int
 
 
 def _get_array_module(device):

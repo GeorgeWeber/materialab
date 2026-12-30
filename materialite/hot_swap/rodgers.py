@@ -53,16 +53,19 @@ class RodgersSolidification(Rule):
 
     The number of stray points depends on the length of the steps. In a long step the
     front may travel many grid spacings, so nearly every neighbor is within reach, and
-    the random pick leaves single points of one grain inside another. In 24 runs of one
-    short laser track, the melted metal had 100 such points with the steps of the laser
-    and 31 with the default of 0.5. The number of grains was nearly the same, 91.5
-    against 89.9. ``points_per_step`` also makes the steps follow the front, and not the
-    laser, so that two temperature sources can be compared.
+    the random pick leaves single points with no face neighbor of their own grain.
+    Nearly all of them touch it at an edge or a corner. In 24 runs of one short laser
+    track, the melted metal had 100 such points with the steps of the laser and 31 with
+    the default of 0.5. The number of grains also falls a little, from 91.5 to 89.9 in
+    these runs and by 6 % in a test with very fine starting grains. ``points_per_step``
+    also makes the steps follow the front, and not the laser, so that two temperature
+    sources can be compared.
 
     ``numpy.inf`` leaves the steps to the source. Then the grains have the same
     statistics as those of ``ConvolutionMicrostructureGPUModel`` with its default
     texture setting: in 48 pairs of runs, the number of connected pieces of grain,
-    stray points included, differed by 0.6 %, within the scatter.
+    stray points included, differed by 0.6 %, within the scatter. The rule was checked
+    against that model, not against the numbers in the paper.
 
     A growth law that rises without end makes steps very short where metal is quenched.
     """
@@ -149,8 +152,8 @@ class RodgersSolidification(Rule):
 
     def _get_speed(self, undercooling):
         speed = np.asarray(self.tip_speed(undercooling), dtype=float)
-        if not np.all(speed >= 0):
-            raise ValueError("The tip speed must be a number of zero or above.")
+        if not np.all((speed >= 0) & np.isfinite(speed)):
+            raise ValueError("The tip speed must be a finite number of zero or above.")
         return speed
 
     def _get_alignment(self, state, temperature, points, neighbors):

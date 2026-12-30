@@ -9,12 +9,10 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
-import importlib.util
-
 import numpy as np
 import pytest
 from cupy_stand_in import load_gpu_model
-from materialite.hot_swap import neighbors
+from materialite.hot_swap import neighbors, rodgers
 from materialite.hot_swap import (
     ConvolutionTemperature,
     DirectionalTemperature,
@@ -28,6 +26,13 @@ from materialite.models import FieldTemperature, LaserPath, RosenthalTemperature
 from materialite.models.convolution_model import ConvolutionModel, LaserBeam
 
 from materialite import Material, Orientation, Scalar
+
+try:
+    import cupy
+
+    has_gpu = cupy.is_available()
+except Exception:  # CuPy is not there, or finds no driver
+    has_gpu = False
 
 LIQUIDUS = 1609.0
 SPACING = 5e-6
@@ -209,6 +214,102 @@ def test_well_aligned_grain_overgrows_a_tilted_one():
     assert share[-1] > 0.6
 
 
+def one_point_per_second(undercooling):
+    """The distance in points that a tip travels is then the time in s."""
+    return np.full_like(undercooling, SPACING)
+
+
+def freeze_around_a_corner(distance):
+    """Which points of a cube freeze in one step around its one solid corner."""
+    material = Material(dimensions=[2, 2, 2], spacing=[SPACING] * 3)
+    material = material.create_uniform_field("orientation", Orientation.identity())
+    material = material.create_fields({"grain": np.arange(8)})
+    # The same temperature everywhere at the end, so a tip has the same reach all around
+    source = recorded([0, distance], np.append(1500.0, np.full(7, 1700.0)), 1500.0)
+    rule = RodgersSolidification(
+        one_point_per_second, smoothing=0, points_per_step=np.inf
+    )
+    new = HotSwap(source, LIQUIDUS, rule)(material)
+    return np.isfinite(new.extract("capture_time")).reshape(2, 2, 2)
+
+
+@pytest.mark.filterwarnings("ignore:.*still liquid")
+@pytest.mark.parametrize(
+    "distance, farthest",
+    [(0.99, 0), (1.01, 1), (1.40, 1), (1.42, 2), (1.72, 2), (1.74, 3)],
+)
+def test_a_neighbor_reaches_a_point_only_over_the_distance_between_them(
+    distance, farthest
+):
+    """1 to a face neighbor, the root of 2 to an edge and of 3 to a corner neighbor."""
+    number_of_steps = np.indices((2, 2, 2)).sum(axis=0)
+    expected = (number_of_steps > 0) & (number_of_steps <= farthest)
+    np.testing.assert_array_equal(freeze_around_a_corner(distance), expected)
+
+
+@pytest.mark.filterwarnings("ignore:.*still liquid")
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_reach_shrinks_with_the_angle_of_the_crystal_to_the_gradient(axis):
+    # The columns are the directions of the crystal axes in the Material
+    axes = Orientation.from_euler_angles([0.3, 0.6, 0.9]).rotation_matrix
+    direction = np.eye(3)[axis]
+    crystals = [axes, axes.T]
+    cosines = [max(abs(column @ direction) for column in R.T) for R in crystals]
+    if axis != 2:  # This rotation and its inverse are alike about z
+        assert abs(cosines[0] - cosines[1]) > 0.05
+
+    dimensions = np.where(direction, 2, 1)
+    material = Material(dimensions=dimensions, spacing=[SPACING] * 3)
+    for crystal, cosine in zip(crystals, cosines):
+        solid = material.create_uniform_field(
+            "orientation", Orientation.from_rotation_matrix(crystal)
+        )
+        solid = solid.create_uniform_field("grain", 1)
+        for reach in (0.99, 1.01):
+            source = recorded([0, reach / cosine], [1500.0, 1700.0], [1500.0, 1600.0])
+            rule = RodgersSolidification(one_point_per_second, points_per_step=np.inf)
+            new = HotSwap(source, LIQUIDUS, rule)(solid)
+            froze = np.isfinite(new.extract("capture_time"))
+            np.testing.assert_array_equal(froze, [False, reach > 1])
+
+
+def test_distance_starts_again_after_the_solid_neighbor_melted():
+    material = Material(dimensions=[1, 1, 3], spacing=[SPACING] * 3)
+    material = material.create_uniform_field("orientation", Orientation.identity())
+    material = material.create_uniform_field("grain", 1)
+    # The middle point melts after the top one has 0.6 of the way behind it
+    source = recorded(
+        [0, 0.6, 1.2, 2.3, 2.9, 3.5],
+        [1500.0, 1500.0, 1700.0],
+        [1500.0, 1500.0, 1600.0],
+        [1500.0, 1700.0, 1600.0],
+        *[1500.0] * 3,
+    )
+    rule = RodgersSolidification(one_point_per_second, points_per_step=np.inf)
+    new = HotSwap(source, LIQUIDUS, rule)(material)
+    np.testing.assert_allclose(new.extract("capture_time"), [np.nan, 2.3, 3.5])
+
+
+def test_slope_is_exact_for_a_parabola_and_from_what_is_there_at_an_edge():
+    x = np.arange(8.0)
+    x[[0, 6]] = np.nan  # Of the points 1 to 5, and 7 alone
+    slope = rodgers._get_slope(
+        np, np.pad(x**2, 2, constant_values=np.nan), np.arange(2, 10), 1
+    )
+    np.testing.assert_allclose(slope[1:6], 2 * x[1:6])
+    assert slope[7] == 0
+    pair = np.array([np.nan, np.nan, 3.0, 7.0, np.nan, np.nan])
+    np.testing.assert_allclose(rodgers._get_slope(np, pair, np.array([2, 3]), 1), 4)
+
+
+@pytest.mark.parametrize("speed", [np.inf, np.nan, -1.0])
+def test_growth_law_must_give_a_speed(speed):
+    source = DirectionalTemperature(2e6, 0.1, LIQUIDUS)
+    rule = RodgersSolidification(lambda undercooling: np.full_like(undercooling, speed))
+    with pytest.raises(ValueError, match="finite number of zero or above"):
+        HotSwap(source, LIQUIDUS, rule)(grains([6, 6, 12], 8))
+
+
 def test_convolution_source_ends_at_the_temperature_of_the_model():
     material = grains([24, 20, 12], 30)
     for enthalpy_props in (None, LATENT_HEAT):
@@ -242,24 +343,48 @@ def test_potts_grains_grow_at_the_rate_of_the_model_constant():
     assert 0.5 < np.mean(rates) < 0.65
 
 
-@pytest.mark.parametrize("few", [0, 10**9])
-def test_no_point_is_changed_twice_at_once(monkeypatch, few):
+def test_each_pick_is_one_turn_and_no_point_has_two_at_once(monkeypatch):
     """Which of two writes to one place stays is not defined on a GPU."""
-    seen = []
+    picked, turns = [], []
     take_turns = neighbors._take_turns
 
+    class Watched(PottsCoarsening):
+        def _pick_points(self, state, number):
+            picked.append(super()._pick_points(state, number))
+            return picked[-1]
+
     def watch(xp, grain, points, *more):
-        seen.append(len(points))
+        turns.append(points)
         assert len(np.unique(points)) == len(points)
         take_turns(xp, grain, points, *more)
 
     monkeypatch.setattr(neighbors, "_take_turns", watch)
-    monkeypatch.setattr(neighbors, "_FEW", few)
-    rule = PottsCoarsening(Q=2e5, K_0=1e-3, K_MC=0.3)
-    source = recorded([0, 3 / rule.get_rate(1400.0, SPACING)], 1400.0, 1400.0)
+    # So close to the liquidus no point lets its turn pass
+    temperature = LIQUIDUS - 1e-9
+    rule = Watched(Q=2e5, K_0=1e-3, K_MC=0.3)
+    source = recorded(
+        [0, 3 / rule.get_rate(LIQUIDUS, SPACING)], temperature, temperature
+    )
     HotSwap(source, LIQUIDUS, coarsening=rule)(grains([8, 8, 8], 60))
-    # Some points had a second turn, in a round of their own
-    assert len(seen) > 3 * 4
+    assert len(turns) > len(picked)
+    np.testing.assert_array_equal(
+        np.sort(np.concatenate(turns)), np.sort(np.concatenate(picked))
+    )
+
+
+@pytest.mark.parametrize("dimensions", [[2, 1, 1], [1, 2, 1], [1, 1, 2]])
+def test_neighbors_take_turns(dimensions):
+    """Two points that change at the same time only swap their grains."""
+
+    class ChangeAll(Rule):
+        def advance(self, state, step):
+            neighbors.try_neighbors(state, np.flatnonzero(state.grain >= 0))
+
+    material = Material(dimensions=dimensions, spacing=[SPACING] * 3)
+    material = material.create_fields({"grain": [1, 2]})
+    source = recorded([0, 1], 300.0, 300.0)
+    new = HotSwap(source, LIQUIDUS, coarsening=ChangeAll())(material)
+    assert len(np.unique(new.extract("grain"))) == 1
 
 
 def test_coarsening_follows_the_temperature_of_each_point():
@@ -280,14 +405,54 @@ def test_liquid_at_a_jump_or_at_the_end_gets_its_old_grain_back():
     material = grains([8, 8, 8], 10)
     hot = np.where(material.extract("z_id") > 3, 1700.0, 1500.0)
     rule = RodgersSolidification(tip_speed)
-    for source in (
-        recorded([0, 1e-5, 1e-5, 2e-5], 300.0, hot, 300.0, 300.0),
-        recorded([0, 1e-5], 300.0, hot),
+    for source, message in (
+        (
+            recorded([0, 1e-5, 1e-5, 2e-5], 300.0, hot, 300.0, 300.0),
+            "256 points fell from the liquidus",
+        ),
+        (recorded([0, 1e-5], 300.0, hot), "256 points were still liquid"),
     ):
-        with pytest.warns(UserWarning, match="256 points were still liquid"):
+        with pytest.warns(UserWarning, match=message) as caught:
             new = HotSwap(source, LIQUIDUS, rule)(material)
+        assert len(caught) == 1
         np.testing.assert_array_equal(new.extract("grain"), material.extract("grain"))
         assert np.all(np.isnan(new.extract("capture_time")))
+
+
+@pytest.mark.parametrize("source", ["rosenthal", "directional", "convolution"])
+def test_a_repeated_time_changes_nothing_if_the_temperature_stays(source, recwarn):
+    material = grains([24, 20, 12], 30)
+    times, temperatures = zip(*SOURCES[source]().get_temperatures(material))
+    rule = RodgersSolidification(tip_speed)
+
+    def run(copies):
+        history = recorded(
+            np.repeat(times, copies), *np.repeat(temperatures, copies, axis=0)
+        )
+        return HotSwap(history, LIQUIDUS, rule)(material)
+
+    once, twice = run(1), run(2)
+    assert np.isfinite(once.extract("capture_time")).sum() > 300
+    for field in ("grain", "capture_time"):
+        np.testing.assert_array_equal(twice.extract(field), once.extract(field))
+    assert not recwarn
+
+
+def test_second_run_keeps_the_capture_time_of_points_it_does_not_melt():
+    material = grains([8, 8, 12], 10)
+    height = material.extract("z_id")
+
+    def melt_above(lowest):
+        hot = np.where(height >= lowest, 1700.0, 1500.0)
+        source = recorded([0, 1e-3, 1e-2], hot, 1560.0, 1500.0)
+        return HotSwap(source, LIQUIDUS, RodgersSolidification(tip_speed))
+
+    first = melt_above(4)(material)
+    second = melt_above(8)(first)
+    old, new = first.extract("capture_time"), second.extract("capture_time")
+    np.testing.assert_array_equal(new[height < 8], old[height < 8])
+    assert np.isnan(new[height < 4]).all() and np.isfinite(new[height >= 4]).all()
+    assert np.any(new[height >= 8] != old[height >= 8])
 
 
 @pytest.mark.parametrize("how", ["solid", "temperature"])
@@ -402,8 +567,8 @@ def test_same_grain_statistics_as_the_convolution_microstructure_model():
     """
     Both follow the rule of Rodgers et al., in separate code and with other random
     numbers. At the same time steps the number of grains and the amount of boundary in
-    the melted metal agree. Over 48 seeds in a somewhat larger box, the numbers of
-    grains were 193.7 and 194.9, with a standard error of the difference of 3.
+    the melted metal agree. Over 48 seeds in a somewhat larger box there were 193.7 and
+    194.9 connected pieces of grain, with a standard error of the difference of 3.
 
     The laser stays two beam radii inside the box. Nearer to a side, the other model
     adds metal outside of the box, and grains grow in from there.
@@ -464,9 +629,7 @@ def test_same_grain_statistics_as_the_convolution_microstructure_model():
     np.testing.assert_allclose(new, old, rtol=0.05)
 
 
-needs_gpu = pytest.mark.skipif(
-    importlib.util.find_spec("cupy") is None, reason="needs CuPy and a GPU"
-)
+needs_gpu = pytest.mark.skipif(not has_gpu, reason="needs CuPy and a GPU")
 
 
 @needs_gpu

@@ -68,11 +68,12 @@ class ConvolutionGPUModel(Model):
       brings the peak down.
 
     The last digits of a temperature are not the same on every machine or in every
-    version. That matters to no result of this model, but a grain model that settles
-    ties between grains by the last digit can give single points to another grain. With
-    the ``SolidificationModel`` this was the case for up to about a fifth of the melted
-    points of a run, while grain counts and the mean undercooling hardly moved. Compare
-    such runs by averages, not point by point.
+    version. A result that turns on them can change with them: the phase of a point that
+    is exactly at the melting temperature, or the grain of a point in a grain model that
+    settles ties by the last digit. With the ``SolidificationModel``, up to about a
+    fifth of the melted points of a run went to another grain, while grain counts and
+    the mean undercooling hardly moved. Compare such runs by averages, not point by
+    point.
     """
 
     def __init__(

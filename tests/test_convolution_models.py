@@ -282,7 +282,8 @@ def test_starting_a_run_warns_of_a_long_time_step(model, material, LaserBeam):
     # The LaserBeam as it comes: 10 um radius, and 10.4 um of spread in a step
     laser = LaserBeam(material, z_start=30)
     laser.create_build_path(material)
-    with pytest.warns(UserWarning, match="more than a third of the beam radius"):
+    message = "Heat spreads 10.4 um .* more than a third of the beam radius"
+    with pytest.warns(UserWarning, match=message):
         model._initiate_temperature_simulation(material, laser, "temperature")
 
 
@@ -342,6 +343,32 @@ def test_a_very_small_beam_is_not_told_to_use_no_time_step(model, material, Lase
     laser.create_build_path(material)
     with pytest.warns(UserWarning, match="time step of 4.62e-05 us or less"):
         check_time_step(model, laser)
+
+
+def test_the_warnings_point_at_the_model_that_gives_them(module, model, material):
+    # Not at the file of the checks, from which Python would show the warnings of a
+    # second model as repeats of the first
+    laser = module.LaserBeam(material, z_start=30, beam_x_radius=50e-6)
+    laser.create_build_path(material)
+    model.z_range = 5
+    with pytest.warns(UserWarning) as caught:
+        model._initiate_temperature_simulation(material, laser, "temperature")
+    assert len(caught) == 2
+    assert {warning.filename for warning in caught} == {module.__file__}
+
+
+# Where the path is held
+
+
+def test_cpu_model_says_that_it_cannot_use_a_path_on_the_gpu(material):
+    # A stand-in, so that this runs without CuPy
+    on_the_gpu = type("ndarray", (np.ndarray,), {"__module__": "cupy"})
+    laser = convolution_model.LaserBeam(material, z_start=30)
+    laser.create_build_path(material)
+    laser.beam_power = laser.beam_power.view(on_the_gpu)
+    model = convolution_model.ConvolutionModel()
+    with pytest.raises(TypeError, match="held on the GPU.*NumPy arrays"):
+        model._initiate_temperature_simulation(material, laser, "temperature")
 
 
 # The voxels

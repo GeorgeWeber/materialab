@@ -276,7 +276,9 @@ class SolidificationConditions(Model):
         off in a source that has no cooling afterwards. The two times must be exactly
         equal: across a step of any length, however short, a fall below the liquidus
         is a solidification. NaN marks a point that is not there yet, such as one
-        above the layer being built.
+        above the layer being built. The temperatures may be CuPy arrays, as from a
+        source that works on a GPU: they are copied to the CPU, where the conditions
+        are found.
     liquidus_temperature : float
         Temperature in K below which the material starts to solidify.
 
@@ -352,6 +354,8 @@ class SolidificationConditions(Model):
         else:
             temperatures = self.source.get_temperatures(material)
         for new_time, new in temperatures:
+            # A source on a GPU gives CuPy arrays, which NumPy will not take as they are
+            new = new.get() if hasattr(new, "get") else new
             new = np.asarray(new, dtype=float)
             if new.shape != (num_points,):
                 raise ValueError(

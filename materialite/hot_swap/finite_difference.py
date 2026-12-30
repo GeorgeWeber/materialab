@@ -11,9 +11,12 @@
 
 """Heat conduction by finite differences, as a temperature source of Hot Swap."""
 
+import warnings
+
 import numba as nb
 import numpy as np
 from materialite.hot_swap.driver import get_array_module
+from materialite.models.keyhole import check_column_share, get_column_depths
 from scipy.special import ndtr
 
 # Outside of the Material each gap between two points is this much longer than the last
@@ -56,15 +59,20 @@ class FiniteDifferenceTemperature:
         Latent heat in J/m^3. It is taken up evenly between the solidus and the
         liquidus temperature.
     solidus_temperature, liquidus_temperature : float, optional
-        In K. Needed with a ``heat_of_fusion``.
+        In K. Needed with a ``heat_of_fusion``. The liquidus temperature is also needed
+        with a ``column_share``.
     cooling_time : float, default 0
         Time in s for which the metal cools after the end of the path.
     margin : float, optional
         How far the body goes on outside of the Material, at its four sides and below,
         in m. By default as far as the laser goes and the heat spreads. With 0, the
-        Material is all there is.
+        Material is all there is. Heat of the laser that would go in below the body is
+        lost.
     device : {"cpu", "gpu"}, default "cpu"
         "gpu" needs CuPy.
+    column_share : float, default 0
+        Share of the heat that goes down a column under the laser, as a keyhole takes it
+        there. See the notes.
 
     Notes
     -----
@@ -82,6 +90,53 @@ class FiniteDifferenceTemperature:
     The gaps between points are those of the Material inside of it. Outside of it, each
     is 1.3 times as long as the one before, so a wide margin costs little. Heat of a
     beam that falls beside a narrow body is lost.
+
+    **Keyholes.** A strong, narrow or slow laser boils a hole into the metal, and its heat
+    arrives far below the surface. ``column_share`` is the share of the absorbed heat that
+    goes in that way: as wide as the rest, but in a column that takes the place of
+    ``beam_depth``. How deep the column of each scan goes comes from its power and speed,
+    the beam radius and the liquidus temperature by the law of Gan et al. for keyholes
+    (see ``materialite.models.keyhole``). They measured it on Ti-6Al-4V, aluminum 6061 and
+    stainless steel 316. Take it as an effective depth and not as that of the keyhole:
+    the heat fades with depth, and on the tracks on In718 below the depth of the law is
+    1.5 to 2.4 times that of the whole melt pool.
+
+    Where the law gives no more than ``beam_depth``, which by default is up to a keyhole
+    number of 3.9, the heat goes in exactly as without a column. Warnings say when there
+    is no full keyhole (below a number of 6), when the number is higher than any that was
+    measured (38), and when a ``margin`` is too small for the column. With the default of
+    0 there is no column, and a warning says when there should be one.
+
+    The share and the absorptivity have to be found from measured melt pools. For the
+    seven single tracks on bare In718 of NIST's AM Bench 2022 (AMB2022-03: 245 to 325 W,
+    0.8 to 1.2 m/s, beam radii of 25 to 41 um), an absorptivity of 0.7 and a share of 0.6
+    fit best, with 25 W/(m K), 5.2e6 J/(m^3 K), a liquidus of 1609 K and no latent heat.
+    Fits to six of the tracks gave 0.68 to 0.73 and 0.56 to 0.61, and missed the depth of
+    the seventh by 10 % at the mean and its width by 9 %. Without a column and with an
+    absorptivity of 0.4 the depth is 55 % too small.
+
+    ===============================  =============  =============  ===============
+    Share 0.6, absorptivity 0.7      Depth          Width          Cooling rate
+    ===============================  =============  =============  ===============
+    In718, the tracks of the fit     -22 to +18 %   -10 to +18 %   1.6 to 2.3 times
+    The same with latent heat        -29 to +5 %    -15 to +11 %   4.0 to 5.8 times
+    In625, beam radius 50 um         -27 to +18 %   -7 to +7 %     1.5 to 1.6 times
+    In625, beam radius 85 um         +86 to +110 %  +6 to +17 %
+    ===============================  =============  =============  ===============
+
+    The cooling rate is that of the surface in the 100 K below the solidus, as a multiple
+    of the measured one. So the surface still cools too fast. Without a column it is 2.3
+    to 3.6 times on the tracks on In718.
+
+    The tracks on In625 (Lane et al., 2020) had no part in the fit. Those with the wide
+    beam made no full keyhole (their numbers are 3.1 to 4.1), and a surface without one
+    takes up less heat: 0.7 is too much there. With 0.4 their depths are off by -32 to
+    +41 %, and there is no column. By the paper of Gan et al. (equation 6) the absorptivity
+    rises with the power and stays below 0.7, so one value of 0.7 for all tracks is a fit
+    and not a property. Use the two numbers for keyholes only, and fit them again for
+    another alloy, for powder or with latent heat: all of these tracks are on bare plates.
+    The narrowest beam on In718 is the worst case, 22 % too shallow and 18 % too wide, and
+    the widest is 18 % too deep.
 
     Against the exact solution for a moving beam without latent heat, the peak was off
     by this much. The melt had the right size to within 1.4 % in all of these cases.
@@ -139,6 +194,7 @@ class FiniteDifferenceTemperature:
         cooling_time=0.0,
         margin=None,
         device="cpu",
+        column_share=0.0,
     ):
         for name, value in {
             "time_step": time_step,
@@ -166,6 +222,14 @@ class FiniteDifferenceTemperature:
                 "A heat of fusion needs a solidus temperature and a liquidus "
                 "temperature above it."
             )
+        check_column_share(column_share)
+        if column_share > 0 and (
+            liquidus_temperature is None
+            or not initial_temperature < liquidus_temperature < np.inf
+        ):
+            raise ValueError(
+                "A column_share needs a liquidus temperature above the initial one."
+            )
         if np.any(np.diff(laser_path.start_positions[:, 2]) < 0):
             raise ValueError("The laser must not move down from one scan to the next.")
         if np.any(laser_path.start_positions[:, 2] != laser_path.end_positions[:, 2]):
@@ -184,11 +248,13 @@ class FiniteDifferenceTemperature:
         self.cooling_time = cooling_time
         self.margin = margin
         self.device = device
+        self.column_share = column_share
 
     def get_temperatures(self, material):
         """Give each time and the temperature of every point at that time, in turn."""
         path = self.laser_path
         body = self._make_body(material)
+        self._check_columns(body)
         time = path.start_times[0]
         is_first = True
         for scan in range(path.n_scans):
@@ -199,12 +265,12 @@ class FiniteDifferenceTemperature:
             if is_first:
                 yield start, body.get_temperature()
                 is_first = False
-            yield from self._go_on(body, start, end, scan)
+            yield from self._go_on(body, start, end, scan, body.columns[scan])
             time = end
         if self.cooling_time > 0:
             yield from self._go_on(body, time, time + self.cooling_time)
 
-    def _go_on(self, body, start, end, scan=None):
+    def _go_on(self, body, start, end, scan=None, column=None):
         """From one time to the next, with the laser on one scan or off."""
         number = max(int(np.ceil((end - start) / self.time_step - 1.0e-9)), 1)
         times = np.linspace(start, end, number + 1)
@@ -227,11 +293,48 @@ class FiniteDifferenceTemperature:
                     continue
                 share = (0.5 * (low + high) - start) / (end - start)
                 position = path.start_positions[scan] + share * way
-                body.take_step(high - low, position, path.powers[scan])
+                body.take_step(high - low, position, path.powers[scan], column)
             yield float(after), body.get_temperature()
+
+    def _get_column_depths(self):
+        """How deep the column of each scan goes, in m."""
+        path = self.laser_path
+        if self.liquidus_temperature is None:
+            return np.full(path.n_scans, self.beam_depth)
+        lengths = np.linalg.norm(path.end_positions - path.start_positions, axis=1)
+        return get_column_depths(
+            np.asarray(path.powers) * self.absorptivity,
+            lengths / (np.asarray(path.end_times) - np.asarray(path.start_times)),
+            self.column_share,
+            self.beam_depth,
+            self.beam_radius,
+            self.conductivity,
+            self.volumetric_specific_heat,
+            self.liquidus_temperature - self.initial_temperature,
+            stacklevel=4,
+        )
+
+    def _check_columns(self, body):
+        """Warn if the columns go on below the body, where their heat is lost."""
+        path = self.laser_path
+        energies = np.asarray(path.powers) * (path.end_times - path.start_times)
+        deep = (body.columns > self.beam_depth) & (energies > 0)
+        if self.column_share == 0 or not np.any(deep):
+            return
+        reach = body.get_depth(path.start_positions[deep, 2])
+        lost = 2 * ndtr(-2 * reach / body.columns[deep])
+        lost = self.column_share * np.sum(energies[deep] * lost) / np.sum(energies)
+        if lost > 0.01:
+            warnings.warn(
+                f"{lost:.0%} of the heat of the laser goes in below the body and is lost, "
+                "because the column of heat is deeper than the body. Use a larger margin, "
+                f"or none: the column goes {body.columns.max() * 1e6:.0f} um deep.",
+                stacklevel=3,
+            )
 
     def _make_body(self, material):
         path = self.laser_path
+        columns = self._get_column_depths()
         positions = [
             np.unique(np.asarray(material.extract(axis), dtype=float)) for axis in "xyz"
         ]
@@ -247,15 +350,20 @@ class FiniteDifferenceTemperature:
             for axis, x in enumerate(positions):
                 margins[axis, 0] = max(x[0] - ends[:, axis].min(), 0) + spread
                 margins[axis, 1] = max(ends[:, axis].max() - x[-1], 0) + spread
+            if self.column_share > 0:
+                # Only exp(-8) of the heat at the surface is left at twice the depth
+                margins[2, 0] += 2 * columns.max()
         margins[2, 1] = 0.0
-        return _Body(self, positions, material.spacing, margins)
+        return _Body(self, positions, material.spacing, margins, columns)
 
 
 class _Body:
     """The metal of the Material and around it, and the heat in it."""
 
-    def __init__(self, source, positions, spacing, margins):
+    def __init__(self, source, positions, spacing, margins, columns):
         self.source = source
+        #: Depth in m of the column of heat of each scan
+        self.columns = columns
         self.xp = xp = get_array_module(source.device)
         nodes, inside = zip(*map(_extend, positions, spacing, margins))
         self._nodes = nodes
@@ -299,6 +407,13 @@ class _Body:
         self._per_width = [
             self._along(axis, 1 / w) for axis, w in enumerate(self.widths)
         ]
+
+    def get_depth(self, heights):
+        """How much metal there is below the laser at some heights, in m."""
+        nodes = self._nodes[2]
+        if len(nodes) == 1:
+            return np.full(len(heights), self._spacing[2])
+        return np.clip(heights, nodes[0], nodes[-1]) - nodes[0]
 
     def _along(self, axis, values):
         shape = [1, 1, 1]
@@ -377,8 +492,9 @@ class _Body:
         temperature /= source.volumetric_specific_heat
         return temperature
 
-    def take_step(self, duration, position=None, power=0.0):
-        """Let heat flow for a time, and add that of a laser at a position."""
+    def take_step(self, duration, position=None, power=0.0, column=None):
+        """Let heat flow for a time, and add that of a laser at a position, a share of
+        it in a column of some depth."""
         self._update_temperature()
         if self.xp is np:
             across = [duration * each.ravel() for each in self._conductances]
@@ -387,7 +503,14 @@ class _Body:
         else:
             self._let_heat_flow_in_arrays(duration)
         if position is not None and power != 0:
-            self._add_beam(duration * power * self.source.absorptivity, position)
+            source = self.source
+            energy = duration * power * source.absorptivity
+            share = source.column_share
+            # A column that is no deeper than the rest is the same as no column
+            if share > 0 and column > source.beam_depth:
+                self._add_beam(share * energy, position, column)
+                energy *= 1 - share
+            self._add_beam(energy, position, source.beam_depth)
 
     def _let_heat_flow_in_arrays(self, duration):
         """The same as _let_heat_flow in whole arrays, as the GPU needs it."""
@@ -405,10 +528,10 @@ class _Body:
             heat[before] += flow * per_width[before]
             heat[after] -= flow * per_width[after]
 
-    def _add_beam(self, energy, position):
+    def _add_beam(self, energy, position, depth):
         """Each point gets the heat that falls into the volume around it."""
         source = self.source
-        radii = [source.beam_radius, source.beam_radius, source.beam_depth]
+        radii = [source.beam_radius, source.beam_radius, depth]
         places, shares = [], []
         for axis in range(3):
             edges = self._edges[axis]

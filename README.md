@@ -26,6 +26,8 @@ Researchers in computational materials science currently rely on a patchwork of 
 
 ## Documentation
 
+New here? This fork, `materialab`, has process-structure models that are not in NASA's repository. They are on the branch `lab`. [Getting started](docs/guide/getting_started.md) goes from install to the grains of a laser track, and [Which model do I use?](docs/guide/which_model.md) says what each one is for.
+
 Documentation, demos, and examples are available at [https://nasa.github.io/materialite](https://nasa.github.io/materialite).
 
 ## Installation

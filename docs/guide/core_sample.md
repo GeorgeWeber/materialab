@@ -108,23 +108,20 @@ because nothing is printed over it and melts it again.
 
 `part.export_to_vtk("part.vtk")` writes the whole map to a file for ParaView.
 
-## How far to trust it
+## Use it for your own part
 
-- **In blocks and walls the map is most accurate.** Its temperatures are 5 to 6 K from those
-  of a finer simulation at the median, and its gradients 1 to 2 %.
-- **Over loose powder it is less accurate, and too hot.** That is metal that hangs over the
-  edge of the layer below, such as a shelf or a sloped underside. There the median error is
-  10 to 41 K with layers of 40 um, and about 55 K with layers of 20 um or a beam radius of
-  60 um. More points in the plane make it smaller.
-- **Melt count and preheat can jump.** Whether a point melts once more can hang on a few K.
-  The melt count agrees with the finer simulation at 99 % of the points of blocks and walls,
-  and at 93 % or more in parts with overhangs, but at only 64 % for AlSi10Mg. Preheat is off
-  by more than 50 K at up to 6 % of the points (15 % for AlSi10Mg).
-- **These errors are for the heat equation alone.** The model has no melt flow, no
-  evaporation, no latent heat and no keyhole. It has not been compared with a measurement.
-  Compare places in a part, and do not rely on the value at one of them.
-- **The absorptivity and the beam radius here are assumed.** Put in those of your machine.
-- **It makes no grains.** It tells you which places are worth a closer look with the models
-  in [Which model do I use?](which_model.md)
+- **Put in the values of your machine and alloy.** The absorptivity and the beam radius here
+  are assumed. The results depend on them, so check against your own measurements.
+- **Compare places in a part.** That is what the map is for. It has no melt flow, no
+  evaporation and no latent heat.
+- **Use a finer spacing where metal hangs over loose powder**, such as a shelf or a sloped
+  underside. Blocks and walls need it less.
+- **Look at many points for the melt count and the preheat.** Whether one point melts once
+  more can hang on a few K.
+- **For a keyhole, turn on [Deep End](deep_end.md).** The laser here is too wide for a full
+  one. If yours makes one, there is a warning.
+- **For grains, take the places that stand out** and look at them with the models in
+  [Which model do I use?](which_model.md) The map makes no grains, but
+  [grain estimates](which_model.md#grain-estimates) can show you where to look first.
 
-`help(ThermalMap)` has the full table of errors and the cases that were not tested.
+`help(ThermalMap)` says how the map was checked against a finer simulation.

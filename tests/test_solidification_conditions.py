@@ -763,6 +763,117 @@ def test_conditions_are_the_same_without_the_points_that_stay_cold(scans, use_gp
         assert_array_equal(getattr(a, "components", a), getattr(b, "components", b))
 
 
+def test_temperature_in_blocks_is_that_of_all_points_at_once(monkeypatch):
+    material, source = block(), scan_block("slanted")
+    found = list(source.get_temperatures(material))
+    # Blocks of another size, and one block for all
+    for size in (1000, material.num_points):
+        monkeypatch.setattr(solidification_conditions, "_BLOCK", size)
+        for (time, a), (same_time, b) in zip(found, source.get_temperatures(material)):
+            assert time == same_time
+            assert_array_equal(a, b)
+
+
+def random_scans(seed):
+    """A small Material and a source with a few scans in any direction."""
+    rng = np.random.default_rng(seed)
+    spacing = rng.uniform(3.0e-6, 9.0e-6, 3)
+    dimensions = rng.integers([1, 5, 3], [30, 30, 14])
+    material = Material(dimensions=dimensions, spacing=spacing)
+    size, time, segments = dimensions * spacing, 0.0, []
+    stop = [*(rng.uniform(-0.5, 1.5, 2) * size[:2]), size[2] - spacing[2]]
+    for _ in range(4):
+        start, stop = stop, [*(rng.uniform(-1.0, 2.0, 2) * size[:2]), stop[2]]
+        duration = np.linalg.norm(np.subtract(stop, start)) / rng.uniform(0.1, 2.0)
+        segments.append((start, stop, time, time + duration, rng.uniform(20.0, 90.0)))
+        # Half of the scans go on at once from the one before
+        time += duration + rng.choice([0.0, 1.0e-4])
+    path = LaserPath(*(np.array(each) for each in zip(*segments)))
+    time_step = rng.choice([1.0e-6, 4.0e-6, 2.0e-5])
+    return material, RosenthalTemperature(
+        path, time_step, CONDUCTIVITY, DIFFUSIVITY, ABSORPTIVITY, INITIAL
+    )
+
+
+def assert_same_conditions(material, source):
+    """Every time for every point against the search. Returns the number of events."""
+    expected = SolidificationConditions(EveryPoint(source), LIQUIDUS)(material)
+    found = SolidificationConditions(source, LIQUIDUS)(material)
+    for label in expected.get_fields():
+        a, b = (each.extract(label) for each in (expected, found))
+        assert_array_equal(getattr(a, "components", a), getattr(b, "components", b))
+    return np.sum(np.isfinite(expected.extract("cooling_rate").components))
+
+
+def test_search_for_the_freezing_finds_what_following_every_time_finds():
+    assert sum(assert_same_conditions(*random_scans(seed)) for seed in range(25)) > 1000
+
+
+def test_search_in_many_blocks_finds_what_following_every_time_finds(monkeypatch):
+    monkeypatch.setattr(solidification_conditions, "_BLOCK", 700)
+    material, source = block(), scan_block("pause")
+    assert assert_same_conditions(material, source) > 3 * 700
+
+
+@pytest.mark.parametrize("shift", [-1.0e-9, 0.0, 1.0e-9])
+def test_point_that_just_reaches_the_liquidus_is_found(shift):
+    # Such a point is liquid at one time only, so the search must be at the right one
+    material = Material(dimensions=[12, 12, 8], spacing=[4.0e-6, 5.0e-6, 6.0e-6])
+    start, end = [-2.0e-5, 2.2e-5, 4.2e-5], [9.0e-5, 3.1e-5, 4.2e-5]
+    path = LaserPath.single_line_scan(start, end, velocity=0.4, power=60.0)
+    source = RosenthalTemperature(
+        path, 5.0e-7, CONDUCTIVITY, DIFFUSIVITY, ABSORPTIVITY, INITIAL
+    )
+    every = np.array([values for _, values in source.get_temperatures(material)])
+    highest = np.max(every, axis=0)
+    # Not those that are hottest at the end of the scan
+    inside = np.argmax(every, axis=0) < len(every) - 3
+    points = np.flatnonzero(inside & (highest > 700.0) & (highest < 5000.0))
+    assert len(points) > 100
+    for point in np.random.default_rng(1).choice(points, 40, replace=False):
+        liquidus = highest[point] + shift
+        expected = SolidificationConditions(EveryPoint(source), liquidus)(material)
+        found = SolidificationConditions(source, liquidus)(material)
+        assert expected.extract("melt_count")[point] == (shift <= 0)
+        for label in expected.get_fields():
+            a, b = (each.extract(label) for each in (expected, found))
+            assert_array_equal(getattr(a, "components", a), getattr(b, "components", b))
+
+
+@pytest.mark.parametrize("change", ["stands still", "goes down", "starts hot"])
+def test_scans_that_cannot_be_searched_are_followed(change):
+    material, source = block(), scan_block("still liquid from the scan before")
+    path = source.laser_path
+    if change == "stands still":
+        path.end_positions[1] = path.start_positions[1]
+    elif change == "goes down":
+        path.end_positions[1, 2] -= 8.0e-6
+    else:
+        source.initial_temperature = LIQUIDUS + 1.0
+    assert not source._rises_once(LIQUIDUS)
+    with np.errstate(invalid="ignore"):
+        num_events = assert_same_conditions(material, source)
+    assert num_events > 0 or change == "starts hot"
+
+
+def test_search_asks_for_few_temperatures(monkeypatch):
+    # Without this the results are the same, and only the time tells
+    numbers = []
+    get_temperature = RosenthalTemperature._get_temperature
+
+    def count(self, points, *args):
+        numbers.append(points.shape[1])
+        return get_temperature(self, points, *args)
+
+    monkeypatch.setattr(RosenthalTemperature, "_get_temperature", count)
+    material, source = block(), scan_block("along x")
+    SolidificationConditions(source, LIQUIDUS)(material)
+    num_searched = sum(numbers)
+    numbers.clear()
+    list(source.get_temperatures(material, LIQUIDUS))
+    assert 0 < num_searched < sum(numbers) / 3
+
+
 @pytest.mark.parametrize("initial", [LIQUIDUS - 1.0, LIQUIDUS, LIQUIDUS + 50.0])
 def test_a_preheat_close_to_the_liquidus_keeps_every_point(initial):
     material, source = block(), scan_block("along x", initial)

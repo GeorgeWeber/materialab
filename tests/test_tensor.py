@@ -1699,3 +1699,11 @@ def test_iteration_gives_what_indexing_gives(
 def test_tensor_without_dimensions_cannot_be_iterated():
     with pytest.raises(ValueError, match="no dimensions"):
         list(Vector([1.0, 2.0, 3.0]))
+
+
+@pytest.mark.parametrize("values", [True, np.uint8(200)])
+def test_sum_counts_along_any_dimension(values):
+    scalar = Scalar(np.full((300, 3), values), "ps")
+
+    assert np.all(scalar.sum("p").components == 300 * int(values))
+    assert np.all(scalar.sum("s").components == 3 * int(values))

@@ -190,6 +190,30 @@ def test_elasticity_with_defect(material_with_defect, multiphase_model):
     assert_allclose(mean_stress_norm, expected_mean_stress_norm)
 
 
+@pytest.mark.parametrize("global_tolerance", [1.0e-3, 1.0, 1.0e10])
+def test_single_load_step_keeps_linear_solve_accuracy(
+    material_with_defect, multiphase_model, global_tolerance
+):
+    # Nothing need follow the first linear solve, at the default global tolerance or
+    # at the large ones suggested for linear problems, so it is solved as asked
+    model = SmallStrainFFT(
+        load_schedule=LoadSchedule.from_constant_uniaxial_strain_rate(),
+        end_time=5.0e-5,
+        constitutive_model=multiphase_model,
+    )
+    settings = dict(
+        global_tolerance=global_tolerance, strain_correction_tolerance=1.0e10
+    )
+
+    stress = model(material_with_defect, **settings).extract("stress").components
+    accurate = model(
+        material_with_defect, linear_solver_tolerance=1.0e-12, **settings
+    ).extract("stress")
+
+    atol = 1.0e-3 * np.abs(accurate.components).max()
+    assert_allclose(stress, accurate.components, atol=atol)
+
+
 def test_single_crystal_tension(simple_material, elastic_model):
     end_time = 0.001
     applied_strain_rate = Order2SymmetricTensor([-0.35, -0.35, 1.0, 0, 0, 0])

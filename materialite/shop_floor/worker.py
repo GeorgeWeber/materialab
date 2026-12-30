@@ -27,6 +27,8 @@ import traceback
 import warnings
 from pathlib import Path
 
+import numpy as np
+
 RESULT = "result.json"
 
 
@@ -170,6 +172,21 @@ class Listener(io.TextIOBase):
 QUIET = (DeprecationWarning, PendingDeprecationWarning, FutureWarning, ImportWarning, ResourceWarning)  # fmt: skip
 
 
+def _count_times(source, end, tell):
+    """Lets a source of temperatures tell the share of the time that has passed. What it gives stays the same."""
+    give = source.get_temperatures
+
+    def counted(*args, **kwargs):
+        first = None
+        for time_now, temperature in give(*args, **kwargs):
+            first = time_now if first is None else first
+            if end > first:
+                tell(float((time_now - first) / (end - first)))
+            yield time_now, temperature
+
+    source.get_temperatures = counted
+
+
 class Calculator:
     """Runs recipes and remembers the materials of the last one, so that unchanged steps are not run again."""
 
@@ -187,7 +204,7 @@ class Calculator:
         begun, kept, material = time.perf_counter(), {}, None
         here = os.getcwd()
         with open(folder / "log.txt", "a", encoding="utf-8") as log:
-            listener = Listener(self.say, log)
+            self.listener = listener = Listener(self.say, log)
             undo = sys.stdout, sys.stderr
             sys.stdout = sys.stderr = listener
             stop_logging = _listen_to_models(listener)
@@ -228,13 +245,27 @@ class Calculator:
                 free_gpu()
         return result["status"]
 
+    def _watch(self, s):
+        """What to do with the named values of a step while it runs, to show how far it is."""
+        if s.step.ends is None:
+            return None
+        listener = self.listener
+
+        def watch(name, names):
+            if name == "temperature":
+                end = s.step.ends(s.settings, names)
+                if end is not None:
+                    _count_times(names[name], end, listener.progress)
+
+        return watch
+
     def _step(self, n, s, calls, material, folder):
         from . import bridge
 
         begun = time.perf_counter()
         with warnings.catch_warnings(record=True) as heard:
             warnings.simplefilter("always")
-            names = calls.run_section(n, material)
+            names = calls.run_section(n, material, self._watch(s))
         seconds = time.perf_counter() - begun
         material = names["material"]
         said = []
@@ -245,7 +276,24 @@ class Calculator:
         row = dict(id=s.id, kind=s.kind, title=s.step.title, seconds=seconds, kept=False, warnings=said[:8])  # fmt: skip
         row["curves"], row["numbers"] = _results(s, names)
         row["material"] = bridge.snapshot(material, folder / "arrays", self.states[n].fields)  # fmt: skip
+        row["texture"] = _texture(s, material)
         return row, material
+
+
+def _texture(s, material):
+    """Pole figures, if the step has left orientations. They are extra, so a failure costs no result."""
+    from . import texture
+
+    if "orientation" not in material.get_fields():
+        return None
+    try:
+        froze = s.step.froze
+        where = np.isfinite(np.asarray(material.extract(froze), float)) if froze else None  # fmt: skip
+        out = texture.look(material.extract("orientation"), where)
+    except Exception:
+        print("The pole figures could not be made:\n" + traceback.format_exc())
+        return None
+    return out and dict(out, of="the metal that melted" if froze else "the whole block")
 
 
 def _in_our_words(step, text):
@@ -282,8 +330,6 @@ def _copy_arrays(row, old, folder):
 
 
 def _results(s, names):
-    import numpy as np
-
     from .registry import Curve
     from .units import convert
 

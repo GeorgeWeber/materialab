@@ -12,9 +12,10 @@
 """The conditions of solidification at every point of a part."""
 
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-from numba import njit, prange
+from numba import get_num_threads, njit, prange
 from scipy.ndimage import binary_dilation
 
 from materialite.core_sample.heat import HeatGrid, Patch
@@ -311,41 +312,48 @@ class ThermalMap(Model):
         if end is None:
             end = max(pauses, default=1.0)
         end = max(end, 2 * wait)
-        for number, (layer, first, last) in enumerate(layers):
-            is_last = number == len(layers) - 1
-            stop = scans[last - 1, 1] + end if is_last else scans[last, 0]
-            grid.add_layers(layer + 1)
-            begin = np.searchsorted(own, layer - self.layers_above)
-            watched = slice(begin, np.searchsorted(own, layer, side="right"))
-            self._scan_layer(
-                grid, scans[first:last], stop, ids[watched] + grid.offset, known[watched],
-                (stretch, count), fine, limits,
-            )  # fmt: skip
+        with ThreadPoolExecutor(get_num_threads()) as pool:
+            for number, (layer, first, last) in enumerate(layers):
+                is_last = number == len(layers) - 1
+                stop = scans[last - 1, 1] + end if is_last else scans[last, 0]
+                grid.add_layers(layer + 1)
+                begin = np.searchsorted(own, layer - self.layers_above)
+                watched = slice(begin, np.searchsorted(own, layer, side="right"))
+                self._scan_layer(
+                    grid, scans[first:last], stop, ids[watched] + grid.offset,
+                    known[watched], (stretch, count), fine, limits, pool,
+                )  # fmt: skip
         return self._make_material(material, ids, known)
 
-    def _scan_layer(self, grid, scans, stop, ids, known, times, fine, limits):
+    def _scan_layer(self, grid, scans, stop, ids, known, times, fine, limits, pool):
         """Follow the heat from the first scan of a layer to that of the next."""
         stretch, count = times
-        time, off = scans[0, 0], scans[-1, 1]
         known[:, _RISE] = known[:, _LOWEST] = grid.rise[tuple(ids.T)]
         starts = _find_passes(scans)
-        # Each patch with the points in it, the row of each point in those (or -1), and
-        # the number of stretches that it still has to go
-        patches = []
-        while time < stop * (1 - 1e-12):
-            length = stretch
-            on = (scans[:, 1] > time) & (scans[:, 0] < time + length)
-            on &= scans[:, 6] > 0
-            if on.any():
-                given = _cut_time(scans[on], time, time + length)
-                patch = Patch(grid, given, *fine)
-                patches.append([patch, *_find_inside(patch, ids), self._STAY])
-            elif not patches and time > off:
-                # Slow down as the heat does once all of it is on the grid
-                length = min(max(stretch, 0.1 * (time - off)), stop - time)
-                if stop - time - length < 0.5 * stretch:
-                    length = stop - time
+        plan = self._plan(scans, stop, stretch)
 
+        def follow(number):
+            """All of the time of the patch that starts with a stretch."""
+            patch = Patch(grid, plan[number][2], *fine)
+            inside, row = _find_inside(patch, ids)
+            values = []
+            for time, length, _ in plan[number : number + self._STAY]:
+                # Without the laser the temperature changes more slowly
+                steps = count if patch.stop > time else count // self._SLOWER
+                values.append(patch.follow(time, length, steps, ids[inside]))
+            patch.finish()
+            return patch, row, values
+
+        # What is on a patch does not depend on anything else, so the patches of the next
+        # stretches go side by side, each on one thread. Not all at once, for the memory.
+        ahead = max(24, 2 * get_num_threads())
+        # The number of the stretch with which each patch starts, and what it gave
+        patches = {}
+        for number, (time, length, _) in enumerate(plan):
+            if number % ahead == 0:
+                nexts = range(number, min(number + ahead, len(plan)))
+                nexts = [n for n in nexts if plan[n][2] is not None]
+                patches.update(zip(nexts, pool.map(follow, nexts)))
             old = np.empty((self._STEPS + 1, len(ids), 4))
             old[0] = grid.sample(ids)
             for n in range(self._STEPS):
@@ -354,29 +362,44 @@ class ThermalMap(Model):
             # The places of patches that are not there stay empty
             new = [np.empty((count + 1, 0, 4))] * self._STAY
             rows = [np.full(len(ids), -1)] * self._STAY
-            for m, (patch, inside, row, _) in enumerate(patches):
-                # Without the laser the temperature changes more slowly
-                number = count if patch.stop > time else count // self._SLOWER
-                values = np.empty((number + 1, len(inside), 4))
-                values[0] = patch.sample(ids[inside])
-                for n in range(number):
-                    patch.spread(time + n * length / number, length / number)
-                    values[n + 1] = patch.sample(ids[inside])
-                new[m], rows[m] = _refine_all(values, count), row
+            here = [n for n in patches if n <= number]
+            for m, n in enumerate(here):
+                _, rows[m], values = patches[n]
+                new[m] = values[number - n]
             old_starts, new_starts = [
-                _find_starts(starts, time, length, number)
-                for number in (self._STEPS, count)
+                _find_starts(starts, time, length, steps)
+                for steps in (self._STEPS, count)
             ]
             _watch(
                 known, old, tuple(new), tuple(rows), time, length, old_starts,
-                new_starts, *limits,
+                new_starts, *limits, 8 * get_num_threads(),
             )  # fmt: skip
+            if number - self._STAY + 1 in patches:
+                patches.pop(number - self._STAY + 1)[0].give_to(grid)
+
+    def _plan(self, scans, stop, stretch):
+        """The stretches of time of a layer: start, length and the scans in it, or None if
+        the laser is off."""
+        time, off = scans[0, 0], scans[-1, 1]
+        plan = []
+        # For how many stretches there is still heat on a fine grid
+        left = 0
+        while time < stop * (1 - 1e-12):
+            length, given = stretch, None
+            on = (scans[:, 1] > time) & (scans[:, 0] < time + length)
+            on &= scans[:, 6] > 0
+            if on.any():
+                given = _cut_time(scans[on], time, time + length)
+                left = self._STAY
+            elif left == 0 and time > off:
+                # Slow down as the heat does once all of it is on the grid
+                length = min(max(stretch, 0.1 * (time - off)), stop - time)
+                if stop - time - length < 0.5 * stretch:
+                    length = stop - time
+            plan.append((time, length, given))
             time += length
-            for entry in patches:
-                entry[3] -= 1
-                if entry[3] == 0:
-                    entry[0].give_to(grid)
-            patches = [entry for entry in patches if entry[3] > 0]
+            left = max(left - 1, 0)
+        return plan
 
     def _get_layers(self, material, solid):
         """The scans, from the lowest corner of the part, and which belong to a layer."""
@@ -548,54 +571,121 @@ def _pairs(layers):
 
 @njit(cache=True, parallel=True)
 def _watch(
-    known, old, new, rows, begin, length, old_starts, new_starts, liquidus, reheat
+    known, old, new, rows, begin, length, old_starts, new_starts, liquidus, reheat,
+    blocks,
 ):  # fmt: skip
     """
     Follow each point through one stretch of time, and write down when it melts, freezes
     and passes the reheat temperature.
 
     old has the rise and gradient from the grid of the part, at even times (first axis)
-    for all points. new and rows have the same from each patch, at more times but only
-    for the points in it.
+    for all points. new and rows have the same from each patch, at other even times and
+    only for the points in it. Those points are followed at the times of new_starts, with
+    curves of third order between the times that are known.
     """
-    for n in prange(len(known)):
-        is_near = False
-        for row in rows:
-            is_near |= row[n] >= 0
-        if not is_near:
-            _follow(known[n], old[:, n], begin, length, old_starts, liquidus, reheat)
-            continue
-        values = _refine(old[:, n], len(new_starts))
-        for part, row in zip(new, rows):
-            if row[n] >= 0:
-                values += part[:, row[n]]
-        _follow(known[n], values, begin, length, new_starts, liquidus, reheat)
-
-
-@njit(cache=True, parallel=True)
-def _refine_all(values, number):
-    """``_refine`` for many points, the second axis."""
-    if len(values) == number + 1:
-        return values
-    fine = np.empty((number + 1, values.shape[1], values.shape[2]))
-    for n in prange(values.shape[1]):
-        fine[:, n] = _refine(values[:, n], number)
-    return fine
+    number = len(new_starts)
+    old_curve = _get_curve(len(old) - 1, number)
+    curves = [_get_curve(len(part) - 1, number) for part in new]
+    # Points in blocks: threads that ask for the same arrays at each point would wait for
+    # each other
+    for block in prange(blocks):
+        first, last = block * len(known) // blocks, (block + 1) * len(known) // blocks
+        source = old, new, rows, old_curve, curves
+        _watch_block(
+            known, source, begin, length, old_starts, new_starts, liquidus, reheat,
+            first, last,
+        )  # fmt: skip
 
 
 @njit(cache=True)
-def _refine(values, number):
-    """Values at more times, from curves of third order through the four nearest."""
-    steps = len(values) - 1
-    fine = np.empty((number + 1, values.shape[1]))
+def _watch_block(
+    known, source, begin, length, old_starts, new_starts, liquidus, reheat, first, last
+):  # fmt: skip
+    old, new, rows, old_curve, curves = source
+    size = last - first
+    is_near = np.zeros(size, dtype=np.bool_)
+    for row in rows:
+        is_near |= row[first:last] >= 0
+    # The rise of each point at the times at which it is followed
+    rises = np.zeros((size, max(len(old_starts), len(new_starts)) + 1))
+    for m in range(len(old)):
+        for n in range(size):
+            if not is_near[n]:
+                rises[n, m] = old[m, first + n, 0]
+    places = np.where(is_near, np.arange(first, last), -1)
+    _add_curves(rises, old, places, old_curve)
+    for part, row, curve in zip(new, rows, curves):
+        _add_curves(rises, part, row[first:last], curve)
+    for n in range(size):
+        starts = new_starts if is_near[n] else old_starts
+        _follow(
+            known[first + n], rises[n, : len(starts) + 1], source, first + n,
+            is_near[n], begin, length, starts, liquidus, reheat,
+        )  # fmt: skip
+
+
+@njit(cache=True)
+def _add_curves(rises, known, places, curve):
+    """Add the rises that are known for some of the points, those with a place."""
+    nearest, weights = curve
+    here = np.flatnonzero(places >= 0)
+    for m in range(len(nearest)):
+        first = nearest[m]
+        a, b, c, d = weights[m]
+        for n in here:
+            p = places[n]
+            if len(known) == len(nearest):
+                rises[n, m] += known[m, p, 0]
+            else:
+                rises[n, m] += (
+                    a * known[first, p, 0]
+                    + b * known[first + 1, p, 0]
+                    + c * known[first + 2, p, 0]
+                    + d * known[first + 3, p, 0]
+                )
+
+
+@njit(cache=True)
+def _get_slopes(values, source, n, is_near, first, axis):
+    """A part of the gradient of a point, at times one after the other."""
+    old, new, rows, old_curve, curves = source
+    if not is_near:
+        values[:] = old[first : first + len(values), n, 1 + axis]
+        return
+    values[:] = 0
+    _add_curve(values, old, n, 1 + axis, old_curve, first)
+    for part, row, curve in zip(new, rows, curves):
+        if row[n] >= 0:
+            _add_curve(values, part, row[n], 1 + axis, curve, first)
+
+
+@njit(cache=True)
+def _get_curve(steps, number):
+    """How to get values at more times, with curves of third order: for each time the
+    first of the four nearest values, and what each of them counts."""
+    first = np.empty(number + 1, dtype=np.int64)
+    weights = np.empty((number + 1, 4))
     for m in range(number + 1):
         place = m * steps / number
-        first = min(max(int(place) - 1, 0), steps - 3)
-        weights = _get_weights(place - first)
-        fine[m] = 0.0
-        for n in range(4):
-            fine[m] += weights[n] * values[first + n]
-    return fine
+        first[m] = min(max(int(place) - 1, 0), steps - 3)
+        weights[m] = _get_weights(place - first[m])
+    return first, weights
+
+
+@njit(cache=True)
+def _add_curve(values, known, n, column, curve, first):
+    nearest, weights = curve
+    if len(known) == len(nearest):
+        for m in range(len(values)):
+            values[m] += known[first + m, n, column]
+        return
+    for m in range(len(values)):
+        value = 0.0
+        for k in range(4):
+            value += (
+                weights[first + m, k] * known[nearest[first + m] + k, n, column]
+            )  # fmt: skip
+        values[m] += value
 
 
 @njit(cache=True)
@@ -606,15 +696,18 @@ def _get_weights(x):
 
 
 @njit(cache=True)
-def _follow(state, values, begin, length, starts, liquidus, reheat):
-    """One point through a stretch of time, from its rise and gradient at even times."""
-    steps = len(values) - 1
+def _follow(
+    state, rises, source, n, is_near, begin, length, starts, liquidus, reheat
+):  # fmt: skip
+    """One point through a stretch of time, from its rise at even times. The gradient
+    comes from the source where it is needed (see ``_get_slopes``)."""
+    steps = len(rises) - 1
     step = length / steps
     # Heat that has just moved from a patch to the grid may change the first value a
     # little. That can end a melt but not start one.
     before = state[_RISE]
     for m in range(steps + 1):
-        rise = values[m, 0]
+        rise = rises[m]
         since, hot_from = step if m > 0 else 0.0, before
         if m > 0:
             if starts[m - 1]:
@@ -626,17 +719,21 @@ def _follow(state, values, begin, length, starts, liquidus, reheat):
             state[_PREHEAT] = min(state[_LOWEST], before)
         elif state[_LIQUID] == 1 and rise < liquidus:
             first = min(max(m - 2, 0), steps - 3)
-            four = values[first : first + 4]
-            x = _find_crossing(four[:, 0], m - first, liquidus)
+            four = rises[first : first + 4]
+            x = _find_crossing(four, m - first, liquidus)
             state[_LIQUID] = 0
             state[_TIME] = begin + (first + x) * step
             near = 0.01
             ahead, here, behind = [_get_weights(x + d) for d in (-near, 0.0, near)]
             state[_RATE] = 0.0
             state[_GX : _GZ + 1] = 0.0
-            for n in range(4):
-                state[_RATE] += (ahead[n] - behind[n]) * four[n, 0] / (2 * near * step)
-                state[_GX : _GZ + 1] += here[n] * four[n, 1:]
+            for k in range(4):
+                state[_RATE] += (ahead[k] - behind[k]) * four[k] / (2 * near * step)
+            slopes = np.empty(4)
+            for axis in range(3):
+                _get_slopes(slopes, source, n, is_near, first, axis)
+                for k in range(4):
+                    state[_GX + axis] += here[k] * slopes[k]
             state[_REHEATS], state[_HOT] = 0, 0.0
             since, hot_from = (m - first - x) * step, liquidus
         elif state[_LIQUID] == 0 and state[_MELTS] > 0:

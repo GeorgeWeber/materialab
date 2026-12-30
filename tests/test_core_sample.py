@@ -11,6 +11,7 @@
 
 import warnings
 
+import numba
 import numpy as np
 import pytest
 import pyvista as pv
@@ -187,6 +188,35 @@ def test_patch_keeps_all_heat_in_the_metal():
     patch.give_to(grid)
     np.testing.assert_allclose(grid.heat, heat, rtol=1e-5)
     assert np.all(grid.rise[~grid.solid] == 0)
+
+
+def test_patch_takes_many_steps_at_once_or_one_by_one():
+    solid = np.random.default_rng(4).random((16, 14, 6)) < 0.8
+    solid[8, 7, 5] = True
+    grid = make_grid(solid)
+    # Two lines, with the laser off between them and at the end
+    step = 2.0**-15
+    scans = np.array(
+        [
+            [0.5 * step, 3 * step, 4.1e-4, 3.6e-4, 0.8, 0.2, 80.0],
+            [4.2 * step, 6 * step, 4.5e-4, 3.2e-4, -0.8, 0.0, 60.0],
+        ]
+    )
+    settings = (40e-6, 30e-6), 2.0, 2.5e-4, np.array([3, 3, 3])
+    first, second = [Patch(grid, scans, *settings) for _ in range(2)]
+    ids = np.argwhere(solid)[::7] + grid.offset
+    ends = first.corner + np.array(first.rise.shape) // 3
+    ids = ids[np.all((ids >= first.corner) & (ids < ends), axis=1)]
+    values = first.follow(0.0, 8 * step, 8, ids)
+    assert len(ids) > 20 and values[-1, :, 0].max() > 0
+    np.testing.assert_array_equal(values[0], 0)
+    for n in range(8):
+        second.spread(n * step, step)
+        np.testing.assert_array_equal(values[n + 1], second.sample(ids))
+    np.testing.assert_array_equal(first.rise, second.rise)
+    heat = 2.0 * (80.0 * 2.5 + 60.0 * 1.8) * step
+    volume = np.prod(SPACING) / 27
+    np.testing.assert_allclose(first.rise.sum(dtype=float) * volume, heat, rtol=1e-5)
 
 
 def test_laser_does_not_heat_through_a_gap():
@@ -493,6 +523,27 @@ def test_preheat_leaves_out_the_whole_pass_that_melts():
     ]
     np.testing.assert_allclose(first, second, atol=1.0)
     assert np.nanmin(first) < 301 and np.nanmax(first) > 400
+
+
+def test_number_of_threads_does_not_change_the_map():
+    part = make_part([14, 10, 3])
+    solid = np.random.default_rng(5).random((14, 10, 3)) < 0.9
+    part = part.create_fields({"solid": solid.ravel().astype(int)})
+    model = make_map(scan_layers(part, 200.0, 1.0, 1e-4, layer_pause=0.05))
+    before = numba.get_num_threads()
+    results = []
+    try:
+        for number in (1, min(3, before), before):
+            numba.set_num_threads(number)
+            results.append(part.run(model))
+    finally:
+        numba.set_num_threads(before)
+    assert results[0].extract("melt_count").max() > 1
+    for label in ("front_speed", "preheat", "time_hot", "melt_count"):
+        for other in results[1:]:
+            np.testing.assert_array_equal(
+                other.extract(label), results[0].extract(label)
+            )
 
 
 def test_mirrored_part_has_a_mirrored_map():

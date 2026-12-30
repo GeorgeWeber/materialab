@@ -552,6 +552,101 @@ class Tensor(ABC):
 
         return type(self)(new_components, dims)
 
+    def stack(self, dims, new_dim):
+        """
+        Merge dimensions into one, the last of them changing fastest.
+
+        ``u.stack("xyz", "p")`` turns a field on a grid into the points of a
+        Material, in the Material's order.
+
+        Parameters
+        ----------
+        dims : str
+            Dimensions of this tensor, in the order to merge them.
+        new_dim : str
+            Name of the merged dimension. It takes the place of the first one.
+        """
+        remaining = "".join([d for d in self.dims_str if d not in dims])
+        first = min(self.dims_str.index(d) for d in dims)
+        start = len([d for d in self.dims_str[:first] if d not in dims])
+        ordered = self.reorder(remaining[:start] + dims + remaining[start:])
+        shape = ordered.components.shape
+        stop = start + len(dims)
+        components = ordered.components.reshape(
+            shape[:start] + (int(np.prod(shape[start:stop])),) + shape[stop:]
+        )
+        return type(self)(components, remaining[:start] + new_dim + remaining[start:])
+
+    def unstack(self, dim, new_dims, shape):
+        """
+        Split one dimension into several: the inverse of ``stack``.
+
+        Parameters
+        ----------
+        dim : str
+            The dimension to split.
+        new_dims : str
+            Names of the new dimensions.
+        shape : list of int
+            Their lengths.
+        """
+        axis = self.dims_str.index(dim)
+        components = self.components.reshape(
+            self.components.shape[:axis]
+            + tuple(int(n) for n in shape)
+            + self.components.shape[axis + 1 :]
+        )
+        dims = self.dims_str[:axis] + new_dims + self.dims_str[axis + 1 :]
+        return type(self)(components, dims)
+
+    def pad(self, dim, before=0, after=0, mode="constant"):
+        """
+        Add entries at the ends of a dimension.
+
+        Parameters
+        ----------
+        dim : str
+            The dimension to lengthen.
+        before, after : int, default 0
+            Number of entries to add at the start and at the end.
+        mode : {"constant", "wrap"}, default "constant"
+            "constant" adds zeros. "wrap" repeats the entries of the other end,
+            as in a periodic domain.
+        """
+        if mode not in ("constant", "wrap"):
+            raise ValueError(f"mode must be 'constant' or 'wrap', got '{mode}'")
+        width = [(0, 0)] * self.components.ndim
+        width[self.dims_str.index(dim)] = (before, after)
+        return type(self)(np.pad(self.components, width, mode=mode), self.dims_str)
+
+    def contract(self, weights, dim):
+        """
+        Multiply by a Scalar and sum over one dimension.
+
+        ``a.contract(b, "s")`` equals ``(a * b).sum("s")``, but never forms the
+        product, which can be much larger than either tensor or the result.
+
+        Parameters
+        ----------
+        weights : Scalar
+            Anything with dimensions; those it shares with this tensor line up.
+        dim : str
+            The dimension to sum over.
+        """
+        if not isinstance(weights, Scalar):
+            raise ValueError(f"cannot contract with {type(weights).__name__}")
+        dims = order_dims(self.dims_str, weights.dims_str)
+        if dim not in dims:
+            raise ValueError(f"dimension '{dim}' not found in either tensor")
+        dims = dims.replace(dim, "")
+        components = np.einsum(
+            f"{self.indices_str}, {weights.indices_str} -> {dims + self._component_indices}",
+            self.components,
+            weights.components,
+            optimize=True,
+        )
+        return type(self)(components, dims)
+
     @classmethod
     def from_list(cls, tensor):
         if "p" in tensor[0].dims_str:

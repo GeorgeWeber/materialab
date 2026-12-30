@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 from materialite.hot_swap import (
     AutomatonSolidification,
+    ConvolutionTemperature,
     FiniteDifferenceTemperature,
     HotSwap,
     PottsCoarsening,
@@ -25,7 +26,16 @@ from materialite.models import (
     SolidificationConditions,
     SolidificationModel,
 )
-from test_hot_swap import LIQUIDUS, SOURCES, SPACING, grains, needs_gpu, recorded
+from test_hot_swap import (
+    LIQUIDUS,
+    PROPERTIES,
+    SOURCES,
+    SPACING,
+    grains,
+    laser_and_wait,
+    needs_gpu,
+    recorded,
+)
 from test_hot_swap import tip_speed
 
 from materialite import Material, Orientation
@@ -358,6 +368,45 @@ def test_new_grains_need_whole_numbers():
     source = recorded([0, 1e-3], hot, 1400.0)
     with pytest.raises(ValueError, match="whole numbers as grain labels"):
         HotSwap(source, LIQUIDUS, nucleating())(material)
+
+
+def gpu_convolution():
+    from materialite.models.convolution_gpu_model import ConvolutionGPUModel
+
+    model = ConvolutionGPUModel(
+        z_range=12, thermophysical_props=PROPERTIES, progress_bar=False
+    )
+    return ConvolutionTemperature(model, laser_and_wait(grains([24, 20, 12], 30)))
+
+
+def gpu_finite_difference():
+    source = finite_difference()
+    source.device = "gpu"
+    return source
+
+
+@needs_gpu
+@pytest.mark.parametrize(
+    "on_gpu, on_cpu",
+    [
+        (gpu_finite_difference, finite_difference),
+        (gpu_convolution, SOURCES["convolution"]),
+    ],
+)
+def test_solidification_conditions_take_a_source_on_the_gpu(on_gpu, on_cpu):
+    # Such a source gives CuPy arrays. The conditions are found on the CPU
+    material = grains([24, 20, 12], 30)
+    found = SolidificationConditions(on_gpu(), LIQUIDUS)(material)
+    expected = SolidificationConditions(on_cpu(), LIQUIDUS)(material)
+    count = expected.extract("melt_count")
+    assert np.sum(count > 0) > 500
+    np.testing.assert_array_equal(found.extract("melt_count"), count)
+    for label in ["liquidus_time", "cooling_rate"]:
+        np.testing.assert_allclose(
+            found.extract(label).components,
+            expected.extract(label).components,
+            rtol=1e-6,
+        )
 
 
 @needs_gpu

@@ -400,6 +400,42 @@ def test_times_that_decrease_are_refused():
         SolidificationConditions(FieldTemperature(times), 1590.0)(material)
 
 
+class OnDevice:
+    """Temperatures as a GPU array gives them: NumPy may not take them as they are."""
+
+    def __init__(self, values):
+        self.values = values
+
+    def get(self):
+        return self.values
+
+    def __array__(self, *args, **kwargs):
+        raise TypeError("Implicit conversion to a NumPy array is not allowed.")
+
+
+class DeviceSource:
+    def __init__(self, source):
+        self.source = source
+
+    def get_temperatures(self, material):
+        for time, temperature in self.source.get_temperatures(material):
+            yield time, OnDevice(np.asarray(temperature))
+
+
+def test_source_that_gives_gpu_arrays_gives_the_same_conditions():
+    material, times = cooling_bar()
+    source = FieldTemperature(times)
+    expected = SolidificationConditions(source, 1590.0)(material)
+    found = SolidificationConditions(DeviceSource(source), 1590.0)(material)
+    assert np.sum(np.asarray(expected.extract("melt_count")) > 0) > 0
+    for label in ["liquidus_time", "cooling_rate", "thermal_gradient"]:
+        values = found.extract(label).components
+        assert type(values) is np.ndarray
+        assert_array_equal(values, expected.extract(label).components)
+    for label in ["front_speed", "melt_count"]:
+        assert_array_equal(found.extract(label), expected.extract(label))
+
+
 def test_docstring_example_gives_conditions_for_its_track():
     material = Material(dimensions=[80, 40, 20], spacing=[5e-6, 5e-6, 5e-6])
     path = LaserPath.single_line_scan(

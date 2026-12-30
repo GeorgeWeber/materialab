@@ -247,6 +247,37 @@ def test_thin_wall_and_overhang_run_hotter_than_a_block():
     assert np.nanmedian(preheat["shelf"]) > np.nanmedian(preheat["block"]) + 20
 
 
+def test_shelf_loses_heat_to_the_wall_that_holds_it():
+    """
+    Preheat in the first two layers of a shelf, 0.7 mm wide on a wall of 0.3 mm. The
+    numbers come from finite differences with explicit steps on a grid four times finer.
+    """
+    solid = np.zeros((14, 14, 4), dtype=int)
+    solid[4:10] = 1
+    solid[:, :, 2:] = 1
+    scanned = np.zeros_like(solid)
+    scanned[6:8, 2:12, :2] = 1
+    scanned[2:12, 2:12, 2:] = 1
+    part, inner = [
+        Material([14, 14, 4], SPACING_ORIGIN, SPACING).create_fields(
+            {"solid": s.ravel()}
+        )
+        for s in (solid, scanned)
+    ]
+    path = scan_layers(inner, 220.0, 1.0, 1e-4, layer_pause=0.008, angle=20)
+    model = ThermalMap(
+        path, 1609.0, 26.0, 5.6e6, 0.4, 80e-6, 60e-6, plate_margin=3e-4,
+        plate_thickness=4e-4, end_time=0.008,
+    )  # fmt: skip
+    preheat = part.run(model).extract("preheat").reshape(solid.shape)
+    expected = {
+        (2, 7, 2): 1381, (10, 7, 2): 1352, (11, 7, 2): 1203,
+        (4, 7, 3): 1042, (9, 7, 3): 1454, (10, 7, 3): 1402, (11, 7, 3): 1219,
+    }  # fmt: skip
+    for place, value in expected.items():
+        assert abs(preheat[place] - value) < 45, place
+
+
 SPACING_ORIGIN = np.array(SPACING) / 2
 
 

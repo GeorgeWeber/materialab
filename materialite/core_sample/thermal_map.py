@@ -135,9 +135,10 @@ class ThermalMap(Model):
       differences on a grid four times finer: 5 to 14 K at the median point, and below
       40 K at nine out of ten. Part of it is the error of the finite differences: in
       a block they differ by 5 to 7 K where the exact solution differs by under 2 K.
-    - In the first layer that hangs over powder, on both sides of a wall that holds it:
-      45 K at the median point and 160 K at one out of ten, too hot. In the second
-      layer, 35 and 58 K.
+    - In the first two layers over powder, too hot: by 14 to 30 K at the median point,
+      and by 32 to 45 K at one out of ten. To get there, layers near powder hand their
+      heat to the grid sooner, which costs time, and puts the gradient in them up to 8 %
+      off.
     - Where the laser reaches over the edge of the metal, what happens to the heat
       beside it is a choice. The map gives it back to the metal as a mirror would.
 
@@ -208,8 +209,11 @@ class ThermalMap(Model):
         self.plate_thickness = plate_thickness
         self.end_time = end_time
 
-    # Width of the Gaussian, in points of the grid, with which heat goes onto it
+    # Width of the Gaussian, in points of the grid, with which heat goes onto it. The
+    # mirrors let too little heat out of metal that hangs over powder, and the grid does
+    # not, so there heat goes onto the grid as early as it can.
     _WIDTH = 2.0
+    _WIDTH_OVER_POWDER = 1.0
 
     def run(self, material):
         solid = get_solid(material)
@@ -218,13 +222,18 @@ class ThermalMap(Model):
         diffusivity = self.conductivity / self.heat_capacity
         # Variance of the source along each axis, and of heat that goes onto the grid
         source = (self.beam_radius / 2) ** 2, (self.beam_depth / 2) ** 2
-        width = max(self._WIDTH * spacing.max(), 1.2 * np.sqrt(max(source)))
-        wait = (width**2 - min(source)) / (2 * diffusivity)
+        wait, early = [
+            (max(points * spacing.max(), 1.2 * np.sqrt(max(source))) ** 2 - min(source))
+            / (2 * diffusivity)
+            for points in (self._WIDTH, self._WIDTH_OVER_POWDER)
+        ]
         laser = (*source, diffusivity, self.absorptivity / self.heat_capacity)
         # Heat goes to the grid when it is between 1 and 1.5 waits old
-        duration = wait / 2
         reach = 6 * np.sqrt(max(source) + 2 * diffusivity * 1.5 * wait)
         self._check_pauses(layers, scans, 1.5 * wait)
+        over_powder = _get_layers_over_powder(
+            solid, spacing[2], 3 * np.sqrt(min(source) + 2 * diffusivity * wait)
+        )
 
         grid = HeatGrid(
             solid, spacing, diffusivity, self.plate_margin, self.plate_thickness, reach
@@ -261,18 +270,25 @@ class ThermalMap(Model):
                 top,
                 (places[watched], ids[watched] + grid.offset, known[watched]),
                 laser,
-                (wait, duration, reach),
+                (early if over_powder[layer] else wait, reach),
                 limits,
             )
         return self._make_material(material, ids, known)
 
     def _scan_layer(self, grid, boxes, scans, stop, top, points, laser, times, limits):
         """Follow the heat from the first scan of a layer to that of the next."""
-        wait, duration, reach = times
+        wait, reach = times
+        duration = wait / 2
         places, ids, known = points
         time, off = scans[0, 0], scans[-1, 1]
         known[:, _RISE] = grid.rise[tuple(ids.T)]
         known[:, _LOW] = known[:, _RISE]
+        # The old heat at the points and next to them, three times in each step
+        old = np.zeros((3, *grid.shape))
+        near = tuple(
+            slice(max(low - 3, 0), high + 4)
+            for low, high in zip(ids.min(axis=0), ids.max(axis=0))
+        )
         while time < stop * (1 - 1e-12):
             # Slow down as the heat does once all of it is on the grid
             quiet = time - off - 1.5 * wait
@@ -281,11 +297,10 @@ class ThermalMap(Model):
             if stop - time - step < 0.5 * duration:
                 step = stop - time
             oldest = time - wait
-            old = np.zeros((3, *grid.shape))
-            old[0] = grid.rise
+            old[0][near] = grid.rise[near]
             for half in (1, 2):
                 grid.spread(step / 2)
-                old[half] = grid.rise
+                old[half][near] = grid.rise[near]
             _watch(
                 places, ids, known, boxes, grid.solid, grid.spacing, old, scans,
                 time, step, oldest, top, laser, limits, grid.top,
@@ -404,6 +419,15 @@ def _pairs(layers):
     """For each layer but the first: its number, and where its scans begin (twice, as
     the end of those before it and as the start of its own)."""
     return [(layer, first, first) for layer, first, _ in layers[1:]]
+
+
+def _get_layers_over_powder(solid, height, depth):
+    """Which layers have powder under metal within a depth below their top."""
+    hangs = np.any(solid[:, :, 1:] & ~solid[:, :, :-1], axis=(0, 1))
+    hangs = np.flatnonzero(hangs) + 1
+    layers = np.arange(solid.shape[2])
+    above = (layers[:, None] + 1 - hangs) * height
+    return np.any((above > 0) & (above <= depth), axis=1)
 
 
 def _get_boxes(solid, spacing, grid, reach):

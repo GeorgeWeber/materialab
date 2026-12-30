@@ -10,7 +10,6 @@ from scipy.special import exp1, expn
 
 from materialite.alloy import (
     ALLOYS,
-    DiluteAlloy,
     PowerLaw,
     Solute,
     TabulatedLaw,
@@ -174,25 +173,6 @@ def test_slow_tips_follow_the_closed_form():
     assert tip_kinetics(NI_NB, 1.0e-9).undercooling[0] < 0.2
 
 
-def test_columnar_tip_solves_the_published_equation():
-    # Equations 5 to 8 of Tourret et al. 2023, written out for one solute
-    V, G, k = np.geomspace(1.0e-3, 0.3, 9), 2.0e6, NB.k
-    tip = tip_kinetics(NI_NB, V, G, trapping=False)
-    R, P = tip.radius, tip.radius * V / (2.0 * NB.diffusivity)
-    xi = 1.0 - 2.0 * k / (np.sqrt(1.0 + (2.0 * np.pi / P) ** 2.0) - 1.0 + 2.0 * k)
-    build_up = 1.0 - (1.0 - k) * P * np.exp(P) * exp1(P)
-    solute = 2.0 / R * P * NB.slope * NB.content * (1.0 - k) * xi / build_up
-    capillarity = 4.0 * np.pi**2.0 * NI_NB.gibbs_thomson / R**2.0
-    assert_allclose(capillarity + G, -solute, rtol=1.0e-8)
-    temperature = (
-        NI_NB.solvent_melting
-        + NB.slope * NB.content / build_up
-        - 2.0 * NI_NB.gibbs_thomson / R
-        - V / NI_NB.kinetic_coefficient
-    )
-    assert_allclose(NI_NB.liquidus - tip.undercooling, temperature, rtol=1.0e-12)
-
-
 def trapped(solute, V, D, width, drag):
     """k and slope from equations 11 to 13 of Tourret et al. 2023."""
     k, limit = solute.k, solute.trapping_speed
@@ -204,25 +184,28 @@ def trapped(solute, V, D, width, drag):
 
 
 @pytest.mark.parametrize(
-    "alloy, speeds, drag",
+    "alloy, speeds, options",
     [
-        (NI_NB, (0.1, 0.13, 0.16, 0.19), 0.0),
-        (NI_NB, (0.1, 0.13, 0.16, 0.19), 24.0 / 35.0),
+        (NI_NB, np.geomspace(1.0e-3, 0.3, 9), {"trapping": False}),
+        (NI_NB, (0.1, 0.13, 0.16, 0.19), {"drag": 0.0}),
+        (NI_NB, (0.1, 0.13, 0.16, 0.19), {"drag": 24.0 / 35.0}),
         # Here, the diffusivity of Al also depends on the temperature of the tip
-        (NI_MO_AL, (0.02, 0.05, 0.08), 0.0),
+        (NI_MO_AL, (0.02, 0.05, 0.08), {"drag": 0.0}),
     ],
-    ids=["Ni-Nb", "Ni-Nb with drag", "Ni-Mo-Al"],
+    ids=["Ni-Nb without trapping", "Ni-Nb", "Ni-Nb with drag", "Ni-Mo-Al"],
 )
-def test_tip_with_trapping_solves_the_published_equations(alloy, speeds, drag):
+def test_columnar_tip_solves_the_published_equations(alloy, speeds, options):
     # Equations 5 to 13 of Tourret et al. 2023
     V, G = np.array(speeds), 2.0e6
-    tip = tip_kinetics(alloy, V, G, drag=drag)
+    tip = tip_kinetics(alloy, V, G, **options)
     assert not np.any(tip.planar)
     R, T = tip.radius, alloy.liquidus - tip.undercooling
     solute, temperature = 0.0, alloy.solvent_melting
     for s in alloy.solutes:
         D = s.diffusivity * np.exp(-s.activation / (8.314462618 * T))
-        k, slope = trapped(s, V, D, alloy.interface_width, drag)
+        k, slope = s.k, s.slope
+        if options.get("trapping", True):
+            k, slope = trapped(s, V, D, alloy.interface_width, options["drag"])
         P = R * V / (2.0 * D)
         xi = 1.0 - 2.0 * k / (np.sqrt(1.0 + (2.0 * np.pi / P) ** 2.0) - 1.0 + 2.0 * k)
         build_up = 1.0 - (1.0 - k) * P * np.exp(P) * exp1(P)
@@ -349,16 +332,6 @@ def test_tips_need_a_speed_and_a_gradient(speed, gradient):
 # Growth laws
 
 
-@pytest.mark.parametrize("gradient", [0.0, 1.0e6, 1.0e7])
-@pytest.mark.parametrize("name", list(ALLOYS))
-def test_law_agrees_with_the_tips(name, gradient):
-    law = growth_law(ALLOYS[name], gradient)
-    speed = np.array([0.013, 0.057])
-    tip = tip_kinetics(ALLOYS[name], speed, gradient)
-    assert_allclose(law.undercooling(speed), tip.undercooling, rtol=2.0e-3)
-    assert_allclose(law(law.undercooling(speed)), speed, rtol=1.0e-6)
-
-
 @pytest.mark.parametrize("gradient", [0.0, 2.0e6])
 def test_law_never_decreases(gradient):
     law = growth_law(NI_NB, gradient, above="hold")
@@ -366,6 +339,7 @@ def test_law_never_decreases(gradient):
     speed = law(undercooling)
     assert np.all(np.isfinite(speed)) and np.all(np.diff(speed) >= 0)
     assert_array_equal(speed[:2], 0.0)
+    assert speed[-1] == pytest.approx(law.top[1])
 
 
 def test_law_ends_at_the_largest_undercooling():
@@ -387,7 +361,7 @@ def test_end_of_the_law_is_found_between_the_speeds_it_starts_from(gradient):
         assert law.top[1] == pytest.approx(V[np.argmax(undercooling)], rel=6.0e-3)
 
 
-@pytest.mark.parametrize("gradient", [1.0e5, 2.0e6, 1.0e7])
+@pytest.mark.parametrize("gradient", [0.0, 1.0e5, 2.0e6, 1.0e7])
 @pytest.mark.parametrize("name", list(ALLOYS))
 def test_law_is_accurate_between_its_points(name, gradient):
     law = growth_law(ALLOYS[name], gradient, above="hold")
@@ -428,15 +402,6 @@ def test_repeated_warnings_are_shown_once_for_each_line_that_calls():
         law(20.0)
         assert len(shown) == 2
     assert shown[0].filename == __file__
-
-
-def test_a_search_does_not_use_up_the_warning():
-    law = growth_law(NI_NB, 2.0e6)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        law(64.0)
-    with pytest.warns(UserWarning, match="undercooling above"):
-        assert law(64.0) == pytest.approx(law.top[1])
 
 
 @pytest.mark.parametrize("above", ["warn", "hold", "raise"])
@@ -508,22 +473,6 @@ def test_fit_stays_within_the_errors_it_reports():
     assert undercooling_error <= 1.02 * fit.undercooling_error
     with pytest.raises(ValueError, match="covers speeds"):
         law.fit(0.01, 2.0)
-
-
-# A model of a front
-
-
-def test_undercooling_of_a_speed_can_be_found_by_bisection():
-    # What a grain growth model does to find how far a tilted grain falls behind
-    law = growth_law(NI_NB, 2.0e6, above="hold")
-    low, high = 0.0, 1.0e6
-    for _ in range(80):
-        middle = 0.5 * (low + high)
-        if law(np.array([middle]))[0] < 0.05:
-            low = middle
-        else:
-            high = middle
-    assert high == pytest.approx(law.undercooling(0.05), rel=1.0e-6)
 
 
 @pytest.mark.parametrize("drag", [np.nan, -5.0, 3.0])

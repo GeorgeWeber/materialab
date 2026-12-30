@@ -72,8 +72,8 @@ class Registration(Model):
       could be lost altogether.
     - Shifts up to half the scan and uniform stretches up to 20% were found. Larger ones were
       not tested.
-    - In 3D the time and memory grow quickly with size (about 4 minutes and 3 GB for a
-      128-point cube on one core).
+    - In 3D, a 48-point cube took about 1 minute on one core, 96 points 1.5 minutes, and 128
+      points 3 minutes and 3 GB. Larger volumes have not been run.
 
     On a real bending test (an example shipped with SUN-DIC), small loads agreed with patch
     tracking to a tenth of a point, but the largest deflection, about 40 points, was missed by

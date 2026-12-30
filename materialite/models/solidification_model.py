@@ -28,6 +28,7 @@ References
    345-360, 1993.
 """
 
+import bisect
 import dataclasses
 import warnings
 from typing import NamedTuple
@@ -72,7 +73,8 @@ _PLACE_OF_BIT = np.zeros(32, dtype=np.int64)
 _PLACE_OF_BIT[[(int(_DE_BRUIJN) << bit) % 2**32 >> 27 for bit in range(32)]] = range(32)
 # Points of the front that one thread takes at a time
 _BLOCK = 256
-# Points of the front for each thread. With fewer, a thread costs more than it saves
+# Points of the front for each thread. With fewer, a thread costs more than it saves.
+# The notes of SolidificationModel give the number
 _POINTS_PER_THREAD = 512
 # Part of a growth speed within which rounding may let a law decrease
 _LAW_ROUNDING = 1.0e-6
@@ -312,12 +314,12 @@ class SolidificationModel(Model):
       gets other new grains of the same distribution.
     - The latent heat of the new grains does not change the temperature.
 
-    The loops over the front run on the threads of Numba, or on fewer where the front is
-    small, and the grains do not depend on how many there are. The first run on a
-    computer compiles them, which takes about 10 s. Where Numba has no folder that it
-    may write to, every new process compiles them again. To run two models at once in
-    one Python process, Numba needs its threading layer "tbb" or "omp": with "workqueue"
-    it ends Python.
+    The loops over the front run on the threads of Numba, but on no more than one for
+    every 512 points of the front, and the grains do not depend on how many there are.
+    The first run on a computer compiles them, which takes about 10 s. Where Numba has
+    no folder that it may write to, every new process compiles them again. To run two
+    models at once in one Python process, Numba needs its threading layer "tbb" or
+    "omp": with "workqueue" it ends Python.
 
     ``capture_time`` and ``capture_undercooling`` are those of this run only. A
     second run, such as for the next layer, sets them to NaN outside of its own
@@ -773,7 +775,7 @@ def grow_grains(
     else:
         soon = 0.0
     trial_speed = _for_trial_steps(tip_speed)
-    highest = _HighestSpeed()
+    law_so_far = _LawSoFar()
     # The deepest that a point is in the envelopes that reach it in a time step
     best = np.full(num_points, -np.inf)
     # The liquidus time at the corner of each envelope of the front that is ahead
@@ -885,7 +887,7 @@ def grow_grains(
                 _get_largest_undercooling(waiting_rates, waiting_times, time),
             )
             speed = np.max(trial_speed(np.array([largest])))
-            highest.check(largest, speed)
+            law_so_far.add(largest, speed)
             return speed
 
         if len(growing) + len(waiting) == 0:
@@ -917,10 +919,7 @@ def grow_grains(
             undercoolings = tip_undercooling(time + step)
             speed_after = tip_speed(undercoolings)
             speed = 0.5 * (speed_before + speed_after)
-            if len(growing):
-                highest.check(
-                    undercoolings[np.argmax(speed_after)], np.max(speed_after)
-                )
+            law_so_far.add_front(undercoolings, speed_after)
             sizes[growing] += speed * step
             time = time + step
 
@@ -944,26 +943,47 @@ def grow_grains(
     return crystal, capture_time, capture_undercooling
 
 
-class _HighestSpeed:
-    """The highest speed that a growth law gave so far, to find a law that decreases."""
+class _LawSoFar:
+    """
+    What a growth law gave so far, to refuse one that decreases with undercooling.
+
+    The undercoolings and their speeds are kept in order, so that a new pair only has to
+    fit between its neighbors.
+    """
 
     def __init__(self):
-        self._undercooling, self._speed = 0.0, 0.0
+        self._undercoolings, self._speeds = [0.0], [0.0]
 
-    def check(self, undercooling, speed):
-        low, high = sorted(
-            [(self._undercooling, self._speed), (undercooling, speed)],
-            key=lambda pair: pair[0],
-        )
-        if low[0] < high[0] and high[1] < (1 - _LAW_ROUNDING) * low[1]:
-            raise ValueError(
-                "The tip speed must not decrease with undercooling, but it is "
-                f"{low[1]:.4g} m/s at {low[0]:.4g} K and {high[1]:.4g} m/s at "
-                f"{high[0]:.4g} K. If the law has a peak, let it hold its highest "
-                "speed above that."
-            )
-        if speed > self._speed:
-            self._undercooling, self._speed = undercooling, speed
+    def add(self, undercooling, speed):
+        undercooling, speed = float(undercooling), float(speed)
+        if np.isnan(speed):
+            raise ValueError(f"The tip speed is not a number at {undercooling:.4g} K.")
+        place = bisect.bisect_left(self._undercoolings, undercooling)
+        if place < len(self._speeds) and self._undercoolings[place] == undercooling:
+            return
+        for other in range(place - 1, min(place + 1, len(self._speeds))):
+            its = self._undercoolings[other], self._speeds[other]
+            low, high = sorted([its, (undercooling, speed)])
+            if low[0] < high[0] and high[1] < (1 - _LAW_ROUNDING) * low[1]:
+                raise ValueError(
+                    "The tip speed must not decrease with undercooling, but it is "
+                    f"{low[1]:.4g} m/s at {low[0]:.4g} K and {high[1]:.4g} m/s at "
+                    f"{high[0]:.4g} K. If the law has a peak, let it hold its highest "
+                    "speed above that."
+                )
+        self._undercoolings.insert(place, undercooling)
+        self._speeds.insert(place, speed)
+
+    def add_front(self, undercoolings, speeds):
+        """The fastest envelope of the front, and the one with the most undercooling."""
+        speeds = np.broadcast_to(speeds, np.shape(undercoolings))
+        if len(speeds):
+            for place in (np.argmax(speeds), np.argmax(undercoolings)):
+                self.add(undercoolings[place], speeds[place])
+                if np.isinf(speeds[place]):
+                    raise ValueError(
+                        f"The tip speed is infinite at {undercoolings[place]:.4g} K."
+                    )
 
 
 def _share_out(loop, front, *args):

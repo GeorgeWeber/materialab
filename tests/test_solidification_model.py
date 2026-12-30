@@ -1686,6 +1686,44 @@ def test_law_that_holds_its_speed_but_for_rounding_is_taken(kind):
     assert np.max(undercooling) > 50.0
 
 
+@pytest.mark.parametrize("kind", ["melted again", "cold seeds"])
+def test_law_with_a_dip_is_refused(kind):
+    # It rises again above the dip, so a run goes through if nothing refuses it
+    def law(undercooling):
+        undercooling = np.asarray(undercooling)
+        is_dip = (undercooling > 70.0) & (undercooling < 77.0)
+        return tip_speed(undercooling) * np.where(is_dip, 0.5, 1.0)
+
+    with pytest.raises(ValueError, match="must not decrease with undercooling"):
+        grow_tracks(kind, law)
+
+
+@pytest.mark.parametrize("value, match", [(np.nan, "not a number"), (np.inf, "inf")])
+def test_law_without_a_speed_at_the_front_is_refused(value, match):
+    def law(undercooling):
+        return np.where(np.asarray(undercooling) > 70.0, value, tip_speed(undercooling))
+
+    with pytest.raises(ValueError, match=match):
+        solidification_model._LawSoFar().add_front(
+            np.array([60.0, 80.0]), law([60, 80])
+        )
+    if np.isnan(value):
+        with pytest.raises(ValueError, match=match):
+            grow_tracks("melted again", law)
+
+
+def test_pairs_of_a_law_are_compared_with_their_neighbors_in_any_order():
+    law = solidification_model._LawSoFar()
+    for undercooling, speed in [(50, 5.0), (90, 9.0), (70, 7.0), (70, 7.0), (60, 6.0)]:
+        law.add(undercooling, speed)
+    law.add(61, 6.0)
+    for undercooling, speed in [(65, 5.9), (65, 7.1), (95, 8.9), (40, 5.1)]:
+        with pytest.raises(ValueError, match="must not decrease"):
+            law.add(undercooling, speed)
+    # The last trial step may overshoot to where a law that rises has no end
+    law.add(500, np.inf)
+
+
 def test_law_that_is_zero_everywhere_is_refused():
     with pytest.raises(ValueError, match="zero, or too low"):
         grow_tracks("melted again", lambda undercooling: 0.0 * undercooling)

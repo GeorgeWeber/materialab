@@ -425,6 +425,13 @@ def test_warns_when_part_of_the_scans_does_not_match():
     assert registered_material.state["unmatched"] > 0.15
 
 
+@pytest.mark.parametrize("pores", [1, 2])
+def test_warns_when_there_is_too_little_to_follow(pores):
+    reference_material, deformed_material = scans(pores=pores, radius=8.0)
+    with pytest.warns(UserWarning, match="fewer than three separate features"):
+        reference_material.run(Registration(deformed_material, "gray"))
+
+
 def test_finds_a_shift_of_a_third_of_the_scan():
     reference_material, deformed_material = soft_scans(
         lambda x: np.zeros_like(x) + [42.0, -5.0]

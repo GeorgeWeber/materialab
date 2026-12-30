@@ -271,6 +271,19 @@ def test_heat_grid_keeps_heat_inside_of_the_metal():
     assert np.all(grid.rise[~grid.solid] == 0)
 
 
+def test_heat_grid_goes_back_to_an_earlier_time_step():
+    """The grid keeps the factors of its last time steps, and writes new ones over old."""
+    solid = np.random.default_rng(1).random((9, 8, 6)) < 0.6
+    rise = 100 * np.random.default_rng(2).random(make_grid(solid).shape)
+    grid = make_grid(solid)
+    for duration in (1e-3, 2e-3, 4e-3, 1e-3, 4e-3, 2e-3):
+        fresh = make_grid(solid)
+        grid.rise[:] = fresh.rise[:] = rise * grid.solid
+        grid.spread(duration)
+        fresh.spread(duration)
+        np.testing.assert_array_equal(grid.rise, fresh.rise)
+
+
 # The map --------------------------------------------------------------------------
 
 

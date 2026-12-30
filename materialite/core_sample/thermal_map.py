@@ -111,6 +111,9 @@ class ThermalMap(Model):
     ``SolidificationConditions``, which calculates every temperature of a whole block
     instead. ``FrontMorphology`` takes either.
 
+    A map runs on the threads of Numba. To run two at once in one Python process, Numba
+    needs its threading layer "tbb" or "omp": with "workqueue" it ends Python.
+
     What is left out makes the numbers wrong in known ways. There is no latent heat, no
     melt flow and no evaporation: the melt gets far too hot, the front is too fast where
     it is fastest, and a deep keyhole pool is not described at all unless

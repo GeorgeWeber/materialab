@@ -111,3 +111,30 @@ def test_contract_checks_its_input():
         vector.contract(vector, "p")
     with pytest.raises(ValueError):
         vector.contract(Scalar(np.ones(4)), "s")
+
+
+def test_conversions_with_three_dimensions():
+    full = Order2Tensor(rng.random((2, 3, 4, 3, 3)), "xyz")
+    symmetric = full.sym
+    assert symmetric.dims_str == "xyz"
+    assert_allclose(symmetric.cartesian, (full.components + full.T.components) / 2)
+    assert_allclose(
+        Order2SymmetricTensor.from_cartesian(symmetric.cartesian, "xyz").components,
+        symmetric.components,
+    )
+    for name in ["stress_voigt", "strain_voigt", "natural"]:
+        values = getattr(symmetric, name)
+        assert_allclose(
+            values[1, 2, 3], getattr(symmetric[1, 2, 3], name), err_msg=name
+        )
+    stiffness = Order4SymmetricTensor(rng.random((2, 3, 4, 6, 6)), "xyz")
+    assert_allclose(stiffness.cartesian[1, 2, 3], stiffness[1, 2, 3].cartesian)
+    assert_allclose(stiffness.voigt[1, 2, 3], stiffness[1, 2, 3].voigt)
+    assert_allclose(
+        Order4SymmetricTensor.from_cartesian(stiffness.cartesian, "xyz").components,
+        stiffness.components,
+    )
+    assert_allclose(
+        (stiffness @ symmetric).components[1, 2, 3],
+        (stiffness[1, 2, 3] @ symmetric[1, 2, 3]).components,
+    )

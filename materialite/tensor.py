@@ -122,46 +122,40 @@ def order_dims(left_dims=None, right_dims=None):
 
 
 def cartesian_to_reduced(matrices, basis):
-    matrices = np.asarray(matrices)
-    dims = "abij"
-    actual_dims = dims[-len(matrices.shape) :]
-    return np.einsum(f"nij, {actual_dims}", basis, matrices, optimize=True)
+    return np.einsum("nij, ...ij -> ...n", basis, np.asarray(matrices), optimize=True)
 
 
 def reduced_to_cartesian(vectors, basis):
-    dims = "abn"
-    actual_dims = dims[-len(vectors.shape) :]
-    return np.einsum(f"nij, {actual_dims}", basis, vectors, optimize=True)
+    return np.einsum("nij, ...n -> ...ij", basis, vectors, optimize=True)
 
 
 def reduced_matrix_to_cartesian(matrices, basis):
-    dims = "abmn"
-    actual_dims = dims[-len(matrices.shape) :]
-    return np.einsum(f"mnijkl, {actual_dims}", basis, matrices, optimize=True)
+    return np.einsum("mnijkl, ...mn -> ...ijkl", basis, matrices, optimize=True)
 
 
 def cartesian_to_reduced_matrix(cartesians, basis):
-    cartesians = np.asarray(cartesians)
-    dims = "abijkl"
-    actual_dims = dims[-len(cartesians.shape) :]
-    return np.einsum(f"mnijkl, {actual_dims}", basis, cartesians, optimize=True)
+    return np.einsum(
+        "mnijkl, ...ijkl -> ...mn", basis, np.asarray(cartesians), optimize=True
+    )
 
 
 def convert_vector_basis(vector, from_basis, to_basis):
-    vector = np.asarray(vector)
-    dims = "abn"
-    actual_dims = dims[-len(vector.shape) :]
     return np.einsum(
-        f"{actual_dims}, nij, qij", vector, from_basis, to_basis, optimize=True
+        "...n, nij, qij -> ...q",
+        np.asarray(vector),
+        from_basis,
+        to_basis,
+        optimize=True,
     )
 
 
 def convert_matrix_basis(matrix, from_basis, to_basis):
-    matrix = np.asarray(matrix)
-    dims = "abmn"
-    actual_dims = dims[-len(matrix.shape) :]
     return np.einsum(
-        f"{actual_dims}, mnijkl, pqijkl", matrix, from_basis, to_basis, optimize=True
+        "...mn, mnijkl, pqijkl -> ...pq",
+        np.asarray(matrix),
+        from_basis,
+        to_basis,
+        optimize=True,
     )
 
 

@@ -29,7 +29,6 @@ others work on a small block.
 | How much the answer depends on the model | `HotSwap`, with one part exchanged at a time |
 | Whether grains grow further in the hot solid | `HotSwap` with `PottsCoarsening` |
 | Which places in a part freeze differently | Core Sample: `ThermalMap` |
-| Where a part may have columnar or equiaxed grains, and how fine the dendrites are | Core Sample: `GrainEstimates` |
 | Where the front may not be dendritic | `FrontMorphology` |
 | How a grain structure coarsens in the solid, without a laser | `GrainCoarseningModel` |
 | How fast dendrites grow in my alloy | `growth_law` in `materialite.alloy` |
@@ -142,18 +141,6 @@ the value at one of them. Against a finer simulation of the same heat flow:
   AlSi10Mg.
 
 `help(ThermalMap)` has the full table.
-
-**Grain estimates.** `GrainEstimates` puts the map into formulas and gives each point an
-estimate in seconds: columnar or equiaxed grains, the spacing of the dendrites and how far
-the grains coarsen. `get_likely_texture` finds the cube axes that fit the growth directions
-of many points best. Neither gives the width of the grains.
-
-*Limits.* Whether new grains form depends on the number of places where they can start,
-which needs calibration for your alloy and process, so you have to give it.
-`GrainEstimates.vary` shows the answer for a range of values. The spacings come from
-published formulas for slow growth. Use them to compare places in a part, or calibrate them
-with a spacing that you measured. `help(GrainEstimates)` compares them with published
-measurements.
 
 ### FrontMorphology
 

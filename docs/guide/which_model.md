@@ -127,6 +127,7 @@ Takes the shape of a part, for example from an STL file, and the laser path over
 its layers. It gives each point its gradient, front speed, preheat and the number of times
 it was liquid (`melt_count`, which counts the first melting too).
 Use it to find the places in a part that differ, such as a thin wall and a solid block.
+[This example](core_sample.md) compares the two.
 
 *Limits.* It makes no grains. It has no latent heat, no melt flow and no keyhole, and it
 has not been compared with a measurement. Compare places within a part, and do not rely on

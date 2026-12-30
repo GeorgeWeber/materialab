@@ -103,6 +103,10 @@ class RosenthalSolidificationModel(Model):
         - "prefactor" (float, default 1.0e-5): Prefactor for capture distance calculation
         - "exponent" (float, default 2.0): Exponent for undercooling dependence in
           capture distance calculation
+
+        The growth speed in m/s is prefactor * undercooling**exponent, for voxels
+        of any size and shape. The rate of grain coarsening still assumes voxels
+        of 5 micrometers.
     potts_properties : dict, optional
         Dictionary containing Potts model parameters for grain coarsening with the
         following keys:
@@ -125,7 +129,8 @@ class RosenthalSolidificationModel(Model):
         If provided, temperature_history and grain_history fields will be created
         with dimensions "pt" (points x times). If None (default), only the final
         state is saved. The laser_path.total_time is automatically appended if not
-        already included.
+        already included. Each output is taken at the first time step at or after
+        the output time, and is nan if the simulation ends before that.
     smoothing_steps : int, default 3
         Number of Monte Carlo smoothing steps to apply to newly solidified voxels
         for grain structure refinement.
@@ -267,11 +272,12 @@ class RosenthalSolidificationModel(Model):
         ) = self._get_scan_information(time_array)
 
         if self.output_times is not None:
-            temperature_history_array = np.zeros(
-                (material.num_points, len(self.output_times)), dtype=np.float64
+            # Output times that the simulation does not reach stay nan
+            temperature_history_array = np.full(
+                (material.num_points, len(self.output_times)), np.nan
             )
-            grain_history_array = np.zeros(
-                (material.num_points, len(self.output_times)), dtype=np.float64
+            grain_history_array = np.full(
+                (material.num_points, len(self.output_times)), np.nan
             )
         # Time loop
         old_scan_idx = -1
@@ -358,11 +364,15 @@ class RosenthalSolidificationModel(Model):
                     deposited_status, grain_ids, temperature, neighbors, eligible_mask
                 )
 
-            is_output_time = (
-                self.output_times is not None
-                and time_array[time_step] >= self.output_times[output_idx]
-            )
-            if is_output_time or time_step == self.time_steps - 1:
+            # Number of output times that this step reaches
+            num_due = 0
+            if self.output_times is not None:
+                # The tolerance allows for rounding in the time and the output times
+                time = time_array[time_step] + 1.0e-6 * self.time_step_duration
+                num_due = (
+                    np.searchsorted(self.output_times, time, side="right") - output_idx
+                )
+            if num_due or time_step == self.time_steps - 1:
                 if scan_idx < 0:
                     # Laser is not active at this time - use ambient temperature
                     temperature_field = Scalar(
@@ -372,10 +382,13 @@ class RosenthalSolidificationModel(Model):
                 else:
                     temperature_field = self._get_temperature(positions, *laser)
                     temperature_field[~active_mask] = self.initial_temperature
-            if is_output_time:
-                temperature_history_array[:, output_idx] = temperature_field.components
-                grain_history_array[:, output_idx] = grain_ids
-                output_idx += 1
+            if num_due:
+                due = slice(output_idx, output_idx + num_due)
+                temperature_history_array[:, due] = temperature_field.components[
+                    :, None
+                ]
+                grain_history_array[:, due] = grain_ids[:, None]
+                output_idx += num_due
 
         if self.output_times is not None:
             temperature_field = Scalar(temperature_history_array, dims="pt")
@@ -594,9 +607,7 @@ class RosenthalSolidificationModel(Model):
 
         # Update capture distances
         undercooling = self.melt_temperature - temperature.components[mushy_mask]
-        delta_capture = (
-            self.a * (undercooling**self.b) * self.time_step_duration / 5.0e-6
-        )
+        delta_capture = self.a * (undercooling**self.b) * self.time_step_duration
         capture_distances[mushy_indices] += delta_capture
         mushy_neighbors = neighbors[mushy_indices]  # (num_mushy, 27)
         mushy_distances = distances[mushy_indices]  # (num_mushy, 27)
@@ -665,6 +676,13 @@ def _get_neighbors(material, neighborhood_distance=np.sqrt(3)):
     )
     neighbors[distances == 0] = -1
     neighbors[np.isinf(distances)] = -1
+    # Distances in units of length, as the voxels can have any size and shape
+    distances = np.sqrt(
+        sum(
+            ((points[neighbors, i] - points[:, [i]]) * material.spacing[i]) ** 2
+            for i in range(3)
+        )
+    )
     neighbors = np.roll(neighbors, -1)
     distances = np.roll(distances, -1)
     return neighbors, distances

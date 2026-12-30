@@ -336,3 +336,28 @@ def test_the_compiled_step_gives_the_numbers_of_the_array_step(
         arrays._let_heat_flow_in_arrays(duration)
     assert np.array_equal(compiled.heat, arrays.heat)
     assert not np.array_equal(compiled.heat, heat)
+
+
+@pytest.mark.parametrize("num_layers", [2, 6])
+def test_the_compiled_temperature_gives_the_numbers_of_the_array_one(num_layers):
+    material = Material([7, 6, 6], spacing=[5e-6] * 3)
+    source = FiniteDifferenceTemperature(
+        line([0, 0, 0], [3e-5, 0, 0]), 1e-6, 2e-5, margin=0.0, **LATENT_HEAT
+    )
+    body = source._make_body(material)
+    body.add_layers_up_to((num_layers - 1) * 5e-6)
+    # Solid, partly liquid and liquid points
+    heat = np.random.default_rng(0).uniform(2.8e9, 5.2e9, body.heat.shape)
+    body.heat[:] = heat
+    latent, solidus = LATENT_HEAT["heat_of_fusion"], LATENT_HEAT["solidus_temperature"]
+    at_solidus = source.volumetric_specific_heat * solidus
+    melting = source.volumetric_specific_heat * (LIQUIDUS - solidus) + latent
+    # As _update_temperature does it for the GPU
+    taken_up = np.clip((heat - at_solidus) * (latent / melting), 0, latent)
+    expected = (heat - taken_up) / source.volumetric_specific_heat
+    temperature = body._update_temperature()
+    assert temperature.shape[2] == num_layers
+    np.testing.assert_allclose(temperature, expected[:, :, :num_layers], rtol=1e-14)
+    partly = (taken_up > 0) & (taken_up < latent)
+    assert partly.any() and (taken_up == 0).any() and (taken_up == latent).any()
+    assert np.all(body._temperature[:, :, num_layers:] == 0)

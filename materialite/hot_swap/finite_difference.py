@@ -357,6 +357,17 @@ class _Body:
         if source.heat_of_fusion > 0:
             low = self._get_heat(source.solidus_temperature)
             high = self._get_heat(source.liquidus_temperature)
+            if self.xp is np:
+                _get_temperature_of(
+                    self.heat,
+                    self._temperature,
+                    self.num_layers,
+                    float(low),
+                    float(source.heat_of_fusion / (high - low)),
+                    float(source.heat_of_fusion),
+                    float(source.volumetric_specific_heat),
+                )
+                return temperature
             self.xp.subtract(heat, low, out=temperature)
             temperature *= source.heat_of_fusion / (high - low)
             self.xp.clip(temperature, 0, source.heat_of_fusion, out=temperature)
@@ -418,6 +429,26 @@ class _Body:
             shares.append(self._along(axis, inside[place] / self.widths[axis][place]))
         x, y, z = shares
         self.heat[tuple(places)] += (energy * x) * y * z
+
+
+@nb.njit(cache=True)
+def _get_temperature_of(
+    heat, temperature, num_layers, solidus_heat, share, heat_of_fusion, heat_capacity
+):
+    """Fill in the temperature for each heat content, with latent heat.
+
+    A point has taken up the part ``share`` of its heat above that at the solidus, up to
+    the whole heat of fusion. The steps are those of _update_temperature in whole
+    arrays, so rounding is the same.
+    """
+    num_x, num_y, _ = heat.shape
+    for i in range(num_x):
+        for j in range(num_y):
+            total, result = heat[i, j, :num_layers], temperature[i, j, :num_layers]
+            for k in range(num_layers):
+                latent = (total[k] - solidus_heat) * share
+                latent = min(max(latent, 0.0), heat_of_fusion)
+                result[k] = (total[k] - latent) / heat_capacity
 
 
 @nb.njit(cache=True)

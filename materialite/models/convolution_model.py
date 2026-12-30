@@ -21,6 +21,7 @@ from tqdm import trange
 from materialite import Material
 from materialite.models import Model
 from materialite.models.convolution_checks import (
+    check_path_is_on_the_cpu,
     check_voxels_are_cubic,
     warn_if_time_step_is_long,
     warn_if_z_range_is_shallow,
@@ -168,6 +169,7 @@ class ConvolutionModel(Model):
     def _initiate_temperature_simulation(self, material, laser, temperature_label):
         # The model uses the x spacing for all three directions
         check_voxels_are_cubic(material)
+        check_path_is_on_the_cpu(laser)
 
         if self.auto_assign_fields:
             material = material.create_uniform_field(

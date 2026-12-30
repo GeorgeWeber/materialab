@@ -26,6 +26,15 @@ def check_voxels_are_cubic(material):
         )
 
 
+def check_path_is_on_the_cpu(laser):
+    """Refuse a beam path in CuPy arrays, which a model on the CPU can't use."""
+    if any(_is_on_gpu(values) for values in vars(laser).values()):
+        raise TypeError(
+            "The beam path is held on the GPU, but this model runs on the CPU. Give "
+            "import_beam_path NumPy arrays: x.get() makes one of a CuPy array x."
+        )
+
+
 def warn_if_z_range_is_shallow(material, laser, z_range, thermal_diffusivity):
     """Warn if heat reaches the bottom of the thermal window, which reflects it."""
     dx = material.spacing[0]
@@ -52,6 +61,7 @@ def warn_if_z_range_is_shallow(material, laser, z_range, thermal_diffusivity):
             "bottom reflects heat, so the melt pool will run hot. "
             f"Use z_range >= {suggested}.",
             UserWarning,
+            stacklevel=2,  # the model, so that each model shows its own
         )
 
 
@@ -81,6 +91,7 @@ def warn_if_time_step_is_long(laser, thermal_diffusivity):
             "along the path. For a path built by LaserBeam at this speed that "
             f"is a laser_step_voxel_fraction of {fraction:.2g} or less.",
             UserWarning,
+            stacklevel=2,  # the model, so that each model shows its own
         )
 
 
@@ -134,5 +145,8 @@ def _round_down(value, digits):
 
 def _on_cpu(values):
     """A NumPy array of values that may be a CuPy array."""
-    is_cupy = type(values).__module__.startswith("cupy")
-    return values.get() if is_cupy else np.asarray(values)
+    return values.get() if _is_on_gpu(values) else np.asarray(values)
+
+
+def _is_on_gpu(values):
+    return type(values).__module__.startswith("cupy")

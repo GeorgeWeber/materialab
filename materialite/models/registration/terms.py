@@ -15,7 +15,7 @@
 A term says which points of the first scan are compared, and how badly they disagree when they
 are placed somewhere in the second. Terms are passed to Registration as a list and their
 misfits add, each divided by its own noise. No base class is needed: a term is any object with
-a ``bind(before, after)`` method that returns an object with
+a ``bind(reference_material, deformed_material)`` method that returns an object with
 
 - ``points``: (N, d) positions in the first scan, in units of points (point i is at i + 1/2),
 - ``__call__(positions)``: given where those points are in the second scan, the residual (N, k),
@@ -24,8 +24,8 @@ a ``bind(before, after)`` method that returns an object with
 It may also have ``weight``; ``noise_floor``, the smallest believable mean square residual;
 ``spacing``, the typical distance between features; ``images``, two arrays to search for the
 rigid start; ``grid_shape``, when the points are all the points of a grid of that shape (much
-faster); and ``level(blur)``, ``update(positions)`` and ``reset()`` to change between the
-levels of the coarse-to-fine fit.
+faster); ``align(rotation)``, told the rigid turn found at the start; and ``level(blur)``,
+``update(positions)`` and ``reset()`` to change between the levels of the coarse-to-fine fit.
 
 For example, markers whose positions are known in both scans::
 
@@ -33,7 +33,7 @@ For example, markers whose positions are known in both scans::
         def __init__(self, first, second):
             self.points, self.second = first, second
 
-        def bind(self, before, after):
+        def bind(self, reference_material, deformed_material):
             return self
 
         def __call__(self, positions):
@@ -83,18 +83,24 @@ class Image:
     def __init__(self, field, weight=1.0, drop_changed=True):
         self.field, self.weight, self.drop_changed = field, weight, drop_changed
 
-    def bind(self, before, after):
-        return _Image(self, self._read(before), self._read(after))
+    def bind(self, reference_material, deformed_material):
+        return _Image(
+            self,
+            rescaled(reference_material, self.field),
+            rescaled(deformed_material, self.field),
+        )
 
-    def _read(self, material):
-        values = material.extract(self.field).astype(float)
-        low, high = np.percentile(values, [0.1, 99.9])
-        if high <= low:
-            low, high = values.min(), values.max()
-        if high <= low:
-            raise ValueError(f"Field '{self.field}' is constant in one of the scans.")
-        shape = [material.dimensions[axis] for axis in active_axes(material)]
-        return ((values - low) / (high - low)).reshape(shape)
+
+def rescaled(material, field):
+    """A scalar field as an array over the active axes, scaled to its own range."""
+    values = material.extract(field).astype(float)
+    low, high = np.percentile(values, [0.1, 99.9])
+    if high <= low:
+        low, high = values.min(), values.max()
+    if high <= low:
+        raise ValueError(f"Field '{field}' is constant in one of the scans.")
+    shape = [material.dimensions[axis] for axis in active_axes(material)]
+    return ((values - low) / (high - low)).reshape(shape)
 
 
 class _Image:

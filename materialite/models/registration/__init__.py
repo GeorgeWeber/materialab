@@ -10,6 +10,8 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+from .orientation import OrientationMap
 from .registration import Registration
 from .smooth import Smooth
+from .solid_strain import SolidStrain
 from .terms import Image

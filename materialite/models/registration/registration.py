@@ -12,8 +12,9 @@
 
 import numpy as np
 import scipy.sparse as sp
+from materialite.functions import strain_from_displacement
 from materialite.models.model import Model
-from materialite.tensor import Order2SymmetricTensor, Vector
+from materialite.tensor import Vector
 from scipy.sparse.linalg import spsolve
 
 from .rigid import closest_rigid, search
@@ -30,7 +31,7 @@ class Registration(Model):
 
     Parameters
     ----------
-    after : Material
+    deformed_material : Material
         The later scan. Same spacing; the grid may have another size.
     match : str, term or list of terms
         What should line up. A field name stands for Image(field). See
@@ -46,7 +47,7 @@ class Registration(Model):
 
     Notes
     -----
-    Run on the first scan. Adds a displacement field (the whole motion, in length units) and a
+    Run on the first scan, the reference. Adds a displacement field (the whole motion, in length units) and a
     strain field (stretch minus identity in the axes of the first scan, averaged as the material
     moves, pores included). In a 2D Material only the in-plane parts are measured and the rest
     are zero. The state gets ``rotation`` and ``shift`` (a point at x goes to
@@ -59,13 +60,14 @@ class Registration(Model):
 
     Examples
     --------
-    >>> moved = before.run(Registration(after, "gray"))
-    >>> strain = moved.extract("strain")
+    >>> registration_model = Registration(deformed_material, match="gray")
+    >>> material = reference_material.run(registration_model)
+    >>> strain = material.extract("strain")
     """
 
     def __init__(
         self,
-        after,
+        deformed_material,
         match,
         prior=None,
         start=None,
@@ -77,7 +79,7 @@ class Registration(Model):
             match = [Image(match)]
         elif not isinstance(match, (list, tuple)):
             match = [match]
-        self.after = after
+        self.deformed_material = deformed_material
         self.match = list(match)
         self.prior = Smooth() if prior is None else prior
         self.start = start
@@ -91,10 +93,13 @@ class Registration(Model):
         for term in self.match:
             if hasattr(term, "field"):
                 self.verify_material(material, [term.field])
-                self.verify_material(self.after, [term.field])
-        terms = [term.bind(material, self.after) for term in self.match]
+                self.verify_material(self.deformed_material, [term.field])
+        terms = [term.bind(material, self.deformed_material) for term in self.match]
 
         rotation, shift = self._start(material, terms, axes)
+        turned = np.eye(3)
+        turned[np.ix_(axes, axes)] = rotation
+        _tell(terms, "align", turned)
         middle = np.array(shape) / 2
 
         def rigid(x):
@@ -107,23 +112,20 @@ class Registration(Model):
             length = self._choose_length(terms, grid, bending, rigid)
 
         control = self._fit(terms, grid, bending, rigid, length)
-        moved = rigid(positions) + grid.basis(shape).values(control)
+        new_positions = rigid(positions) + grid.basis(shape).values(control)
 
-        offset = (self.after.origin - material.origin)[axes]
+        offset = (self.deformed_material.origin - material.origin)[axes]
         displacement = np.zeros((material.num_points, 3))
-        displacement[:, axes] = (moved - positions) * spacing + offset
-        strain = np.zeros((material.num_points, 3, 3))
-        strain[np.ix_(range(material.num_points), axes, axes)] = _stretch(
-            moved.reshape(shape + (len(shape),))
+        displacement[:, axes] = (new_positions - positions) * spacing + offset
+        displacement = Vector(displacement)
+        strain = strain_from_displacement(
+            displacement, material.dimensions, material.spacing
         )
 
         result = material.create_fields(
-            {
-                displacement_label: Vector(displacement),
-                strain_label: Order2SymmetricTensor.from_cartesian(strain),
-            }
+            {displacement_label: displacement, strain_label: strain}
         )
-        matrix, mean_first, mean_second = closest_rigid(positions, moved)
+        matrix, mean_first, mean_second = closest_rigid(positions, new_positions)
         whole_rotation = np.eye(3)
         whole_rotation[np.ix_(axes, axes)] = matrix
         whole_shift = np.zeros(3)
@@ -137,12 +139,12 @@ class Registration(Model):
 
     def _check_grids(self, material):
         axes = active_axes(material)
-        if len(axes) < 2 or axes != active_axes(self.after):
+        if len(axes) < 2 or axes != active_axes(self.deformed_material):
             raise ValueError(
                 "Both Materials must be 2D or both 3D, along the same axes."
             )
         spacings = np.concatenate(
-            [material.spacing[axes], self.after.spacing[axes]]
+            [material.spacing[axes], self.deformed_material.spacing[axes]]
         ).astype(float)
         if not np.allclose(spacings, spacings[0]):
             raise ValueError(
@@ -154,7 +156,7 @@ class Registration(Model):
         """Rotation and shift in units of points, along the active axes."""
         if self.start is not None:
             rotation, shift = self.start
-            offset = (self.after.origin - material.origin)[axes]
+            offset = (self.deformed_material.origin - material.origin)[axes]
             return (
                 np.asarray(rotation)[np.ix_(axes, axes)],
                 (np.asarray(shift)[axes] - offset) / material.spacing[axes[0]],
@@ -297,12 +299,3 @@ def _tell(terms, method, *arguments):
     for term in terms:
         if hasattr(term, method):
             getattr(term, method)(*arguments)
-
-
-def _stretch(positions):
-    """U - I of the polar decomposition F = R U of the gradient of a map."""
-    d = positions.shape[-1]
-    gradient = np.stack(np.gradient(positions, axis=tuple(range(d))), -1)
-    _, values, vt = np.linalg.svd(gradient)
-    stretch = np.swapaxes(vt, -1, -2) @ (values[..., None] * vt)
-    return (stretch - np.eye(d)).reshape(-1, d, d)

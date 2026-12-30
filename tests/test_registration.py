@@ -1,6 +1,12 @@
 import numpy as np
 import pytest
-from materialite import Material, Registration
+from materialite import (
+    Material,
+    Order2SymmetricTensor,
+    Registration,
+    SolidStrain,
+    Vector,
+)
 from materialite.models.registration import Image, Smooth
 from numpy.testing import assert_allclose
 
@@ -42,16 +48,16 @@ def scans(
     return scan(fine, centers), scan(back, kept)
 
 
-def mean_strain(moved, margin=12):
-    shape = [n for n in moved.dimensions if n > 1]
+def mean_strain(registered_material, margin=12, label="strain"):
+    shape = [n for n in registered_material.dimensions if n > 1]
     d = len(shape)
-    strain = moved.extract("strain").cartesian.reshape(shape + [3, 3])
+    strain = registered_material.extract(label).cartesian.reshape(shape + [3, 3])
     inner = strain[(slice(margin, -margin),) * d]
     return inner.reshape(-1, 3, 3).mean(0)
 
 
-def angle_of(moved):
-    rotation = moved.state["rotation"]
+def angle_of(registered_material):
+    rotation = registered_material.state["rotation"]
     return np.degrees(np.arctan2(rotation[1, 0], rotation[0, 0]))
 
 
@@ -61,15 +67,19 @@ def pair():
 
 
 def test_recovers_turn_shift_and_stretch(pair):
-    before, after = pair
-    moved = before.run(Registration(after, "gray"))
+    reference_material, deformed_material = pair
+    registered_material = reference_material.run(
+        Registration(deformed_material, "gray")
+    )
 
-    assert_allclose(angle_of(moved), 4.0, atol=0.1)
-    assert_allclose(moved.state["shift"], [5.0, -3.0, 0.0], atol=0.1)
-    assert_allclose(np.diag(mean_strain(moved)), [0.02, -0.01, 0.0], atol=0.0015)
+    assert_allclose(angle_of(registered_material), 4.0, atol=0.1)
+    assert_allclose(registered_material.state["shift"], [5.0, -3.0, 0.0], atol=0.1)
+    assert_allclose(
+        np.diag(mean_strain(registered_material)), [0.02, -0.01, 0.0], atol=0.0015
+    )
     # the map of each point of the first scan
-    points = moved.fields[["x", "y"]].to_numpy()
-    displacement = moved.extract("displacement").components
+    points = registered_material.fields[["x", "y"]].to_numpy()
+    displacement = registered_material.extract("displacement").components
     a = np.radians(4.0)
     motion = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]]) @ np.diag(
         [1.02, 0.99]
@@ -82,15 +92,17 @@ def test_recovers_turn_shift_and_stretch(pair):
 
 
 def test_turning_is_not_strain():
-    before, after = scans(angle=25.0, stretch=(0.0, 0.0))
-    moved = before.run(Registration(after, "gray"))
+    reference_material, deformed_material = scans(angle=25.0, stretch=(0.0, 0.0))
+    registered_material = reference_material.run(
+        Registration(deformed_material, "gray")
+    )
 
-    assert_allclose(angle_of(moved), 25.0, atol=0.1)
-    assert_allclose(mean_strain(moved), 0.0, atol=1e-3)
+    assert_allclose(angle_of(registered_material), 25.0, atol=0.1)
+    assert_allclose(mean_strain(registered_material), 0.0, atol=1e-3)
 
 
 def test_three_dimensions():
-    before, after = scans(
+    reference_material, deformed_material = scans(
         shape=(40, 40, 40),
         angle=2.0,
         shift=(2.0, -1.0, 1.0),
@@ -98,19 +110,27 @@ def test_three_dimensions():
         pores=110,
         radius=3.0,
     )
-    moved = before.run(Registration(after, "gray", Smooth(length=20.0)))
+    registered_material = reference_material.run(
+        Registration(deformed_material, "gray", Smooth(length=20.0))
+    )
 
-    assert_allclose(angle_of(moved), 2.0, atol=0.2)
+    assert_allclose(angle_of(registered_material), 2.0, atol=0.2)
     assert_allclose(
-        np.diag(mean_strain(moved, margin=8)), [0.02, -0.01, 0.005], atol=0.004
+        np.diag(mean_strain(registered_material, margin=8)),
+        [0.02, -0.01, 0.005],
+        atol=0.004,
     )
 
 
 def test_pores_that_disappear_are_ignored():
-    before, after = scans(lost=0.2)
-    moved = before.run(Registration(after, "gray"))
+    reference_material, deformed_material = scans(lost=0.2)
+    registered_material = reference_material.run(
+        Registration(deformed_material, "gray")
+    )
 
-    assert_allclose(np.diag(mean_strain(moved))[:2], [0.02, -0.01], atol=0.0025)
+    assert_allclose(
+        np.diag(mean_strain(registered_material))[:2], [0.02, -0.01], atol=0.0025
+    )
 
 
 class Markers:
@@ -119,7 +139,7 @@ class Markers:
     def __init__(self, first, second):
         self.points, self.second = first, second
 
-    def bind(self, before, after):
+    def bind(self, reference_material, deformed_material):
         return self
 
     def __call__(self, positions):
@@ -133,72 +153,156 @@ def markers(strain, shift):
 
 
 def test_a_new_term_needs_no_base_class(pair):
-    before, after = pair
-    moved = before.run(Registration(after, markers([0.01, 0.0], [2.0, 1.0])))
+    reference_material, deformed_material = pair
+    registered_material = reference_material.run(
+        Registration(deformed_material, markers([0.01, 0.0], [2.0, 1.0]))
+    )
 
-    assert_allclose(np.diag(mean_strain(moved))[:2], [0.01, 0.0], atol=1e-4)
-    assert_allclose(moved.state["shift"], [2.0, 1.0, 0.0], atol=0.1)
+    assert_allclose(
+        np.diag(mean_strain(registered_material))[:2], [0.01, 0.0], atol=1e-4
+    )
+    assert_allclose(registered_material.state["shift"], [2.0, 1.0, 0.0], atol=0.1)
 
 
 def test_terms_add(pair):
     """Images and markers that agree give what either would."""
-    before, after = pair
+    reference_material, deformed_material = pair
     a = np.radians(4.0)
     motion = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]]) @ np.diag(
         [1.02, 0.99]
     )
     first = np.random.default_rng(1).random((30, 2)) * 96
     second = (first - 48) @ motion.T + 48 + [5.0, -3.0]
-    moved = before.run(Registration(after, [Image("gray"), Markers(first, second)]))
+    registered_material = reference_material.run(
+        Registration(deformed_material, [Image("gray"), Markers(first, second)])
+    )
 
-    assert_allclose(angle_of(moved), 4.0, atol=0.1)
-    assert_allclose(np.diag(mean_strain(moved))[:2], [0.02, -0.01], atol=0.0015)
+    assert_allclose(angle_of(registered_material), 4.0, atol=0.1)
+    assert_allclose(
+        np.diag(mean_strain(registered_material))[:2], [0.02, -0.01], atol=0.0015
+    )
 
 
 def test_brightness_may_differ(pair):
-    before, after = pair
-    dim = after.create_fields({"gray": 0.4 * after.extract("gray") + 30.0})
-    moved = before.run(Registration(dim, "gray"))
+    reference_material, deformed_material = pair
+    dim_material = deformed_material.create_fields(
+        {"gray": 0.4 * deformed_material.extract("gray") + 30.0}
+    )
+    registered_material = reference_material.run(Registration(dim_material, "gray"))
 
-    assert_allclose(np.diag(mean_strain(moved))[:2], [0.02, -0.01], atol=0.0015)
+    assert_allclose(
+        np.diag(mean_strain(registered_material))[:2], [0.02, -0.01], atol=0.0015
+    )
 
 
 def test_one_result_starts_the_next(pair):
-    before, after = pair
-    first = before.run(Registration(after, "gray"))
-    start = (first.state["rotation"], first.state["shift"])
-    second = before.run(Registration(after, "gray", start=start))
+    reference_material, deformed_material = pair
+    registered_material = reference_material.run(
+        Registration(deformed_material, "gray")
+    )
+    start = (registered_material.state["rotation"], registered_material.state["shift"])
+    restarted_material = reference_material.run(
+        Registration(deformed_material, "gray", start=start)
+    )
 
-    assert_allclose(angle_of(second), angle_of(first), atol=0.05)
-    assert_allclose(second.state["shift"], first.state["shift"], atol=0.05)
+    assert_allclose(
+        angle_of(restarted_material), angle_of(registered_material), atol=0.05
+    )
+    assert_allclose(
+        restarted_material.state["shift"],
+        registered_material.state["shift"],
+        atol=0.05,
+    )
 
 
 def test_scans_need_the_same_spacing(pair):
-    before, _ = pair
-    coarse = Material(dimensions=[48, 48, 1], spacing=[2, 2, 1])
-    coarse = coarse.create_fields({"gray": np.zeros(coarse.num_points)})
+    reference_material, _ = pair
+    coarse_material = Material(dimensions=[48, 48, 1], spacing=[2, 2, 1])
+    coarse_material = coarse_material.create_fields(
+        {"gray": np.zeros(coarse_material.num_points)}
+    )
 
     with pytest.raises(ValueError, match="spacing"):
-        before.run(Registration(coarse, "gray"))
+        reference_material.run(Registration(coarse_material, "gray"))
 
 
 def test_constant_field_cannot_be_matched(pair):
-    before, _ = pair
-    blank = before.create_fields({"gray": np.ones(before.num_points)})
+    reference_material, _ = pair
+    blank_material = reference_material.create_fields(
+        {"gray": np.ones(reference_material.num_points)}
+    )
 
     with pytest.raises(ValueError, match="constant"):
-        blank.run(Registration(before, "gray"))
+        blank_material.run(Registration(reference_material, "gray"))
 
 
 def test_missing_field(pair):
-    before, after = pair
+    reference_material, deformed_material = pair
 
     with pytest.raises(AttributeError, match="porosity"):
-        before.run(Registration(after, "porosity"))
+        reference_material.run(Registration(deformed_material, "porosity"))
 
 
 def test_small_scans_need_no_hidden_blocks():
-    before, after = scans(shape=(24, 24), angle=0.0, shift=(1.0, 0.0), pores=20)
-    moved = before.run(Registration(after, "gray"))
+    reference_material, deformed_material = scans(
+        shape=(24, 24), angle=0.0, shift=(1.0, 0.0), pores=20
+    )
+    registered_material = reference_material.run(
+        Registration(deformed_material, "gray")
+    )
 
-    assert_allclose(moved.state["shift"], [1.0, 0.0, 0.0], atol=0.3)
+    assert_allclose(registered_material.state["shift"], [1.0, 0.0, 0.0], atol=0.3)
+
+
+def test_pore_stretch_is_taken_out_of_the_strain():
+    """Pores that stretch 3 times in volume and twice in shape as much as the motion."""
+    n, radius, alpha, beta = 96, 3.5, 3.0, 2.0
+    rng = np.random.default_rng(0)
+    grid = np.stack(np.meshgrid(*2 * [np.arange(8, n - 8, 16)], indexing="ij"), -1)
+    centers = grid.reshape(-1, 2) + rng.uniform(-3, 3, (grid[..., 0].size, 2))
+    cos, sin = np.cos(0.05), np.sin(0.05)
+    turn = np.array([[cos, -sin], [sin, cos]])
+    strain = np.diag([0.04, -0.01])
+    motion = turn @ (np.eye(2) + strain)
+    volume = np.trace(strain) / 2 * np.eye(2)
+    pore_motion = turn @ (np.eye(2) + alpha * volume + beta * (strain - volume))
+
+    axis = (np.arange(4 * n) + 0.5) / 4
+    fine = np.stack(np.meshgrid(axis, axis, indexing="ij"), -1).reshape(-1, 2)
+
+    def scan(centers, shape):
+        inside = np.zeros(len(fine), dtype=bool)
+        for center in centers:
+            arm = (fine - center) @ np.linalg.inv(shape).T
+            inside |= (arm**2).sum(1) <= radius**2
+        gray = inside.reshape(n, 4, n, 4).mean((1, 3))
+        return Material(dimensions=[n, n, 1]).create_fields({"gray": gray.ravel()})
+
+    reference_material = scan(centers, np.eye(2))
+    deformed_material = scan(centers @ motion.T, pore_motion)
+    points = reference_material.fields[["x", "y"]].to_numpy() + 0.5
+    displacement = np.zeros((n * n, 3))
+    displacement[:, :2] = points @ (motion - np.eye(2)).T
+    full = np.zeros((3, 3))
+    full[:2, :2] = strain
+    reference_material = reference_material.create_fields(
+        {
+            "displacement": Vector(displacement),
+            "strain": Order2SymmetricTensor.from_cartesian(
+                np.tile(full, (n * n, 1, 1))
+            ),
+        }
+    )
+
+    material = reference_material.run(SolidStrain(deformed_material, "gray"))
+
+    assert_allclose(material.state["pore_stretch"], (alpha, beta), rtol=0.1)
+    porosity = reference_material.extract("gray").reshape(n, n)[12:-12, 12:-12].mean()
+    mean = mean_strain(material, label="solid_strain")[:2, :2]
+    volume_part = np.trace(mean) / 2 * np.eye(2)
+    assert_allclose(volume_part, volume / (1 + porosity * (alpha - 1)), rtol=0.03)
+    assert_allclose(
+        mean - volume_part,
+        (strain - volume) / (1 + porosity * (beta - 1)),
+        rtol=0.03,
+    )

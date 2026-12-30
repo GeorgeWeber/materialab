@@ -14,6 +14,7 @@
 import numpy as np
 
 from materialite.models.laser_path import LaserPath
+from materialite.models.model import Model
 
 
 def scan_layers(
@@ -32,8 +33,8 @@ def scan_layers(
     A ``LaserPath`` of parallel lines over every layer of a part, from the bottom up.
 
     The lines are cut where they leave the metal, so that a hole or a gap is not
-    scanned, and pieces shorter than a point are left out. There are no passes along the outline: add them to the path yourself if
-    your machine makes them.
+    scanned, and pieces shorter than a point are left out. There are no passes along the
+    outline: add them to the path yourself if your machine makes them.
 
     Parameters
     ----------
@@ -103,11 +104,8 @@ def scan_layers(
 
 def get_solid(material):
     """Whether there is metal at each point, as an array with the axes x, y and z."""
-    if "solid" not in material.get_fields():
-        return np.ones(np.asarray(material.dimensions).astype(int), dtype=bool)
-    solid = material.extract("solid").astype(float) > 0
-    if not solid.any():
-        raise ValueError('The field "solid" is zero everywhere.')
+    # The method does not use the model
+    solid = Model.get_solid(None, material) > 0
     return solid.reshape(np.asarray(material.dimensions).astype(int))
 
 
@@ -123,7 +121,7 @@ def _fill(solid, spacing, hatch_spacing, angle, inset, bidirectional):
     lines = []
     row = 0
     for offset in (np.arange(-count, count) + 0.5) * hatch_spacing:
-        pieces = _cut(solid, spacing, size / 2 + offset * across, along, reach)
+        pieces = cut_line(solid, spacing, size / 2 + offset * across, along, reach)
         pieces = [(a + inset, b - inset) for a, b in pieces]
         pieces = [(a, b) for a, b in pieces if b - a > shortest]
         if not pieces:
@@ -136,7 +134,7 @@ def _fill(solid, spacing, hatch_spacing, angle, inset, bidirectional):
     return lines
 
 
-def _cut(solid, spacing, middle, along, reach):
+def cut_line(solid, spacing, middle, along, reach):
     """
     Stretches of a line that lie in the metal, as distances from its middle. The line
     changes from metal to gap only where it crosses a face between two points, so it is

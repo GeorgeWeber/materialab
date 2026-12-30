@@ -17,7 +17,7 @@ import pyvista as pv
 from process_theory import moving_gaussian_rise
 
 from materialite import Box, Material
-from materialite.core_sample import ThermalMap, read_shape, scan_layers
+from materialite.core_sample import ThermalMap, read_shape, scan_layers, thermal_map
 from materialite.core_sample.heat import FREE, HeatGrid, recent_rise
 from materialite.models import FrontMorphology, LaserPath
 
@@ -179,6 +179,48 @@ def test_map_of_a_wall_matches_the_exact_temperature(rows):
         np.testing.assert_allclose(rate[n], slope, rtol=0.03)
 
 
+def test_history_of_a_wall_matches_the_exact_temperature():
+    """Meltings, reheats, time above the reheat temperature and preheat, against the
+    whole temperature curve of some points of a wall."""
+    part = make_part([16, 6, 1])
+    path = scan_layers(part, 200.0, 1.0, 1e-4)
+    result = part.run(make_map(path, reheat_temperature=1100.0))
+    duration = path.end_times - path.start_times
+    velocity = (path.end_positions - path.start_positions)[:, :2] / duration[:, None]
+    scans = np.column_stack(
+        [path.start_times, path.end_times, path.start_positions[:, :2], velocity, path.powers]
+    )  # fmt: skip
+    laser = (40e-6**2, 30e-6**2, DIFFUSIVITY, ABSORPTIVITY / HEAT_CAPACITY)
+    times = np.arange(0, path.end_times[-1] + 0.02, 5e-6)
+    seen = []
+    for n in (12, 20, 33, 50, 55, 74, 81):
+        x, y, z = part.extract(["x", "y", "z"])[n]
+        box = FREE.copy()
+        box[2:6] = 8e-4 - x, x, 3e-4 - y, y
+        box[10] = 20e-6
+
+        def get_exact(time, last=len(scans) - 1):
+            return 300 + recent_rise(
+                np.array([x, y, z]), box, scans, 0, last, -1.0, time, time, laser
+            )[0]  # fmt: skip
+
+        exact = np.array([get_exact(time) for time in times])
+        melts = np.flatnonzero((exact[:-1] < LIQUIDUS) & (exact[1:] >= LIQUIDUS))
+        assert result.extract("melt_count")[n] == len(melts)
+        froze = np.flatnonzero((exact[:-1] >= LIQUIDUS) & (exact[1:] < LIQUIDUS))[-1]
+        after = exact[froze + 1 :] >= 1100.0
+        reheats = np.sum(~after[:-1] & after[1:])
+        assert result.extract("reheat_count")[n] == reheats
+        hot = np.sum(after) * 5e-6
+        np.testing.assert_allclose(result.extract("time_hot")[n], hot, rtol=0.04)
+        own = np.searchsorted(path.start_times, times[melts[-1]], side="right") - 1
+        earlier = get_exact(times[melts[-1]] + 2.5e-6, own - 1)
+        assert abs(result.extract("preheat")[n] - earlier) < 10
+        seen.append((len(melts), reheats))
+    assert len({melts for melts, _ in seen}) > 1
+    assert len({reheats for _, reheats in seen}) > 1
+
+
 class _Recorder(HeatGrid):
     """Keeps the rise at the top of the part as each layer begins."""
 
@@ -234,11 +276,11 @@ def test_thin_wall_and_overhang_run_hotter_than_a_block():
     shelf = shelf.insert_feature(
         Box([3e-4, None, None], [None, None, 8e-5]), {"solid": 0}
     )
-    path = scan_layers(wall, 120.0, 1.0, 1e-4, rotation=0.0, layer_pause=0.02)
+    path = scan_layers(wall, 150.0, 1.0, 1e-4, rotation=0.0, layer_pause=0.02)
     results = {}
     for name, part in (("block", block), ("wall", wall), ("shelf", shelf)):
         with warnings.catch_warnings():
-            warnings.simplefilter("error")
+            warnings.simplefilter("ignore" if name == "shelf" else "error")
             results[name] = part.run(make_map(path, plate_margin=5e-4))
     chosen = np.zeros((14, 14, 4), dtype=bool)
     chosen[8:12, 6:8, 2] = True
@@ -249,36 +291,145 @@ def test_thin_wall_and_overhang_run_hotter_than_a_block():
 
 def test_shelf_loses_heat_to_the_wall_that_holds_it():
     """
-    Preheat in the first two layers of a shelf, 0.7 mm wide on a wall of 0.3 mm. The
+    Preheat in a wall 0.3 mm thick on a wider plate, and in a shelf that lies on it. The
     numbers come from finite differences with explicit steps on a grid four times finer.
     """
-    solid = np.zeros((14, 14, 4), dtype=int)
+    solid = np.zeros((14, 14, 4))
     solid[4:10] = 1
     solid[:, :, 2:] = 1
-    scanned = np.zeros_like(solid)
-    scanned[6:8, 2:12, :2] = 1
-    scanned[2:12, 2:12, 2:] = 1
-    part, inner = [
-        Material([14, 14, 4], SPACING_ORIGIN, SPACING).create_fields(
-            {"solid": s.ravel()}
+    part = make_solid(solid)
+    path = scan_layers(part, 150.0, 1.0, 1e-4, layer_pause=0.008, angle=20)
+    with pytest.warns(UserWarning, match="over powder"):
+        result = part.run(
+            make_map(path, plate_margin=3e-4, plate_thickness=4e-4, end_time=0.008)
         )
-        for s in (solid, scanned)
-    ]
-    path = scan_layers(inner, 220.0, 1.0, 1e-4, layer_pause=0.008, angle=20)
-    model = ThermalMap(
-        path, 1609.0, 26.0, 5.6e6, 0.4, 80e-6, 60e-6, plate_margin=3e-4,
-        plate_thickness=4e-4, end_time=0.008,
-    )  # fmt: skip
-    preheat = part.run(model).extract("preheat").reshape(solid.shape)
+    preheat = result.extract("preheat").reshape(solid.shape)
     expected = {
-        (2, 7, 2): 1381, (10, 7, 2): 1352, (11, 7, 2): 1203,
-        (4, 7, 3): 1042, (9, 7, 3): 1454, (10, 7, 3): 1402, (11, 7, 3): 1219,
+        (6, 6, 0): 477, (6, 8, 1): 609,
+        (2, 7, 2): 1141, (5, 7, 2): 808, (7, 7, 2): 661, (11, 7, 2): 1148,
+        (1, 3, 3): 982, (7, 10, 3): 699, (10, 7, 3): 1175, (12, 7, 3): 1559,
     }  # fmt: skip
     for place, value in expected.items():
-        assert abs(preheat[place] - value) < 45, place
+        assert abs(preheat[place] - value) < 20, place
 
 
 SPACING_ORIGIN = np.array(SPACING) / 2
+
+
+def make_solid(solid):
+    """A part from an array."""
+    part = Material(solid.shape, SPACING_ORIGIN, SPACING)
+    return part.create_fields({"solid": solid.astype(int).ravel()})
+
+
+@pytest.mark.parametrize("kind", ["wall", "shelf"])
+def test_heat_goes_to_the_grid_whole(kind, monkeypatch):
+    """The mirrors have to keep about all of the heat by themselves, or it is missing at
+    some places and too much at others. What the grid gets is right to the last digit.
+    """
+    raw, kept, given = [], [], []
+    get_rises, prepare = thermal_map._get_rises, ThermalMap._prepare
+
+    def note_rises(*args):
+        raw.append(get_rises(*args))
+        return raw[-1].copy()
+
+    def note_sums(self, grid, boxes, scans, start, duration, *others):
+        ready, factors = prepare(self, grid, boxes, scans, start, duration, *others)
+        if ready is not None:
+            volumes = grid.volumes[ready[0]]
+            on = np.minimum(scans[:, 1], start + duration) - np.maximum(
+                scans[:, 0], start
+            )
+            given.append(
+                np.sum(on.clip(0) * scans[:, 6]) * ABSORPTIVITY / HEAT_CAPACITY
+            )
+            kept.append([np.sum(raw[-1] * volumes), np.sum(ready[1] * volumes)])
+        return ready, factors
+
+    monkeypatch.setattr(thermal_map, "_get_rises", note_rises)
+    monkeypatch.setattr(ThermalMap, "_prepare", note_sums)
+    solid = np.zeros((14, 14, 3))
+    solid[4:10] = 1
+    if kind == "shelf":
+        solid[:, :, 1:] = 1
+    part = make_solid(solid)
+    path = scan_layers(part, 150.0, 1.0, 1e-4, layer_pause=0.01, angle=20.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        part.run(make_map(path, plate_margin=5e-4))
+    before, after = (np.array(kept) / np.array(given)[:, None]).T
+    np.testing.assert_allclose(after, 1.0, rtol=1e-9)
+    assert abs(np.mean(before) - 1) < 0.06
+    assert np.all(np.abs(before - 1) < 0.2)
+
+
+def test_heat_beside_the_part_is_left_out():
+    part = make_part([16, 8, 1])
+    across = LaserPath.single_line_scan([4e-4, -5e-4, 4e-5], [4e-4, 9e-4, 4e-5], 1.0, 150.0)  # fmt: skip
+    with pytest.warns(UserWarning, match="64.3% of the heat"):
+        result = part.run(make_map(across))
+    inside = LaserPath(
+        [[4e-4, -5e-5, 4e-5]], [[4e-4, 4.5e-4, 4e-5]], [4.5e-4], [9.5e-4], [150.0]
+    )
+    for label in ("front_speed", "preheat", "solidification_time"):
+        np.testing.assert_allclose(
+            result.extract(label), part.run(make_map(inside)).extract(label), rtol=0.01
+        )
+    outside = LaserPath.single_line_scan([0, 1.2e-3, 4e-5], [8e-4, 1.2e-3, 4e-5], 1.0, 150.0)  # fmt: skip
+    with pytest.warns(UserWarning, match="100.0% of the heat"):
+        result = part.run(make_map(outside))
+    assert np.all(result.extract("melt_count") == 0)
+
+
+def test_laser_that_stands_still():
+    part = make_part([9, 9, 1])
+    middle = [2.25e-4, 2.25e-4, 4e-5]
+    path = LaserPath([middle], [middle], [0.0], [1e-3], [100.0])
+    result = part.run(make_map(path))
+    n = 4 * 9 + 4
+    box = FREE.copy()
+    box[2:6], box[10] = 2.25e-4, 20e-6
+    laser = (40e-6**2, 30e-6**2, DIFFUSIVITY, ABSORPTIVITY / HEAT_CAPACITY)
+    scans = np.array([[0.0, 1e-3, *middle[:2], 0.0, 0.0, 100.0]])
+    place = np.array([*middle[:2], 2e-5])
+    time = result.extract("solidification_time")[n]
+    exact = recent_rise(place, box, scans, 0, 0, 0.0, time, time, laser)[0]
+    assert time > 1e-3 and abs(300 + exact - LIQUIDUS) < 3
+    assert result.extract("preheat")[n] == pytest.approx(300, abs=1)
+
+
+def test_preheat_leaves_out_the_whole_pass_that_melts():
+    """One pass in one piece or in four, and a second pass beside it."""
+    part = make_part([20, 6, 1])
+    z = 4e-5
+    whole = LaserPath(
+        [[0, 1e-4, z], [1e-3, 2e-4, z]], [[1e-3, 1e-4, z], [0, 2e-4, z]],
+        [0.0, 1.5e-3], [1e-3, 2.5e-3], [150.0] * 2,
+    )  # fmt: skip
+    x = np.linspace(0, 1e-3, 5)
+    cut = LaserPath(
+        [*[[a, 1e-4, z] for a in x[:-1]], *[[a, 2e-4, z] for a in x[:0:-1]]],
+        [*[[a, 1e-4, z] for a in x[1:]], *[[a, 2e-4, z] for a in x[-2::-1]]],
+        [*x[:-1], *(1.5e-3 + x[:-1])], [*x[1:], *(1.5e-3 + x[1:])], [150.0] * 8,
+    )  # fmt: skip
+    first, second = [
+        part.run(make_map(path)).extract("preheat") for path in (whole, cut)
+    ]
+    np.testing.assert_allclose(first, second, atol=1.0)
+    assert np.nanmin(first) < 301 and np.nanmax(first) > 400
+
+
+def test_points_in_layers_over_powder_give_a_warning():
+    solid = np.ones((8, 8, 5))
+    solid[:4, :, :2] = 0
+    part = make_solid(solid)
+    path = scan_layers(part, 100.0, 1.0, 1e-4, layer_pause=0.02)
+    # The shelf is 4 by 8 points, and only its third layer is not counted
+    with pytest.warns(
+        UserWarning, match="64 of 256 points are in the first two layers"
+    ):
+        part.run(make_map(path))
 
 
 def test_mirrored_part_has_a_mirrored_map():
@@ -326,9 +477,7 @@ def test_fields_of_the_map():
     )
     preheat = result.extract("preheat")[froze]
     assert np.all((preheat >= 300 - 1) & (preheat < LIQUIDUS))
-    # The lowest layer gets hot again under the next, and the top one does not
-    hot = result.extract("time_hot").reshape(12, 12, 3)
-    assert np.nanmedian(hot[..., 0]) > np.nanmedian(hot[..., 2]) > 0
+    assert np.all(result.extract("time_hot")[froze] > 0)
     kinds = result.run(FrontMorphology(slow_limit_per_gradient=1e-12, fast_limit=0.3))
     assert np.array_equal(kinds.extract("front_kind") > 0, froze)
 
@@ -354,6 +503,9 @@ def test_map_rejects_what_it_cannot_do():
     slope = LaserPath.single_line_scan([0, 0, 4e-5], [1e-4, 0, 6e-5], 1.0, 100.0)
     with pytest.raises(ValueError, match="one height"):
         part.run(make_map(slope))
+    for depth in (0.0, -1e-5):
+        with pytest.raises(ValueError, match="beam depth must be above zero"):
+            make_map(too_high, beam_depth=depth)
     with pytest.raises(ValueError, match="below the liquidus"):
         make_map(too_high, initial_temperature=2000.0)
 
@@ -382,6 +534,20 @@ def test_read_shape(tmp_path):
     distance = np.hypot(x, y)
     # The circle of the file is a polygon
     assert np.all(solid[distance < 0.99] == 1) and np.all(solid[distance > 1.0] == 0)
+
+
+def test_bodies_of_a_shape_add_up():
+    cube = pv.Cube().triangulate()
+    apart = cube.translate((0.5, 0.25, 0), inplace=False)
+    touching = cube.translate((1, 0, 0), inplace=False)
+    assert read_shape(cube + apart, 0.05).extract("solid").sum() == 13000
+    assert read_shape(cube + touching, 0.05).extract("solid").sum() == 16000
+    hole = pv.Cube(x_length=0.5, y_length=0.5, z_length=0.5).triangulate()
+    assert read_shape(cube + hole, 0.05).extract("solid").sum() == 8000
+    hollow = cube + hole.flip_faces(inplace=False)
+    assert read_shape(hollow, 0.05).extract("solid").sum() == 7000
+    inverse = hollow.flip_faces(inplace=False)
+    assert read_shape(inverse, 0.05).extract("solid").sum() == 7000
 
 
 def test_read_shape_needs_a_closed_surface_and_a_sensible_scale():

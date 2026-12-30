@@ -46,8 +46,9 @@ _INFINITE = 1e30
 #: 12 to 14: distance along a direction from the point to where that powder ends. Before
 #:     that distance there is powder, and beyond it metal.
 #: 15 to 18: how deep below the top each wall begins, if metal hangs over it
+#: 19: how deep below the top the metal of the point itself ends (not used here)
 FREE = np.array(
-    [1.0, 0.0] + [_INFINITE] * 8 + [0.0] + [_INFINITE] * 2 + [1.0] + [0.0] * 5
+    [1.0, 0.0] + [_INFINITE] * 8 + [0.0] + [_INFINITE] * 2 + [1.0] + [0.0] * 6
 )
 
 
@@ -109,7 +110,53 @@ def _get_share(source, point, start, end, variance, limit):
 
 
 @njit(cache=True)
+def _get_reach(source, point, depth, spread, limit):
+    """
+    Share of the heat from the top that meets a wall above a depth, the limit.
+
+    source and point are the distances of the two from the wall, and depth is that of
+    the point. spread is the variance that heat gets on its way. The heat meets the wall
+    more than once and goes deeper in between, so nearly all of that counts, and not
+    only the part until it crosses the wall once. The factor 0.92 agrees best with finite
+    differences on a fine grid.
+    """
+    middle = depth * source / max(source + point, 1e-300)
+    spread = max(0.92 * np.sqrt(spread), 1e-12)
+    return 0.5 * (erf((limit - middle) / spread) + erf((limit + middle) / spread))
+
+
+@njit(cache=True)
+def _get_stay(source, point, thickness, variance, spread):
+    """
+    Heat at a point that hangs over powder, relative to an endless sheet as thick as the
+    metal there.
+
+    The sheet ends at a line, beyond which the metal goes on far down. source is how far
+    beyond that line the heat is given off (below zero: in the sheet), and point is the
+    distance of the point from the line. Beyond the line heat spreads downward, and only
+    what is not deeper than the sheet when it crosses the line comes in. The share of
+    the time that it has for that is a fit to finite differences on a fine grid. spread is
+    the variance that heat gets on its way, and variance that with the size of the source.
+    """
+    size = np.sqrt(spread)
+    time = (0.6 * max(source, 0.0) + 0.25 * size) / (
+        abs(source) + point + 0.75 * size + 1e-12
+    )
+    # Of the heat from the sheet, only that counts which meets the line on its way
+    returned = np.exp(2 * min(source, 0.0) * point / variance)
+    lost = 1 - erf(thickness / max(1.2 * np.sqrt(2 * time) * size, 1e-12))
+    return 1 - returned * lost
+
+
+@njit(cache=True)
 def recent_rise(place, box, scans, first, last, start, stop, time, laser):
+    """``scaled_rise`` with all the heat as it is."""
+    plain = (0.0, 1.0, np.ones(0))
+    return scaled_rise(place, box, scans, first, last, start, stop, time, laser, plain)
+
+
+@njit(cache=True)
+def scaled_rise(place, box, scans, first, last, start, stop, time, laser, scales):
     """
     Rise at a point, and its gradient, from the heat given off between ``start`` and
     ``stop``, seen at ``time``.
@@ -118,8 +165,13 @@ def recent_rise(place, box, scans, first, last, start, stop, time, laser):
     has one row for each scan: start and end time, x, y, velocity along x and y, and
     power. laser is the variance of the source in the plane and in depth, the
     diffusivity, and the absorptivity over the heat capacity per volume.
+
+    scales corrects the heat, which the walls of a box keep only about: the time at which
+    the first stretch of the path begins, how long each stretch is, and a factor for each.
+    The factor grows in with the age of the heat, until that is two stretches old.
     """
     in_plane, in_depth, diffusivity, strength = laser
+    origin, stretch, factors = scales
     cosine, sine = box[0], box[1]
     walls, feet, roofs = box[2:6], box[6:10], box[15:19]
     depth, under, edge, edge_x, edge_y = box[10], box[11], box[12], box[13], box[14]
@@ -139,7 +191,9 @@ def recent_rise(place, box, scans, first, last, start, stop, time, laser):
             # Short against the time in which the Gaussian spreads or the laser
             # crosses it
             width = min(in_plane, in_depth) + 2 * diffusivity * age
-            length = min(width / diffusivity, 2 * np.sqrt(width) / speed)
+            length = width / diffusivity
+            if speed > 0:
+                length = min(length, 2 * np.sqrt(width) / speed)
             length = min(length, oldest - age)
             if oldest - age - length < 0.3 * length:
                 length = oldest - age
@@ -168,23 +222,31 @@ def recent_rise(place, box, scans, first, last, start, stop, time, laser):
                         if walls[n] >= _INFINITE:
                             continue
                         if feet[n] < _INFINITE:
-                            shares[n] = _get_share(
-                                abs(source), walls[n], 0.0, depth, b, feet[n]
+                            shares[n] = _get_reach(
+                                abs(source), walls[n], depth, spread, feet[n]
                             )
                         if roofs[n] > 0:
-                            shares[n] -= _get_share(
-                                abs(source), walls[n], 0.0, depth, b, roofs[n]
+                            shares[n] -= _get_reach(
+                                abs(source), walls[n], depth, spread, roofs[n]
                             )
                             shares[n] = max(shares[n], 0.0)
                             if source < 0:
-                                # From the metal that hangs over the wall, heat
-                                # comes only above it or under it
-                                passed *= 1 - shares[n]
+                                # Heat in metal that hangs over the wall has no way
+                                # down but this one. Else it comes only under the wall.
+                                if roofs[n] <= 0:
+                                    passed *= 1 - shares[n]
                                 shares[n] = 0.0
                     share = 1.0
                     if under < _INFINITE and edge < _INFINITE:
                         source = ahead * edge_x + side * edge_y
-                        share = _get_share(depth + under, under, source, 0.0, a, edge)
+                        if edge > 0:
+                            passed *= _get_stay(
+                                source - edge, edge, depth + under, a, spread
+                            )
+                        else:
+                            share = _get_share(
+                                depth + under, under, source, 0.0, a, edge
+                            )
                     z, slope_z = _reflect(depth, depth, under, 1.0, share, b)
                     u, slope_u = _reflect(
                         source_u, walls[0], walls[1], shares[0], shares[1], a
@@ -194,6 +256,11 @@ def recent_rise(place, box, scans, first, last, start, stop, time, laser):
                     )
                     amount = passed * weight * length * scans[i, 6] * strength
                     amount /= (2 * np.pi) ** 1.5 * a * np.sqrt(b)
+                    if len(factors):
+                        older = age + node * length
+                        number = int((time - older - origin) / stretch)
+                        factor = factors[min(max(number, 0), len(factors) - 1)]
+                        amount *= 1 + (factor - 1) * min(older / (2 * stretch), 1.0)
                     rise += amount * u * v * z
                     gradient_u += amount * slope_u * v * z
                     gradient_v += amount * u * slope_v * z
@@ -354,10 +421,10 @@ class HeatGrid:
         """Let the heat flow for a time."""
         solid = self.solid[:, :, : self.top]
         rise = self.rise[:, :, : self.top]
-        # Forward and backward in turn, so that the order of the axes evens out
+        # Half a step along x and y before and after, so that the order of the axes
+        # evens out within each step
         factors = self._get_factors(duration)
-        self._forward = not getattr(self, "_forward", False)
-        for axis in (0, 1, 2) if self._forward else (2, 1, 0):
+        for axis in (0, 1, 2, 1, 0):
             _flow(rise, solid, axis, *factors[axis])
 
     def _get_factors(self, duration):
@@ -366,8 +433,8 @@ class HeatGrid:
             if len(self._factors) > 2:
                 self._factors = {}
             self._factors[duration] = [
-                _factorize(solid, axis, self.widths[axis], self.diffusivity * duration)
-                for axis in range(3)
+                _factorize(solid, axis, self.widths[axis], self.diffusivity * length)
+                for axis, length in enumerate([duration / 2, duration / 2, duration])
             ]
         return self._factors[duration]
 

@@ -15,10 +15,10 @@ import warnings
 
 import numpy as np
 from numba import njit, prange
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import binary_dilation, distance_transform_edt
 
-from materialite.core_sample.heat import FREE, HeatGrid, find_walls, recent_rise
-from materialite.core_sample.scan import get_solid
+from materialite.core_sample.heat import FREE, HeatGrid, find_walls, scaled_rise
+from materialite.core_sample.scan import cut_line, get_solid
 from materialite.models.model import Model
 from materialite.tensor import Vector
 
@@ -27,7 +27,6 @@ from materialite.tensor import Vector
     _RISE,
     _LIQUID,
     _MELTS,
-    _LOW,
     _PREHEAT,
     _TIME,
     _RATE,
@@ -36,7 +35,7 @@ from materialite.tensor import Vector
     _GZ,
     _REHEATS,
     _HOT,
-) = range(12)
+) = range(11)
 # A distance or height that is out of sight
 _FAR = 1e30
 # The numbers of a box that describe its walls
@@ -104,8 +103,8 @@ class ThermalMap(Model):
     - ``last_cooling_rate``: in K/s then. It is the product of the two.
     - ``solidification_time``: in s, by the clock of the laser path.
     - ``melt_count``: number of times the point was liquid.
-    - ``preheat``: temperature in K just before the last melting, the lowest since the
-      laser had passed before.
+    - ``preheat``: temperature in K that the heat of all earlier passes alone gives at
+      the last melting. Scans that go on from one to the next without a stop are one pass.
     - ``reheat_count``: number of times that the point got hotter than the reheat
       temperature again after it had solidified for the last time.
     - ``time_hot``: time in s above the reheat temperature after that.
@@ -125,26 +124,37 @@ class ThermalMap(Model):
     layer to layer than the map says. The map has not been compared with a measurement.
     Use it to compare places in a part, more than for the value at one of them.
 
-    How well it solves the heat equation, in tests with a layer height of 40 um and
-    points 50 um apart. The error is that of the temperature at the moment at which the
-    map says that a point freezes:
+    How well it solves the heat equation: the error in temperature at the moment at which
+    the map says that a point freezes, with the lines scanned up to the edges.
 
-    - In a wall 0.3 or 0.7 mm thick, against the exact solution: within 3 K, and the
-      gradient within 5 %.
-    - In blocks, round pillars, slanted edges and inner corners, against finite
-      differences on a grid four times finer: 5 to 14 K at the median point, and below
-      40 K at nine out of ten. Part of it is the error of the finite differences: in
-      a block they differ by 5 to 7 K where the exact solution differs by under 2 K.
-    - In the first two layers over powder, too hot: by 14 to 30 K at the median point,
-      and by 32 to 45 K at one out of ten. To get there, layers near powder hand their
-      heat to the grid sooner, which costs time, and puts the gradient in them up to 8 %
-      off.
-    - Where the laser reaches over the edge of the metal, what happens to the heat
-      beside it is a choice. The map gives it back to the metal as a mirror would.
+    =================================================  ==========  ===================
+    Case                                               Median (K)  Nine of ten (K)
+    =================================================  ==========  ===================
+    Wall 0.3 or 0.7 mm thick, on a plate that ends     under 3     under 3
+    with it, against the exact solution
+    Block                                              3 to 5      10
+    Wall 0.3 mm thick on a wider plate                 3 to 7      20
+    Inner corner                                       8 to 19     54
+    First two layers over powder                       4 to 18     47
+    =================================================  ==========  ===================
 
-    Heat goes over to the grid when it has spread by about two points. A smaller spacing
-    in the plane, and so an earlier change, helps at places with an odd shape until the
-    height of a layer is the larger of the two.
+    All but the first are against finite differences on a grid four times finer, with
+    layers 30 or 40 um high and points 50 um apart. In a block these are off by a few K
+    themselves. The gradient is 1 to 8 % too low at the median, and the speed as much too
+    high, most over powder and in the first layer on the plate. There, one point in ten is
+    off by 15 to 40 % in the gradient and by more in the speed. The worst case found is
+    the first layer of a wall with a small beam (60 um) and layers of 30 um: 28 K at the
+    median, and 110 K at one point in ten. A run warns of how many points are in the
+    first two layers over powder.
+
+    Where the laser reaches over the edge of the metal, what happens to the heat beside
+    it is a choice: the map gives it back to the metal as a mirror would. Where the middle
+    of the beam is more than one point away from the metal of its layer, the heat is left
+    out, with a warning.
+
+    Heat goes over to the grid of the part when it has spread by about two points. Where
+    walls end, or metal hangs over powder, the younger heat follows formulas that were
+    fitted to finite differences.
 
     Examples
     --------
@@ -187,9 +197,11 @@ class ThermalMap(Model):
         plate_thickness=10e-3,
         end_time=None,
     ):
-        if min(conductivity, heat_capacity, absorptivity, beam_radius) <= 0:
+        beam_depth = beam_radius if beam_depth is None else beam_depth
+        numbers = conductivity, heat_capacity, absorptivity, beam_radius, beam_depth
+        if not min(numbers) > 0:
             raise ValueError(
-                "The conductivity, heat capacity, absorptivity and beam radius must be above zero."
+                "The conductivity, heat capacity, absorptivity, beam radius and beam depth must be above zero."
             )
         if not initial_temperature < liquidus_temperature:
             raise ValueError("The initial temperature must be below the liquidus.")
@@ -201,7 +213,7 @@ class ThermalMap(Model):
         self.heat_capacity = heat_capacity
         self.absorptivity = absorptivity
         self.beam_radius = beam_radius
-        self.beam_depth = beam_radius if beam_depth is None else beam_depth
+        self.beam_depth = beam_depth
         self.initial_temperature = initial_temperature
         self.reheat_temperature = reheat_temperature
         self.layers_above = layers_above
@@ -209,11 +221,8 @@ class ThermalMap(Model):
         self.plate_thickness = plate_thickness
         self.end_time = end_time
 
-    # Width of the Gaussian, in points of the grid, with which heat goes onto it. The
-    # mirrors let too little heat out of metal that hangs over powder, and the grid does
-    # not, so there heat goes onto the grid as early as it can.
+    # Width of the Gaussian, in points of the grid, with which heat goes onto it
     _WIDTH = 2.0
-    _WIDTH_OVER_POWDER = 1.0
 
     def run(self, material):
         solid = get_solid(material)
@@ -222,18 +231,13 @@ class ThermalMap(Model):
         diffusivity = self.conductivity / self.heat_capacity
         # Variance of the source along each axis, and of heat that goes onto the grid
         source = (self.beam_radius / 2) ** 2, (self.beam_depth / 2) ** 2
-        wait, early = [
-            (max(points * spacing.max(), 1.2 * np.sqrt(max(source))) ** 2 - min(source))
-            / (2 * diffusivity)
-            for points in (self._WIDTH, self._WIDTH_OVER_POWDER)
-        ]
+        width = max(self._WIDTH * spacing.max(), 1.2 * np.sqrt(max(source)))
+        wait = (width**2 - min(source)) / (2 * diffusivity)
         laser = (*source, diffusivity, self.absorptivity / self.heat_capacity)
         # Heat goes to the grid when it is between 1 and 1.5 waits old
         reach = 6 * np.sqrt(max(source) + 2 * diffusivity * 1.5 * wait)
         self._check_pauses(layers, scans, 1.5 * wait)
-        over_powder = _get_layers_over_powder(
-            solid, spacing[2], 3 * np.sqrt(min(source) + 2 * diffusivity * wait)
-        )
+        self._warn_of_overhangs(solid)
 
         grid = HeatGrid(
             solid, spacing, diffusivity, self.plate_margin, self.plate_thickness, reach
@@ -243,7 +247,7 @@ class ThermalMap(Model):
         ids = ids[np.argsort(ids[:, 2], kind="stable")]
         own = ids[:, 2]
         places = np.column_stack([grid.centers[a][grid.offset[a] + ids[:, a]] for a in range(3)])  # fmt: skip
-        known = np.zeros((len(ids), 12))
+        known = np.zeros((len(ids), 11))
         known[:, _TIME] = np.nan
         limits = (
             self.liquidus_temperature - self.initial_temperature,
@@ -270,7 +274,7 @@ class ThermalMap(Model):
                 top,
                 (places[watched], ids[watched] + grid.offset, known[watched]),
                 laser,
-                (early if over_powder[layer] else wait, reach),
+                (wait, reach),
                 limits,
             )
         return self._make_material(material, ids, known)
@@ -282,13 +286,19 @@ class ThermalMap(Model):
         places, ids, known = points
         time, off = scans[0, 0], scans[-1, 1]
         known[:, _RISE] = grid.rise[tuple(ids.T)]
-        known[:, _LOW] = known[:, _RISE]
         # The old heat at the points and next to them, three times in each step
         old = np.zeros((3, *grid.shape))
         near = tuple(
             slice(max(low - 3, 0), high + 4)
             for low, high in zip(ids.min(axis=0), ids.max(axis=0))
         )
+        # The heat goes onto the grid in stretches of the path. How it lies there is known
+        # before, and so is how far off its sum is: near an odd corner the mirrors keep a
+        # little too much or too little.
+        number = int(np.ceil((off - time) / duration + 1e-9))
+        factors, ready, done = np.ones((2, number)), {}, 0
+        start = time
+        passes = _find_passes(scans)
         while time < stop * (1 - 1e-12):
             # Slow down as the heat does once all of it is on the grid
             quiet = time - off - 1.5 * wait
@@ -297,6 +307,12 @@ class ThermalMap(Model):
             if stop - time - step < 0.5 * duration:
                 step = stop - time
             oldest = time - wait
+            while done < number and start + done * duration < time + step:
+                ready[done], factors[:, done] = self._prepare(
+                    grid, boxes, scans, start + done * duration, duration, wait, top,
+                    laser, reach,
+                )  # fmt: skip
+                done += 1
             old[0][near] = grid.rise[near]
             for half in (1, 2):
                 grid.spread(step / 2)
@@ -304,20 +320,32 @@ class ThermalMap(Model):
             _watch(
                 places, ids, known, boxes, grid.solid, grid.spacing, old, scans,
                 time, step, oldest, top, laser, limits, grid.top,
+                (start, duration, factors[0], factors[1]), passes,
             )  # fmt: skip
             time += step
-            self._hand_over(
-                grid, boxes, scans, oldest, time - wait, time, top, laser, reach
-            )
+            for n in [
+                n
+                for n in ready
+                if start + (n + 1) * duration <= time - wait + 1e-9 * duration
+            ]:
+                if ready[n] is not None:
+                    part, added = ready[n]
+                    grid.rise[part] += added
+                del ready[n]
 
-    def _hand_over(self, grid, boxes, scans, start, stop, time, top, laser, reach):
-        """Put the heat that was given off between start and stop on the grid."""
+    def _prepare(self, grid, boxes, scans, start, duration, wait, top, laser, reach):
+        """
+        What the heat given off in a stretch of the path adds to the grid one wait after
+        the end of the stretch, and the factors in it that make the sum right: for most
+        points, and for those in a step beside higher metal.
+        """
+        stop = start + duration
         begin = np.maximum(scans[:, 0], start)
         end = np.minimum(scans[:, 1], stop)
         given = np.flatnonzero(end > begin)
         amount = np.sum((end - begin)[given] * scans[given, 6]) * laser[3]
         if amount <= 0:
-            return
+            return None, (1.0, 1.0)
         window = []
         for axis in range(2):
             ways = [
@@ -331,14 +359,21 @@ class ThermalMap(Model):
         lowest = np.searchsorted(grid.centers[2], top - reach)
         added = _get_rises(
             *grid.centers, boxes, grid.solid, np.array([*window, lowest, grid.top]),
-            scans, given[0], given[-1], start, stop, time, top, laser,
+            scans, given[0], given[-1], start, stop, stop + wait, top, laser,
         )  # fmt: skip
         a, b, c, d = window
         part = np.s_[a:b, c:d, lowest : grid.top]
-        heat = np.sum(added * grid.volumes[part])
-        if heat > 0:
-            # Near an odd corner the mirrors keep a little too much or too little
-            grid.rise[part] += added * (amount / heat)
+        # What lies in a step beside the wall is known least, so that is changed first
+        heat = added * grid.volumes[part]
+        on_step = boxes[part][..., 19] < top
+        aside = np.sum(heat[on_step])
+        inside = np.sum(heat) - aside
+        aside_factor = np.clip((amount - inside) / max(aside, 1e-300), 0.5, 1.5)
+        rest = inside + aside_factor * aside
+        factor = amount / rest if rest > 0 else 1.0
+        aside_factor *= factor
+        added *= np.where(on_step, aside_factor, factor)
+        return (part, added), (factor, aside_factor)
 
     def _get_layers(self, material, solid):
         """The scans, from the lowest corner of the part, and which belong to a layer."""
@@ -367,9 +402,32 @@ class ThermalMap(Model):
         scans = np.column_stack(
             [path.start_times, path.end_times, starts[:, :2], velocity, path.powers]
         ).astype(float)
+        scans, layer = self._drop_misses(scans, layer, solid, spacing)
         numbers, first = np.unique(layer, return_index=True)
         last = [*first[1:], len(layer)]
         return list(zip(numbers.tolist(), first.tolist(), last)), scans
+
+    def _drop_misses(self, scans, layer, solid, spacing):
+        """Take the power from the stretches in which the laser is beside the metal."""
+        pieces, owners = [], []
+        for number in np.unique(layer):
+            # A point more on each side: the edge of the points is only about that of
+            # the part
+            metal = binary_dilation(np.pad(solid[:, :, number], 1), np.ones((3, 3)))
+            for scan in scans[layer == number]:
+                cuts = _cut_scan(scan, metal, spacing[:2])
+                pieces += cuts
+                owners += [number] * len(cuts)
+        pieces = np.array(pieces)
+        heat = np.sum((scans[:, 1] - scans[:, 0]) * scans[:, 6])
+        kept = np.sum((pieces[:, 1] - pieces[:, 0]) * pieces[:, 6])
+        if kept < heat * (1 - 1e-9):
+            warnings.warn(
+                f"{1 - kept / heat:.1%} of the heat of the laser is given off beside the "
+                "part, more than one point away from it. It is left out.",
+                stacklevel=4,
+            )
+        return pieces, np.array(owners)
 
     def _check_pauses(self, layers, scans, shortest):
         for _, end, start in _pairs(layers):
@@ -380,6 +438,16 @@ class ThermalMap(Model):
                     f"least {shortest:.2g} s. Spreading powder takes several seconds; "
                     "a smaller spacing also makes the shortest pause shorter."
                 )
+
+    def _warn_of_overhangs(self, solid):
+        metal = np.pad(solid, ((0, 0), (0, 0), (2, 0)), constant_values=True)
+        hangs = solid & ~(metal[:, :, 1:-1] & metal[:, :, :-2])
+        if hangs.any():
+            warnings.warn(
+                f"{hangs.sum()} of {solid.sum()} points are in the first two layers over "
+                "powder, where the map is less certain (see the notes of ThermalMap).",
+                stacklevel=3,
+            )
 
     def _make_material(self, material, ids, known):
         places = np.ravel_multi_index(tuple(ids.T), np.asarray(material.dimensions).astype(int))  # fmt: skip
@@ -415,33 +483,62 @@ class ThermalMap(Model):
         return material.create_fields(fields)
 
 
+def _cut_scan(scan, metal, spacing):
+    """A scan in pieces, those beside the metal with no power. metal has one point more
+    on each side than the part."""
+    start, velocity, duration = scan[2:4] + spacing, scan[4:6], scan[1] - scan[0]
+    speed = np.linalg.norm(velocity)
+    length = speed * duration
+    if length > 0:
+        stretches = cut_line(metal, spacing, start, velocity / speed, length)
+        stretches = np.clip(stretches, 0, length) if stretches else np.zeros((0, 2))
+        times = scan[0] + stretches[stretches[:, 1] > stretches[:, 0]] / speed
+    else:
+        i, j = np.floor(start / spacing).astype(int)
+        hit = 0 <= i < metal.shape[0] and 0 <= j < metal.shape[1] and metal[i, j]
+        times = scan[None, :2] if hit else np.zeros((0, 2))
+    if len(times) == 1 and np.ptp(times) > duration * (1 - 1e-9):
+        return [scan]
+    borders = np.concatenate([[scan[0]], times.ravel(), [scan[1]]])
+    pieces = []
+    for n, (begin, end) in enumerate(zip(borders[:-1], borders[1:])):
+        if end - begin > 1e-9 * duration:
+            place = scan[2:4] + velocity * (begin - scan[0])
+            power = scan[6] if n % 2 else 0.0
+            pieces.append(np.array([begin, end, *place, *velocity, power]))
+    return pieces
+
+
+def _find_passes(scans):
+    """For each scan, the first of those that go on from one to the next without a stop
+    or a jump: together they are one pass of the laser."""
+    duration = (scans[:, 1] - scans[:, 0])[:, None]
+    ends = scans[:, 2:4] + scans[:, 4:6] * duration
+    jump = np.linalg.norm(scans[1:, 2:4] - ends[:-1], axis=1)
+    is_new = (scans[1:, 0] - scans[:-1, 1] > 1e-9) | (jump > 1e-9)
+    numbers = np.arange(len(scans))
+    return np.maximum.accumulate(np.where(np.append(True, is_new), numbers, 0))
+
+
 def _pairs(layers):
     """For each layer but the first: its number, and where its scans begin (twice, as
     the end of those before it and as the start of its own)."""
     return [(layer, first, first) for layer, first, _ in layers[1:]]
 
 
-def _get_layers_over_powder(solid, height, depth):
-    """Which layers have powder under metal within a depth below their top."""
-    hangs = np.any(solid[:, :, 1:] & ~solid[:, :, :-1], axis=(0, 1))
-    hangs = np.flatnonzero(hangs) + 1
-    layers = np.arange(solid.shape[2])
-    above = (layers[:, None] + 1 - hangs) * height
-    return np.any((above > 0) & (above <= depth), axis=1)
-
-
 def _get_boxes(solid, spacing, grid, reach):
     """
     The metal around each point of the grid, as in ``FREE`` but with heights along z in
     place of depths, which change with every layer. In place of the depth of the point,
-    10 is the height at which a gap above it begins.
+    10 is the height at which a gap above it begins, and 19 the same with the powder on
+    a step counted as a gap.
     """
     boxes = np.empty((*grid.shape, len(FREE)))
     boxes[:] = FREE
     boxes[..., 6:10] = -_FAR
     boxes[..., 10] = _FAR
     boxes[..., 11] = -_FAR
-    boxes[..., 15:19] = _FAR
+    boxes[..., 15:20] = _FAR
     a, b, c = grid.offset
     nx, ny, nz = solid.shape
     part = boxes[a : a + nx, b : b + ny]
@@ -455,17 +552,23 @@ def _get_boxes(solid, spacing, grid, reach):
     around = -_FAR if plate_ends else 0.0
 
     # From the top down: where the next gap above each point begins, and for a point
-    # that is a gap, where it ends
-    over = np.full((nx, ny), _FAR)
+    # that is a gap, where it ends. The powder on a step beside higher metal is no gap
+    # until there is metal over it.
+    metal = grid.solid[:, :, c - 1 :]
+    over = np.full(metal.shape[:2], _FAR)
+    end = np.full(metal.shape[:2], _FAR)
     roofs = np.full(solid.shape, _FAR)
-    roof = np.full((nx, ny), _FAR)
+    roof = np.full(metal.shape[:2], _FAR)
+    inner = np.s_[a : a + nx, b : b + ny]
     for layer in range(nz - 1, -1, -1):
-        here = solid[:, :, layer]
-        over = np.where(here, over, layer * spacing[2])
-        roofs[:, :, layer] = roof
+        below, here = metal[:, :, layer], metal[:, :, layer + 1]
+        is_step = _find_steps(below, here, spacing[:2], reach)
+        over = np.where(here, over, np.where(is_step, roof, layer * spacing[2]))
+        end = np.where(here, end, layer * spacing[2])
+        roofs[:, :, layer] = roof[inner]
         roof = np.where(here, layer * spacing[2], roof)
-        part[:, :, c + layer, 10] = over
-    part[:, :, :c, 10] = over[:, :, None]
+        boxes[:, :, c + layer, 10], boxes[:, :, c + layer, 19] = over, end
+    boxes[:, :, :c, 10], boxes[:, :, :c, 19] = over[:, :, None], end[:, :, None]
 
     # From the bottom up: the top of the metal so far, and of the last gap
     foot = np.zeros((nx, ny))
@@ -483,7 +586,38 @@ def _get_boxes(solid, spacing, grid, reach):
         part[:, :, c + layer, 11:15] = _find_powder(here, under, spacing[:2], reach)
         foot = np.where(here, (layer + 1) * spacing[2], foot)
         under = np.where(here, under, (layer + 1) * spacing[2])
+
+    # From the top down: metal without a wall in sight that carries narrower metal
+    # has the walls of that
+    for layer in range(nz - 2, -2, -1):
+        upper = boxes[:, :, c + layer + 1][:, :, _WALLS]
+        lower = np.s_[:, :, :c] if layer < 0 else np.s_[:, :, c + layer : c + layer + 1]
+        bare = (boxes[lower][..., 2] >= _FAR) & (upper[..., 2] < _FAR)[:, :, None]
+        bare &= grid.solid[lower]
+        for number, column in enumerate(_WALLS):
+            boxes[lower][..., column] = np.where(
+                bare, upper[:, :, None, number], boxes[lower][..., column]
+            )
     return boxes
+
+
+def _find_steps(below, here, spacing, reach):
+    """
+    Where a layer of metal ends in a step on which the metal of the next layer, here,
+    stands: heat from there comes in under the foot of its wall.
+    """
+    surface = below & ~here
+    if not (surface.any() and here.any()):
+        return np.zeros_like(surface)
+    distance, nearest = distance_transform_edt(
+        ~here, sampling=spacing, return_indices=True
+    )
+    # The first point of the step, next to the wall
+    away = np.indices(here.shape) - nearest
+    foot = nearest + np.rint(away / np.maximum(np.max(np.abs(away), axis=0), 1)).astype(
+        int
+    )
+    return surface & (distance < reach) & below[tuple(nearest)] & surface[tuple(foot)]
 
 
 def _find_powder(solid, under, spacing, reach):
@@ -515,19 +649,23 @@ def _find_powder(solid, under, spacing, reach):
 
 
 @njit(cache=True)
-def _get_recent(place, box, scans, first, last, start, stop, time, top, laser):
+def _get_recent(place, box, scans, first, last, start, stop, time, top, laser, scales):
     """``recent_rise`` with the top at the layer that is scanned."""
     if box[10] < top:
         # Under a gap the laser cannot be seen. What reaches the point flows around
         # the gap, and comes with the old heat.
         return 0.0, 0.0, 0.0, 0.0
+    origin, stretch, factors, step_factors = scales
+    scales = (origin, stretch, step_factors if box[19] < top else factors)
     here = box.copy()
     here[10] = top - place[2]
     for n in range(6, 10):
         here[n] = top - box[n] if box[n] > -_FAR else _FAR
         here[n + 9] = max(top - box[n + 9], 0.0)
     here[11] = place[2] - box[11] if box[11] > -_FAR else _FAR
-    return recent_rise(place, here, scans, first, last, start, stop, time, laser)
+    return scaled_rise(
+        place, here, scans, first, last, start, stop, time, laser, scales
+    )
 
 
 @njit(cache=True, parallel=True)
@@ -537,6 +675,7 @@ def _get_rises(
     """Rise in a window of the grid from the heat given off between two times."""
     a, b, c, d, e, f = window
     rises = np.zeros((b - a, d - c, f - e))
+    plain = (0.0, 1.0, np.ones(0), np.ones(0))
     for i in prange(a, b):
         place = np.empty(3)
         for j in range(c, d):
@@ -545,7 +684,7 @@ def _get_rises(
                     place[0], place[1], place[2] = x[i], y[j], z[k]
                     rises[i - a, j - c, k - e] = _get_recent(
                         place, boxes[i, j, k], scans, first, last,
-                        start, stop, time, top, laser,
+                        start, stop, time, top, laser, plain,
                     )[0]  # fmt: skip
     return rises
 
@@ -595,10 +734,11 @@ def _move(solid, i, j, k, axis, side, top):
 
 
 @njit(cache=True)
-def _get_step(place, scans, first, last, time, top, narrowest):
+def _get_step(place, scans, first, last, time, top, narrowest, diffusivity):
     """
     A time step in which the temperature of the point changes little: short against
-    the time that the laser takes to come from where it is, or was, or will be.
+    the time that the laser takes to come from where it is, or was, or will be. For a
+    laser that stands still, heat has to come instead.
     """
     shortest = 1e30
     for i in range(first, last + 1):
@@ -607,15 +747,18 @@ def _get_step(place, scans, first, last, time, top, narrowest):
         x = scans[i, 2] + scans[i, 4] * moved - place[0]
         y = scans[i, 3] + scans[i, 5] * moved - place[1]
         away = np.sqrt(narrowest + x * x + y * y + (top - place[2]) ** 2)
-        away += speed * max(scans[i, 0] - time, time - scans[i, 1], 0.0)
-        shortest = min(shortest, 0.25 * away / speed)
+        pause = max(scans[i, 0] - time, time - scans[i, 1], 0.0)
+        if speed > 0:
+            shortest = min(shortest, 0.25 * (away / speed + pause))
+        else:
+            shortest = min(shortest, 0.25 * (away**2 / (2 * diffusivity) + pause))
     return shortest
 
 
 @njit(cache=True, parallel=True)
 def _watch(
     places, ids, known, boxes, solid, widths, old, scans, begin, step, oldest, top,
-    laser, limits, highest,
+    laser, limits, highest, scales, passes,
 ):  # fmt: skip
     """
     Follow the temperature of each point through one step of the grid, and write down
@@ -631,7 +774,7 @@ def _watch(
         box = boxes[i, j, k]
         before, middle, after = old[0, i, j, k], old[1, i, j, k], old[2, i, j, k]
 
-        view = (place, box, scans, first, last, oldest, top, laser)
+        view = (place, box, scans, first, last, oldest, top, laser, scales)
         heat = (view, begin, step, before, middle, after)
         time, stop = begin, begin + step
         rise = state[_RISE]
@@ -640,24 +783,45 @@ def _watch(
             if last >= first:
                 length = min(
                     length,
-                    _get_step(place, scans, first, last, time, top, narrowest),
+                    _get_step(
+                        place, scans, first, last, time, top, narrowest, laser[2]
+                    ),
                 )
             later = time + length
             if later > stop - 0.01 * length:
                 later = stop
+                length = later - time
             new = _get_rise(heat, later)
             since, hot_from = later - time, rise
             if rise < liquidus and new >= liquidus:
                 state[_MELTS] += 1
                 state[_LIQUID] = 1
-                state[_PREHEAT] = min(state[_LOW], rise)
+                # The heat of all passes before the one that melts it
+                melted = time + length * (liquidus - rise) / (new - rise)
+                own = np.searchsorted(scans[:, 0], melted, side="right") - 1
+                view = (
+                    place, box, scans, first, passes[own] - 1, oldest, top, laser, scales,
+                )  # fmt: skip
+                state[_PREHEAT] = _get_rise(
+                    (view, begin, step, before, middle, after), melted
+                )
             elif rise >= liquidus and new < liquidus:
                 froze = _find_crossing(heat, time, later, rise, new, liquidus)
                 part = (froze - begin) / step
                 near = 0.02 * length
                 rate = _get_rise(heat, froze - near) - _get_rise(heat, froze + near)
                 recent = _get_recent(
-                    place, box, scans, first, last, oldest, froze, froze, top, laser
+                    place,
+                    box,
+                    scans,
+                    first,
+                    last,
+                    oldest,
+                    froze,
+                    froze,
+                    top,
+                    laser,
+                    scales,
                 )
                 gradient = _get_old_gradient(old, solid, widths, i, j, k, part, highest)
                 state[_LIQUID] = 0
@@ -677,8 +841,6 @@ def _watch(
                     state[_HOT] += since
                 elif high > reheat:
                     state[_HOT] += since * (high - reheat) / (high - low)
-            if new < rise:
-                state[_LOW] = new
             time, rise = later, new
         state[_RISE] = rise
 
@@ -686,9 +848,11 @@ def _watch(
 @njit(cache=True)
 def _get_rise(heat, time):
     view, begin, step, before, middle, after = heat
-    place, box, scans, first, last, oldest, top, laser = view
+    place, box, scans, first, last, oldest, top, laser, scales = view
     a, b, c = _blend((time - begin) / step)
-    recent = _get_recent(place, box, scans, first, last, oldest, time, time, top, laser)
+    recent = _get_recent(
+        place, box, scans, first, last, oldest, time, time, top, laser, scales
+    )
     return a * before + b * middle + c * after + recent[0]
 
 

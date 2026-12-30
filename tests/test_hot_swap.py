@@ -12,7 +12,7 @@
 import numpy as np
 import pytest
 from cupy_stand_in import load_gpu_model
-from materialite.hot_swap import neighbors, rodgers
+from materialite.hot_swap import driver, neighbors, rodgers
 from materialite.hot_swap import (
     ConvolutionTemperature,
     DirectionalTemperature,
@@ -21,7 +21,7 @@ from materialite.hot_swap import (
     PottsCoarsening,
     RodgersSolidification,
 )
-from materialite.hot_swap.driver import LIQUID
+from materialite.hot_swap.driver import ABSENT, LIQUID
 from materialite.models import FieldTemperature, LaserPath, RosenthalTemperature
 from materialite.models.convolution_model import ConvolutionModel, LaserBeam
 
@@ -559,7 +559,8 @@ def test_a_point_that_appears_has_its_temperature_in_every_piece_of_the_step():
         def advance(self, state, step):
             inside = state.grain.reshape(8, 5, 5)[2:-2, 2, 2] >= 0
             both = step.before, step.temperature
-            steps.append([each.reshape(8, 5, 5)[2:-2, 2, 2] for each in both])
+            # Copies, because the driver writes over its arrays in later steps
+            steps.append([each.reshape(8, 5, 5)[2:-2, 2, 2].copy() for each in both])
             assert inside.tolist() == [True, True, True, False]
 
     steps = []
@@ -574,6 +575,58 @@ def test_a_point_that_appears_has_its_temperature_in_every_piece_of_the_step():
         for temperature, time in ((at_start, 0.3 * number), (at_end, end)):
             expected = [1000 + 100 * time, 900.0, 1500 - 100 * time]
             np.testing.assert_allclose(temperature[:3], expected, rtol=1e-12)
+
+
+@pytest.mark.parametrize("longest", [np.inf, 0.3])
+def test_a_rule_must_copy_the_temperatures_that_it_keeps(longest):
+    class Keep(Rule):
+        def start(self, state):
+            self.copies, self.arrays, self.expected = [], [], []
+
+        def longest_step(self, state, step):
+            return longest
+
+        def advance(self, state, step):
+            self.copies.append(step.temperature.copy())
+            self.arrays.append(step.temperature)
+            self.expected.append(1000.0 + 100.0 * step.end)
+
+    keep = Keep()
+    source = recorded([0, 1, 2, 3, 4], *(1000.0 + 100.0 * k for k in range(5)))
+    HotSwap(source, LIQUIDUS, coarsening=keep)(grains([3, 3, 3], 2))
+    assert len(keep.expected) == (4 if longest == np.inf else 16)
+    for copy, expected in zip(keep.copies, keep.expected):
+        np.testing.assert_allclose(copy[np.isfinite(copy)], expected, rtol=1e-12)
+    # The driver goes on writing in few arrays, so those of early steps have changed
+    assert len({id(array) for array in keep.arrays}) <= 4
+    first = keep.arrays[0]
+    assert not np.any(np.isclose(first[np.isfinite(first)], keep.expected[0]))
+
+
+@pytest.mark.parametrize("share", [0.0, 0.05, 1.0])
+def test_compiled_looks_at_every_point_find_what_numpy_finds(share):
+    rng = np.random.default_rng(0)
+    temperature = rng.uniform(1400.0, 1800.0, 5000)
+    other = rng.uniform(1400.0, 1800.0, 5000)
+    grain = np.where(rng.random(5000) < 0.5, 3, LIQUID)
+    temperature[::7] = LIQUIDUS
+    changed = rng.random(5000) < share
+    changed[[0, -1]] = share > 0
+    temperature[changed] = rng.choice([np.nan, np.inf, -np.inf], np.sum(changed))
+    grain[rng.random(5000) < share] = ABSENT
+
+    found = driver._find_changed_presence(np, temperature, grain)
+    is_there, is_absent = np.isfinite(temperature), grain == ABSENT
+    expected = np.flatnonzero((is_there & is_absent) | (~is_there & ~is_absent))
+    np.testing.assert_array_equal(found, expected)
+
+    found = driver._find_melting(np, temperature, LIQUIDUS, grain)
+    expected = np.flatnonzero((temperature >= LIQUIDUS) & (grain >= 0))
+    np.testing.assert_array_equal(found, expected)
+
+    found = np.empty(5000)
+    driver._go_part_of_the_way(other, temperature, 0.3, found)
+    np.testing.assert_array_equal(found, 0.3 * (temperature - other) + other)
 
 
 def test_recorded_history_gives_the_same_grains_as_the_live_source():

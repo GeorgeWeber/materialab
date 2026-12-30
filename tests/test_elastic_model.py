@@ -359,3 +359,29 @@ def test_unequal_spacing(G_type):
         stress = model(material, G_type=G_type).extract("stress")
         axial_stresses.append(stress.mean().components[i])
     assert_allclose(axial_stresses[0], axial_stresses[1], rtol=0.02)
+
+
+@pytest.mark.parametrize("dimensions", [[4, 4, 4], [4, 4, 5]])
+def test_equilibrium_at_each_point(dimensions, elastic_model):
+    num_points = np.prod(dimensions)
+    material = Material(dimensions=dimensions).create_fields(
+        {"orientation": Orientation.random(num_points, rng=np.random.default_rng(0))}
+    )
+    load_schedule = LoadSchedule.from_constant_uniaxial_strain_rate(
+        direction="z", magnitude=0.001
+    )
+    model = SmallStrainFFT(
+        load_schedule=load_schedule, constitutive_model=elastic_model
+    )
+    material = model(material, linear_solver_tolerance=1.0e-10)
+    stress = material.extract("stress").cartesian.reshape(*dimensions, 3, 3)
+    # Divergence on the staggered grid
+    for i in range(3):
+        divergence = np.zeros(dimensions)
+        for j in range(3):
+            component = stress[..., i, j]
+            if i == j:
+                divergence += component - np.roll(component, 1, axis=j)
+            else:
+                divergence += np.roll(component, -1, axis=j) - component
+        assert_allclose(divergence, 0.0, atol=1.0e-6)

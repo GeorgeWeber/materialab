@@ -29,7 +29,7 @@ others work on a small block.
 | The grains after a layer of powder melts onto the metal | `SolidificationConditions` and `SolidificationModel`, run once for each track. Hot Swap never turns powder (`solid` = 0) into metal |
 | How much the answer depends on the model | `HotSwap`, with one part exchanged at a time |
 | Whether grains grow further in the hot solid | `HotSwap` with `PottsCoarsening` |
-| How deep the melt pool is when the laser makes a keyhole | [Deep End](deep_end.md), an option of `FiniteDifferenceTemperature` and `ThermalMap` |
+| How deep the melt pool is when the laser makes a keyhole | [Deep End](deep_end.md), an option of `FiniteDifferenceTemperature`, `ThermalMap` and the convolution models |
 | Which places in a part freeze differently | Core Sample: `ThermalMap` |
 | Where a part may have columnar or equiaxed grains, and how fine the dendrites are | Core Sample's grain estimates: `GrainEstimates` |
 | Where the front may not be dendritic | `FrontMorphology` |

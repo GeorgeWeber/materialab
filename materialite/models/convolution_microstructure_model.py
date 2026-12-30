@@ -22,11 +22,14 @@ import numpy as np
 from materialite.models import Model
 from materialite.models.convolution_checks import (
     check_voxels_are_cubic,
+    get_column,
+    get_columns_of_path,
     warn_if_time_step_is_long,
     warn_if_z_range_is_shallow,
 )
 from materialite.models.convolution_grid import extend_sideways
 from materialite.models.discrete_gaussian import discrete_gaussian_weights
+from materialite.models.keyhole import check_column_share
 from scipy import spatial
 from tqdm import trange
 
@@ -74,6 +77,31 @@ class ConvolutionMicrostructureGPUModel(Model):
       temperature is not affected. A warning is issued above a third; a shorter
       step along the path (``laser_step_voxel_fraction`` of the LaserBeam)
       brings the peak down.
+
+    ``column_share`` is the share of the absorbed heat that goes down a column under
+    the beam, as a keyhole takes it there. It is 0 by default, and then there is no
+    column. The melt pool of a laser that digs a keyhole is then much too shallow, and
+    no warning says so: a strong, narrow or slow beam digs one, also that of the
+    default settings (50 W, 1 m/s and radii of 10 um).
+    ``materialite.models.keyhole.get_keyhole_number`` tells: above 6 there is a keyhole,
+    so do not trust the depth without a column.
+
+    - In the column a depth takes the place of ``beam_z_radius``. It comes from the
+      speed and power of each scan, the width of the beam and the
+      ``melt_temperature`` by a law for keyholes. The notes of
+      ``FiniteDifferenceTemperature`` in ``materialite.hot_swap`` say what the law is
+      worth, and which share and absorptivity fit measured tracks in In718.
+    - There is one depth for each scan number of a layer, from its median speed and
+      power. Where the power or the speed changes along a line of an imported path,
+      give each part its own scan number.
+    - All heat stays in the thermal window. A column deeper than the window, or than
+      the material below a layer, makes it too hot. A warning says how large
+      ``z_range`` has to be.
+    - Melt pools were 2 to 5 % deeper than those of ``FiniteDifferenceTemperature``.
+      Most of that is the time step, for the reason above: with 8 um voxels and steps
+      of 0.7, 0.25 and 0.1 voxels a pool was 146, 143 and 142 um deep, and 140 um by the
+      exact solution.
+    - With a column, a warning also says when the law for it does not hold.
 
     The solidification front moves by capture: a mushy voxel beside a solid one
     gathers a capture distance of ``a_dendrite * undercooling**b_dendrite`` [m/s]
@@ -137,6 +165,7 @@ class ConvolutionMicrostructureGPUModel(Model):
         nucleation_undercooling_std=0.0,  # its standard deviation from site to site [K]
         texture_selection_exponent=0.0,  # 0 = alignment does not weight the choice
         progress_bar=False,
+        column_share=0.0,  # share of the heat that goes down a column (keyhole)
     ):
         self.save_frequency = save_frequency
         self.auto_assign_fields = auto_assign_fields
@@ -154,6 +183,8 @@ class ConvolutionMicrostructureGPUModel(Model):
         self.melt_range = enthalpy_props["melt_range"]
         self.vapor_range = enthalpy_props["vapor_range"]
         self.enthalpy_method = False
+        check_column_share(column_share)
+        self.column_share = column_share
 
         self.adjust_xy_radii_multiple = adjust_xy_radii_multiple
         self.adjust_xy_extra_voxels = adjust_xy_extra_voxels
@@ -994,8 +1025,13 @@ class ConvolutionMicrostructureGPUModel(Model):
         self.dx = material.spacing[0]
         self.origin = material.origin
         self.voxel_volume = np.prod(material.spacing)
+        self._column_depths = get_columns_of_path(self, laser)
         warn_if_z_range_is_shallow(
-            material, laser, self.z_range, self.thermal_diffusivity
+            material,
+            laser,
+            self.z_range,
+            self.thermal_diffusivity,
+            self._column_depths,
         )
         warn_if_time_step_is_long(laser, self.thermal_diffusivity)
 
@@ -1120,6 +1156,7 @@ class ConvolutionMicrostructureGPUModel(Model):
                         self._y.sub_set,
                         self._z.sub_set,
                         self.voxel_volume,
+                        get_column(self, laser),
                     )
                 )
             else:
@@ -1149,6 +1186,7 @@ class ConvolutionMicrostructureGPUModel(Model):
                         self._y.sub_set,
                         self._z.sub_set,
                         self.voxel_volume,
+                        get_column(self, laser),
                     )
                 )
             else:
@@ -1926,7 +1964,7 @@ class LaserBeam:
             cp.exp(-2 * z_offset**2 / self.beam_z_radius**2),
         )
 
-    def heat_input(self, x, y, z, voxel_volume=None):
+    def heat_input(self, x, y, z, voxel_volume=None, column=None):
         """The heat the beam puts into each point of a grid [W/m^3].
 
         x, y and z must be the coordinates of a regular 3D grid, as np.meshgrid
@@ -1934,6 +1972,9 @@ class LaserBeam:
         along the first axis, y along the second and z along the third. The beam
         is worked out along each axis on its own, so a grid in another axis order
         gives a wrong result, and 1D lists of points are not accepted.
+
+        column is None, or a share of the heat and the depth [m] that takes the
+        place of beam_z_radius for that share.
         """
         # The volume of one point of the grid that x, y and z belong to. The
         # spacing the laser was built with is only right for that grid.
@@ -1946,7 +1987,14 @@ class LaserBeam:
         # The sum of a product of profiles is the product of their sums. Each profile
         # is divided by its own, which stays finite for a beam that is far away
         power_density = self.beam_power[self.time_step] / voxel_volume
-        along_yz = (along_y / in_y) * (along_z / in_z)
+        along_z = along_z / in_z
+        if column is not None:
+            share, depth = column
+            z_offset = z[:1, :1, :] - self.z_pos[self.time_step]
+            along_column = cp.exp(-2 * z_offset**2 / depth**2)
+            along_column = along_column / along_column.sum()
+            along_z = (1 - share) * along_z + share * along_column
+        along_yz = (along_y / in_y) * along_z
         return power_density * (along_x / in_x) * along_yz
 
     def plot_1d_beam_shape(self, direction="x"):

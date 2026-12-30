@@ -29,7 +29,7 @@ that at which the intensity of the beam is 1/e^2 of that in the middle. They cal
 conduction below 1.4, a transition up to 6, and a keyhole above. Their settings were 100
 to 520 W, 0.3 to 1.2 m/s and radii of 44 to 70 um on bare plates, with keyhole numbers up
 to 38. The absorptivity in the number is not a constant: by their equation 6 it rises with
-the power and stays below 0.7.
+the power and stays below 0.7, and in their measurements it is 0.12 to 0.67.
 
 The heat sources that use this take one absorptivity for all scans, and let the heat fade
 with depth as half of a Gaussian that is down to 1/e^2 at the depth of the law. For them
@@ -114,7 +114,14 @@ def check_column_share(share):
 
 
 def get_column_depths(
-    powers, speeds, share, beam_depth, *properties, is_round=True, stacklevel=2
+    powers,
+    speeds,
+    share,
+    beam_depth,
+    *properties,
+    is_round=True,
+    stacklevel=2,
+    depth_name="beam_depth",
 ):
     """
     How deep the column of heat of each scan goes, in m: to the depth of the law, but at
@@ -127,6 +134,7 @@ def get_column_depths(
     powers are those that the metal absorbs, and properties are the last four parameters
     of ``get_keyhole_number``. is_round is False for a beam that is not a round Gaussian,
     for which the law was not measured: the warning then does not advise to use it.
+    depth_name is what the user knows beam_depth as.
     """
     powers, speeds = np.asarray(powers, dtype=float), np.asarray(speeds, dtype=float)
     moves = speeds > 0
@@ -136,7 +144,8 @@ def get_column_depths(
         if np.any(~moves & (powers > 0)):
             raise ValueError(
                 "The depth of the column is known only for a laser that moves, and in at "
-                "least one scan it stands still. Use column_share=0 and a beam_depth."
+                "least one scan it stands still. Use column_share=0 "
+                f"and set {depth_name}."
             )
         numbers = get_keyhole_number(powers, speeds, *properties)
         _check_range(numbers[powers > 0], stacklevel)
@@ -147,16 +156,17 @@ def get_column_depths(
     depths = get_keyhole_depth(powers, speeds, *properties)
     is_deep = moves & (numbers > _KEYHOLE) & (depths > beam_depth)
     if np.any(is_deep):
-        depth = f"{depths[is_deep].max() * 1e6:.0f} um or more ends this warning."
+        depth = np.ceil(depths[is_deep].max() * 1e6)
+        depth = f"{depth:.0f} um or more ends this warning."
         advice = (
-            "Set column_share to send a part of the heat down the keyhole. If beam_depth "
-            f"is meant to stand in for the keyhole, a depth of {depth}"
+            "Set column_share to send a part of the heat down the keyhole. If "
+            f"{depth_name} is meant to stand in for the keyhole, a depth of {depth}"
         )
         if not is_round:
             advice = (
                 "These numbers are those of a round Gaussian beam of the same size, and "
-                "for this beam_shape only a rough guide. Set beam_depth from a "
-                f"measurement of this beam; a depth of {depth}"
+                "for this beam_shape only a rough guide. "
+                f"Set {depth_name} from a measurement of this beam; a depth of {depth}"
             )
         warnings.warn(
             f"With these settings the laser digs a keyhole in {is_deep.sum()} of "

@@ -139,12 +139,14 @@ def test_warns_where_the_law_does_not_hold():
         next(get_source(slow).get_temperatures(material))
 
 
-@pytest.mark.parametrize("margin", [0.0, 1e-4])
-def test_warns_when_a_thin_margin_loses_the_heat_of_the_column(monkeypatch, margin):
+@pytest.mark.parametrize("share, margin", [(1.0, 0.0), (0.5, 0.0), (1.0, 1e-4)])
+def test_warns_when_a_thin_margin_loses_the_heat_of_the_column(
+    monkeypatch, share, margin
+):
     material = Material([30, 20, 11], spacing=[SPACING] * 3)
     top = 10 * SPACING
     path = track([8e-5, 7e-5, top], [1.4e-4, 7e-5, top], 300.0)
-    source = get_source(path, 1.0, margin=margin)
+    source = get_source(path, share, margin=margin)
     bodies = watch_body(monkeypatch, source)
     with pytest.warns(UserWarning, match="goes in below the body and is lost") as caught:
         times, _ = get_all(source, material)
@@ -161,6 +163,17 @@ def test_the_default_margin_holds_a_column_deeper_than_the_heat_spreads(monkeypa
     times, _ = get_all(source, material)
     given = 0.7 * 300.0 * times[-1]
     np.testing.assert_allclose(bodies[0].get_total_heat(), given, rtol=1e-3)
+
+
+@pytest.mark.parametrize("radius", [25e-6, 30e-6, 34e-6, 37e-6])
+def test_the_depth_that_the_warning_names_ends_it(radius):
+    scan = [70.0], [1.0], 0.0
+    with pytest.warns(UserWarning) as caught:
+        get_column_depths(*scan, 1e-5, radius, *METAL)
+    named = float(str(caught[0].message).split("a depth of ")[1].split(" um")[0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        get_column_depths(*scan, named * 1e-6, radius, *METAL)
 
 
 def test_refuses_a_column_that_makes_no_sense():

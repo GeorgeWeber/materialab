@@ -551,6 +551,31 @@ def test_a_part_of_your_own_gets_short_steps_and_the_liquid():
     np.testing.assert_allclose(new.extract("capture_time"), 0.6)
 
 
+def test_a_point_that_appears_has_its_temperature_in_every_piece_of_the_step():
+    class Watch(Rule):
+        def longest_step(self, state, step):
+            return 0.3
+
+        def advance(self, state, step):
+            inside = state.grain.reshape(8, 5, 5)[2:-2, 2, 2] >= 0
+            both = step.before, step.temperature
+            steps.append([each.reshape(8, 5, 5)[2:-2, 2, 2] for each in both])
+            assert inside.tolist() == [True, True, True, False]
+
+    steps = []
+    # The second point appears, the last one goes away, and the others change
+    before, after = [1000.0, np.nan, 1500.0, 1200.0], [1100.0, 900.0, 1400.0, np.nan]
+    HotSwap(recorded([0, 1], before, after), LIQUIDUS, coarsening=Watch()).run(
+        grains([4, 1, 1], 4)
+    )
+    assert len(steps) == 4
+    for number, (at_start, at_end) in enumerate(steps):
+        end = min(0.3 * (number + 1), 1.0)
+        for temperature, time in ((at_start, 0.3 * number), (at_end, end)):
+            expected = [1000 + 100 * time, 900.0, 1500 - 100 * time]
+            np.testing.assert_allclose(temperature[:3], expected, rtol=1e-12)
+
+
 def test_recorded_history_gives_the_same_grains_as_the_live_source():
     material = grains([24, 20, 12], 30)
     times, temperatures = zip(*rosenthal().get_temperatures(material))

@@ -20,6 +20,8 @@ from materialite.hot_swap.driver import LIQUID, RIM, Rule, to_host
 from materialite.material import Material
 from materialite.tensor import Orientation
 
+_NUMBER = re.compile(r"\d+(?:\.\d+)?(?:e[+-]?\d+)?")
+
 
 class AutomatonSolidification(Rule):
     """
@@ -47,16 +49,17 @@ class AutomatonSolidification(Rule):
     - A growth can end later than the time at which it is run, so a ``capture_time`` can
       be later than the last time of the source.
     - The model runs on the CPU, also with ``device="gpu"``. The melt is then copied
-      each time that it runs. Of its warnings, only the first of each kind is shown.
+      each time that it runs. Its warnings are shown at the end: each kind once, with
+      how often it came and the largest numbers.
     - Where a powder point, with a ``solid`` of 0, gets hot, it stays powder. No part of
-      Hot Swap melts it. ``SolidificationConditions`` does, and sets ``solid`` to 1.
+      Hot Swap melts it. ``SolidificationModel`` does, and sets ``solid`` to 1.
     - Boundaries depend on the grid, and nucleation has limits of its own: see
       ``SolidificationModel``.
 
     For one melt under a laser, the grains are those of ``SolidificationConditions`` and
     ``SolidificationModel`` called by themselves. They differ from that in these cases.
-    For scale, a ``step_fraction`` of 0.19 in place of 0.2 alone puts 10 to 15 % of the
-    melted points in another grain.
+    For scale, a ``step_fraction`` of 0.19 in place of 0.2 alone puts 10 to 16 % of the
+    melted points of three tracks in another grain, and 4 to 5 % of those of one track.
 
     - **Tracks that overlap.** Called once for several tracks, the model only grows the
       last melting of each point, from the grains before the first track. Here each
@@ -66,8 +69,9 @@ class AutomatonSolidification(Rule):
     - **A melt pool that never vanishes.** The rule then runs the model many times, on
       the part that has cooled by then, which grows without the metal that cools later.
       In tests with three tracks and 17 to 38 runs of the model, 31 to 47 % of the
-      melted points were in another grain than after one call. With 17 and 19 runs, the
-      number of grains was the same to within 2 %.
+      melted points were in another grain than after one call. The number of
+      grains was the same to within 2 % with 17 and 19 runs. With 38 it was 171 against
+      179 in one test and 189 against 190 in another.
     - **Ties.** The model gets a block with the melt and one layer of points around it.
       Where envelopes reach a point equally deep, round-off picks the grain, and that
       depends on where the block starts. In tests it changed 0 to 2 % of the melted
@@ -87,7 +91,7 @@ class AutomatonSolidification(Rule):
         self._liquidus_time = xp.full(len(state.grain), np.nan)
         self._cooling_rate = xp.full(len(state.grain), np.nan)
         self._has_new = False
-        self._warned = set()
+        self._warnings = {}
 
     def advance(self, state, step):
         xp, liquidus = state.xp, state.liquidus_temperature
@@ -121,6 +125,22 @@ class AutomatonSolidification(Rule):
     def finish(self, state):
         if self._has_new:
             self._grow(state)
+        self._show_warnings()
+
+    def _show_warnings(self):
+        """Each kind once, as the runs of the model say the same with other numbers."""
+        for alike in self._warnings.values():
+            worst = max(alike, key=_get_numbers)
+            message = str(worst.message)
+            if len(alike) > 1:
+                message += (
+                    f" (The model said this {len(alike)} times. This is the one with "
+                    "the largest numbers.)"
+                )
+            # An empty registry, so that a second simulation says it again
+            warnings.warn_explicit(
+                message, worst.category, worst.filename, worst.lineno, registry={}
+            )
 
     def _grow(self, state):
         """Run the model on the metal that has cooled, and on what is around it."""
@@ -166,12 +186,9 @@ class AutomatonSolidification(Rule):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             new = model(material)
-        # Each run of the model may say the same with other numbers. Once is enough
         for warning in caught:
-            kind = re.sub(r"\d[\d.e+-]*", "", str(warning.message))
-            if kind not in self._warned:
-                self._warned.add(kind)
-                warnings.warn(warning.message, warning.category, stacklevel=2)
+            kind = warning.category, _NUMBER.sub("", str(warning.message))
+            self._warnings.setdefault(kind, []).append(warning)
 
         grown = np.asarray(new.extract("grain"))
         capture_time = np.asarray(new.extract("capture_time"))
@@ -185,3 +202,7 @@ class AutomatonSolidification(Rule):
         state.grain[points] = xp.asarray(grown[froze])
         state.capture_time[points] = xp.asarray(capture_time[froze])
         self._liquidus_time[points] = np.nan
+
+
+def _get_numbers(warning):
+    return [float(number) for number in _NUMBER.findall(str(warning.message))]

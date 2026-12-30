@@ -79,8 +79,8 @@ class FiniteDifferenceTemperature:
     temperature.
 
     The gaps between points are those of the Material inside of it. Outside of it, each
-    is 1.3 times as long as the one before, so a wide margin costs little. Heat of a beam
-    that falls beside a narrow body is lost.
+    is 1.3 times as long as the one before, so a wide margin costs little. Heat of a
+    beam that falls beside a narrow body is lost.
 
     Against the exact solution for a moving beam without latent heat, the peak was off
     by this much. The melt had the right size to within 1.4 % in all of these cases.

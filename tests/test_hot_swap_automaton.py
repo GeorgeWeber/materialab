@@ -9,6 +9,8 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+import warnings
+
 import numpy as np
 import pytest
 from materialite.hot_swap import (
@@ -131,24 +133,44 @@ def test_metal_that_melts_again_and_stays_liquid_gets_the_grain_in_between():
     np.testing.assert_array_equal(is_known, z[column] < 4)
 
 
-@pytest.mark.filterwarnings("always:A grain tilted by 20 degrees")
-def test_the_model_warns_once_however_often_it_runs(recwarn, monkeypatch):
-    runs = []
-    run = SolidificationModel.run
-    monkeypatch.setattr(
-        SolidificationModel, "run", lambda *args: runs.append(1) or run(*args)
-    )
+def test_each_warning_of_the_model_shows_once_with_its_largest_numbers():
     material = grains([16, 16, 16], 20)
-    left, z = material.extract("x_id") < 8, material.extract("z_id")
-    # The second melt has another gradient, so that the numbers in the warning differ
-    hot = np.where(left, 1700.0 + 5 * z, 1400.0), np.where(left, 1400.0, 1700.0 + 9 * z)
-    source = recorded([0, 1e-3, 2e-3, 3e-3], hot[0], 1400.0, hot[1], 1400.0)
+    x, z = material.extract("x_id"), material.extract("z_id")
+    # Three melts of 3, 8 and 2 layers, with a time between them in which all is solid
+    hot = [
+        np.where((x >= low) & (x < high), 1700.0 + 5 * z, 1400.0)
+        for low, high in ((0, 3), (4, 12), (13, 15))
+    ]
+    source = recorded(
+        1e-3 * np.arange(6), hot[0], 1400.0, hot[1], 1400.0, hot[2], 1400.0
+    )
+
     simulate = HotSwap(source, LIQUIDUS, automaton())
-    for number in (1, 2):
+    for _ in range(2):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("default")
+            simulate(material)
+        messages = [str(w.message) for w in caught]
+        assert len(messages) == 1
+        assert "A grain tilted" in messages[0] and "3 times" in messages[0]
+
+    # Of a law, each time that the model asks it
+    sizes = []
+
+    def speed(undercooling):
+        sizes.append(np.size(undercooling))
+        warnings.warn(f"{sizes[-1]} points are above the end of the law.")
+        return tip_speed(undercooling)
+
+    simulate = HotSwap(
+        source, LIQUIDUS, AutomatonSolidification(SolidificationModel(speed))
+    )
+    with pytest.warns(UserWarning) as caught:
         simulate(material)
-        assert len(runs) == 2 * number
-        tilted = [w for w in recwarn if "A grain tilted" in str(w.message)]
-        assert len(tilted) == number
+    messages = [str(w.message) for w in caught if "end of the law" in str(w.message)]
+    assert len(messages) == 1 and len(set(sizes)) > 3
+    assert messages[0].startswith(f"{max(sizes)} points")
+    assert f"{len(sizes)} times" in messages[0]
 
 
 def test_liquid_that_no_grain_reaches_keeps_its_grain():

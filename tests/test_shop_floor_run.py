@@ -196,6 +196,16 @@ def test_run_keeps_results_and_unchanged_steps(worker, tmp_path):
     assert len(runs.list()) == 2 and list(tmp_path.iterdir()) == [tmp_path / "runs"]
 
 
+def test_texture_is_that_of_the_melted_metal(worker, tmp_path):
+    runs = Runs(tmp_path)
+    result, _ = calculate(worker, runs, recipe(FLAT, PLATE, ("hot_swap", {})))
+    block, plate, melted = result["steps"]
+    assert block["texture"] is None and plate["texture"]["grains"] == 60
+    assert melted["texture"]["of"] == "the metal that melted"
+    count = next(n["value"] for n in melted["numbers"] if n["label"].startswith("Grains"))  # fmt: skip
+    assert melted["texture"]["grains"] == count < 60
+
+
 HALF = {"low": [0.0, 0.0, 50.0]}
 MOVED = {"offset": [500.0, -300.0, 70.0]}
 
@@ -337,6 +347,7 @@ def test_example_from_start_to_script(app):
     shown = app.state.shown
     assert shown["status"] == "done" and shown["changed"] == ""
     assert "<svg" in shown["chart"]
+    assert len(shown["texture"]["figures"]) == 3 and "whole block" in shown["texture"]["words"]
     assert app.state.field == "stress" and app.state.key["unit"] == "MPa"
     assert [s["status"] for s in app.state.steps] == ["done"] * 3
     app.show_script()

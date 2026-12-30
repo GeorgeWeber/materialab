@@ -187,6 +187,7 @@ class Step:
         ""  # axis across which the result is cut in half at first, if what matters is inside
     )
     note: str = ""
+    froze: str = ""  # field that has a number where metal froze: the texture is that of these voxels
 
     def setting(self, name):
         for s in self.settings:

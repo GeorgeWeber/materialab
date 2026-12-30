@@ -17,6 +17,10 @@ References
 .. [1] T. M. Rodgers et al., "Simulation of powder bed metal additive manufacturing
    microstructures with coupled finite difference-Monte Carlo method", Additive
    Manufacturing 41, 101953, 2021.
+.. [2] J. D. Pribe et al., "A process-structure-property simulation framework for
+   quantifying uncertainty in additive manufacturing: application to fatigue in
+   Ti-6Al-4V", Integrating Materials and Manufacturing Innovation, 2023,
+   doi 10.1007/s40192-023-00303-9.
 """
 
 import numpy as np
@@ -65,7 +69,19 @@ class RodgersSolidification(Rule):
     statistics as those of ``ConvolutionMicrostructureGPUModel`` with its default
     texture setting: in 48 pairs of runs, the number of connected pieces of grain,
     stray points included, differed by 0.6 %, within the scatter. The rule was checked
-    against that model, not against the numbers in the paper.
+    against that model and against the description in Pribe et al. [2]_, who follow
+    Rodgers et al., and not against Rodgers et al. itself. Pribe et al. differ in two
+    ways:
+
+    - They add up the distance from when a point cools through the liquidus. Here it
+      counts only beside solid, as in ``ConvolutionMicrostructureGPUModel``. For a laser
+      track that gave the same grains. In directional solidification at 0.1 m/s and
+      1e6 K/m, with a growth law that gives 52 K, counting from the liquidus gives a
+      front at 48, 43 and 38 K for a spacing of 5, 2.5 and 1.25 micrometres. Here it is
+      at 54, 53 and 52 K.
+    - They use three smoothing sweeps. With ``smoothing=3`` in place of 1, and
+      otherwise the defaults, 12 runs of a short track had 9 stray points in place of
+      33, and 87 grains in place of 91.
 
     A growth law that rises without end makes steps very short where metal is quenched.
     """

@@ -1591,6 +1591,9 @@ class Material:
         """
         Export material data to VTK format file.
 
+        The file is a legacy VTK file with binary data (big-endian doubles), so that
+        every value, NaN and infinity included, is read back as it is in the Material.
+
         Parameters
         ----------
         output : str, default "fields.vtk"
@@ -1608,32 +1611,34 @@ class Material:
         # A single layer given by its sizes has no spacing and keeps a thickness of 1
         spacing = np.where(self.spacing > 0, self.spacing, 1.0)
         origin = self.origin - spacing / 2
-        output_text = (
+        header = (
             "# vtk DataFile Version 2.0\n"
             + "Material Export\n"
-            + "ASCII\n"
+            + "BINARY\n"
             + "DATASET STRUCTURED_POINTS\n"
             + f"DIMENSIONS {self.dimensions[0] + 1} {self.dimensions[1] + 1} {self.dimensions[2] + 1}\n"
             + f"SPACING {spacing[0]} {spacing[1]} {spacing[2]}\n"
             + f"ORIGIN {origin[0]} {origin[1]} {origin[2]}\n"
             + f"CELL_DATA {len(fields)}\n"
         )
+        contents = [header.encode("ascii")]
 
         for label in fields.columns:
             try:
-                values = fields[label].astype(float)
+                values = fields[label].to_numpy().astype(float)
             except (TypeError, ValueError):
                 warnings.warn(f"{label} is not numeric and was not exported to VTK")
                 continue
-            output_text += (
-                f"SCALARS {label} float\n"
-                + "LOOKUP_TABLE default\n"
-                + "\n".join(map(str, values))
-                + "\n"
-            )
+            # Binary data of a legacy VTK file are big-endian. Written as text, a NaN
+            # is not read back by every VTK.
+            contents += [
+                f"SCALARS {label} double\nLOOKUP_TABLE default\n".encode("ascii"),
+                values.astype(">f8").tobytes(),
+                b"\n",
+            ]
 
-        with open(output, "w") as output_file:
-            output_file.write(output_text)
+        with open(output, "wb") as output_file:
+            output_file.write(b"".join(contents))
 
     def export_to_evpfft(
         self,

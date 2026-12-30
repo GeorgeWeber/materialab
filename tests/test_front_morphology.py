@@ -52,6 +52,28 @@ def make_material(speeds, gradients, liquidus_times=None):
     )
 
 
+def scan(num_x, *tracks):
+    """SolidificationConditions after tracks along x: start, end, speed and delay."""
+    spacing = 10.0e-6
+    material = Material(dimensions=[num_x, 13, 8], spacing=[spacing] * 3)
+    y, top = 6 * spacing, 7 * spacing
+    segments = [
+        {
+            "start": [start, y, top],
+            "end": [end, y, top],
+            "velocity": speed,
+            "power": 150.0,
+            "time_delay": delay,
+        }
+        for start, end, speed, delay in tracks
+    ]
+    source = RosenthalTemperature(LaserPath.from_segments(segments), 5.0e-6)
+    conditions = SolidificationConditions(source, liquidus_temperature=1609.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return conditions(material)
+
+
 def test_points_are_labeled_by_their_speed_against_the_two_limits():
     # The slow limit is 1e-10 m^2/(K s) times 1e6 K/m, or 1e-4 m/s. The fast one 0.2
     # the growth law ends, above 0.3 dendrites end and above 1.5 m/s a planar front
@@ -133,21 +155,9 @@ def test_labels_of_a_track_that_ends_and_is_scanned_again_are_those_of_its_speed
     # The first track ends inside the Material, so that points freeze in a jump.
     # The second runs back over it and on. Every point with a speed for its last
     # solidification has a label
-    spacing = 10.0e-6
-    material = Material(dimensions=[30, 13, 8], spacing=[spacing] * 3)
-    top = 7 * spacing
-    segments = [
-        {"start": [-1.0e-3, 60.0e-6, top], "end": [0.2e-3, 60.0e-6, top]},
-        {"start": [1.5e-3, 60.0e-6, top], "end": [-1.0e-3, 60.0e-6, top]},
-    ]
-    for segment in segments:
-        segment |= {"velocity": 0.5, "power": 150.0, "time_delay": 1.0e-3}
-    source = RosenthalTemperature(LaserPath.from_segments(segments), 5.0e-6)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        conditions = SolidificationConditions(source, liquidus_temperature=1609.0)(
-            material
-        )
+    conditions = scan(
+        30, (-1.0e-3, 0.2e-3, 0.5, 1.0e-3), (1.5e-3, -1.0e-3, 0.5, 1.0e-3)
+    )
     kind = np.asarray(FrontMorphology(1.0e-10, 0.3)(conditions).extract("front_kind"))
     times = np.asarray(conditions.extract("liquidus_time").components)
     twice = np.asarray(conditions.extract("melt_count")) == 2
@@ -160,29 +170,10 @@ def test_labels_of_a_track_that_ends_and_is_scanned_again_are_those_of_its_speed
 
 def test_label_is_that_of_the_last_solidification():
     # A fast track, and then a slow one along the same line that melts deeper
-    spacing = 10.0e-6
-    material = Material(dimensions=[24, 13, 8], spacing=[spacing] * 3)
-    top = 7 * spacing
-
-    def track(velocity, delay=0.0):
-        return {
-            "start": [-1.0e-3, 60.0e-6, top],
-            "end": [1.5e-3, 60.0e-6, top],
-            "velocity": velocity,
-            "power": 150.0,
-            "time_delay": delay,
-        }
-
-    def get_kinds(segments):
-        source = RosenthalTemperature(LaserPath.from_segments(segments), 5.0e-6)
-        conditions = SolidificationConditions(source, liquidus_temperature=1609.0)
-        result = FrontMorphology(1.0e-10, 0.3)(conditions(material))
-        return np.asarray(result.extract("front_kind"))
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        first = get_kinds([track(1.0)])
-        both = get_kinds([track(1.0), track(0.25, delay=1.0e-3)])
+    fast, slow = (-1.0e-3, 1.5e-3, 1.0, 0.0), (-1.0e-3, 1.5e-3, 0.25, 1.0e-3)
+    model = FrontMorphology(1.0e-10, 0.3)
+    first = np.asarray(model(scan(24, fast)).extract("front_kind"))
+    both = np.asarray(model(scan(24, fast, slow)).extract("front_kind"))
     assert np.sum(first == PAST_LAW) > 20
     # No front of the second track is faster than its 0.25 m/s
     assert np.all(both[first != NOT_MELTED] == DENDRITIC)
@@ -345,7 +336,7 @@ def test_upper_limits_out_of_order_are_refused(limits):
 def test_planar_limit_is_found_more_finely_than_its_first_grid():
     # The first grid has steps of 0.6 % in speed
     alloy = ALLOYS["Ni-5Nb"]
-    for drag in (None, 0.0, 0.3):
+    for drag in (24.0 / 35.0, 0.0, 0.3):
         limit = get_planar_limit(alloy, drag)
         at_limit = get_planar_front_temperature(alloy, limit, drag)
         for factor in (0.9995, 1.0005):

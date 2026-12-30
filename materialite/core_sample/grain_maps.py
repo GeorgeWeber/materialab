@@ -171,17 +171,47 @@ class GrainMaps(Model):
     **Errors.** All forms have an error that differs from box to box and one from row to
     row, both from the likelihood of the data. If the errors on unseen boxes are larger
     than predicted, all of them are made larger by the same factor.
+
+    **How well it works.** 46 boxes of In718 in six builds, from 150 W at 0.5 m/s to 370 W
+    at 1.6 m/s, with blocks, walls, a wedge and pins, and site densities from 1.2e14 to
+    1e15. Each build was predicted from the other five, which also chose the form. The
+    errors, as in ``scores``:
+
+    ==========  ============  ====  =========  ======  ======
+    Quantity    density only  tilt  power law  linear  smooth
+    ==========  ============  ====  =========  ======  ======
+    width       0.09          0.08  0.08       0.09    0.08
+    elongation  0.16          0.08  0.16       0.09    0.08
+    texture     0.19          0.12  0.19       0.12    0.11
+    ==========  ============  ====  =========  ======  ======
+
+    So the width hangs on the site density and hardly on the place in a part. The shape and
+    the texture follow the tilt of the gradient: the closer it is to the build direction,
+    the longer the grains and the stronger the texture. The gradient and the speed of the
+    front do not help there. A straight line in the tilt is enough for the shape, and the
+    smooth form is only a little better for the texture. Growing the grains of a box again
+    with another seed changes the three by about 0.06, 0.03 and 0.05.
+
+    These errors are against simulated boxes and not against measured grains. The widths
+    depend on the growth law and the nucleation of the ``SolidificationModel``, which need
+    calibration. Without it, use the maps to compare places.
     """
 
     def __init__(self, grains, site_density, forms=None):
         if not 0 < site_density < np.inf:
             raise ValueError("The site density must be above zero.")
-        missing = {"build", "box", "site_density", *CONDITIONS, *QUANTITIES} - set(grains)
+        missing = {"build", "box", "site_density", *CONDITIONS, *QUANTITIES} - set(
+            grains
+        )
         if missing:
-            raise ValueError(f"The table of grains has no {', '.join(sorted(missing))}.")
+            raise ValueError(
+                f"The table of grains has no {', '.join(sorted(missing))}."
+            )
         forms = dict(forms or {})
         if not set(forms) <= set(QUANTITIES) or not set(forms.values()) <= set(FORMS):
-            raise ValueError(f"forms must give one of {FORMS} for each of {QUANTITIES}.")
+            raise ValueError(
+                f"forms must give one of {FORMS} for each of {QUANTITIES}."
+            )
         grains = self._leave_out_unsettled(grains)
         low, high = grains["site_density"].min(), grains["site_density"].max()
         if not low * 0.999 <= site_density <= high * 1.001:
@@ -228,7 +258,9 @@ class GrainMaps(Model):
             values = _transform(name, self._table[name].to_numpy(dtype=float))
             best = None
             for form in [forms[name]] if name in forms else FORMS:
-                fit = _Fit(self._get_inputs(self._table, form), values, self._boxes, form)
+                fit = _Fit(
+                    self._get_inputs(self._table, form), values, self._boxes, form
+                )
                 error, factor = self._test(fit, values)
                 scores.append({"quantity": name, "form": form, "error": error})
                 if best is None or error < 0.95 * best[0]:
@@ -325,14 +357,14 @@ class GrainMaps(Model):
             np.exp(np.interp(np.log(width), np.log(widths)[order], np.log(densities)[order]))
         )  # fmt: skip
 
-    def next_spots(self, material, number=1, layers=(4, 4, 3), seed=0):
+    def next_spots(self, material, number=1, width=280e-6, layers=(4, 4, 3), seed=0):
         """
         The spots of a part at which more boxes would help the maps most.
 
         Each is the one after which the errors of the maps are smallest on average over
         the part, in all three quantities, with the ones before it already there. The
         errors are those of the ``linear`` form for all quantities, so that the boxes also
-        cover conditions that the maps do not depend on so far.
+        cover conditions that the maps do not depend on so far. The boxes do not overlap.
 
         Parameters
         ----------
@@ -340,6 +372,8 @@ class GrainMaps(Model):
             The part with the fields of ``ThermalMap``.
         number : int, default 1
             How many spots.
+        width : float, default 280e-6
+            Width of the boxes in m.
         layers : tuple of int, default (4, 4, 3)
             Layers of the boxes, as for ``simulate_heat``.
         seed : int, default 0
@@ -366,14 +400,19 @@ class GrainMaps(Model):
             fit = _Fit(table, known, self._boxes, "linear")
             gains.append(fit.get_covariances(*inputs))
         chosen = []
+        is_free = np.ones(len(spots), dtype=bool)
+        size = np.array([width, width, sum(layers) * material.spacing[2]])
         for _ in range(number):
+            if not is_free.any():
+                raise ValueError(f"There is only room for {len(chosen)} boxes.")
             total = 0
             for between, across, own in gains:
                 gain = across**2 / (np.diag(between) + own)[:, None]
                 total = total + gain.mean(axis=1)
-            total[chosen] = -1
-            best = int(np.argmax(total))
+            best = int(np.argmax(np.where(is_free, total, -np.inf)))
             chosen.append(best)
+            apart = np.abs(positions[spots] - positions[spots[best]])
+            is_free &= np.any(apart > size * (1 - 1e-9), axis=1)
             for n, (between, across, own) in enumerate(gains):
                 share = between[:, best] / (between[best, best] + own)
                 gains[n] = (

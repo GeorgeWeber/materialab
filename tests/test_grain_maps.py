@@ -98,7 +98,9 @@ def test_maps_give_the_rule_behind_the_boxes(maps):
 
     width, elongation, texture = get_truth(read_conditions(part), 3e14)
     np.testing.assert_allclose(result.extract("grain_width"), width, rtol=0.05)
-    np.testing.assert_allclose(result.extract("grain_elongation"), elongation, rtol=0.05)
+    np.testing.assert_allclose(
+        result.extract("grain_elongation"), elongation, rtol=0.05
+    )
     np.testing.assert_allclose(result.extract("grain_texture"), texture, atol=0.05)
     np.testing.assert_array_equal(result.extract("grain_site_density"), 3e14)
     np.testing.assert_array_equal(result.extract("is_like_boxes"), 1)
@@ -121,7 +123,10 @@ def test_a_curved_rule_needs_the_smooth_form():
     table = make_table(builds=5, boxes=12, curved=True)
     maps = GrainMaps(table, 3e14)
     assert maps.forms["texture"] == "smooth"
-    assert maps.scores.loc["texture", "smooth"] < 0.4 * maps.scores.loc["texture", "linear"]
+    assert (
+        maps.scores.loc["texture", "smooth"]
+        < 0.4 * maps.scores.loc["texture", "linear"]
+    )
 
 
 def test_forms_can_be_chosen():
@@ -218,11 +223,15 @@ def test_next_spots_are_where_boxes_are_missing():
     table = table[table["log_gradient"] < middle[0]]
     maps = GrainMaps(table, 3e14)
     part = make_part()
-    first = maps.next_spots(part, 1, layers=(2, 2, 2))
-    spots = maps.next_spots(part, 3, layers=(2, 2, 2))
+    first = maps.next_spots(part, 1, 2e-4, (2, 2, 2))
+    spots = maps.next_spots(part, 3, 2e-4, (2, 2, 2))
     np.testing.assert_array_equal(first[0], spots[0])
     assert spots[0, 0] > 4e-4
-    assert len(np.unique(spots, axis=0)) == 3
+    for a, b in ((0, 1), (0, 2), (1, 2)):
+        apart = np.abs(spots[a] - spots[b])
+        assert np.any(apart > 0.999 * np.array([2e-4, 2e-4, 2.4e-4]))
+    with pytest.raises(ValueError, match="only room for"):
+        maps.next_spots(part, 20, 5e-4, (2, 2, 2))
     layer = np.rint(spots[:, 2] / SPACING[2] - 0.5)
     assert np.all((layer >= 2) & (layer <= 6))
 
@@ -255,7 +264,9 @@ def test_a_box_at_the_next_spot_helps_more_than_most():
     layers = 0, 1, 0
     best = get_error(maps.next_spots(part, 1, layers=layers)[0])
     random = np.random.default_rng(3)
-    others = [get_error(np.asarray(positions)[n]) for n in random.integers(1440, size=40)]
+    others = [
+        get_error(np.asarray(positions)[n]) for n in random.integers(1440, size=40)
+    ]
     assert best < np.percentile(others, 10)
 
 

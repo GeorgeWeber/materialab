@@ -140,9 +140,7 @@ def pick_spots(part, number, layers=(4, 4, 3), taken=()):
     for place in np.reshape(taken, (-1, 3)):
         old = values[_find_point(part, place)]
         if np.all(np.isfinite(old)):
-            distance = np.minimum(
-                distance, np.sum((values[spots] - old) ** 2, axis=1)
-            )
+            distance = np.minimum(distance, np.sum((values[spots] - old) ** 2, axis=1))
     chosen = []
     if np.all(np.isinf(distance)):
         middle = np.median(values[known & has_room], axis=0)
@@ -156,7 +154,9 @@ def pick_spots(part, number, layers=(4, 4, 3), taken=()):
     return positions[spots[chosen]]
 
 
-def simulate_heat(part, thermal_map, spots, width=280e-6, layers=(4, 4, 3), spacing=3.3e-6):
+def simulate_heat(
+    part, thermal_map, spots, width=280e-6, layers=(4, 4, 3), spacing=3.4e-6
+):
     """
     Boxes at spots of a part, with the times at which their points freeze.
 
@@ -182,9 +182,9 @@ def simulate_heat(part, thermal_map, spots, width=280e-6, layers=(4, 4, 3), spac
         lose the memory of the grains that they started from, those that are measured,
         and those that melt the measured ones again. The spot is in a measured layer, with
         as many of them below it as above, or one less.
-    spacing : float, default 3.3e-6
-        Distance in m between the points of the boxes. It is changed a little so that a
-        layer is a whole number of points high.
+    spacing : float, default 3.4e-6
+        Distance in m between the points of the boxes. It is made a little smaller, so that
+        a layer is a whole number of points high.
 
     Returns
     -------
@@ -654,7 +654,9 @@ class _Watcher:
         if len(hot[0]):
             window = np.array(
                 [
-                    np.searchsorted(curve[0], [ids.min() - _MARGIN - 1, ids.max() + _MARGIN])  # fmt: skip
+                    np.searchsorted(
+                        curve[0], [ids.min() - _MARGIN - 1, ids.max() + _MARGIN]
+                    )  # fmt: skip
                     for ids, curve in zip(hot, self._curves)
                 ]
             )

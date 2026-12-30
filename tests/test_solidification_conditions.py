@@ -763,6 +763,17 @@ def test_conditions_are_the_same_without_the_points_that_stay_cold(scans, use_gp
         assert_array_equal(getattr(a, "components", a), getattr(b, "components", b))
 
 
+def test_temperature_in_blocks_is_that_of_all_points_at_once(monkeypatch):
+    material, source = block(), scan_block("slanted")
+    found = list(source.get_temperatures(material))
+    # Blocks of another size, and one block for all
+    for size in (1000, material.num_points):
+        monkeypatch.setattr(solidification_conditions, "_BLOCK", size)
+        for (time, a), (same_time, b) in zip(found, source.get_temperatures(material)):
+            assert time == same_time
+            assert_array_equal(a, b)
+
+
 def random_scans(seed):
     """A small Material and a source with a few scans in any direction."""
     rng = np.random.default_rng(seed)

@@ -275,6 +275,18 @@ class RosenthalTemperature:
 
     def _get_temperature(self, points, scan, time, tolerance):
         """Temperature of each point at one time, or at a time for each point."""
+        num_points = points.shape[1]
+        if self.use_gpu or np.ndim(time) or num_points <= _BLOCK:
+            return self._work_out_temperature(points, scan, time, tolerance)
+        temperature = np.empty(num_points)
+        for i in range(0, num_points, _BLOCK):
+            block = slice(i, i + _BLOCK)
+            temperature[block] = self._work_out_temperature(
+                points[:, block], scan, time, tolerance
+            )
+        return temperature
+
+    def _work_out_temperature(self, points, scan, time, tolerance):
         xp = _get_array_module(self.use_gpu)
         path = self.laser_path
         start, end = path.start_positions[scan], path.end_positions[scan]

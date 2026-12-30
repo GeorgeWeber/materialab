@@ -15,11 +15,13 @@ runs/2026-12-22 14.05.33 Pull test/
     recipe.json  script.py  result.json  log.txt  arrays/
 """
 
+import functools
 import json
 import multiprocessing
 import re
 import shutil
 import stat
+import sys
 import time
 from pathlib import Path
 
@@ -40,6 +42,7 @@ class Worker:
         self.pipe, other = self._context.Pipe()
         self.process = self._context.Process(target=main, args=(other,), daemon=True, name="shop-floor-worker")  # fmt: skip
         self.process.start()
+        _end_with_this_program(self.process)
         other.close()
         self.ready, self.busy = False, None
 
@@ -86,6 +89,44 @@ class Worker:
 
     def leave(self):
         self._end()
+
+
+def _end_with_this_program(process):
+    """
+    Lets Windows end the process when this program is gone, however that ended.
+
+    The process also watches for that itself. But if it is told to end while it still loads
+    libraries, as `kill` of Git Bash does, it can get stuck half-way and stay behind for good.
+    """
+    job = _job()
+    if job:
+        import ctypes
+        from ctypes import wintypes
+
+        assign = ctypes.WinDLL("kernel32").AssignProcessToJobObject
+        assign.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        assign(job, process.sentinel)
+
+
+@functools.cache
+def _job():
+    """A job object of Windows that ends its processes when this program is gone. None: there is no such thing."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [("times", ctypes.c_int64 * 2), ("flags", wintypes.DWORD), ("sizes", ctypes.c_size_t * 2), ("active", wintypes.DWORD),
+                    ("affinity", ctypes.c_size_t), ("classes", wintypes.DWORD * 2), ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]  # fmt: skip
+
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]  # fmt: skip
+    job = kernel.CreateJobObjectW(None, None)
+    limits = Limits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    done = job and kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))  # fmt: skip
+    return job if done else None
 
 
 def close(folder, status, text):

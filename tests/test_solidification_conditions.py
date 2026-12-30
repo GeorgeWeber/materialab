@@ -643,3 +643,116 @@ def test_gpu_without_cupy_says_what_is_missing(monkeypatch):
     with pytest.raises(ImportError, match="needs CuPy"):
         next(source.get_temperatures(slab()))
 
+
+class EveryPoint:
+    """A source with the temperature of every point, also of those that stay cold."""
+
+    def __init__(self, source):
+        self.source = source
+
+    def get_temperatures(self, material):
+        return self.source.get_temperatures(material)
+
+
+END = 3.0e-4
+# The start and the end of each scan along x and y, and the wait after it
+SCANS = {
+    "along x": [([-1.0e-4, 1.0e-4], [9.0e-4, 1.0e-4], 0.0)],
+    "slanted": [([-1.0e-4, 0.0], [7.0e-4, 4.0e-4], 0.0)],
+    "starts and ends inside": [([1.0e-4, 1.0e-4], [2.0e-4, 1.2e-4], 0.0)],
+    "still liquid from the scan before": [
+        ([-1.0e-4, 0.8e-4], [END, 0.8e-4], 0.0),
+        ([END, 1.2e-4], [-1.0e-4, 1.2e-4], 0.0),
+        ([-1.0e-4, 1.2e-4], [9.0e-4, 1.2e-4], 0.0),
+    ],
+    "pause": [
+        ([-1.0e-4, 0.8e-4], [9.0e-4, 0.8e-4], 2.0e-4),
+        ([-1.0e-4, 1.6e-4], [9.0e-4, 1.6e-4], 0.0),
+    ],
+}
+
+
+BLOCK = (40, 60, 24)
+
+
+def block():
+    return Material(dimensions=BLOCK, spacing=[5.0e-6, 6.0e-6, 4.0e-6])
+
+
+def scan_block(scans, initial=INITIAL, use_gpu=False):
+    surface, time, segments = 20 * 4.0e-6, 0.0, []
+    for start, end, wait in SCANS[scans]:
+        stop = time + np.hypot(end[0] - start[0], end[1] - start[1]) / SPEED
+        segments.append(([*start, surface], [*end, surface], time, stop, 60.0))
+        time = stop + wait
+    path = LaserPath(*(np.array(each) for each in zip(*segments)))
+    return RosenthalTemperature(
+        path, 8.0e-6, CONDUCTIVITY, DIFFUSIVITY, ABSORPTIVITY, initial, use_gpu
+    )
+
+
+@pytest.mark.parametrize("initial", [INITIAL, 1200.0])
+@pytest.mark.parametrize("scans", SCANS)
+def test_points_that_cannot_melt_are_left_out_and_no_others(scans, initial):
+    material, source = block(), scan_block(scans, initial)
+    every, some = (
+        list(source.get_temperatures(material, *liquidus))
+        for liquidus in ((), (LIQUIDUS,))
+    )
+    assert len(every) == len(some)
+    num_left_out = 0
+    for (time, full), (same_time, found) in zip(every, some):
+        assert time == same_time
+        assert_array_equal(np.isnan(found), np.isnan(full))
+        is_same = (found == full) | np.isnan(full)
+        assert np.all(found[~is_same] == initial)
+        num_left_out += np.sum(~is_same)
+        # A point that is liquid, and those that a gradient there reads
+        hot = np.argwhere(full.reshape(BLOCK) >= LIQUIDUS)
+        for axis in range(3):
+            for step in range(-2, 3):
+                beside = hot + step * np.eye(3, dtype=int)[axis]
+                inside = np.all((beside >= 0) & (beside < BLOCK), axis=1)
+                assert is_same.reshape(BLOCK)[tuple(beside[inside].T)].all()
+    assert initial > INITIAL or num_left_out > 0
+
+
+@pytest.mark.parametrize("use_gpu", [False, True])
+@pytest.mark.parametrize("scans", SCANS)
+def test_conditions_are_the_same_without_the_points_that_stay_cold(scans, use_gpu):
+    if use_gpu:
+        need_gpu()
+    material, source = block(), scan_block(scans, use_gpu=use_gpu)
+    expected = SolidificationConditions(EveryPoint(source), LIQUIDUS)(material)
+    found = SolidificationConditions(source, LIQUIDUS)(material)
+    assert 0 < np.sum(expected.extract("melt_count") > 0) < material.num_points
+    for label in expected.get_fields():
+        a, b = (each.extract(label) for each in (expected, found))
+        assert_array_equal(getattr(a, "components", a), getattr(b, "components", b))
+
+
+@pytest.mark.parametrize("initial", [LIQUIDUS - 1.0, LIQUIDUS, LIQUIDUS + 50.0])
+def test_a_preheat_close_to_the_liquidus_keeps_every_point(initial):
+    material, source = block(), scan_block("along x", initial)
+    for (_, full), (_, found) in zip(
+        source.get_temperatures(material), source.get_temperatures(material, LIQUIDUS)
+    ):
+        assert_array_equal(full, found)
+
+
+def test_the_conditions_leave_out_the_points_that_stay_cold(monkeypatch):
+    # Without this the results are the same, and only the time tells
+    numbers = []
+    get_temperature = RosenthalTemperature._get_temperature
+
+    def count(self, points, *args):
+        numbers.append(points.shape[1])
+        return get_temperature(self, points, *args)
+
+    monkeypatch.setattr(RosenthalTemperature, "_get_temperature", count)
+    material, source = block(), scan_block("along x")
+    SolidificationConditions(source, LIQUIDUS)(material)
+    assert 0 < max(numbers) < material.num_points / 2
+    numbers.clear()
+    SolidificationConditions(EveryPoint(source), LIQUIDUS)(material)
+    assert min(numbers) == material.num_points

@@ -562,7 +562,6 @@ class ConvolutionMicrostructureGPUModel(Model):
         return spin_field, successful_flip_attempts, recorded_energy
 
     def _update_liquid_and_mushy_sites(self):
-        domain_size = self._temperature.sub_set.size
         domain_shape = self._temperature.sub_set.shape
         melt_temp = self.melt_temperature
 
@@ -570,27 +569,16 @@ class ConvolutionMicrostructureGPUModel(Model):
         Axr = np.zeros([3, 3])
         Ax = np.identity(3)
 
-        # Set new liquid sites to 2
-        new_liquid_sites = cp.where(self._temperature.sub_set >= self.melt_temperature)
-        self._solidification.sub_set[new_liquid_sites] = 2
-
-        # Set new mushy sites to 1
-        new_mushy_sites = cp.where(
-            (self._temperature.sub_set < melt_temp)
-            & (self._solidification.sub_set == 2)
-        )
-        self._solidification.sub_set[new_mushy_sites] = 1
-
-        # Get all current mushy sites
-        current_mushy_sites = cp.where(self._solidification.sub_set == 1)
+        # Liquid sites are 2, and those that have cooled below melting are now mushy, 1
+        temperature = self._temperature.sub_set
+        status = self._solidification.sub_set
+        is_liquid = temperature >= melt_temp
+        has_cooled = (status == 2) & (temperature < melt_temp)
+        status[:] = cp.where(is_liquid, 2, cp.where(has_cooled, 1, status))
 
         # Get 1D positions of mushy and liquid sites
-        current_mushy_1D_sites = cp.asnumpy(
-            indices_3d_to_1d(current_mushy_sites, domain_shape)
-        )
-        new_liquid_1D_sites = cp.asnumpy(
-            indices_3d_to_1d(new_liquid_sites, domain_shape)
-        )
+        current_mushy_1D_sites = cp.asnumpy(cp.flatnonzero(status == 1))
+        new_liquid_1D_sites = cp.asnumpy(cp.flatnonzero(is_liquid))
 
         # Update sites that are newly liquid to have a spin of 0
         self._spin.sub_vector[new_liquid_1D_sites] = 0
@@ -602,18 +590,10 @@ class ConvolutionMicrostructureGPUModel(Model):
             return None
 
         # Get temperature and temperature gradients of 1D sites
-        dT = cp.gradient(self._temperature.sub_set, self.dx, edge_order=2)
-        dTdx = dT[0]
-        dTdy = dT[1]
-        dTdz = dT[2]
-
-        dTdx_mushy_1D = cp.asnumpy(dTdx.reshape(domain_size)[current_mushy_1D_sites])
-        dTdy_mushy_1D = cp.asnumpy(dTdy.reshape(domain_size)[current_mushy_1D_sites])
-        dTdz_mushy_1D = cp.asnumpy(dTdz.reshape(domain_size)[current_mushy_1D_sites])
-
-        T_mushy_1D = cp.asnumpy(
-            self._temperature.sub_set.reshape(domain_size)[current_mushy_1D_sites]
+        places, T_mushy_1D, dT_mushy_1D = self._get_temperature_and_gradient(
+            current_mushy_1D_sites
         )
+        dTdx_mushy_1D, dTdy_mushy_1D, dTdz_mushy_1D = dT_mushy_1D
 
         # Calculate undercooling at local 1D sites
         undercooling = self.melt_temperature - T_mushy_1D
@@ -655,7 +635,7 @@ class ConvolutionMicrostructureGPUModel(Model):
 
         self._spin.sub_vector[current_mushy_1D_sites] = new_spins
         self._grab_distance.sub_vector[current_mushy_1D_sites] = new_grab_distances
-        self._solidification.sub_set[current_mushy_sites] = new_solid_status
+        cp.put(self._solidification.super_set, places, cp.asarray(new_solid_status))
 
         # Flip the new sites to help smooth domain
         site_ids = current_mushy_1D_sites[successfully_solidified]
@@ -675,6 +655,54 @@ class ConvolutionMicrostructureGPUModel(Model):
             )
 
         return None
+
+    def _get_temperature_and_gradient(self, sites):
+        """Temperature and its gradient at a few sites of the window.
+
+        The same as cp.gradient with edge_order=2, which works on the whole window.
+
+        Parameters
+        ----------
+        sites : array of int, shape (n,), on the CPU
+            Flat positions in the window.
+
+        Returns
+        -------
+        places : cupy array of int, shape (n,)
+            Flat positions of the sites in the arrays of the whole domain.
+        temperature : array, shape (n,), on the CPU
+        gradient : list of three arrays, shape (n,), on the CPU
+        """
+        window = self._temperature.sub_set.shape
+        if min(window) < 3:
+            raise ValueError(
+                f"The window has {window} points along x, y and z, but the thermal "
+                "gradient needs at least 3 along each."
+            )
+        _, ny, nz = self._temperature.super_set.shape
+        ids = np.unravel_index(sites, window)
+        ids_in_domain = (ids[0], ids[1], ids[2] + self.domain.z_sub_adjustment[0])
+        strides = (ny * nz, nz, 1)
+        here = sum(i * stride for i, stride in zip(ids_in_domain, strides))
+        # The three points in a row that each slope is taken from: around the site, or
+        # from the site inwards where it is at an end of the window
+        places = [here]
+        for i, number, stride in zip(ids, window, strides):
+            first = here + (np.clip(i - 1, 0, number - 3) - i) * stride
+            places.extend([first, first + stride, first + 2 * stride])
+        # One trip to the GPU and back for all of them
+        places = cp.asarray(np.stack(places))
+        values = cp.asnumpy(cp.take(self._temperature.super_set, places))
+
+        gradient, dx = [], self.dx
+        for axis, (i, number) in enumerate(zip(ids, window)):
+            t0, t1, t2 = values[1 + 3 * axis : 4 + 3 * axis]
+            slope = (t2 - t0) / (2.0 * dx)
+            at_start = -1.5 / dx * t0 + 2.0 / dx * t1 + -0.5 / dx * t2
+            at_end = 0.5 / dx * t0 + -2.0 / dx * t1 + 1.5 / dx * t2
+            slope = np.where(i == 0, at_start, slope)
+            gradient.append(np.where(i == number - 1, at_end, slope))
+        return places[0], values[0], gradient
 
     def _nucleate_sites(
         self,

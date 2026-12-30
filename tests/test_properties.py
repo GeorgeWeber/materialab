@@ -910,20 +910,21 @@ def test_every_record_of_a_shipped_sheet_has_a_fingerprint(name, tmp_path, monke
 
 def test_in718_curves_are_the_measured_ones_and_end_where_the_measurements_do():
     in718 = load_sheet("IN718")
-    temperatures = (298, 400, 500, 600, 700, 800, 1100, 1200, 1300, 1400)
     curves = {
         "thermal_conductivity": (
+            (298, 400, 500, 600, 700, 800, 1100, 1200, 1300, 1400),
             (9.94, 11.59, 13.24, 14.91, 16.61, 18.34, 22.72, 23.61, 24.47, 25.32),
             (298.0, 1375.0),
-            0.1,
+            0.12,
         ),
         "specific_heat": (
-            (425, 447, 468, 489, 510, 531, 635, 635, 635, 634),
+            (298, 400, 500, 600, 700, 800, 850, 900, 1070, 1100, 1200, 1300, 1400),
+            (425, 447, 468, 489, 510, 531, 565, 592, 635, 635, 635, 635, 634),
             (298.0, 1361.0),
             0.03,
         ),
     }
-    for name, (values, valid, uncertainty) in curves.items():
+    for name, (temperatures, values, valid, uncertainty) in curves.items():
         record = in718.record(name)
         assert (record.temperatures, record.values) == (temperatures, values)
         assert (record.valid, record.relative_uncertainty) == (valid, uncertainty)
@@ -941,3 +942,17 @@ def test_in718_curves_are_the_measured_ones_and_end_where_the_measurements_do():
             diffusivity * in718.at("specific_heat", temperature)
         )
         assert 7600.0 < density < 8200.0
+
+
+def test_in718_specific_heat_follows_the_authors_fits():
+    in718 = load_sheet("IN718")
+    # Eqs. 1 to 3 of Agazhanov et al. (2019), here in J/(kg K)
+    fits = [
+        (298.0, 800.0, lambda t: 362.0 + 0.2118 * t),
+        (800.0, 900.0, lambda t: -946.0 + 2.95 * t - 1.379e-3 * t**2),
+        (1070.0, 1361.0, lambda t: 639.0 - 3.355e-3 * t),
+    ]
+    for start, end, fit in fits:
+        for temperature in np.linspace(start, end, 21):
+            value = in718.at("specific_heat", temperature)
+            assert value == pytest.approx(fit(temperature), rel=0.003)

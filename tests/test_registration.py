@@ -403,7 +403,7 @@ def test_warns_when_the_scans_do_not_match():
 
     with pytest.warns(UserWarning, match="do not match"):
         registered_material = reference_material.run(
-            Registration(unrelated_material, "gray")
+            Registration(unrelated_material, "gray", Smooth(length=12))
         )
 
     assert registered_material.state["match"] < 0.6
@@ -418,7 +418,7 @@ def test_warns_when_part_of_the_scans_does_not_match():
 
     with pytest.warns(UserWarning, match="do not match in"):
         registered_material = reference_material.run(
-            Registration(deformed_material, "gray")
+            Registration(deformed_material, "gray", Smooth(length=12))
         )
 
     assert registered_material.state["match"] > 0.6

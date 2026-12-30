@@ -16,6 +16,11 @@ import pytest
 import pyvista as pv
 from materialite import Material, Order4SymmetricTensor, Part, Sphere, reroll
 from materialite.models import GrainCoarseningModel
+from materialite.models.grain_coarsening_model import (
+    UNKNOWN,
+    _do_flips_from_luck,
+    _get_offsets,
+)
 from materialite.models.small_strain_fft import Elastic, LoadSchedule, SmallStrainFFT
 from scipy import ndimage
 
@@ -94,6 +99,14 @@ def test_grain_growth_can_stop_and_continue():
     assert np.any(once.extract("grain") != material.extract("grain"))
 
 
+def test_grain_growth_for_part_of_a_sweep():
+    material = Part().run(make_grains).crop(*[[0, 29]] * 3)
+    half, whole = [
+        grow(material, sweeps).state["successful_flip_attempts"] for sweeps in (0.5, 1)
+    ]
+    assert 0.45 * whole < half < 0.75 * whole
+
+
 def test_grain_growth_seed_gives_other_luck():
     material = Part().run(make_grains).crop(*REGION)
     grains = []
@@ -161,6 +174,58 @@ def test_known_points_are_the_same_in_a_larger_box(sweeps, options):
         np.testing.assert_array_equal(box.extract("grain")[known], same[known])
 
 
+@pytest.mark.parametrize(
+    "start",
+    [
+        # Grains that are known up to the faces of the box
+        lambda m: m.create_random_integer_field("grain", 2),
+        # The random grains that growth starts from if there are none
+        lambda m: m,
+        # Grains that don't look at the unknown points of an earlier step
+        lambda m: m.create_voronoi(m.num_points / 12**3, label="old").run(make_grains),
+    ],
+)
+def test_known_points_with_other_grains(start):
+    for sweeps in (0, 1, 2):
+        part = Part(seed=1).run(start)
+        if sweeps:
+            part = part.run(grow, sweeps=sweeps)
+        whole = part._calculate(np.full(3, -28), np.full(3, 28))
+        for border in (5, 9, 14):
+            box = part._calculate(np.full(3, -border), np.full(3, border))
+            known = box.extract("known")
+            same = whole.crop(*[[-border, border]] * 3)
+            for label in set(box.get_fields()) & {"old", "grain"}:
+                np.testing.assert_array_equal(
+                    box.extract(label)[known], same.extract(label)[known]
+                )
+
+
+@pytest.mark.parametrize("max_spin", [None, 2])
+def test_known_spins_hold_whatever_is_outside(max_spin):
+    # Many tiny boxes, because the rare cases are at the faces
+    rng = np.random.default_rng(0)
+    offsets, inside = _get_offsets(np.sqrt(3)), (slice(3, 9),) * 3
+    for _ in range(3000):
+        grain, luck = rng.integers(2, size=(12, 12, 12)), rng.random((12, 12, 12))
+        whole, box = [
+            _do_flips_from_luck(
+                grain[part].flatten(),
+                np.ones(grain[part].size),
+                luck[part].ravel(),
+                grain[part].shape,
+                offsets,
+                3.0,
+                max_spin,
+                1e-8,
+                is_box,
+            )[0].reshape(grain[part].shape)
+            for part, is_box in ((..., False), (inside, True))
+        ]
+        known = box != UNKNOWN
+        np.testing.assert_array_equal(box[known], whole[inside][known])
+
+
 def test_steps_that_look_at_each_point_and_a_filter_from_the_user():
     def smooth(material):
         field = material.extract("luck").reshape(material.dimensions)
@@ -209,6 +274,18 @@ def test_error_if_a_step_depends_on_the_place_of_the_box(step):
         Part().run(step).crop(*REGION)
 
 
+@pytest.mark.parametrize("spacing", [0.02, 0.05, 0.3])
+def test_step_that_uses_the_position(spacing):
+    # The limit is exactly at a layer of points
+    part = Part(spacing=spacing).run(
+        lambda m: m.create_fields({"plate": m.extract("z") < 8 * spacing})
+    )
+    for first in (-7, 0, 5):
+        z = spacing * np.array([first, first + 12])
+        plate = part.crop([0, spacing], [0, spacing], z).extract("plate")
+        np.testing.assert_array_equal(plate[:13], np.arange(first, first + 13) < 8)
+
+
 def test_error_if_grains_are_much_larger_than_the_region():
     for seed in range(3):
         with pytest.raises(ValueError, match="much larger than the region"):
@@ -244,6 +321,14 @@ def test_grains_from_luck_are_like_other_grains():
     np.testing.assert_allclose(speeds, 0.038, atol=0.006)
 
 
+def test_orientations_have_no_preferred_direction():
+    part = Part().run(lambda m: m.create_random_integer_field("grain", 10**6))
+    region = part.crop(*[[0, 14]] * 3).assign_random_orientations("grain")
+    rotations = region.extract("orientation").rotation_matrix
+    np.testing.assert_allclose(np.mean(rotations, axis=0), 0, atol=0.05)
+    np.testing.assert_allclose(np.mean(rotations**2, axis=0), 1 / 3, atol=0.03)
+
+
 def test_orientations_depend_on_the_seed_of_the_part():
     grain = lambda m: m.create_random_integer_field("grain", 3)
     orientations = [
@@ -258,6 +343,21 @@ def test_orientations_depend_on_the_seed_of_the_part():
     first, second = [np.unique(o.round(9), axis=0) for o in orientations]
     assert len(first) == len(second) == 3
     assert np.all(np.abs(first[:, None] - second).max(axis=(2, 3)) > 0.01)
+    # Also when the region gets its orientations after it is cropped
+    region = Part(seed=1).run(grain).crop(*REGION).assign_random_orientations("grain")
+    rotations = region.extract("orientation").rotation_matrix
+    np.testing.assert_array_equal(rotations, orientations[1])
+
+
+@pytest.mark.parametrize("seed", [3, 16])
+def test_step_that_uses_the_whole_box_is_noticed_later(seed):
+    # The region stays the same once or twice while the box grows, and then changes
+    def step(material):
+        value = reroll(material.extract("luck"), 5)
+        return material.create_fields({"a": value > value.mean()})
+
+    with pytest.raises(ValueError, match="number that depends on the box"):
+        Part(seed=seed).run(step).crop(*[[0, 9]] * 3)
 
 
 def test_error_if_a_step_has_its_own_random_numbers():
@@ -324,6 +424,8 @@ def test_sample():
     for region in regions:
         assert np.all(region.extract("inside"))
         np.testing.assert_array_equal(region.dimensions, [11, 11, 11])
+    other = next(part.sample(1, size=1, seed=1))
+    assert tuple(other.origin) not in {tuple(region.origin) for region in regions}
     # Each region is the crop at its place
     x, y, z = np.transpose([regions[0].min_corner, regions[0].max_corner])
     assert_equal(regions[0], part.crop(x, y, z))

@@ -78,6 +78,10 @@ class Part:
         maximum of a field. In a test with 13 of these, about 1 in 20 crops was wrong
         without an error. Crop first, then run such a step on the Material.
 
+        Point numbers such as ``z_id`` count from the corner of the box, not of the part.
+        So a step with ``z_id < 8`` for a plate gives a wrong result without an error. Use
+        the position instead: ``z < 0.4``.
+
         Parameters
         ----------
         x, y, z : tuple
@@ -178,12 +182,16 @@ class Part:
             spacing=[self.spacing] * 3,
             origin=first * self.spacing,
         )
-        luck = reroll(0.0, self.seed)
+        luck, positions = reroll(0.0, self.seed), {}
         for axis, start in zip("xyz", first):
-            luck = reroll(luck, material.extract(f"{axis}_id") + start)
+            index = material.extract(f"{axis}_id") + start
+            luck = reroll(luck, index)
+            # Rounded in the same way in every box, also right at a limit such as z < 0.4
+            positions[axis] = index * self.spacing
         # Steps that look at other points mark what may depend on points outside the box
         material = material.create_fields(
-            {
+            positions
+            | {
                 "luck": luck,
                 "inside": self._check_inside(first, last),
                 "known": np.ones(material.num_points, dtype=bool),

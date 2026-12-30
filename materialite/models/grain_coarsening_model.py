@@ -440,7 +440,7 @@ def _do_flips_from_luck(
                 for change in (num_same - most_test, num_same + num_unknown - num_test)
             ]
             if can_flip:
-                if not will_flip or test_spin == UNKNOWN:
+                if not will_flip:
                     test_spin, num_test = UNKNOWN, num_unknown - num_outside
                 spin_field[point] = test_spin
                 successful_flip_attempts += 1

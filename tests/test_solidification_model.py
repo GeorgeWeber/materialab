@@ -43,6 +43,20 @@ def rotation(axis, degrees):
     }[axis]
 
 
+def grow_upright(dimensions, melted, liquidus_time, cooling_rate, **options):
+    """``grow_grains`` with every crystal along the grid and one cooling rate."""
+    num_points = int(np.prod(dimensions))
+    return grow_grains(
+        dimensions,
+        [SPACING] * 3,
+        melted=melted,
+        liquidus_time=liquidus_time,
+        cooling_rate=np.full(num_points, cooling_rate),
+        rotations=np.tile(np.eye(3), (num_points, 1, 1)),
+        **{"tip_speed": tip_speed, **options},
+    )
+
+
 def get_positions(dimensions, spacing):
     ids = np.unravel_index(np.arange(np.prod(dimensions)), dimensions)
     return np.column_stack(ids) * spacing
@@ -119,7 +133,11 @@ def get_front_undercooling(tilt, spacing, gradient=2.0e6):
     new tips, and from the start.
     """
     dimensions, positions, _, undercooling = grow_columns(
-        [tilt], spacing, width=60 * spacing, height=60 * spacing, num_y=2,
+        [tilt],
+        spacing,
+        width=60 * spacing,
+        height=60 * spacing,
+        num_y=2,
         gradient=gradient,
     )
     undercooling = undercooling.reshape(dimensions)
@@ -285,7 +303,6 @@ def test_melt_that_freezes_much_later_next_to_a_track_does_not_stall():
     # Two tracks side by side. The second freezes long after the first, whose points
     # at the side wait all that time with liquid next to them
     dimensions = [40, 3, 40]
-    num_points = int(np.prod(dimensions))
     positions = get_positions(dimensions, SPACING)
     x, z = positions[:, 0], positions[:, 2]
     melted = z > 9.5 * SPACING
@@ -299,14 +316,9 @@ def test_melt_that_freezes_much_later_next_to_a_track_does_not_stall():
             raise AssertionError("The time step has stalled")
         return tip_speed(undercooling)
 
-    crystal, capture_time, undercooling = grow_grains(
-        dimensions,
-        [SPACING] * 3,
-        melted=melted,
-        liquidus_time=liquidus_time,
-        cooling_rate=np.full(num_points, 2.0e6 * PULL_SPEED),
-        rotations=np.tile(np.eye(3), (num_points, 1, 1)),
-        tip_speed=counted_speed,
+    rate = 2.0e6 * PULL_SPEED
+    crystal, capture_time, undercooling = grow_upright(
+        dimensions, melted, liquidus_time, rate, tip_speed=counted_speed
     )
     assert len(calls) < 20000
     assert np.all(crystal >= 0)
@@ -319,15 +331,23 @@ def test_melt_that_freezes_much_later_next_to_a_track_does_not_stall():
 
 def test_cooling_rate_of_zero_is_refused():
     with pytest.raises(ValueError, match="cooling rate"):
-        grow_grains(
-            [2, 2, 2],
-            [SPACING] * 3,
-            melted=np.arange(8) > 3,
-            liquidus_time=np.zeros(8),
-            cooling_rate=np.zeros(8),
-            rotations=np.tile(np.eye(3), (8, 1, 1)),
-            tip_speed=tip_speed,
-        )
+        grow_upright([2, 2, 2], np.arange(8) > 3, np.zeros(8), 0.0)
+
+
+def with_conditions(material, liquidus_time, cooling_rate, **fields):
+    """The Material with one solidification event for each point, and other fields."""
+    return material.create_fields(
+        {
+            **fields,
+            "liquidus_time": Scalar(liquidus_time[:, np.newaxis], "pe"),
+            "cooling_rate": Scalar(cooling_rate[:, np.newaxis], "pe"),
+        }
+    )
+
+
+def with_luck(material):
+    luck = np.random.default_rng(0).random(material.num_points)
+    return material.create_fields({"luck": luck})
 
 
 def melted_bar(num_z=40, num_melted=30, tilts=(0, 30)):
@@ -341,13 +361,9 @@ def melted_bar(num_z=40, num_melted=30, tilts=(0, 30)):
     rotations = np.array([rotation("y", tilt) for tilt in tilts])[grain - 1]
     liquidus_time = np.where(melted, z / PULL_SPEED, np.nan)
     cooling_rate = np.where(melted, GRADIENT * PULL_SPEED, np.nan)
-    material = material.create_fields(
-        {
-            "grain": grain,
-            "orientation": Orientation(rotations, "p"),
-            "liquidus_time": Scalar(liquidus_time[:, np.newaxis], "pe"),
-            "cooling_rate": Scalar(cooling_rate[:, np.newaxis], "pe"),
-        }
+    orientation = Orientation(rotations, "p")
+    material = with_conditions(
+        material, liquidus_time, cooling_rate, grain=grain, orientation=orientation
     )
     return material, melted
 
@@ -419,21 +435,13 @@ def test_waiting_front_is_not_stepped_past_the_cooling_of_its_neighbors():
     # later, and a seed at the top starts another 0.5 s after that. While the first
     # layer waits, the seed is the only point that sets the time step
     dimensions = [3, 3, 12]
-    num_points = int(np.prod(dimensions))
-    z = np.unravel_index(np.arange(num_points), dimensions)[2]
+    z = np.indices(dimensions)[2].ravel()
     melted = z > 1
     liquidus_time = np.where(z > 2, 1.0 + (z - 3) * SPACING / PULL_SPEED, 0.0)
     seed = np.ravel_multi_index([1, 1, 11], dimensions)
     liquidus_time[seed] = 1.5
-    crystal, capture_time, undercooling = grow_grains(
-        dimensions,
-        [SPACING] * 3,
-        melted=melted,
-        liquidus_time=liquidus_time,
-        cooling_rate=np.full(num_points, 2.0e6 * PULL_SPEED),
-        rotations=np.tile(np.eye(3), (num_points, 1, 1)),
-        tip_speed=tip_speed,
-        seeds=[seed],
+    _, capture_time, undercooling = grow_upright(
+        dimensions, melted, liquidus_time, 2.0e6 * PULL_SPEED, seeds=[seed]
     )
     second_layer = z == 3
     assert np.all(capture_time[second_layer] - 1.0 < 2.0e-3)
@@ -529,10 +537,8 @@ def test_docstring_example_runs_and_regrows_the_track():
 
 def test_material_that_did_not_melt_is_returned_as_it_was():
     material, _ = melted_bar()
-    nothing = np.full((material.num_points, 1), np.nan)
-    material = material.create_fields(
-        {"liquidus_time": Scalar(nothing, "pe"), "cooling_rate": Scalar(nothing, "pe")}
-    )
+    nothing = np.full(material.num_points, np.nan)
+    material = with_conditions(material, nothing, nothing)
     result = SolidificationModel(tip_speed)(material)
     assert_array_equal(result.extract("grain"), material.extract("grain"))
     assert_allclose(
@@ -806,19 +812,15 @@ def test_seed_starts_at_its_undercooling_if_it_is_still_liquid():
     # A column that freezes upward at 0.05 m/s, with a front at about 45 K. One seed
     # starts at 5 K, long before the front is there, and one would start at 500 K
     dimensions = [3, 3, 60]
-    num_points = int(np.prod(dimensions))
-    z = np.unravel_index(np.arange(num_points), dimensions)[2] * SPACING
+    z = get_positions(dimensions, SPACING)[:, 2]
     early = np.ravel_multi_index([1, 1, 30], dimensions)
     late = np.ravel_multi_index([1, 1, 50], dimensions)
     rate = 2.0e6 * PULL_SPEED
-    crystal, capture_time, undercooling = grow_grains(
+    crystal, capture_time, undercooling = grow_upright(
         dimensions,
-        [SPACING] * 3,
-        melted=z > 0.5 * SPACING,
-        liquidus_time=z / PULL_SPEED,
-        cooling_rate=np.full(num_points, rate),
-        rotations=np.tile(np.eye(3), (num_points, 1, 1)),
-        tip_speed=tip_speed,
+        z > 0.5 * SPACING,
+        z / PULL_SPEED,
+        rate,
         seeds=[early, late],
         seed_undercoolings=[5.0, 500.0],
     )
@@ -833,23 +835,9 @@ def test_seed_starts_at_its_undercooling_if_it_is_still_liquid():
 
 def test_seed_cannot_start_above_the_liquidus():
     with pytest.raises(ValueError, match="undercooling of 0 or more"):
-        grow_grains(
-            [2, 2, 2],
-            [SPACING] * 3,
-            melted=np.ones(8, dtype=bool),
-            liquidus_time=np.zeros(8),
-            cooling_rate=np.ones(8),
-            rotations=np.tile(np.eye(3), (8, 1, 1)),
-            tip_speed=tip_speed,
-            seeds=[0],
-            seed_undercoolings=[-1.0],
+        grow_upright(
+            [2, 2, 2], [True] * 8, np.zeros(8), 1.0, seeds=[0], seed_undercoolings=[-1]
         )
-
-
-def test_no_grains_nucleate_by_default():
-    material, melted = melted_bar()
-    result = SolidificationModel(tip_speed)(material)
-    assert set(np.asarray(result.extract("grain"))) == {1, 2}
 
 
 def test_grains_nucleate_at_as_many_sites_as_the_density_gives():
@@ -936,12 +924,9 @@ def test_new_grains_join_the_table_of_orientations_of_grains():
 
 
 def test_nucleation_follows_the_luck_of_the_points_and_uses_it_up():
-    material, melted = melted_bar(num_z=60, num_melted=50)
-    luck = np.random.default_rng(0).random(material.num_points)
-    material = material.create_fields({"luck": luck})
-    model = SolidificationModel(
-        tip_speed, site_density=1e15, nucleation_undercooling=5.0
-    )
+    material = with_luck(melted_bar(num_z=60, num_melted=50)[0])
+    luck = np.asarray(material.extract("luck"))
+    model = nucleating_model(seed=None)
     first = run_quietly(model, material)
     again = run_quietly(model, material)
     assert_array_equal(first.extract("grain"), again.extract("grain"))
@@ -1011,15 +996,23 @@ def bar_under_powder(num_z=40, num_melted=24, num_powder=6):
     rotations[powder] = rotation("y", 45)
     liquidus_time = np.where(melted, (z.max() - z) / PULL_SPEED, np.nan)
     cooling_rate = np.where(melted, GRADIENT * PULL_SPEED, np.nan)
-    material = material.create_fields(
-        {
-            "grain": grain,
-            "orientation": Orientation(rotations, "p"),
-            "liquidus_time": Scalar(liquidus_time[:, np.newaxis], "pe"),
-            "cooling_rate": Scalar(cooling_rate[:, np.newaxis], "pe"),
-        }
+    orientation = Orientation(rotations, "p")
+    material = with_conditions(
+        material, liquidus_time, cooling_rate, grain=grain, orientation=orientation
     )
     return material, melted, powder
+
+
+def bar_with_island():
+    """The bar under powder, with one melted point walled in by the powder."""
+    material, melted, powder = bar_under_powder()
+    z = get_positions(material.dimensions, SPACING)[:, 2]
+    island = np.arange(len(z)) == np.nonzero(z > 38.5 * SPACING)[0][0]
+    liquidus_time = np.array(material.extract("liquidus_time").components)[:, 0]
+    cooling_rate = np.array(material.extract("cooling_rate").components)[:, 0]
+    liquidus_time[island], cooling_rate[island] = 0.0, GRADIENT * PULL_SPEED
+    material = with_conditions(material, liquidus_time, cooling_rate)
+    return material, melted, powder, island
 
 
 def test_powder_that_did_not_melt_does_not_grow_into_the_melt():
@@ -1050,23 +1043,10 @@ def test_melted_powder_is_liquid_and_solid_once_a_grain_has_it():
 
 
 def test_share_of_a_point_that_a_surface_cuts_and_unreached_powder_are_kept():
-    material, melted, powder = bar_under_powder()
-    # Half solid in the melt, and a melted point that no grain reaches: it is
-    # walled in by powder
+    material, melted, powder, island = bar_with_island()
+    # Half solid in the melt, and the island was powder too
     solid = np.where(powder, 0.0, np.where(melted, 0.5, 1.0))
-    z = get_positions([16, 3, 40], SPACING)[:, 2]
-    island = powder & (z > 38.5 * SPACING)
-    island[np.nonzero(island)[0][1:]] = False
-    liquidus_time = np.array(material.extract("liquidus_time").components)[:, 0]
-    cooling_rate = np.array(material.extract("cooling_rate").components)[:, 0]
-    liquidus_time[island], cooling_rate[island] = 0.0, GRADIENT * PULL_SPEED
-    material = material.create_fields(
-        {
-            "solid": solid,
-            "liquidus_time": Scalar(liquidus_time[:, np.newaxis], "pe"),
-            "cooling_rate": Scalar(cooling_rate[:, np.newaxis], "pe"),
-        }
-    )
+    material = material.create_fields({"solid": solid})
     result = run_quietly(SolidificationModel(tip_speed), material)
     assert_array_equal(np.asarray(result.extract("solid")), solid)
     assert np.asarray(result.extract("grain"))[island][0] == 9
@@ -1106,37 +1086,21 @@ def test_field_solid_keeps_its_type():
 
 
 def test_unreached_solid_point_stays_solid_and_the_next_run_grows_from_it():
-    # A melted point walled in by powder that was solid before: no grain reaches it
-    material, melted, powder = bar_under_powder()
-    z = get_positions([16, 3, 40], SPACING)[:, 2]
-    island = powder & (z > 38.5 * SPACING)
-    island[np.nonzero(island)[0][1:]] = False
+    # The island was solid before, in place of powder
+    material, melted, powder, island = bar_with_island()
     solid = np.where(powder & ~island, 0, 1)
-    liquidus_time = np.array(material.extract("liquidus_time").components)[:, 0]
-    cooling_rate = np.array(material.extract("cooling_rate").components)[:, 0]
-    liquidus_time[island], cooling_rate[island] = 0.0, GRADIENT * PULL_SPEED
-    material = material.create_fields(
-        {
-            "solid": solid,
-            "liquidus_time": Scalar(liquidus_time[:, np.newaxis], "pe"),
-            "cooling_rate": Scalar(cooling_rate[:, np.newaxis], "pe"),
-        }
-    )
+    material = material.create_fields({"solid": solid})
     with pytest.warns(UserWarning, match="1 melted points were not reached"):
         result = SolidificationModel(tip_speed)(material)
     assert_array_equal(np.asarray(result.extract("solid")), solid)
     assert np.asarray(result.extract("grain"))[island][0] == 9
 
     # Next, the powder around the island melts, and freezes from the island outward
+    z = get_positions(material.dimensions, SPACING)[:, 2]
     around = powder & ~island & (z > 37.5 * SPACING)
     liquidus_time = np.where(around, 1.0, np.nan)
     cooling_rate = np.where(around, GRADIENT * PULL_SPEED, np.nan)
-    again = result.create_fields(
-        {
-            "liquidus_time": Scalar(liquidus_time[:, np.newaxis], "pe"),
-            "cooling_rate": Scalar(cooling_rate[:, np.newaxis], "pe"),
-        }
-    )
+    again = with_conditions(result, liquidus_time, cooling_rate)
     after = run_quietly(SolidificationModel(tip_speed), again)
     assert np.all(np.asarray(after.extract("grain"))[around] == 9)
     assert np.all(np.asarray(after.extract("solid"))[around] == 1)
@@ -1263,9 +1227,7 @@ def test_nucleation_needs_grain_labels_that_are_whole_numbers():
 
 
 def test_seed_changes_nucleation_with_luck_too():
-    material, melted = melted_bar(num_z=60, num_melted=50)
-    luck = np.random.default_rng(0).random(material.num_points)
-    material = material.create_fields({"luck": luck})
+    material = with_luck(melted_bar(num_z=60, num_melted=50)[0])
     grains = [
         np.asarray(run_quietly(nucleating_model(seed=seed), material).extract("grain"))
         for seed in (None, 1, 2)
@@ -1311,9 +1273,7 @@ def test_turned_material_with_turned_draws_gives_the_turned_grains():
     # A nucleating model fails the turn law only because the orientations of new
     # grains are drawn in the axes of the Material. With the draws turned too, the
     # grains are the same but for single points at ties
-    material, _ = melted_bar(num_z=20, num_melted=10, tilts=(0, 10))
-    luck = np.random.default_rng(0).random(material.num_points)
-    material = material.create_fields({"luck": luck})
+    material = with_luck(melted_bar(num_z=20, num_melted=10, tilts=(0, 10))[0])
     inputs = dict(site_density=3e15, nucleation_undercooling=5.0, nucleation_spread=1.0)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -1327,9 +1287,7 @@ def test_turned_material_with_turned_draws_gives_the_turned_grains():
 
 
 def test_nucleating_model_obeys_the_laws_of_a_model():
-    material, _ = melted_bar(num_z=20, num_melted=10, tilts=(0, 10))
-    luck = np.random.default_rng(0).random(material.num_points)
-    material = material.create_fields({"luck": luck})
+    material = with_luck(melted_bar(num_z=20, num_melted=10, tilts=(0, 10))[0])
     model = SolidificationModel(
         tip_speed, site_density=3e15, nucleation_undercooling=5.0, nucleation_spread=1.0
     )

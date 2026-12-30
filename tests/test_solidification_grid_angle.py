@@ -19,25 +19,12 @@ from functools import lru_cache
 import numpy as np
 import pytest
 from materialite.models.solidification_model import grow_grains
+from test_solidification_model import PULL_SPEED, SPACING, rotation, tip_speed
 
-# The tip speed law of the convolution models: v = A * undercooling ** B
-A, B = 1.09e-10, 5.23
-SPACING = 2.5e-6
-PULL_SPEED = 0.05
 # A grain tilted by 20 degrees trails an aligned one by 5.4 micrometres at the first
 # gradient, twice the spacing, and by 0.27 micrometres at the second, a tenth of it
 RESOLVED, UNRESOLVED = 1.0e5, 2.0e6
 LEANS = (0, 20)
-
-
-def tip_speed(undercooling):
-    return A * np.asarray(undercooling) ** B
-
-
-def rotation_about_y(degrees):
-    angle = np.deg2rad(degrees)
-    c, s = np.cos(angle), np.sin(angle)
-    return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
 
 
 @lru_cache(maxsize=None)
@@ -65,8 +52,8 @@ def get_boundary_angle(
     is_left = positions[:, 0] < 0.5 * num_x * SPACING
     rotations = np.where(
         is_left[:, np.newaxis, np.newaxis],
-        rotation_about_y(left + lean),
-        rotation_about_y(right + lean),
+        rotation("y", left + lean),
+        rotation("y", right + lean),
     )
     with warnings.catch_warnings():
         # The coarse grid is the point of half of these tests

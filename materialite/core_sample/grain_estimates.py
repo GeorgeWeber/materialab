@@ -21,6 +21,7 @@ not predicted: it comes from competition between grains over many layers, and no
 formula gives it.
 """
 
+import sys
 import warnings
 
 import numpy as np
@@ -29,6 +30,7 @@ from scipy.integrate import cumulative_trapezoid
 from scipy.spatial.transform import Rotation
 from scipy.special import expn
 
+from materialite.material import Material
 from materialite.models.model import Model
 from materialite.tensor import Vector
 
@@ -101,18 +103,19 @@ class GrainEstimates(Model):
     fraction ``1 - exp(-4/3 pi site_density radius**3)``. For a law ``a * undercooling
     ** n`` this is equation 36 of [2]_. The integral takes any law, so none is fitted.
 
-    The answer hangs on the two nucleation inputs. The fraction of new grains, while it
-    is small, is proportional to the site density, and what is published for In718 goes
-    from 5e12 (a lower bound, counted in a melt pool of an electron beam [3]_) to 3e14
-    1/m^3 (fitted to a map for castings [4]_). With either, 99.7 % or more of the points
-    in the builds below are columnar. At 1e15 up to half of the points are mixed. At
-    1e16 none is equiaxed yet, and at 1e17 up to half are. The nucleation undercooling
-    hardly matters until it comes close to that of the tips, 30 to 40 K there, and then
-    it can rule out new grains altogether. The growth law counts as well: between four
-    of them for In718 and Ni-5Nb the density that makes a point equiaxed differs 10
-    times at 0.08 m/s and 100 times at 0.2 m/s. Use ``vary`` to see what a range of
-    inputs does, or ``equiaxed_site_density``. The steady state is an assumption too: in
-    a melt pool the front speeds up all the way.
+    The answer hangs on the two nucleation inputs. The fraction of new grains, while it is
+    small, is proportional to the site density. Two are published for In718. One is 5.4e12
+    1/m^3: 206 grains counted in the 38.4 nL that an electron beam melted at one spot,
+    which the authors call a lower bound [3]_. The other is 2.65e14 1/m^3: fitted, together
+    with a growth law, to a map for castings, and used for powder beds melted by an
+    electron beam [4]_. With either, 99.7 % or more of the points in the builds below are
+    columnar. At 1e15 up to half of the points are mixed. At 1e16 none is equiaxed yet, and
+    at 1e17 up to half are. The nucleation undercooling hardly matters until it comes close
+    to that of the tips, 30 to 40 K there, and then it can rule out new grains altogether.
+    The growth law counts as well: between four of them for In718 and Ni-5Nb the density
+    that makes a point equiaxed differs 10 times at 0.08 m/s and 100 times at 0.2 m/s. Use
+    ``vary`` to see what a range of inputs does, or ``equiaxed_site_density``. The steady
+    state is an assumption too: in a melt pool the front speeds up all the way.
 
     A growth law has an end. Where the front is faster, the undercooling at the end is
     used, and a warning gives the share of such points. New grains there are more likely
@@ -151,9 +154,10 @@ class GrainEstimates(Model):
 
     **Coarsening** uses the cooling rate at the liquidus all the way down. As metal cools
     more slowly later on, the length is somewhat too short, but most of the growth is
-    within 100 K of the liquidus. With the constants of the sheet of In718, two of which
-    have no known source, it is 0.05 to 0.3 um in these builds, and the limit 0.3 to 3 um.
-    Even the limit only makes a grain of 10 um one of 10.5 um.
+    within 100 K of the liquidus. With the Q and K_0 of the sheet of In718 it is 0.05 to
+    0.3 um in these builds, and the limit 0.3 to 3 um. Even the limit only makes a grain of
+    10 um one of 10.5 um. That K_0 has no known source. The Q equals that of a published
+    study, but it is not confirmed that it came from there.
 
     **Growth direction** is that of the front. A dendrite grows along the <100> direction
     of its grain that is closest to it. See ``get_likely_texture``. For the part of [8]_,
@@ -296,7 +300,7 @@ class GrainEstimates(Model):
                 f"At {above / known.sum():.0%} of the points the front is faster than "
                 f"{fastest:.3g} m/s, where the growth law ends. The undercooling at that "
                 "end is used there.",
-                stacklevel=3,
+                stacklevel=_find_caller(),
             )
         return speed, gradient, vectors / gradient[:, None], melted
 
@@ -399,6 +403,12 @@ def get_likely_texture(material, where=None, num_points=1000, seed=0):
           close to "misfit", <100> along the build direction is as likely.
         - "random_misfit": the same for random grains. If it is close to "misfit", there is
           no likely texture.
+
+    Notes
+    -----
+    Directions that are all alike fix only one axis of the grain, and it can turn around
+    that one. If they are far from z, the tilt is then that of any of these grains and
+    changes with the seed: look for the axis along the directions instead.
     """
     vectors = material.extract("thermal_gradient")
     vectors = np.asarray(getattr(vectors, "components", vectors), dtype=float)
@@ -441,6 +451,18 @@ def get_likely_texture(material, where=None, num_points=1000, seed=0):
         "upright_misfit": float(upright),
         "random_misfit": float(misfits.mean()),
     }
+
+
+def _find_caller():
+    """The stacklevel with which the function that warns points at the line that ran the
+    model, whether through the Material, the model or one of its methods."""
+    inside = {
+        f.__code__.co_filename for f in (_find_caller, Model.__call__, Material.run)
+    }
+    frame, level = sys._getframe(1), 1
+    while frame.f_back is not None and frame.f_code.co_filename in inside:
+        frame, level = frame.f_back, level + 1
+    return level
 
 
 def _get_misfits(axes, directions):

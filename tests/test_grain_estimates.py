@@ -1,3 +1,14 @@
+# Copyright 2026 Brodan Richter
+#
+# Licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
 """GrainEstimates against the formulas in closed form and against grains followed step by
 step, and get_likely_texture against directions with a known answer."""
 
@@ -195,20 +206,20 @@ def test_coarsening_is_the_growth_law_along_the_cooling():
 
 
 def test_points_without_a_front():
-    speeds = np.array([0.01, np.nan, np.nan, 0.0])
-    material = make_material(speeds, [1e6, np.nan, np.nan, 0.0], (0.6, 0, 0.8))
-    material = material.create_fields({"melt_count": np.array([2, 0, 1, 1])})
+    speeds = np.array([0.01, np.nan, np.nan, 0.0, 0.1])
+    material = make_material(speeds, [1e6, np.nan, np.nan, 1e6, 0.0], (0.6, 0, 0.8))
+    material = material.create_fields({"melt_count": np.array([2, 0, 1, 1, 1])})
 
     result = make_model(Q=285000.0, K_0=0.3).run(material)
 
     kinds = result.extract("grain_kind")
-    assert_array_equal(kinds[1:], [NOT_MELTED, UNKNOWN, UNKNOWN])
+    assert_array_equal(kinds[1:], [NOT_MELTED, UNKNOWN, UNKNOWN, UNKNOWN])
     assert kinds[0] in (COLUMNAR, MIXED, EQUIAXED)
     direction = result.extract("growth_direction").components
     assert_allclose(direction[0], [0.6, 0, 0.8])
     assert np.all(np.isnan(direction[1:]))
     for label in ("spacing_hunt", "equiaxed_fraction", "coarsening_length"):
-        assert_array_equal(np.isnan(result.extract(label)), [False, True, True, True])
+        assert_array_equal(np.isnan(result.extract(label)), [False] + [True] * 4)
 
 
 def test_fronts_faster_than_the_law_are_counted():
@@ -219,6 +230,22 @@ def test_fronts_faster_than_the_law_are_counted():
         result = make_model(law, most=None).run(material)
 
     assert_allclose(result.extract("tip_undercooling")[2:], most)
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        lambda model, material: material.run(model),
+        lambda model, material: model(material),
+        lambda model, material: model.run(material),
+        lambda model, material: model.vary(material, 1e15),
+    ],
+)
+def test_the_warning_points_at_the_line_that_runs_the_model(run):
+    with pytest.warns(UserWarning, match="the front is faster") as caught:
+        run(make_model(most=10.0), make_material(LAW(20.0), 1e7))
+
+    assert [warning.filename for warning in caught] == [__file__]
 
 
 @pytest.mark.parametrize(

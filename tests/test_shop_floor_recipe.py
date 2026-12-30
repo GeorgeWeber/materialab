@@ -125,6 +125,36 @@ def test_recipe_cannot_make_this_computer_contact_another_one(path, monkeypatch)
         assert looked == [] and "another computer" in said
 
 
+@pytest.mark.parametrize("value", [0, -1, 1e-320, 1e308])
+@pytest.mark.parametrize("kind", STEPS)
+def test_wrong_number_is_reported_and_stops_nothing(kind, value):
+    """Whatever is typed, the checks answer. They run after every change of a form."""
+    for setting in STEPS[kind].settings:
+        if setting.kind not in ("number", "integer"):
+            continue
+        given = recipe(*([] if STEPS[kind].starts else [("block", {}), ("voronoi", {})]), (kind, {}))  # fmt: skip
+        s = given.steps[-1]
+        s.settings[setting.name] = int(value) if setting.kind == "integer" else value
+        problems = checks.look(given)
+        said = [p.text for p in problems if p.setting == setting.name]
+        if any(p.setting == "file" for p in problems):
+            continue  # a file that is missing is asked for first
+        number = s.settings[setting.name]
+        if setting.active(s.settings) and setting.low is not None and number < setting.low:  # fmt: skip
+            assert any("too low" in text for text in said), setting.name
+
+
+def test_heading_longer_than_the_file_is_not_counted(tmp_path, monkeypatch):
+    """pandas makes a list as long as the heading: a slip in this number would fill the memory."""
+    import pandas
+
+    file = tmp_path / "x.dump"
+    file.write_text("1 1 0 0 0\n2 1 1 0 0\n")
+    assert files.spparks_shape(str(file), 0) == (2, 1, 1)
+    monkeypatch.setattr(pandas, "read_csv", lambda *a, **k: pytest.fail("read"))
+    assert files.spparks_shape(str(file), 10**9) is None
+
+
 def test_files_here_are_not_refused():
     for path in (r"C:\data\x.dream3d", r"Z:\share\x.dream3d", "/home/me/x.dream3d", "x.dream3d", ""):
         assert not files.is_elsewhere(path)

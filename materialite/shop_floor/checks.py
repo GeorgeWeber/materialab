@@ -73,8 +73,8 @@ def after(s, state):
     try:
         fields.update({f.name: f for f in step.makes(given)})
         shape = step.shape(given, None if step.starts else state.shape)
-    except (KeyError, OSError, ValueError, TypeError):
-        shape = None
+    except (KeyError, OSError, ValueError, TypeError, ArithmeticError):
+        shape = None  # also after a 0 that the checks of the setting itself call too low
     if s.kind == "remove":
         fields.pop(given["field"], None)
     return State(fields, shape)

@@ -580,10 +580,7 @@ def _follow_patch(
     """The steps of ``Patch.follow``."""
     columns = np.empty(solid.shape[:2], dtype=rise.dtype)
     work = np.empty(_divide(rise.shape, 1)[2], dtype=rise.dtype)
-    for n in range(len(ids)):
-        _sample_point(
-            values[0, n], rise, solid, spacing, ids[n, 0], ids[n, 1], ids[n, 2]
-        )
+    _sample_on_one_thread(values[0], rise, solid, spacing, ids)
     for step in range(len(values) - 1):
         first, last = spots[0][step], spots[0][step + 1]
         if last > first:
@@ -594,16 +591,7 @@ def _follow_patch(
         _flow_on_one_thread(rise, *factors, work)
         if last > first:
             _add_heat(rise, columns, share, lowest)
-        for n in range(len(ids)):
-            _sample_point(
-                values[step + 1, n],
-                rise,
-                solid,
-                spacing,
-                ids[n, 0],
-                ids[n, 1],
-                ids[n, 2],
-            )
+        _sample_on_one_thread(values[step + 1], rise, solid, spacing, ids)
 
 
 @njit(cache=True)
@@ -633,6 +621,12 @@ def _sample(rise, solid, spacing, ids):
     for n in prange(len(ids)):
         _sample_point(values[n], rise, solid, spacing, ids[n, 0], ids[n, 1], ids[n, 2])
     return values
+
+
+@njit(cache=True)
+def _sample_on_one_thread(values, rise, solid, spacing, ids):
+    for n in range(len(ids)):
+        _sample_point(values[n], rise, solid, spacing, ids[n, 0], ids[n, 1], ids[n, 2])
 
 
 @njit(cache=True)

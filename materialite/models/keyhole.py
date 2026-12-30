@@ -113,7 +113,9 @@ def check_column_share(share):
         raise ValueError("column_share is a fraction, so it must be from 0 to 1.")
 
 
-def get_column_depths(powers, speeds, share, beam_depth, *properties, stacklevel=2):
+def get_column_depths(
+    powers, speeds, share, beam_depth, *properties, is_round=True, stacklevel=2
+):
     """
     How deep the column of heat of each scan goes, in m: to the depth of the law, but at
     least as deep as the rest of the heat. There is a warning if a scan makes no full
@@ -123,7 +125,8 @@ def get_column_depths(powers, speeds, share, beam_depth, *properties, stacklevel
     warning if a scan makes a keyhole that is deeper.
 
     powers are those that the metal absorbs, and properties are the last four parameters
-    of ``get_keyhole_number``.
+    of ``get_keyhole_number``. is_round is False for a beam that is not a round Gaussian,
+    for which the law was not measured: the warning then does not advise to use it.
     """
     powers, speeds = np.asarray(powers, dtype=float), np.asarray(speeds, dtype=float)
     moves = speeds > 0
@@ -144,14 +147,23 @@ def get_column_depths(powers, speeds, share, beam_depth, *properties, stacklevel
     depths = get_keyhole_depth(powers, speeds, *properties)
     is_deep = moves & (numbers > _KEYHOLE) & (depths > beam_depth)
     if np.any(is_deep):
+        depth = f"{depths[is_deep].max() * 1e6:.0f} um or more ends this warning."
+        advice = (
+            "Set column_share to send a part of the heat down the keyhole. If beam_depth "
+            f"is meant to stand in for the keyhole, a depth of {depth}"
+        )
+        if not is_round:
+            advice = (
+                "These numbers are those of a round Gaussian beam of the same size, and "
+                "for this beam_shape only a rough guide. Set beam_depth from a "
+                f"measurement of this beam; a depth of {depth}"
+            )
         warnings.warn(
             f"With these settings the laser digs a keyhole in {is_deep.sum()} of "
             f"{len(powers)} scans (keyhole number up to {numbers[is_deep].max():.1f}; "
             f"keyholes start at about {_KEYHOLE:g}), but the heat goes in only "
             f"{beam_depth * 1e6:.0f} um deep. The melt pool will be too shallow: do not "
-            "trust its depth. Set column_share to send a part of the heat down the "
-            "keyhole. If beam_depth is meant to stand in for the keyhole, a depth of "
-            f"{depths[is_deep].max() * 1e6:.0f} um or more ends this warning.",
+            f"trust its depth. {advice}",
             stacklevel=stacklevel + 1,
         )
     return np.full(len(powers), float(beam_depth))

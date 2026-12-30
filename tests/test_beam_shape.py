@@ -91,8 +91,32 @@ def test_sizes_of_the_shapes():
     assert ellipse.detail == pytest.approx(20e-6, rel=0.05)
     # Of a flat top and of the walls of a ring, a little less than half
     assert 0.35 < flat.detail / 50e-6 < 0.5
-    assert 0.35 < ring.detail / 10e-6 <= 0.51
-    assert BeamShape.ring(99e-6, 100e-6).detail == pytest.approx(14.1e-6, rel=0.01)
+    assert 0.35 < ring.finest / 10e-6 < 0.5
+    # No finer than a sixth of the radius
+    assert ring.detail == pytest.approx(50e-6 / 6, rel=1e-3)
+    # Heat is even within a pixel, so one pixel alone is as wide as a square
+    square = np.pad([[1.0]], 1)
+    assert BeamShape(square, 6e-6).radius == pytest.approx(12e-6 / np.sqrt(12))
+    assert BeamShape(square, 6e-6).width == pytest.approx(6e-6 / np.sqrt(12))
+
+
+@pytest.mark.parametrize("inner", [99.6e-6, 99.99e-6])
+def test_a_very_thin_ring_is_quick_to_draw_and_keeps_its_heat(inner):
+    ring = BeamShape.ring(inner, 100e-6)
+    assert len(ring._below) < 600
+    assert ring.radius == pytest.approx(np.hypot(inner, 100e-6), rel=1e-3)
+    edges = np.array([-101e-6, -70e-6, 70e-6, 101e-6])
+    # A quarter of the ring is beyond each side of the square inside of it
+    share = 2 * np.arccos(0.7) / (2 * np.pi)
+    shares = ring.get_shares(edges, edges)
+    assert shares[0].sum() == pytest.approx(share, rel=0.01) and shares[1, 1] < 1e-6
+
+
+def test_a_narrow_ellipse_is_quick_to_draw_and_has_its_size():
+    ellipse = BeamShape.elliptical(100e-6, 5e-6, 45.0)
+    assert max(ellipse._below.shape) < 2100
+    assert ellipse.width == pytest.approx(50e-6, rel=1e-3)
+    assert ellipse.radius == pytest.approx(np.sqrt(100 * 5) * 1e-6, rel=1e-3)
 
 
 def test_shares_are_the_heat_on_each_box():
@@ -112,20 +136,29 @@ def test_shares_are_the_heat_on_each_box():
 
 
 def test_a_picture_lies_on_the_metal_as_on_a_screen():
-    """The bright pixel is at the upper right: high x and high y."""
+    """The brightest pixel is at the upper right: high x and high y. The next one is at the
+    lower right."""
     picture = np.zeros((5, 7))
-    picture[1, 5], picture[3, 1] = 3, 1
+    picture[1, 5], picture[3, 5], picture[3, 1] = 4, 3, 1
     shape = BeamShape(picture, 1e-6)
     # The center of the heat is in the middle
     ends = np.array([-1e-5, 0, 1e-5])
-    np.testing.assert_allclose(shape.get_shares(ends, ends), [[0.25, 0], [0, 0.75]])
-    assert shape.extent == pytest.approx(3.5e-6)
+    np.testing.assert_allclose(shape.get_shares(ends, ends), [[0.125, 0], [0.375, 0.5]])
+    # Its middle is at an x of 5 and a y of 2 from the lower left pixel
+    assert shape.extent == pytest.approx(4e-6)
 
 
 def test_the_angle_turns_the_ellipse_counterclockwise():
     ends = np.array([-1e-3, 0, 1e-3])
     shares = BeamShape.elliptical(90e-6, 30e-6, 45.0).get_shares(ends, ends)
     assert shares[0, 0] + shares[1, 1] > 0.75
+    # At 30 degrees more of the heat ahead is at high y, but it is still wider along x
+    turned = BeamShape.elliptical(90e-6, 30e-6, 30.0)
+    x = np.linspace(-3e-4, 3e-4, 301)
+    shares, x = turned.get_shares(x, x), (x[1:] + x[:-1]) / 2
+    a, b, half = 45e-6**2, 15e-6**2, np.sqrt(0.75) / 2
+    assert x @ shares @ x == pytest.approx((a - b) * half, rel=0.01)
+    assert shares.sum(axis=1) @ x**2 == pytest.approx(0.75 * a + 0.25 * b, rel=0.01)
     along = BeamShape.elliptical(90e-6, 30e-6, 90.0).get_shares(ends * 0.02, ends)
     across = BeamShape.elliptical(30e-6, 90e-6).get_shares(ends * 0.02, ends)
     np.testing.assert_allclose(along, across, atol=1e-6)
@@ -151,9 +184,46 @@ def test_measured_beams_from_files(tmp_path):
         BeamShape.from_file(tmp_path / "color.png", 2e-6)
 
 
+def test_tables_that_can_be_read_wrongly_are_refused(tmp_path):
+    path = tmp_path / "beam.csv"
+    for text, match in (
+        ("1,5;2,3\n4,5;1,0\n", "decimal commas"),
+        ("1,5\t2,3\n4,5\t1,0\n", "decimal commas"),
+        ("1,5 2,3\n4,5 1,0\n", "decimal commas"),
+        ("a,b\n1,2\n", "Row 1 .* not a number.*headers"),
+        ("1,2\n3,?\n", "Row 2 .* not a number"),
+        ("1,,2\n1,,2\n", "Row 1 .* nothing in column 2"),
+        ("1,2,\n1,2,\n", "Row 1 .* nothing in column 3"),
+        ("1,2\n1,2,3\n", "Row 2 .* has 3 numbers, and the first has 2"),
+        ("", "rows and columns"),
+    ):
+        path.write_text(text)
+        with pytest.raises(ValueError, match=match):
+            BeamShape.from_file(path, 2e-6)
+    rows = "0, 0, 0,0\n0, 1, 1e0,0\n\n0,0,0,0\n"
+    for table in (rows, rows.replace(", ", ";").replace(",", ";"), rows.replace(",", " ")):
+        path.write_text(table)
+        assert BeamShape.from_file(path, 3e-6).extent == pytest.approx(3e-6)
+
+
+def test_warns_when_the_noise_of_a_camera_holds_heat():
+    """Too faint at the border to see, but there are many pixels."""
+    pixel, radius = 2e-6, 50e-6
+    picture = draw_gaussian(radius, pixel, 501)
+    picture += np.random.default_rng(0).normal(0, 0.005, picture.shape) + 0.1
+    with pytest.warns(UserWarning, match="Crop the picture.*higher background"):
+        shape = BeamShape(picture, pixel, background=0.1)
+    assert shape.radius > 1.5 * radius
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        # As the warning says
+        shape = BeamShape(picture[188:313, 188:313], pixel, background=0.105)
+    assert shape.radius == pytest.approx(radius, rel=0.02)
+
+
 def test_warns_when_the_border_of_a_picture_is_bright():
     picture = draw_gaussian(RADIUS, 2e-6)
-    with pytest.warns(UserWarning, match="subtract it with background"):
+    with pytest.warns(UserWarning, match="slightly higher background"):
         BeamShape(picture + 0.1, 2e-6)
     with pytest.warns(UserWarning, match="cuts off the beam"):
         BeamShape(picture[:, 45:], 2e-6)
@@ -171,6 +241,9 @@ def test_refuses_shapes_that_make_no_sense():
         ((picture, 0.0), "pixel size"),
         ((picture - 0.1, 1e-6), "below zero"),
         ((np.zeros((3, 3)), 1e-6), "no intensity"),
+        ((np.ma.masked_less(picture, 0.1), 1e-6), "masked"),
+        ((picture, (1e-6, 2e-6)), "pixels are square"),
+        ((picture, 2.0), "in m"),
     ):
         with pytest.raises(ValueError, match=match):
             BeamShape(*wrong)
@@ -179,6 +252,11 @@ def test_refuses_shapes_that_make_no_sense():
             BeamShape.ring(*radii)
     with pytest.raises(ValueError, match="radii must be"):
         BeamShape.elliptical(1e-5, 0)
+    with pytest.raises(ValueError, match="100 times"):
+        BeamShape.elliptical(1e-3, 1e-6)
+    for wrong in (lambda: BeamShape.flat_top(50), lambda: BeamShape.elliptical(50, 40)):
+        with pytest.raises(ValueError, match="radius is in m"):
+            wrong()
     path = track([0, 0, 0], [1e-4, 0, 0])
     flat = BeamShape.flat_top(RADIUS)
     for settings in (
@@ -207,7 +285,64 @@ def test_warns_about_the_depth_of_a_keyhole_under_another_shape():
         make_map(path, column_share=0.6)
 
 
+def test_advice_about_keyholes_does_not_go_in_circles():
+    """With a shape neither warning sends to the other setting of column_share."""
+    path = track([0, 0, 0], [1e-4, 0, 0], 300.0)
+    flat, material = BeamShape.flat_top(RADIUS), make_block([4, 4, 4])
+    for shape, size, advice in ((flat, None, False), (None, RADIUS, True)):
+        source = get_source(path, shape, beam_radius=size, liquidus_temperature=1609.0)
+        with pytest.warns(UserWarning, match="digs a keyhole") as caught:
+            next(source.get_temperatures(material))
+        said = str(caught[0].message)
+        assert ("Set column_share" in said) == advice
+        assert ("Set beam_depth from a measurement" in said) != advice
+    with pytest.warns(UserWarning, match="Set beam_depth from a measurement"):
+        part = make_part([8, 8, 1])
+        lines = scan_layers(part, 300.0, 1.0, 1e-4)
+        part.run(make_map(lines, beam_radius=None, beam_shape=flat))
+
+
 # Finite differences ---------------------------------------------------------------
+
+
+def test_the_laser_moves_no_further_in_a_step_than_the_beam_is_fine(monkeypatch):
+    """Along the narrow side of an ellipse, in metal in which heat hardly moves."""
+    path = track([0, 4e-5, 0], [2e-4, 4e-5, 0])
+    shape = BeamShape.elliptical(10e-6, 60e-6)
+    assert shape.detail == pytest.approx(5e-6, rel=0.01)
+    source = get_source(path, shape, 1.0, conductivity=0.1)
+    bodies = watch_body(monkeypatch, source)
+    steps = []
+    temperatures = source.get_temperatures(make_block([20, 10, 4]))
+    next(temperatures)
+    take_step = bodies[0].take_step
+    monkeypatch.setattr(
+        bodies[0], "take_step", lambda *each: (steps.append(each), take_step(*each))
+    )
+    list(temperatures)
+    assert 40 <= len(steps) < 45
+
+
+def test_the_default_margin_holds_a_beam_wider_than_its_radius(monkeypatch):
+    """A beam that is on for a moment, so its heat has not spread."""
+    shape = BeamShape.elliptical(100e-6, 20e-6)
+    assert shape.extent > 2 * shape.radius
+    middle = [2e-5, 2e-5, 0]
+    path = LaserPath([middle], [middle], [0.0], [1e-7], [100.0])
+    source = get_source(path, shape, beam_depth=0.0)
+    bodies = watch_body(monkeypatch, source)
+    get_all(source, make_block([6, 6, 4]))
+    np.testing.assert_allclose(bodies[0].get_total_heat(), 0.5 * 100 * 1e-7, rtol=1e-6)
+
+
+def test_warns_when_the_points_are_too_far_apart_for_a_ring():
+    path = track([0, 0, 0], [1e-5, 0, 0], 1.0)
+    material = make_block([4, 4, 4])
+    with pytest.warns(UserWarning, match="walls of a ring.*spacing of 4.* um or less"):
+        next(get_source(path, BeamShape.ring(36e-6, 40e-6)).get_temperatures(material))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        next(get_source(path, BEAMS["ring"][0]).get_temperatures(material))
 
 
 @all_beams
@@ -381,6 +516,18 @@ def test_map_of_a_track_matches_the_exact_temperature(shape, spread):
         shifts = 1e-7 * np.eye(3)
         exact = [(get_rise(place + d) - get_rise(place - d)) / 2e-7 for d in shifts]
         np.testing.assert_allclose(found, exact, atol=0.01 * np.linalg.norm(exact))
+
+
+def test_map_warns_when_a_beam_takes_much_longer():
+    part = make_part([6, 6, 1])
+    middle = [1.5e-4, 1.5e-4, 4e-5]
+    path = LaserPath([middle], [middle], [0.0], [1e-6], [100.0])
+    settings = dict(beam_radius=None, beam_depth=RADIUS)
+    with pytest.warns(UserWarning, match="roughly .* times as long"):
+        part.run(make_map(path, beam_shape=BEAMS["ring"][0], **settings))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        part.run(make_map(path, beam_shape=BEAMS["flat top"][0], **settings))
 
 
 def test_map_of_a_part_with_an_elliptical_beam_that_is_round():

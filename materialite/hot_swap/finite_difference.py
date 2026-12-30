@@ -162,23 +162,28 @@ class FiniteDifferenceTemperature:
     is a warning if a ``column_share`` relies on it.
 
     Against the exact solutions for moving beams, 80 um wide and 40 um deep at 1 m/s: the
-    error of the peak, and the largest error at any point as a part of the peak.
+    error of the peak, and the largest error at any point as a part of the peak. Each is the
+    worst of four places of the laser: on a point, and half a point beside it along x, along
+    y and along both.
 
-    ================================  ===========  ===========  ===========
-    Radius in points                  3            5            8
-    ================================  ===========  ===========  ===========
-    Round Gaussian                    1.6, 2.3 %   0.5, 0.8 %   0.2, 0.3 %
-    Flat top                          1.9, 1.9 %   0.7, 0.8 %   0.3, 0.4 %
-    Ring, inner radius 0.6 of outer   3.5, 4.0 %   1.3, 1.6 %   0.4, 0.6 %
-    Ring, inner radius 0.8 of outer   3.3, 5.2 %   1.0, 3.0 %   0.2, 1.7 %
-    Ring, inner radius 0.9 of outer   1.2, 9.0 %   0.1, 5.6 %   0.3, 3.0 %
-    Ellipse 2:1, wide side across     3.5, 3.5 %   0.7, 1.4 %   0.3, 0.6 %
-    Ellipse 3:1, turned by 30 deg     3.7, 4.8 %   0.9, 1.7 %   0.5, 0.7 %
-    ================================  ===========  ===========  ===========
+    ================================  ============  ============  ============
+    Radius in points                  3             5             8
+    ================================  ============  ============  ============
+    Round Gaussian                    1.9, 2.2 %    0.7, 0.9 %    0.2, 0.3 %
+    Flat top                          2.0, 2.3 %    0.8, 1.0 %    0.4, 0.5 %
+    Ring, inner radius 0.6 of outer   3.9, 4.9 %    1.4, 2.2 %    0.7, 0.9 %
+    Ring, inner radius 0.8 of outer   7.8, 7.8 %    2.2, 5.9 %    0.4, 1.6 %
+    Ring, inner radius 0.9 of outer   7.2, 14.6 %   4.5, 6.4 %    0.9, 4.2 %
+    Ring, inner radius 0.98 of outer  13.8, 21.5 %  5.2, 13.8 %   2.5, 9.1 %
+    Ellipse 2:1, wide side across     3.6, 4.3 %    1.1, 1.5 %    0.4, 0.6 %
+    Ellipse 3:1, turned by 30 deg     4.6, 4.6 %    1.5, 1.8 %    0.5, 0.7 %
+    Ellipse 6:1, turned by 30 deg     5.1, 5.1 %    2.6, 2.7 %    0.7, 1.1 %
+    ================================  ============  ============  ============
 
     The radius is the outer one of a ring and the wide one of an ellipse. What counts is how
-    many points there are across the finest part of the beam: the walls of the thinnest ring
-    are less than one point wide in all three columns.
+    many points there are across the finest part of the beam. There is a warning when the
+    spacing is more than 2.5 times the ``finest`` of the shape, as in all cases here with an
+    error above 5.1 %.
 
     Examples
     --------
@@ -346,6 +351,7 @@ class FiniteDifferenceTemperature:
             self.conductivity,
             self.volumetric_specific_heat,
             self.liquidus_temperature - self.initial_temperature,
+            is_round=self.beam_shape is None,
             stacklevel=4,
         )
 
@@ -367,6 +373,18 @@ class FiniteDifferenceTemperature:
                 stacklevel=3,
             )
 
+    def _check_spacing(self, spacing):
+        """Warn if the points are too far apart to show the beam."""
+        finest = self.beam_shape.finest
+        if spacing > 2.5 * finest:
+            warnings.warn(
+                "The points are too far apart for the finest parts of this beam_shape, such "
+                "as the walls of a ring. The temperature near the laser can be off by over "
+                "5 % of the peak, and by about 20 % for a very thin ring. Use a spacing of "
+                f"{2.5 * finest * 1e6:.2g} um or less.",
+                stacklevel=4,
+            )
+
     def _make_body(self, material):
         path = self.laser_path
         columns = self._get_column_depths()
@@ -374,6 +392,8 @@ class FiniteDifferenceTemperature:
             np.unique(np.asarray(material.extract(axis), dtype=float)) for axis in "xyz"
         ]
         margins = np.zeros((3, 2))
+        if self.beam_shape is not None:
+            self._check_spacing(np.asarray(material.spacing, dtype=float)[:2].max())
         if self.margin is not None:
             margins[:] = self.margin
         else:

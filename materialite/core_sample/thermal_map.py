@@ -197,11 +197,16 @@ class ThermalMap(Model):
     of the liquidus (half of them for AlSi10Mg).
 
     **Other beam shapes.** A ``beam_shape`` goes onto the same fine grids as the round
-    beam. These get finer for a thin ring or a narrow ellipse, and slower with it: a track
-    of a ring with walls of a fifth of its radius takes tens of times as long as one of a
-    flat top. Against the exact solutions for one track with beams of 80 um radius, 60 um
-    deep, on a block with points of 50 by 50 by 40 um, the temperature at which points
-    freeze is within 1 K and the gradient within 0.5 % for a flat top, rings and ellipses.
+    beam. These get finer for a ring, a narrow ellipse or a sharp picture, and slower with
+    it: a track took about 3 times as long with a flat top as with the round beam, and 40
+    times as long with a ring. There is a warning from about 10 times on.
+
+    Against the exact solutions for one track with beams of 80 um radius, 60 um deep, on a
+    block with points of 50 by 50 by 40 um, the temperature at which points freeze is
+    within 1 K and the gradient within 0.5 % for a flat top, a ring with an inner radius of
+    0.6 of the outer one, and ellipses. For rings with 0.8 and 0.9 it is within 4 K and
+    3 %, but 2 of 54 points melt that should stay 2 and 21 K below the liquidus.
+
     The law for keyholes was measured with round Gaussian beams. For another shape it takes
     the ``radius`` of the shape, and there is a warning if a ``column_share`` relies on it.
 
@@ -344,11 +349,10 @@ class ThermalMap(Model):
         # From the last scan of each layer to the first of the next
         pauses = [scans[first, 0] - scans[first - 1, 1] for _, first, _ in layers[1:]]
         self._check_pauses(pauses, self._STAY * stretch)
-        parts = np.ceil(spacing / (self._FINE * source[[0, 0, 1]]) - 1e-9).astype(int)
-        parts += 1 - parts % 2
         speed = np.linalg.norm(scans[:, 4:6], axis=1).max()
-        step = self._SPREAD * source.min() ** 2 / diffusivity
-        step = min(step, self._MOVE * source[0] / max(speed, 1e-300))
+        parts, step = self._divide(source, spacing, speed)
+        if shape is not None:
+            self._check_time(parts, step, spacing, speed)
         # A multiple of both numbers of longer steps, and three of the longest at least
         count = max(self._STEPS * int(np.ceil(stretch / step / self._STEPS)), 12)
         strength = self.absorptivity / self.heat_capacity
@@ -385,6 +389,28 @@ class ThermalMap(Model):
                 )  # fmt: skip
         return self._make_material(material, ids, known)
 
+    def _divide(self, source, spacing, speed):
+        """Into how many points of a fine grid a point of the part is divided along each
+        axis, and the time step there."""
+        parts = np.ceil(spacing / (self._FINE * source[[0, 0, 1]]) - 1e-9).astype(int)
+        parts += 1 - parts % 2
+        diffusivity = self.conductivity / self.heat_capacity
+        step = self._SPREAD * source.min() ** 2 / diffusivity
+        return parts, min(step, self._MOVE * source[0] / max(speed, 1e-300))
+
+    def _check_time(self, parts, step, spacing, speed):
+        """Warn if a beam has such fine parts that it takes much longer."""
+        source = np.array([self.beam_radius / 2, self.beam_depth / 2])
+        round_parts, round_step = self._divide(source, spacing, speed)
+        longer = np.prod(parts) / np.prod(round_parts) * round_step / step
+        if longer > 10:
+            warnings.warn(
+                "This beam_shape has fine parts, which need fine grids and short time "
+                f"steps. The map takes very roughly {longer:.0f} times as long as with a "
+                "round Gaussian beam of the same size.",
+                stacklevel=4,
+            )
+
     def _get_column_depths(self, scans):
         """How deep the column of each scan goes, in m."""
         return get_column_depths(
@@ -396,6 +422,7 @@ class ThermalMap(Model):
             self.conductivity,
             self.heat_capacity,
             self.liquidus_temperature - self.initial_temperature,
+            is_round=self.beam_shape is None,
             stacklevel=3,
         )
 

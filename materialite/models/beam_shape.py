@@ -11,11 +11,17 @@
 
 """Laser beams that are not round Gaussians."""
 
+import re
 import warnings
 from pathlib import Path
 
 import numpy as np
 from numba import njit
+
+# In m. A laser beam that is wider than this is one in other units
+_LARGEST = 0.1
+# What is between two numbers of a table
+_MARK = re.compile(r" *[,;\t] *| +")
 
 
 class BeamShape:
@@ -37,21 +43,30 @@ class BeamShape:
         Distance between two pixels on the surface of the metal, in m.
     background : float, default 0
         What a camera shows without the beam. It is subtracted, and what falls below zero
-        then is set to zero. There is a warning if the border of the picture is not dark:
-        the many pixels around a beam together can hold more heat than the beam.
+        then is set to zero. That leaves the upper half of the noise of a camera, which the
+        many pixels around a beam can add up to more heat than that of the beam. So crop
+        the picture to about 2.5 radii on each side, and give a background that is higher
+        than the mean one by the standard deviation of the noise. Not much more: 2 % of the
+        highest intensity too much makes a Gaussian 9 % narrower. There is a warning if the
+        border of the picture holds too much.
 
     Attributes
     ----------
     radius : float
-        In m. Twice the standard deviation of the intensity, which for a round Gaussian is
-        the radius at 1/e^2 and for a flat top its own radius. If the beam is not equally
-        wide in all directions, the geometric mean of the widest and narrowest.
+        In m. Twice the standard deviation of the intensity, or half of the diameter that is
+        called D4sigma. For a round Gaussian it is the radius at 1/e^2, for a flat top its
+        own radius. For a ring it is more than the outer radius: 58 um for one from 30 to
+        50 um. If the beam is not equally wide in all directions, it is the geometric mean of
+        the widest and narrowest. The models take it as their ``beam_depth`` if none is
+        given, so give one for a ring.
     width : float
         Standard deviation in m along the direction in which the beam is widest.
-    detail : float
+    finest : float
         In m, the standard deviation of a Gaussian that is about as fine as the finest
-        parts of the beam, but at least a tenth of the radius. The models choose their time
-        steps by it, and ``ThermalMap`` also its fine grids.
+        parts of the beam: a little less than half of the thickness of a ring.
+    detail : float
+        The same, but at least a sixth of the radius. The models choose their time steps by
+        it, and ``ThermalMap`` also its fine grids.
     extent : float
         How far from its middle the beam goes along x or y, in m.
 
@@ -87,13 +102,19 @@ class BeamShape:
     """
 
     def __init__(self, intensity, pixel_size, background=0.0):
+        if np.ma.is_masked(intensity):
+            raise ValueError("The intensity has masked pixels. Fill them in first.")
         intensity = np.asarray(intensity, dtype=float)
         if intensity.ndim != 2 or intensity.size == 0:
             raise ValueError("The intensity must be a table with rows and columns.")
         if not (np.all(np.isfinite(intensity)) and np.isfinite(background)):
             raise ValueError("The intensity and background must be numbers.")
+        if np.ndim(pixel_size) != 0:
+            raise ValueError("The pixel size must be one number: pixels are square.")
         if not 0 < pixel_size < np.inf:
             raise ValueError("The pixel size must be a number above zero.")
+        if pixel_size > _LARGEST / 100:
+            raise ValueError(f"The pixel size is in m, and {pixel_size:g} m is too large.")
         if background == 0 and intensity.min() < 0:
             raise ValueError(
                 "There are intensities below zero. Give the background of the picture."
@@ -102,15 +123,8 @@ class BeamShape:
         if not intensity.any():
             raise ValueError("There is no intensity above the background.")
         border = [intensity[0], intensity[-1], intensity[:, 0], intensity[:, -1]]
-        border = np.concatenate(border).mean() / intensity.max()
-        if border > 0.01:
-            warnings.warn(
-                f"The border of the beam profile has {border:.0%} of the highest "
-                "intensity. Either the picture cuts off the beam, or a background is "
-                "left that heats the metal far from the beam: subtract it with "
-                "background. If the beam does end there, add a border of zeros.",
-                stacklevel=2,
-            )
+        border = np.concatenate(border).mean()
+        frame = np.array(intensity.shape) * float(pixel_size)
         # From here on x comes first and y goes up
         shares = intensity[::-1].T
         rows, columns = [np.flatnonzero(shares.any(axis=axis)) for axis in (1, 0)]
@@ -128,9 +142,25 @@ class BeamShape:
         narrow, wide = np.sqrt(np.linalg.eigvalsh(spread))
         self.radius = float(2 * np.sqrt(narrow * wide))
         self.width = float(wide)
-        # Finer parts than a tenth of the beam are gone before the metal melts
-        detail = max(_find_detail(shares, self.pixel_size), self.radius / 10)
-        self.detail = min(detail, float(narrow))
+        # Of an even glow over the whole picture that is as bright as its border: the share
+        # of the heat, and of the squared width of the beam
+        glow = border * intensity.size / intensity.sum()
+        wider = glow * np.sum(frame**2) / 12 / np.trace(spread)
+        if glow > 0.01 or wider > 0.1:
+            warnings.warn(
+                "The border of the beam profile is not dark. If all of the picture is as "
+                f"bright as its border, that is {glow:.1%} of the heat, and it makes the "
+                f"beam wider: its radius comes out as {self.radius * 1e6:.3g} um. Noise "
+                "of a camera does this too, because it is cut off at zero. Crop the "
+                "picture to about 2.5 radii around the beam, and give a slightly higher "
+                "background. If the picture cuts off the beam, take a larger one. If the "
+                "beam does end there, add a border of zeros.",
+                stacklevel=2,
+            )
+        finest = _find_detail(shares, self.pixel_size, self.radius)
+        self.finest = min(finest, float(narrow))
+        # Finer parts than this are mostly gone before the metal melts
+        self.detail = min(max(self.finest, self.radius / 6), float(narrow))
         size = np.array(shares.shape) * self.pixel_size
         self.extent = float(max(middle.max(), (size - middle).max()))
         self._low = -middle
@@ -151,15 +181,16 @@ class BeamShape:
                 "The outer radius must be a number above the inner one, and the inner one "
                 "must not be negative."
             )
-        # Enough pixels for a thin ring
-        pixel = min(outer_radius / 100, (outer_radius - inner_radius) / 10)
-        number = int(np.ceil(outer_radius / pixel)) + 1
-
-        def is_inside(x, y):
-            distance = np.hypot(x, y)
-            return (distance >= inner_radius) & (distance < outer_radius)
-
-        return cls(_draw(is_inside, number, number, pixel), pixel)
+        _check_size(outer_radius)
+        pixel = outer_radius / 250
+        x = (np.arange(-251, 251) + 0.5) * pixel
+        distance = np.hypot(x, x[:, None])
+        # How much of each pixel is inside of the edge, as if that were straight there
+        outer, inner = [
+            np.clip((radius - distance) / pixel + 0.5, 0, 1)
+            for radius in (outer_radius, inner_radius)
+        ]
+        return cls(outer - inner if inner_radius > 0 else outer, pixel)
 
     @classmethod
     def elliptical(cls, radius_x, radius_y, angle=0.0):
@@ -171,27 +202,32 @@ class BeamShape:
         """
         if not (0 < radius_x < np.inf and 0 < radius_y < np.inf and np.isfinite(angle)):
             raise ValueError("The radii must be numbers above zero, and the angle finite.")
-        pixel = min(radius_x, radius_y) / 50
+        _check_size(max(radius_x, radius_y))
+        narrow, wide = sorted([radius_x, radius_y])
+        if wide > 100 * narrow:
+            raise ValueError("One radius must not be more than 100 times the other.")
         turn = np.deg2rad(angle)
         cos, sin = np.cos(turn), np.sin(turn)
         # At 2.5 radii only 4e-6 of the intensity in the middle is left
         reach = 2.5 * np.hypot([radius_x * cos, radius_x * sin], [radius_y * sin, radius_y * cos])  # fmt: skip
-        numbers = np.ceil(reach / pixel).astype(int) + 1
-
-        def get_intensity(x, y):
-            along, across = x * cos + y * sin, y * cos - x * sin
-            square = (along / radius_x) ** 2 + (across / radius_y) ** 2
-            return np.where(square < 2.5**2, np.exp(-2 * square), 0)
-
-        return cls(_draw(get_intensity, *numbers, pixel), pixel)
+        pixel = max(narrow / 20, reach.max() / 1000)
+        x, y = [(np.arange(-n, n) + 0.5) * pixel for n in np.ceil(reach / pixel) + 1]
+        along, across = x * cos + y[:, None] * sin, y[:, None] * cos - x * sin
+        # The pixels, whose heat is even, make the beam wider by as much as this takes away
+        square = along**2 / (radius_x**2 - pixel**2 / 3)
+        square += across**2 / (radius_y**2 - pixel**2 / 3)
+        intensity = np.where(square < 2.5**2, np.exp(-2 * square), 0)
+        return cls(intensity[::-1], pixel)
 
     @classmethod
     def from_file(cls, path, pixel_size, background=0.0):
         """
         A measured beam from a table or a picture.
 
-        A table is a text file with one row of numbers for each row of pixels, separated
-        by commas, semicolons, tabs or spaces, or an array saved by NumPy (".npy").
+        A table is a text file with one row of numbers for each row of pixels and nothing
+        else, so no names and no positions. They have decimal points, and are separated by
+        commas, semicolons, tabs or spaces, one kind of these in the whole file. Or it is
+        an array saved by NumPy (".npy").
         Pictures are any that Matplotlib reads, in shades of gray. A PNG has values from 0
         to 1, whatever the camera gave, and so has its background. The camera must not be
         saturated, and its values must be proportional to the intensity.
@@ -201,10 +237,7 @@ class BeamShape:
         if kind == ".npy":
             intensity = np.load(path)
         elif kind in (".csv", ".txt", ".tsv", ".dat"):
-            text = path.read_text(encoding="utf-8-sig")
-            for mark in ",;":
-                text = text.replace(mark, " ")
-            intensity = np.loadtxt(text.splitlines(), ndmin=2)
+            intensity = _read_table(path.read_text(encoding="utf-8-sig"))
         else:
             from matplotlib.image import imread
 
@@ -253,34 +286,67 @@ def check_column_of_shape(column_share, beam_shape, stacklevel=2):
             "The depth of the column comes from a law that was measured with round "
             "Gaussian beams only. For this beam_shape it is that of a round Gaussian with "
             f"a radius of {beam_shape.radius * 1e6:.0f} um, so do not trust the depth of "
-            "the melt pool. Without a measurement of this beam, use column_share=0.",
+            "the melt pool. To set the depth from a measurement of this beam, use "
+            "column_share=0 and a beam_depth.",
             stacklevel=stacklevel + 1,
         )
 
 
-def _draw(get_intensity, number_x, number_y, pixel, parts=8):
-    """A picture of a beam around its middle, with this many pixels on each side of it. Each
-    pixel is the mean over some places in it."""
-    x, y = [
-        (np.arange(2 * n * parts) + 0.5) * pixel / parts - n * pixel
-        for n in (number_x, number_y)
-    ]
-    rows = [
-        get_intensity(x, y[n : n + parts, None]).reshape(parts, -1, parts).mean((0, 2))
-        for n in range(0, len(y), parts)
-    ]
-    return np.array(rows)[::-1]
+def _check_size(radius):
+    if radius > _LARGEST:
+        raise ValueError(f"The radius is in m, and {radius:g} m is too large.")
 
 
-def _find_detail(shares, pixel):
+def _read_table(text):
+    """The numbers of a table, or an error that says where it has something else."""
+    lines = [line.strip(" \r") for line in text.split("\n")]
+    lines = [line for line in lines if line.strip()]
+    marks = {mark.strip(" ") for line in lines for mark in _MARK.findall(line)}
+    if len(marks) > 1:
+        raise ValueError(
+            "The table has more than one kind of mark between its numbers (commas, "
+            "semicolons, tabs, spaces). If the commas are decimal commas, save it with "
+            "decimal points."
+        )
+    rows = [_MARK.split(line) for line in lines]
+    for number, row in enumerate(rows, 1):
+        try:
+            rows[number - 1] = [float(each) for each in row]
+        except ValueError:
+            if not all(row):
+                empty = row.index("") + 1
+                raise ValueError(
+                    f"Row {number} of the table has nothing in column {empty}."
+                ) from None
+            raise ValueError(
+                f"Row {number} of the table has something that is not a number: "
+                f"{lines[number - 1][:40]!r}. Leave out headers."
+            ) from None
+        if len(row) != len(rows[0]):
+            raise ValueError(
+                f"Row {number} of the table has {len(row)} numbers, and the first has "
+                f"{len(rows[0])}."
+            )
+    return np.array(rows, ndmin=2)
+
+
+def _find_detail(shares, pixel, radius):
     """
-    How fine a beam is: the square root of the integral of its intensity squared over that
-    of its slope squared, in the direction in which the slopes are largest. For a Gaussian
-    that is the standard deviation.
+    How fine a beam is: the square root of the integral of its intensity squared over twice
+    that of its slope squared, in the direction in which the slopes are largest. For a
+    Gaussian that is the standard deviation.
 
     A sharp edge or noise would have it go to zero, and heat flow wipes both out at once.
     So it is taken after a blur by a quarter of itself.
     """
+    # Many more pixels than this across the beam only take time
+    group = max(int(radius / 100 / pixel), 1)
+    if group > 1:
+        room = [(0, -n % group) for n in shares.shape]
+        shares = np.pad(shares, room)
+        rows, columns = np.array(shares.shape) // group
+        shares = shares.reshape(rows, group, columns, group).sum(axis=(1, 3))
+        pixel = pixel * group
     # Room for the blur, or a beam would touch itself beyond the border
     size = [n + n // 2 + 2 for n in shares.shape]
     power = np.abs(np.fft.rfft2(shares, size)) ** 2

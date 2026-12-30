@@ -195,7 +195,8 @@ ellipse = BeamShape.elliptical(radius_x=60e-6, radius_y=30e-6, angle=45)
 ```
 
 `BeamShape.from_file("beam.csv", pixel_size=2e-6)` takes a measured beam, from a table or a
-gray picture. Subtract what the camera shows without the beam with `background`.
+gray picture. Crop the picture to about 2.5 radii around the beam, and subtract what the
+camera shows without the beam with `background`.
 
 `RosenthalTemperature` has a laser without a size, so it cannot have a shape. The beams of
 the convolution models are Gaussian.

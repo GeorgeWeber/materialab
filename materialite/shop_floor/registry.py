@@ -155,6 +155,7 @@ class Step:
     offers(settings, name): what to choose from, for a setting of the kind item.
     fill(settings, name): other settings to change when the setting `name` was changed.
     progress(settings, line): share of the step that is done, read from a line that the model writes, or None.
+    ends(settings, names): time at which the source of temperatures called "temperature" ends, or None. Shows how far a model is that says nothing itself.
     hears: (pattern, text) for warnings of the model that need other words here; {0} is the first group of the pattern.
     arrays: fields that the model reads if they are there, but only as arrays; see `Field.wrapped`.
     covers: names of materialite that this step makes available.
@@ -177,6 +178,7 @@ class Step:
     results: object = lambda s: ()
     gpu: object = lambda s: False
     progress: object = None
+    ends: object = None
     hears: tuple = ()
     arrays: tuple = ()
     memory: object = (
@@ -187,6 +189,7 @@ class Step:
         ""  # axis across which the result is cut in half at first, if what matters is inside
     )
     note: str = ""
+    froze: str = ""  # field that has a number where metal froze: the texture is that of these voxels
 
     def setting(self, name):
         for s in self.settings:

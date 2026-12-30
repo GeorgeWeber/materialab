@@ -532,7 +532,9 @@ class Material:
         rng : numpy.random.Generator
             Random number generator for seed points.
         periodic : bool, default False
-            Whether to enforce periodic boundary conditions.
+            Whether to enforce periodic boundary conditions. The period along each
+            axis is one spacing longer than the distance from the first point to the
+            last, and random seeds are drawn over the whole period.
         seeds : array-like, shape (N, 3), optional
             Seed points (centroids) for Voronoi regions. If provided,
             num_regions is ignored.
@@ -543,6 +545,9 @@ class Material:
             New material with Voronoi regions added.
         """
 
+        # The first point repeats one spacing after the last point
+        periods = self.sizes + self.spacing
+
         if seeds is not None:
             # voronoi_points = np.asarray(seeds)
             voronoi_points = Vector(seeds).components
@@ -550,7 +555,11 @@ class Material:
         else:
             if num_regions is None:
                 num_regions = 10
-            voronoi_points = rng.random((num_regions, 3)) * self.sizes + self.origin
+            extents = self.sizes
+            if periodic:
+                # Along an axis with one point, the seeds stay in the plane of points
+                extents = np.where(np.asarray(self.dimensions) > 1, periods, 0.0)
+            voronoi_points = rng.random((num_regions, 3)) * extents + self.origin
 
         material_points = self.fields[["x", "y", "z"]].to_numpy()
 
@@ -558,8 +567,6 @@ class Material:
             voronoi_ref = np.tile(np.arange(num_regions), 27)
             voronoi_all = np.arange(num_regions * 27)
             voronoi_dict = dict(zip(voronoi_all, voronoi_ref))
-            # The first point repeats one spacing after the last point
-            periods = self.sizes + self.spacing
             voronoi_points_periodic = repeat_data(voronoi_points, *periods)
             material_points_periodic = repeat_data(material_points, *periods)
             _, point_regions_periodic = spatial.cKDTree(voronoi_points_periodic).query(

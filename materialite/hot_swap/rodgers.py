@@ -51,13 +51,18 @@ class RodgersSolidification(Rule):
     The distance counts only while the point has a solid neighbor, and starts from zero
     if it loses that.
 
-    The grain size depends on the length of the steps. ``points_per_step`` makes the
-    steps follow the front, and not the laser, so that two temperature sources can be
-    compared. ``numpy.inf`` leaves the steps to the source. Then the grains have the
-    same statistics as those of ``ConvolutionMicrostructureGPUModel`` with its default
-    texture setting: in 48 pairs of runs of one short track, the number of grains
-    differed by 0.6 %, within the scatter. With the default of 0.5 there were 39 %
-    fewer grains, because a long step freezes several layers of points at random.
+    The number of stray points depends on the length of the steps. In a long step the
+    front may travel many grid spacings, so nearly every neighbor is within reach, and
+    the random pick leaves single points of one grain inside another. In 24 runs of one
+    short laser track, the melted metal had 100 such points with the steps of the laser
+    and 31 with the default of 0.5. The number of grains was nearly the same, 91.5
+    against 89.9. ``points_per_step`` also makes the steps follow the front, and not the
+    laser, so that two temperature sources can be compared.
+
+    ``numpy.inf`` leaves the steps to the source. Then the grains have the same
+    statistics as those of ``ConvolutionMicrostructureGPUModel`` with its default
+    texture setting: in 48 pairs of runs, the number of connected pieces of grain,
+    stray points included, differed by 0.6 %, within the scatter.
 
     A growth law that rises without end makes steps very short where metal is quenched.
     """

@@ -1077,7 +1077,7 @@ def test_create_voronoi_periodic():
         num_regions=3, rng=np.random.default_rng(12345), periodic=True
     )
     expected_point_regions = np.array(
-        [1, 1, 2, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 1, 1, 2, 0, 1, 1, 2, 0]
+        [0, 1, 2, 2, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 2, 2, 0, 1, 1, 2, 0, 1, 1, 0]
     )
 
     assert_array_equal(material.fields.region.to_numpy(), expected_point_regions)
@@ -1100,6 +1100,21 @@ def test_create_voronoi_periodic_is_unchanged_by_shift():
         shifted_regions.reshape(dimensions),
         np.roll(regions.reshape(dimensions), shift, axis=(0, 1, 2)),
     )
+
+
+@pytest.mark.parametrize("dimensions", [[20, 16, 15], [20, 1, 15], [1, 16, 15]])
+def test_create_voronoi_periodic_draws_seeds_over_the_whole_period(dimensions):
+    spacing = np.array([0.5, 1.0, 2.0])
+    material = Material(dimensions=dimensions, spacing=spacing, origin=[1, 2, 3])
+    # The period is one spacing longer than the distance between the end points.
+    # Along an axis with one point, the seeds are in the plane of points
+    periods = np.where(np.array(dimensions) > 1, spacing * dimensions, 0.0)
+    seeds = material.origin + periods * np.random.default_rng(2).random((30, 3))
+
+    drawn = material.create_voronoi(30, rng=np.random.default_rng(2), periodic=True)
+
+    given = material.create_voronoi(seeds=seeds, periodic=True)
+    assert_array_equal(drawn.extract("region"), given.extract("region"))
 
 
 def test_assign_random_orientations(small_material, seeded_rng):

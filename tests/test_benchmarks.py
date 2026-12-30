@@ -2,12 +2,12 @@ import numpy as np
 import pytest
 
 from materialite import Order2SymmetricTensor
-from materialite.benchmarks import benchmark
+from materialite.benchmarks import Pore
 
 
 @pytest.fixture
 def pore():
-    return benchmark("pore")
+    return Pore()
 
 
 def test_the_reference_scores_zero(pore):
@@ -32,7 +32,7 @@ def test_wrong_count_or_nan_is_refused(pore):
 
 
 def test_solid_is_the_share_of_metal(pore):
-    share = pore.material(16).extract("solid")
+    share = Pore(points_per_side=16).material.extract("solid")
     assert share.min() == 0 and share.max() == 1
     radius = pore.problem["pore"]["radius"]
     assert share.mean() == pytest.approx(1 - 4 / 3 * np.pi * radius**3, abs=2e-3)
@@ -46,7 +46,7 @@ def test_the_points_are_in_the_metal_of_the_box(pore):
 
 
 def test_read_interpolates_the_stress_in_the_metal(pore):
-    material = pore.material(16)
+    material = Pore(points_per_side=16).material
     position = material.fields[["x", "y", "z"]].to_numpy()
     linear = position @ [1.0, 2.0, 3.0]
     solid = material.extract("solid")
@@ -64,6 +64,13 @@ def test_read_interpolates_the_stress_in_the_metal(pore):
     np.testing.assert_allclose(pore.read(everywhere, inside), inside @ [1.0, 2.0, 3.0])
 
 
-def test_unknown_name():
-    with pytest.raises(ValueError):
-        benchmark("sixty-four")
+def test_a_solved_material_can_be_scored(pore):
+    def nothing_to_see(material):
+        components = np.zeros((material.num_points, 6))
+        components[:, 2] = material.extract("solid")  # 1 everywhere in the metal
+        return material.create_fields(
+            {"stress": Order2SymmetricTensor(components, "p")}
+        )
+
+    solved = pore.material.run(nothing_to_see)
+    assert pore.score(solved) == pytest.approx(pore.score(np.ones(39)))

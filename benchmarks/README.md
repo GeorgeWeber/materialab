@@ -12,20 +12,23 @@ and the reference answer. Your score is how far your 39 numbers are from the
 reference on average, in percent of the applied stress. Lower is better.
 
 ```python
-from materialite.benchmarks import benchmark
+from materialite.benchmarks import Pore
 
-pore = benchmark("pore")
-pore.run(my_model)          # any function from a Material to a Material
-pore.score("answers.txt")   # or 39 numbers from any code, one per line
+pore = Pore()
+solved = pore.material.run(my_model)   # a materialite model, or any function
+pore.score(solved)                     # or pore.score("answers.txt")
 ```
+
+`answers.txt` holds 39 numbers from any code, one per line:
 
 ```
 python -m materialite.benchmarks pore answers.txt
 ```
 
-`my_model` gets the cube as 32 points per side, with the share of metal at each
-point in the field `solid`. It returns the Material with the field `stress`, the
-average over each point (zero where there is no metal).
+`pore.material` is the cube with 32 points per side (`Pore(points_per_side=64)`
+for finer), with the share of metal at each point in the field `solid`. A model
+returns it with the field `stress`, the average over each point (zero where
+there is no metal).
 
 ![Stress on the skin of one pore](pore.png)
 

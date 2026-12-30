@@ -14,10 +14,10 @@ from matplotlib import pyplot as plt
 from pore_reference import ClassicalCavity, PoreFEM, outside
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor
-from materialite.benchmarks import benchmark
+from materialite.benchmarks import Pore
 from materialite.models.small_strain_fft import Elastic, LoadSchedule, SmallStrainFFT
 
-pore = benchmark("pore")
+pore = Pore()
 RADIUS = pore.problem["pore"]["radius"]
 NU = pore.problem["material"]["poisson_ratio"]
 STIFFNESS = Order4SymmetricTensor.from_isotropic_constants(1.0, 0.5 / (1 + NU))
@@ -112,7 +112,7 @@ if __name__ == "__main__":
     ):
         for n in (32, 64):
             t0 = time.time()
-            solved = fft(partly, scheme)(pore.material(n))
+            solved = Pore(n).material.run(fft(partly, scheme))
             seconds = time.time() - t0
             record(
                 f"{label} {n}",
@@ -130,7 +130,7 @@ if __name__ == "__main__":
         print(f"{name:36s}{size:16s}{score:8.3f}{seconds:8.1f} s")
 
     for scheme in ("staggered", "rotated"):
-        solved = fft(True, scheme)(pore.material(32))
+        solved = pore.material.run(fft(True, scheme))
         scores = []
         for flip in np.ndindex(2, 2, 2):
             mirrored = np.where(flip, 1 - pore.points, pore.points)

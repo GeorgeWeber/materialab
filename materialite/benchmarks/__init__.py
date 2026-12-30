@@ -1,10 +1,10 @@
 """Benchmarks: one small file, one question, one score.
 
-    from materialite.benchmarks import benchmark
+    from materialite.benchmarks import Pore
 
-    pore = benchmark("pore")
-    pore.run(my_model)          # any function from a Material to a Material
-    pore.score("answers.txt")   # or numbers from any code, one per line
+    pore = Pore()
+    solved = pore.material.run(my_model)   # a materialite model, or any function
+    pore.score(solved)                     # or pore.score("answers.txt")
 
 The problem, the points where the answer is wanted and the reference answer are
 all in ``pore.json``. The score is the mean distance from the reference as a
@@ -19,24 +19,21 @@ import numpy as np
 from materialite import Material, Orientation
 
 
-def benchmark(name):
-    """The benchmark called `name`. So far there is one: "pore"."""
-    if name != "pore":
-        raise ValueError(f"there is no benchmark called {name!r}; there is: 'pore'")
-    return Pore(json.loads(Path(__file__).with_name("pore.json").read_text()))
-
-
 class Pore:
-    """Stress around one spherical pore in a periodic cube pulled along z."""
+    """Stress around one spherical pore in a periodic cube pulled along z.
 
-    def __init__(self, problem):
-        self.problem = problem
-        self.points = np.array(problem["points"])
-        self.reference = np.array(problem["reference"]["szz"])
+    `material` is the cube to solve, `points_per_side` points each way. Its field
+    `solid` is the share of metal in the volume around each point: 0 in the pore,
+    1 away from it. `points` are where the answer is wanted.
+    """
 
-    def material(self, n=32):
-        """The cube as `n` points per side. The field `solid` is the share of
-        metal in the volume around each point: 0 in the pore, 1 away from it."""
+    def __init__(self, points_per_side=32):
+        self.problem = json.loads(Path(__file__).with_name("pore.json").read_text())
+        self.points = np.array(self.problem["points"])
+        self.reference = np.array(self.problem["reference"]["szz"])
+        self.material = self._make_material(points_per_side)
+
+    def _make_material(self, n):
         material = Material(
             dimensions=[n, n, n], origin=[0.5 / n] * 3, spacing=[1 / n] * 3
         )
@@ -51,11 +48,6 @@ class Pore:
         return material.create_fields(
             {"solid": solid, "orientation": Orientation.identity().repeat(n**3)}
         )
-
-    def run(self, model, n=32):
-        """Score `model`, a function that takes the Material and returns it with
-        the field `stress`."""
-        return self.score(self.read(model(self.material(n))))
 
     def read(self, material, points=None):
         """The stress szz in the metal at each point, from a solved Material.
@@ -85,9 +77,12 @@ class Pore:
         return total / metal
 
     def score(self, answers):
-        """Score answers from any code: an array, or a text file with one number
-        per line, in the order of `points`."""
-        if isinstance(answers, (str, Path)):
+        """The score of a solved Material with the field `stress`, or of answers
+        from any code: an array, or a text file with one number per line, in the
+        order of `points`."""
+        if isinstance(answers, Material):
+            answers = self.read(answers)
+        elif isinstance(answers, (str, Path)):
             answers = np.loadtxt(answers)
         answers = np.asarray(answers, dtype=float)
         if answers.shape != self.reference.shape or not np.isfinite(answers).all():

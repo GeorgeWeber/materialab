@@ -2,6 +2,7 @@
 
 import dataclasses
 import warnings
+from time import monotonic
 
 import numpy as np
 import pytest
@@ -1710,6 +1711,57 @@ def test_law_without_a_speed_at_the_front_is_refused(value, match):
     if np.isnan(value):
         with pytest.raises(ValueError, match=match):
             grow_tracks("melted again", law)
+
+
+@pytest.mark.parametrize("kind", ["melted again", "cold seeds"])
+@pytest.mark.parametrize("limit", [3.0, 70.0])
+@pytest.mark.parametrize(
+    "value, match", [(np.inf, "is infinite at"), (1e300, "1e.300")]
+)
+def test_law_that_is_too_fast_where_the_front_gets_is_refused(
+    kind, limit, value, match
+):
+    # The time once stood still here, so the law stops a run that does not end
+    end = monotonic() + 60
+
+    def law(undercooling):
+        if monotonic() > end:
+            pytest.fail("the model did not stop within 60 s")
+        return np.where(
+            np.asarray(undercooling) > limit, value, tip_speed(undercooling)
+        )
+
+    with pytest.raises(ValueError, match=match):
+        grow_tracks(kind, law)
+
+
+@pytest.mark.parametrize("kind", ["melted again", "cold seeds"])
+def test_infinite_speed_that_only_trial_steps_ask_for_changes_nothing(
+    kind, monkeypatch
+):
+    class Recorded(solidification_model._LawSoFar):
+        tried, reached = [], []
+
+        def add(self, undercooling, speed):
+            self.tried.append(undercooling)
+            super().add(undercooling, speed)
+
+        def add_front(self, undercoolings, speeds):
+            self.reached.append(np.max(undercoolings, initial=0.0))
+            super().add_front(undercoolings, speeds)
+
+    monkeypatch.setattr(solidification_model, "_LawSoFar", Recorded)
+    expected = grow_tracks(kind, tip_speed)
+    limit = max(Recorded.reached)
+    assert max(Recorded.tried) > limit
+
+    def law(undercooling):
+        return np.where(
+            np.asarray(undercooling) > limit, np.inf, tip_speed(undercooling)
+        )
+
+    for found, wanted in zip(grow_tracks(kind, law), expected):
+        assert_array_equal(found, wanted)
 
 
 def test_pairs_of_a_law_are_compared_with_their_neighbors_in_any_order():

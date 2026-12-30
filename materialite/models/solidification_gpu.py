@@ -38,7 +38,7 @@ import warnings
 import numpy as np
 
 # Mean number of points in the front below which the CPU code is likely the faster
-_SMALL_FRONT = 10000
+_SMALL_FRONT = 20000
 _THREADS = 128
 # Bytes that the device holds for each point of the grid and of the melt
 _BYTES_PER_POINT, _BYTES_PER_MELTED = 259, 32

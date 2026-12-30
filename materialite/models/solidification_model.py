@@ -153,9 +153,11 @@ class SolidificationModel(Model):
     use_gpu : bool, default False
         Run the time steps on a CUDA GPU, which needs CuPy. The grains, capture
         times and undercoolings are the same as on the CPU, point for point. It
-        pays for fine grids: with fronts below about 10,000 points the CPU is the
-        faster, and the model says so. The growth law is still evaluated on the
-        CPU. The device holds about 260 bytes for each point of the Material.
+        pays for fine grids: with fronts below about 20,000 points the CPU is the
+        faster, and the model says so. On one laser track it took 3 times as long
+        as 8 CPU threads with points 5 um apart, and half as long with points 1 um
+        apart. The growth law is still evaluated on the CPU. The device holds
+        about 260 bytes for each point of the Material.
 
     Notes
     -----

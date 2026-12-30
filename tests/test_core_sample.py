@@ -17,8 +17,8 @@ import pyvista as pv
 from process_theory import moving_gaussian_rise
 
 from materialite import Box, Material
-from materialite.core_sample import ThermalMap, read_shape, scan_layers, thermal_map
-from materialite.core_sample.heat import FREE, HeatGrid, recent_rise
+from materialite.core_sample import ThermalMap, read_shape, scan_layers
+from materialite.core_sample.heat import HeatGrid, Patch
 from materialite.models import FrontMorphology, LaserPath
 
 LIQUIDUS = 1609.0
@@ -27,6 +27,8 @@ HEAT_CAPACITY = 5.6e6
 DIFFUSIVITY = CONDUCTIVITY / HEAT_CAPACITY
 ABSORPTIVITY = 0.4
 SPACING = [50e-6, 50e-6, 40e-6]
+# For integrals
+ROOTS, WEIGHTS = np.polynomial.legendre.leggauss(150)
 
 
 def make_part(dimensions, spacing=SPACING):
@@ -54,56 +56,160 @@ def get_length(vectors):
     return np.linalg.norm(vectors.components, axis=1)
 
 
+def get_exact(place, path, time, walls, last=None):
+    """
+    Rise and its gradient in a block without a bottom whose sides are walls: the sum over
+    all heat that the laser has given off, each bit of it a Gaussian that gets wider, with
+    its mirror images in the walls. walls has the two ends of the block along x and y.
+    """
+    values = np.zeros(4)
+    widths = 40e-6, 40e-6, 30e-6
+    for n in range(path.n_scans if last is None else last):
+        start, stop = path.start_times[n], min(path.end_times[n], time)
+        if stop <= start:
+            continue
+        # Closer together where the heat is young
+        ends = np.sqrt([time - stop + 1e-9, time - start + 1e-9])
+        root = ends[0] + (ROOTS + 1) / 2 * (ends[1] - ends[0])
+        ages = root**2 - 1e-9
+        weights = WEIGHTS * (ends[1] - ends[0]) * root
+        part = (time - ages - start) / (path.end_times[n] - start)
+        sources = path.start_positions[n] + part[:, None] * (
+            path.end_positions[n] - path.start_positions[n]
+        )
+        factors, slopes = [], []
+        for axis in range(3):
+            variance = widths[axis] ** 2 + 2 * DIFFUSIVITY * ages
+            source = sources[:, axis]
+            if axis == 2:
+                images = [source, source]
+            else:
+                low, high = walls[axis]
+                shifts = 2 * (high - low) * np.arange(-6, 7)
+                images = [source + shift for shift in shifts]
+                images += [2 * low - source + shift for shift in shifts]
+            away = place[axis] - np.array(images)
+            each = np.exp(-(away**2) / 2 / variance) / np.sqrt(2 * np.pi * variance)
+            factors.append(each.sum(axis=0))
+            slopes.append(np.sum(-away / variance * each, axis=0))
+        heat = weights * path.powers[n] * ABSORPTIVITY / HEAT_CAPACITY
+        x, y, z = factors
+        values += [
+            np.sum(heat * x * y * z),
+            np.sum(heat * slopes[0] * y * z),
+            np.sum(heat * x * slopes[1] * z),
+            np.sum(heat * x * y * slopes[2]),
+        ]
+    return values
+
+
 # The heat -------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("place", [(2.9e-3, 0.0, 0.0), (2.6e-3, 4e-5, -5e-5)])
-def test_recent_heat_is_the_moving_gaussian(place):
-    width, speed, time = 40e-6, 1.0, 3e-3
+def make_grid(solid):
+    grid = HeatGrid(solid, np.array(SPACING), DIFFUSIVITY, 4e-4, 6e-4, 1.0)
+    grid.add_layers(solid.shape[2])
+    return grid
+
+
+def test_heat_of_a_patch_is_the_moving_gaussian():
+    width, speed, step, steps = 40e-6, 1.0, 1e-5, 45
+    grid = make_grid(np.ones((20, 12, 4), dtype=bool))
+    top = 4 * SPACING[2]
+    start = np.array([2.75e-4, 2.75e-4])
+    scans = np.array([[0.0, step * steps, *start, speed, 0.0, 100.0]])
+    patch = Patch(
+        grid, scans, (width, width), 0.5 / HEAT_CAPACITY, 6e-4, np.array([3, 3, 3])
+    )
+    for n in range(steps):
+        patch.spread(n * step, step)
+    # In the track, beside it and below it
+    ids = np.array([[14, 5, 3], [12, 5, 3], [9, 6, 2], [13, 4, 1], [15, 5, 2]])
+    values = patch.sample(ids + grid.offset)
+    places = (ids + 0.5) * SPACING - [*start, top]
 
     def get_expected(x, y, z):
         return moving_gaussian_rise(
-            x - speed * time, y, -z, 50.0, speed, DIFFUSIVITY, HEAT_CAPACITY,
-            width, time, num_points=20000,
+            x - speed * step * steps, y, -z, 50.0, speed, DIFFUSIVITY, HEAT_CAPACITY,
+            width, step * steps, num_points=20000,
         )  # fmt: skip
 
-    scans = np.array([[0.0, time, 0.0, 0.0, speed, 0.0, 100.0]])
-    box = FREE.copy()
-    box[10] = -place[2]
-    laser = (width**2, width**2, DIFFUSIVITY, 0.5 / HEAT_CAPACITY)
-    rise, *gradient = recent_rise(
-        np.array(place), box, scans, 0, 0, 0.0, time, time, laser
-    )
-    np.testing.assert_allclose(rise, get_expected(*place), rtol=1e-4)
+    np.testing.assert_allclose(values[:, 0], get_expected(*places.T), rtol=0.01)
     expected = []
     for axis in range(3):
-        ends = [np.array(place), np.array(place)]
-        ends[0][axis] += 1e-7
-        ends[1][axis] -= 1e-7
-        expected.append((get_expected(*ends[0]) - get_expected(*ends[1])) / 2e-7)
-    np.testing.assert_allclose(gradient, expected, rtol=1e-3, atol=1.0)
+        shift = 1e-7 * np.eye(3)[axis]
+        ends = get_expected(*(places + shift).T), get_expected(*(places - shift).T)
+        expected.append((ends[0] - ends[1]) / 2e-7)
+    expected = np.transpose(expected)
+    size = np.linalg.norm(expected, axis=1)[:, None]
+    np.testing.assert_allclose(values[:, 1:] / size, expected / size, atol=0.02)
 
 
-def test_walls_act_as_mirrors():
-    """Two walls, turned by 30 degrees, against the sum over many images of the laser."""
-    laser = (40e-6**2, 40e-6**2, DIFFUSIVITY, 0.5 / HEAT_CAPACITY)
-    ahead, behind, turn = 70e-6, 130e-6, np.pi / 6
-    normal = np.array([np.cos(turn), np.sin(turn)])
-    along = np.array([-normal[1], normal[0]])
+def test_heat_beside_an_edge_goes_to_its_mirror_image():
+    """A spot on the edge of a wall, against one far from the edge and its mirror image."""
+    solid = np.ones((24, 12, 4), dtype=bool)
+    widths, parts = (40e-6, 30e-6), np.array([3, 3, 3])
 
-    def get_rise(across, box):
-        start = across * normal - 1e-3 * along
-        scans = np.array([[0.0, 1e-3, *start, *(1.0 * along), 100.0]])
-        return recent_rise(np.zeros(3), box, scans, 0, 0, 0.0, 1e-3, 1.5e-3, laser)[0]
+    def get_rise(solid, x):
+        grid = make_grid(solid)
+        scans = np.array([[0.0, 1e-5, x, 2.75e-4, 0.0, 0.0, 100.0]])
+        patch = Patch(grid, scans, widths, 1.0, 2.5e-4, parts)
+        patch.spread(0.0, 1e-5)
+        full = np.zeros((*np.array(grid.shape) * 3,))
+        window = [slice(a * 3, a * 3 + n) for a, n in zip(patch.corner, patch.rise.shape)]  # fmt: skip
+        full[tuple(window)] = patch.rise
+        a, b, c = grid.offset * 3
+        return full[a : a + 72, b : b + 36, c + 9 :]
 
-    beam = 20e-6
-    box = FREE.copy()
-    box[:4] = *normal, ahead, behind
-    period = 2 * (ahead + behind)
-    images = [beam + n * period for n in range(-9, 10)]
-    images += [2 * ahead - beam + n * period for n in range(-9, 10)]
-    expected = sum(get_rise(place, FREE) for place in images)
-    np.testing.assert_allclose(get_rise(beam, box), expected, rtol=1e-6)
+    edge = 6e-4
+    cut = solid.copy()
+    cut[12:] = False
+    # The wall goes only as deep as the layers here, so look at the top
+    beside = get_rise(cut, edge - 2e-5)[:36]
+    whole = get_rise(solid, edge - 2e-5)
+    expected = whole[:36] + whole[71:35:-1]
+    np.testing.assert_allclose(beside, expected, atol=1e-3 * expected.max())
+
+
+def test_patch_keeps_all_heat_in_the_metal():
+    """In an odd shape, on the fine grid and on its way to that of the part."""
+    solid = np.random.default_rng(4).random((16, 14, 6)) < 0.7
+    solid[8, 7, 5] = True
+    grid = make_grid(solid)
+    scans = np.array([[0.0, 4e-4, 4.1e-4, 3.6e-4, 0.4, 0.2, 80.0]])
+    patch = Patch(grid, scans, (40e-6, 30e-6), 2.0, 2.5e-4, np.array([3, 3, 3]))
+    for n in range(20):
+        patch.spread(n * 4e-5, 4e-5)
+    heat = 80.0 * 4e-4 * 2.0
+    volume = np.prod(SPACING) / 27
+    np.testing.assert_allclose(patch.rise.sum(dtype=float) * volume, heat, rtol=1e-5)
+    assert np.all(patch.rise[~patch.solid] == 0)
+    patch.give_to(grid)
+    np.testing.assert_allclose(grid.heat, heat, rtol=1e-5)
+    assert np.all(grid.rise[~grid.solid] == 0)
+
+
+def test_laser_does_not_heat_through_a_gap():
+    solid = np.ones((16, 14, 3), dtype=bool)
+    solid[:, :, 1] = False
+    grid = make_grid(solid)
+    scans = np.array([[0.0, 1e-7, 4.1e-4, 3.6e-4, 0.0, 0.0, 80.0]])
+    patch = Patch(grid, scans, (40e-6, 90e-6), 2.0, 2.5e-4, np.array([3, 3, 3]))
+    patch.spread(0.0, 1e-7)
+    assert patch.rise[:, :, -3:].max() > 0
+    assert np.all(patch.rise[:, :, :-3] == 0)
+
+
+def test_heat_goes_to_the_grid_as_it_was_in_the_middle_of_each_point():
+    grid = make_grid(np.ones((16, 14, 6), dtype=bool))
+    scans = np.array([[0.0, 1e-5, 4.1e-4, 3.6e-4, 0.0, 0.0, 80.0]])
+    patch = Patch(grid, scans, (1e-4, 1e-4), 2.0, 6e-4, np.array([3, 3, 3]))
+    patch.spread(0.0, 1e-5)
+    ids = np.argwhere(np.ones((16, 14, 6))) + grid.offset
+    before = patch.sample(ids)[:, 0]
+    patch.give_to(grid)
+    after = grid.sample(ids)[:, 0]
+    np.testing.assert_allclose(after, before, atol=2e-3 * before.max())
 
 
 def test_heat_grid_follows_exact_decay():
@@ -149,34 +255,17 @@ def test_map_of_a_wall_matches_the_exact_temperature(rows):
     froze = np.flatnonzero(np.isfinite(time))
     assert len(froze) > part.num_points / 2
 
-    duration = path.end_times - path.start_times
-    velocity = (path.end_positions - path.start_positions)[:, :2] / duration[:, None]
-    scans = np.column_stack(
-        [path.start_times, path.end_times, path.start_positions[:, :2], velocity, path.powers]
-    )  # fmt: skip
-    laser = (40e-6**2, 30e-6**2, DIFFUSIVITY, ABSORPTIVITY / HEAT_CAPACITY)
     gradient = result.extract("thermal_gradient").components
     rate = result.extract("last_cooling_rate")
+    walls = (0, 1e-3), (0, rows * SPACING[1])
     for n in np.random.default_rng(0).choice(froze, 25, replace=False):
-        x, y, z = part.extract(["x", "y", "z"])[n]
-        box = FREE.copy()
-        box[2:6] = 1e-3 - x, x, rows * SPACING[1] - y, y
-        box[10] = 20e-6
-
-        def get_exact(time):
-            return np.array(
-                recent_rise(
-                    np.array([x, y, z]), box, scans, 0, len(scans) - 1,
-                    -1.0, time, time, laser,
-                )
-            )  # fmt: skip
-
-        exact = get_exact(time[n])
-        assert abs(300 + exact[0] - LIQUIDUS) < 3.0
+        place = part.extract(["x", "y", "z"])[n]
+        exact = get_exact(place, path, time[n], walls)
+        assert abs(300 + exact[0] - LIQUIDUS) < 10
         size = np.linalg.norm(exact[1:])
-        np.testing.assert_allclose(gradient[n], exact[1:], atol=0.05 * size)
-        slope = (get_exact(time[n] - 1e-7)[0] - get_exact(time[n] + 1e-7)[0]) / 2e-7
-        np.testing.assert_allclose(rate[n], slope, rtol=0.03)
+        np.testing.assert_allclose(gradient[n], exact[1:], atol=0.03 * size)
+        ends = [get_exact(place, path, time[n] + t, walls)[0] for t in (-1e-7, 1e-7)]
+        np.testing.assert_allclose(rate[n], (ends[0] - ends[1]) / 2e-7, rtol=0.03)
 
 
 def test_history_of_a_wall_matches_the_exact_temperature():
@@ -185,37 +274,24 @@ def test_history_of_a_wall_matches_the_exact_temperature():
     part = make_part([16, 6, 1])
     path = scan_layers(part, 200.0, 1.0, 1e-4)
     result = part.run(make_map(path, reheat_temperature=1100.0))
-    duration = path.end_times - path.start_times
-    velocity = (path.end_positions - path.start_positions)[:, :2] / duration[:, None]
-    scans = np.column_stack(
-        [path.start_times, path.end_times, path.start_positions[:, :2], velocity, path.powers]
-    )  # fmt: skip
-    laser = (40e-6**2, 30e-6**2, DIFFUSIVITY, ABSORPTIVITY / HEAT_CAPACITY)
-    times = np.arange(0, path.end_times[-1] + 0.02, 5e-6)
+    times = np.arange(0, path.end_times[-1] + 0.01, 1e-5)
+    walls = (0, 8e-4), (0, 3e-4)
     seen = []
     for n in (12, 20, 33, 50, 55, 74, 81):
-        x, y, z = part.extract(["x", "y", "z"])[n]
-        box = FREE.copy()
-        box[2:6] = 8e-4 - x, x, 3e-4 - y, y
-        box[10] = 20e-6
-
-        def get_exact(time, last=len(scans) - 1):
-            return 300 + recent_rise(
-                np.array([x, y, z]), box, scans, 0, last, -1.0, time, time, laser
-            )[0]  # fmt: skip
-
-        exact = np.array([get_exact(time) for time in times])
+        place = part.extract(["x", "y", "z"])[n]
+        exact = np.array([300 + get_exact(place, path, t, walls)[0] for t in times])
         melts = np.flatnonzero((exact[:-1] < LIQUIDUS) & (exact[1:] >= LIQUIDUS))
         assert result.extract("melt_count")[n] == len(melts)
         froze = np.flatnonzero((exact[:-1] >= LIQUIDUS) & (exact[1:] < LIQUIDUS))[-1]
         after = exact[froze + 1 :] >= 1100.0
         reheats = np.sum(~after[:-1] & after[1:])
         assert result.extract("reheat_count")[n] == reheats
-        hot = np.sum(after) * 5e-6
+        hot = np.sum(after) * 1e-5
         np.testing.assert_allclose(result.extract("time_hot")[n], hot, rtol=0.04)
         own = np.searchsorted(path.start_times, times[melts[-1]], side="right") - 1
-        earlier = get_exact(times[melts[-1]] + 2.5e-6, own - 1)
-        assert abs(result.extract("preheat")[n] - earlier) < 10
+        passing = (times >= path.start_times[own] - 1e-5) & (times <= times[melts[-1]])
+        lowest = exact[passing].min()
+        assert abs(result.extract("preheat")[n] - lowest) < 10
         seen.append((len(melts), reheats))
     assert len({melts for melts, _ in seen}) > 1
     assert len({reheats for _, reheats in seen}) > 1
@@ -289,28 +365,63 @@ def test_thin_wall_and_overhang_run_hotter_than_a_block():
     assert np.nanmedian(preheat["shelf"]) > np.nanmedian(preheat["block"]) + 20
 
 
-def test_shelf_loses_heat_to_the_wall_that_holds_it():
-    """
-    Preheat in a wall 0.3 mm thick on a wider plate, and in a shelf that lies on it. The
-    numbers come from finite differences with explicit steps on a grid four times finer.
-    """
-    solid = np.zeros((14, 14, 4))
-    solid[4:10] = 1
-    solid[:, :, 2:] = 1
+# Preheat in K, and gradient in K/um, of points of an overhang. From finite differences with
+# explicit steps, on a grid four times finer.
+SHELF = {
+    (5, 6, 1): (556, 10.52, 1.98, 9.90),
+    (4, 9, 1): (892, -2.61, -1.19, 4.02),
+    (8, 4, 1): (756, -6.39, -2.81, 8.25),
+    (1, 3, 2): (1538, -0.95, -1.51, 0.01),
+    (8, 0, 2): (924, 0.18, -1.73, 14.53),
+    (4, 7, 2): (952, -11.71, -12.66, 8.33),
+    (0, 6, 2): (1287, -0.45, -0.59, 0.00),
+    (2, 3, 3): (1431, -1.13, -2.07, 0.14),
+    (9, 7, 3): (954, 1.59, -1.65, 3.49),
+    (10, 3, 3): (1161, 2.97, -0.29, 0.75),
+    (3, 8, 3): (1249, -1.67, -1.87, 1.09),
+}
+SLOPE = {
+    (0, 11, 1): (932, -2.20, -0.79, 4.50),
+    (1, 6, 1): (596, 9.95, 1.99, 8.86),
+    (5, 6, 1): (1525, 6.57, 0.70, 0.47),
+    (0, 9, 2): (571, -0.48, 9.33, 7.92),
+    (5, 1, 2): (1072, 4.39, -1.54, 0.72),
+    (3, 1, 2): (1225, -3.05, -7.39, 4.64),
+    (1, 10, 3): (300, -4.40, -0.48, 8.62),
+    (8, 1, 3): (1556, 3.84, -0.05, 1.27),
+    (4, 5, 4): (878, -4.31, -3.31, 4.45),
+    (5, 10, 4): (1278, 3.75, 0.48, 2.77),
+    (9, 11, 4): (958, 2.38, 0.03, 0.16),
+}
+
+
+@pytest.mark.parametrize("kind", ["shelf", "slope"])
+def test_overhangs_match_finite_differences(kind):
+    """A shelf on a wall 0.3 mm thick, and an underside that goes out by two points with
+    each layer."""
+    if kind == "shelf":
+        expected = SHELF
+        solid = np.zeros((14, 12, 4))
+        solid[4:10] = 1
+        solid[:, :, 2:] = 1
+    else:
+        expected = SLOPE
+        layer = np.arange(5)
+        solid = np.zeros((14, 12, 5))
+        solid[:] = np.arange(14)[:, None, None] < 5 + 2 * layer
     part = make_solid(solid)
     path = scan_layers(part, 150.0, 1.0, 1e-4, layer_pause=0.008, angle=20)
-    with pytest.warns(UserWarning, match="over powder"):
-        result = part.run(
-            make_map(path, plate_margin=3e-4, plate_thickness=4e-4, end_time=0.008)
-        )
+    result = part.run(
+        make_map(path, plate_margin=3e-4, plate_thickness=4e-4, end_time=0.008)
+    )
     preheat = result.extract("preheat").reshape(solid.shape)
-    expected = {
-        (6, 6, 0): 477, (6, 8, 1): 609,
-        (2, 7, 2): 1141, (5, 7, 2): 808, (7, 7, 2): 661, (11, 7, 2): 1148,
-        (1, 3, 3): 982, (7, 10, 3): 699, (10, 7, 3): 1175, (12, 7, 3): 1559,
-    }  # fmt: skip
-    for place, value in expected.items():
-        assert abs(preheat[place] - value) < 20, place
+    gradient = result.extract("thermal_gradient").components.reshape(*solid.shape, 3)
+    errors = []
+    for place, (lowest, *slope) in expected.items():
+        assert abs(preheat[place] - lowest) < 25, place
+        slope = np.array(slope) * 1e6
+        errors.append(np.linalg.norm(gradient[place] - slope) / np.linalg.norm(slope))
+    assert np.median(errors) < 0.06 and np.max(errors) < 0.17
 
 
 SPACING_ORIGIN = np.array(SPACING) / 2
@@ -320,48 +431,6 @@ def make_solid(solid):
     """A part from an array."""
     part = Material(solid.shape, SPACING_ORIGIN, SPACING)
     return part.create_fields({"solid": solid.astype(int).ravel()})
-
-
-@pytest.mark.parametrize("kind", ["wall", "shelf"])
-def test_heat_goes_to_the_grid_whole(kind, monkeypatch):
-    """The mirrors have to keep about all of the heat by themselves, or it is missing at
-    some places and too much at others. What the grid gets is right to the last digit.
-    """
-    raw, kept, given = [], [], []
-    get_rises, prepare = thermal_map._get_rises, ThermalMap._prepare
-
-    def note_rises(*args):
-        raw.append(get_rises(*args))
-        return raw[-1].copy()
-
-    def note_sums(self, grid, boxes, scans, start, duration, *others):
-        ready, factors = prepare(self, grid, boxes, scans, start, duration, *others)
-        if ready is not None:
-            volumes = grid.volumes[ready[0]]
-            on = np.minimum(scans[:, 1], start + duration) - np.maximum(
-                scans[:, 0], start
-            )
-            given.append(
-                np.sum(on.clip(0) * scans[:, 6]) * ABSORPTIVITY / HEAT_CAPACITY
-            )
-            kept.append([np.sum(raw[-1] * volumes), np.sum(ready[1] * volumes)])
-        return ready, factors
-
-    monkeypatch.setattr(thermal_map, "_get_rises", note_rises)
-    monkeypatch.setattr(ThermalMap, "_prepare", note_sums)
-    solid = np.zeros((14, 14, 3))
-    solid[4:10] = 1
-    if kind == "shelf":
-        solid[:, :, 1:] = 1
-    part = make_solid(solid)
-    path = scan_layers(part, 150.0, 1.0, 1e-4, layer_pause=0.01, angle=20.0)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        part.run(make_map(path, plate_margin=5e-4))
-    before, after = (np.array(kept) / np.array(given)[:, None]).T
-    np.testing.assert_allclose(after, 1.0, rtol=1e-9)
-    assert abs(np.mean(before) - 1) < 0.06
-    assert np.all(np.abs(before - 1) < 0.2)
 
 
 def test_heat_beside_the_part_is_left_out():
@@ -374,12 +443,20 @@ def test_heat_beside_the_part_is_left_out():
     )
     for label in ("front_speed", "preheat", "solidification_time"):
         np.testing.assert_allclose(
-            result.extract(label), part.run(make_map(inside)).extract(label), rtol=0.01
+            result.extract(label), part.run(make_map(inside)).extract(label), rtol=0.03
         )
     outside = LaserPath.single_line_scan([0, 1.2e-3, 4e-5], [8e-4, 1.2e-3, 4e-5], 1.0, 150.0)  # fmt: skip
     with pytest.warns(UserWarning, match="100.0% of the heat"):
         result = part.run(make_map(outside))
     assert np.all(result.extract("melt_count") == 0)
+
+
+def test_narrow_beam_next_to_the_part_heats_its_edge():
+    part = make_part([10, 8, 1])
+    path = LaserPath.single_line_scan([5e-4 + 4.5e-5, 0, 4e-5], [5e-4 + 4.5e-5, 4e-4, 4e-5], 1.0, 150.0)  # fmt: skip
+    result = part.run(make_map(path, beam_radius=2.4e-5, beam_depth=2.4e-5))
+    hot = result.extract("melt_count").reshape(10, 8) > 0
+    assert hot[8:].all() and not hot[:7].any()
 
 
 def test_laser_that_stands_still():
@@ -388,14 +465,11 @@ def test_laser_that_stands_still():
     path = LaserPath([middle], [middle], [0.0], [1e-3], [100.0])
     result = part.run(make_map(path))
     n = 4 * 9 + 4
-    box = FREE.copy()
-    box[2:6], box[10] = 2.25e-4, 20e-6
-    laser = (40e-6**2, 30e-6**2, DIFFUSIVITY, ABSORPTIVITY / HEAT_CAPACITY)
-    scans = np.array([[0.0, 1e-3, *middle[:2], 0.0, 0.0, 100.0]])
-    place = np.array([*middle[:2], 2e-5])
     time = result.extract("solidification_time")[n]
-    exact = recent_rise(place, box, scans, 0, 0, 0.0, time, time, laser)[0]
-    assert time > 1e-3 and abs(300 + exact - LIQUIDUS) < 3
+    place = np.array([*middle[:2], 2e-5])
+    walls = (0, 4.5e-4), (0, 4.5e-4)
+    assert time > 1e-3
+    assert abs(300 + get_exact(place, path, time, walls)[0] - LIQUIDUS) < 5
     assert result.extract("preheat")[n] == pytest.approx(300, abs=1)
 
 
@@ -418,18 +492,6 @@ def test_preheat_leaves_out_the_whole_pass_that_melts():
     ]
     np.testing.assert_allclose(first, second, atol=1.0)
     assert np.nanmin(first) < 301 and np.nanmax(first) > 400
-
-
-def test_points_in_layers_over_powder_give_a_warning():
-    solid = np.ones((8, 8, 5))
-    solid[:4, :, :2] = 0
-    part = make_solid(solid)
-    path = scan_layers(part, 100.0, 1.0, 1e-4, layer_pause=0.02)
-    # The shelf is 4 by 8 points, and only its third layer is not counted
-    with pytest.warns(
-        UserWarning, match="64 of 256 points are in the first two layers"
-    ):
-        part.run(make_map(path))
 
 
 def test_mirrored_part_has_a_mirrored_map():
@@ -482,6 +544,28 @@ def test_fields_of_the_map():
     assert np.array_equal(kinds.extract("front_kind") > 0, froze)
 
 
+@pytest.mark.parametrize("change", [dict(beam_radius=3e-4), dict(beam_depth=2.4e-4)])
+def test_wide_and_deep_beams(change):
+    """Where the points of the part are close enough for new heat too, and where the heat
+    goes much deeper than wide: a line across a block, against the same on finer points.
+    """
+    parts = [make_part([12, 10, 3]), make_part([36, 30, 9], np.array(SPACING) / 3)]
+    line = [0, 2.5e-4, 1.2e-4], [6e-4, 2.5e-4, 1.2e-4]
+    path = LaserPath.single_line_scan(*line, 0.5, 600.0)
+    coarse, fine = [
+        part.run(make_map(path, plate_margin=2e-4, plate_thickness=6e-4, **change))
+        for part in parts
+    ]
+    middle = np.s_[1::3, 1::3, 1::3]
+    for label in ("solidification_time", "front_speed"):
+        values = coarse.extract(label).reshape(12, 10, 3)
+        others = fine.extract(label).reshape(36, 30, 9)[middle]
+        both = np.isfinite(values) & np.isfinite(others)
+        assert both.sum() > 20
+        error = np.abs(values / others - 1)[both]
+        assert np.median(error) < 0.03
+
+
 def test_height_of_the_scans_can_be_that_of_the_points_or_of_the_layers():
     part = make_part([8, 8, 1])
     path = scan_layers(part, 150.0, 1.0, 1e-4)
@@ -503,9 +587,13 @@ def test_map_rejects_what_it_cannot_do():
     slope = LaserPath.single_line_scan([0, 0, 4e-5], [1e-4, 0, 6e-5], 1.0, 100.0)
     with pytest.raises(ValueError, match="one height"):
         part.run(make_map(slope))
-    for depth in (0.0, -1e-5):
-        with pytest.raises(ValueError, match="beam depth must be above zero"):
-            make_map(too_high, beam_depth=depth)
+    for value in (0.0, -1e-5, np.nan, np.inf):
+        for label in ("beam_depth", "beam_radius", "conductivity", "absorptivity"):
+            with pytest.raises(ValueError, match="must be above zero, and finite"):
+                make_map(too_high, **{label: value})
+    for label in ("plate_margin", "plate_thickness", "end_time", "reheat_temperature"):
+        with pytest.raises(ValueError):
+            make_map(too_high, **{label: np.nan})
     with pytest.raises(ValueError, match="below the liquidus"):
         make_map(too_high, initial_temperature=2000.0)
 

@@ -1,0 +1,492 @@
+# Copyright 2026 Brodan Richter
+#
+# Licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+"""The driver of Hot Swap, which owns the clock and the melting."""
+
+import warnings
+from dataclasses import dataclass
+
+import numpy as np
+from materialite.models.memory import forget
+from materialite.models.model import Model
+from materialite.tensor import Orientation, Scalar
+
+LIQUID, ABSENT = -1, -2
+# Layers of absent points around the grid, so that a look at a neighbor, or at the
+# one behind it, never leaves the arrays
+RIM = 2
+_MOST_PIECES = 100_000
+
+
+class Rule:
+    """
+    A solidification or a coarsening rule.
+
+    Write ``advance``. A rule that needs short steps also writes ``longest_step``. A
+    rule may keep what it likes between steps, on any grid of its own: the driver only
+    looks at ``state.grain``.
+    """
+
+    needs_orientations = False
+
+    def start(self, state):
+        """Get ready for a run. Forget the last one."""
+
+    def longest_step(self, state, step):
+        """
+        The longest time in s that this rule can take from here.
+
+        ``step`` is the rest of the time to the next temperature of the source.
+        """
+        return np.inf
+
+    def advance(self, state, step):
+        """
+        Change ``state.grain`` over one step.
+
+        A solidification rule gives a grain to points of ``step.undercooled``. A
+        coarsening rule changes the grain of points that have one.
+        """
+        raise NotImplementedError
+
+
+@dataclass
+class State:
+    """
+    What the parts share. The arrays are NumPy or CuPy arrays, as ``xp`` says.
+
+    The grid is flat and has a rim of absent points, so the neighbors of points ``p``
+    are at ``p[:, None] + offsets``.
+
+    Attributes
+    ----------
+    grain : array of int
+        Row of the grain in ``rotations``, LIQUID, or ABSENT for a point that is not
+        there: powder, a pore, a layer to come, and the rim.
+    rotations : array, shape (grains, 3, 3), or None
+        Rotation matrix of each grain. Its columns are the crystal axes.
+    dimensions : tuple of int
+        Points along x, y and z, without the rim.
+    strides : tuple of int
+        Distance in the flat arrays between neighbors along x, y and z.
+    spacing : float
+        Distance between points in m.
+    liquidus_temperature : float
+        In K.
+    rng : numpy.random.Generator
+        The random numbers of the run.
+    """
+
+    xp: object
+    grain: object
+    rotations: object
+    dimensions: tuple
+    strides: tuple
+    spacing: float
+    liquidus_temperature: float
+    rng: np.random.Generator
+
+    def random(self, number):
+        """Random numbers in [0, 1), the same on a CPU and a GPU."""
+        return self.xp.asarray(self.rng.random(int(number)))
+
+    def get_offsets(self):
+        """
+        Offsets to the 26 neighbors in the flat arrays, and the distances in points.
+        """
+        steps = np.indices((3, 3, 3)).reshape(3, -1).T - 1
+        steps = steps[np.any(steps != 0, axis=1)]
+        distances = np.linalg.norm(steps, axis=1)
+        return self.xp.asarray(steps @ self.strides), self.xp.asarray(distances)
+
+    def get_places(self, points):
+        """x, y and z numbers of points, counted from the corner of the rim."""
+        sx, sy, _ = self.strides
+        return points // sx, points % sx // sy, points % sy
+
+
+@dataclass
+class Step:
+    """
+    A piece of time in which the temperature of each point changes linearly.
+
+    Attributes
+    ----------
+    start, end : float
+        In s.
+    before, temperature : array
+        Temperature of each point in K at the start and at the end. NaN where a point
+        is absent.
+    undercooled : array of int
+        The liquid points that are below the liquidus at the end.
+    """
+
+    start: float
+    end: float
+    before: object
+    temperature: object
+    undercooled: object = None
+
+    @property
+    def duration(self):
+        return self.end - self.start
+
+    def get_temperature(self, points, time):
+        """Temperature of points at a time within the step."""
+        before, after = self.before[points], self.temperature[points]
+        return before + (time - self.start) / self.duration * (after - before)
+
+
+class HotSwap(Model):
+    """
+    Simulate melting, solidification and coarsening with parts of your choice.
+
+    The parts share one clock. The driver reads the temperatures of the source one
+    after the other. In each step it melts the points at or above the liquidus, lets
+    the solidification rule give grains to the liquid, and lets the coarsening rule
+    change the grains of the solid. If a rule needs a shorter step than the source
+    gives, the driver cuts the step and takes the temperature in between as linear in
+    time. The grains do not change the temperature.
+
+    Parameters
+    ----------
+    temperature : object
+        Anything with ``get_temperatures(material)``, which gives pairs of a time in s
+        and the temperature in K of every point, in the order of time: a
+        ``ConvolutionTemperature`` on a CPU or a GPU, a ``RosenthalTemperature``, a
+        ``DirectionalTemperature``, a ``FieldTemperature`` with a recorded history, or
+        your own. NaN marks a point that is not there yet. A time given twice marks a
+        jump.
+    liquidus_temperature : float
+        Temperature in K from which on a point is liquid.
+    solidification : Rule, optional
+        Such as ``RodgersSolidification``. Without it nothing may melt.
+    coarsening : Rule, optional
+        Such as ``PottsCoarsening``. Without it the solid keeps its grains.
+    seed : int, default 0
+        Seed of the random numbers. Use another one for a second run on the same
+        Material, such as for its next layer.
+    device : {"cpu", "gpu"}, default "cpu"
+        Where the grains live. "gpu" needs CuPy. A source on the other device works,
+        but its temperatures are copied at every step.
+    grain_label, orientation_label : str
+        Fields with the grain number and the crystal orientation of each point.
+
+    Notes
+    -----
+    The returned Material has the new grains, the orientations that belong to them, and
+    ``capture_time``: the time in s at which each point last became solid. It is NaN
+    where the material did not melt.
+
+    A point that is still liquid at the end, or that falls below the liquidus in a
+    jump, has no known way of freezing. It gets back the grain it had before it melted,
+    its ``capture_time`` is NaN, and a warning says how many there are.
+
+    No grains grow in from outside of the Material. The melt should stay away from its
+    sides, or the grains near them are too few. ``ConvolutionMicrostructureGPUModel``
+    adds metal at the sides if the laser comes near them, so there the two differ.
+
+    Points where the field ``solid`` is 0 are not there, and no grain grows through
+    them. Orientations belong to grains: all points of a grain need the same one.
+
+    Examples
+    --------
+    One track over random grains. The thermal properties are the defaults of the
+    source, and the growth law is that of the convolution models: neither is alloy
+    data.
+
+    >>> from materialite import Material
+    >>> from materialite.hot_swap import HotSwap, PottsCoarsening, RodgersSolidification
+    >>> from materialite.models import LaserPath, RosenthalTemperature
+    >>> material = Material(dimensions=[40, 40, 20], spacing=[5e-6, 5e-6, 5e-6])
+    >>> material = material.create_voronoi(num_regions=60, label="grain")
+    >>> material = material.assign_random_orientations(region_label="grain")
+    >>> path = LaserPath.single_line_scan(
+    ...     start=[0, 1e-4, 95e-6], end=[1.0e-3, 1e-4, 95e-6], velocity=0.5, power=100
+    ... )
+    >>> simulate = HotSwap(
+    ...     temperature=RosenthalTemperature(path, time_step=4e-6),
+    ...     liquidus_temperature=1609.0,
+    ...     solidification=RodgersSolidification(lambda dT: 1.09e-10 * dT**5.23),
+    ...     coarsening=PottsCoarsening(Q=285000.0, K_0=0.2994, K_MC=0.27695),
+    ... )
+    >>> material = material.run(simulate)
+    >>> grains = material.extract("grain")
+    """
+
+    def __init__(
+        self,
+        temperature,
+        liquidus_temperature,
+        solidification=None,
+        coarsening=None,
+        seed=0,
+        device="cpu",
+        grain_label="grain",
+        orientation_label="orientation",
+    ):
+        if not callable(getattr(temperature, "get_temperatures", None)):
+            raise TypeError(
+                "The temperature part needs a method get_temperatures(material)."
+            )
+        for slot, part in [
+            ("solidification", solidification),
+            ("coarsening", coarsening),
+        ]:
+            if part is not None and not isinstance(part, Rule):
+                raise TypeError(
+                    f"The {slot} part must be a hot_swap.Rule or None, not a "
+                    f"{type(part).__name__}."
+                )
+        for part in (temperature, solidification, coarsening):
+            other = getattr(part, "liquidus_temperature", None)
+            if other is not None and not np.isclose(
+                other, liquidus_temperature, rtol=1e-9
+            ):
+                raise ValueError(
+                    f"{type(part).__name__} has a liquidus temperature of {other} K, "
+                    f"but the simulation has {liquidus_temperature} K."
+                )
+        if device not in ("cpu", "gpu"):
+            raise ValueError("The device must be 'cpu' or 'gpu'.")
+        self.temperature = temperature
+        self.liquidus_temperature = float(liquidus_temperature)
+        self.solidification = solidification
+        self.coarsening = coarsening
+        self.seed = seed
+        self.device = device
+        self.grain_label = grain_label
+        self.orientation_label = orientation_label
+
+    def run(self, material):
+        self.verify_material(material, [self.grain_label])
+        xp = _get_array_module(self.device)
+        parts = [p for p in (self.solidification, self.coarsening) if p is not None]
+        numbers, grain = np.unique(
+            material.extract(self.grain_label), return_inverse=True
+        )
+        grain = grain.reshape(-1)
+        rotations = self._get_rotations(material, grain, len(numbers), parts)
+        state = self._make_state(xp, material, rotations)
+        inside = self._get_inside(state)
+
+        # The grain that each point had when it was last solid and there
+        last = xp.full(len(state.grain), ABSENT)
+        last[inside] = xp.asarray(grain)
+        has_metal = xp.zeros(len(last), dtype=bool)
+        has_metal[inside] = xp.asarray(self.get_solid(material) > 0)
+        capture_time = xp.full(len(last), np.nan)
+        melted = xp.zeros(len(last), dtype=bool)
+        history = _History(last, capture_time, melted, 0)
+
+        old_time, old = None, None
+        for time, given in self.temperature.get_temperatures(material):
+            time, new = float(time), xp.full(len(last), np.nan)
+            given = _to_device(xp, given).reshape(-1)
+            if len(given) != material.num_points:
+                raise ValueError(
+                    "The source must give one temperature for each point of the "
+                    "Material."
+                )
+            new[inside] = given
+            new[~has_metal] = np.nan
+            if old is None:
+                for part in parts:
+                    part.start(state)
+            elif time < old_time:
+                raise ValueError("The times of the source must not decrease.")
+            if old is not None and time > old_time:
+                self._cross(state, history, Step(old_time, time, old, new), parts)
+            else:
+                self._jump(state, history, new)
+            old_time, old = time, new
+        if old is None:
+            raise ValueError("The source gave no temperatures.")
+        return self._finish(material, state, history, inside, numbers, rotations)
+
+    def _get_rotations(self, material, grain, num_grains, parts):
+        """Rotation matrix of each grain, or None if the Material has none."""
+        if self.orientation_label not in material.get_fields():
+            for part in parts:
+                if part.needs_orientations:
+                    raise AttributeError(
+                        f"{type(part).__name__} needs the crystal orientations of the "
+                        f"grains in the field '{self.orientation_label}'."
+                    )
+            return None
+        of_points = material.extract(self.orientation_label).rotation_matrix
+        of_points = np.broadcast_to(of_points, (len(grain), 3, 3))
+        first = np.zeros(num_grains, dtype=int)
+        first[grain[::-1]] = np.arange(len(grain))[::-1]
+        rotations = of_points[first]
+        if not np.allclose(of_points, rotations[grain], atol=1e-6):
+            raise ValueError(
+                f"Points of the same '{self.grain_label}' have different values of "
+                f"'{self.orientation_label}'. Hot Swap moves grains with one "
+                "orientation each."
+            )
+        return rotations
+
+    def _make_state(self, xp, material, rotations):
+        spacing = np.asarray(material.spacing, dtype=float)
+        if not np.allclose(spacing, spacing[0], rtol=1e-9, atol=0):
+            raise ValueError("Hot Swap needs the same spacing along x, y and z.")
+        dimensions = tuple(int(n) for n in material.dimensions)
+        _, wide_y, wide_z = (n + 2 * RIM for n in dimensions)
+        size = (dimensions[0] + 2 * RIM) * wide_y * wide_z
+        return State(
+            xp=xp,
+            grain=xp.full(size, ABSENT),
+            rotations=None if rotations is None else xp.asarray(rotations),
+            dimensions=dimensions,
+            strides=(wide_y * wide_z, wide_z, 1),
+            spacing=float(spacing[0]),
+            liquidus_temperature=self.liquidus_temperature,
+            rng=np.random.default_rng(self.seed),
+        )
+
+    def _get_inside(self, state):
+        """The points of the Material, in its order, in the arrays with the rim."""
+        x, y, z = (state.xp.arange(n) + RIM for n in state.dimensions)
+        sx, sy, sz = state.strides
+        places = x[:, None, None] * sx + y[None, :, None] * sy + z[None, None, :] * sz
+        return places.reshape(-1)
+
+    def _cross(self, state, history, whole, parts):
+        """Go from one temperature of the source to the next."""
+        xp, start = state.xp, whole.start
+        # A point that appears or goes away does so at once
+        whole.before = xp.where(
+            xp.isfinite(whole.before), whole.before, whole.temperature
+        )
+        at_start = whole.before
+        for _ in range(_MOST_PIECES):
+            rest = Step(start, whole.end, at_start, whole.temperature)
+            liquid = xp.flatnonzero(state.grain == LIQUID)
+            rest.undercooled = liquid[
+                rest.temperature[liquid] < self.liquidus_temperature
+            ]
+            longest = min([p.longest_step(state, rest) for p in parts], default=np.inf)
+            if longest >= rest.duration:
+                self._advance(state, history, rest)
+                return
+            end = start + float(longest)
+            share = (end - whole.start) / whole.duration
+            at_end = whole.before + share * (whole.temperature - whole.before)
+            self._advance(state, history, Step(start, end, at_start, at_end))
+            start, at_start = end, at_end
+        raise RuntimeError(
+            f"The step from {whole.start:.6g} to {whole.end:.6g} s needs more than "
+            f"{_MOST_PIECES} pieces. A growth law that rises without end does this "
+            "where metal is quenched: let it level off."
+        )
+
+    def _advance(self, state, history, step):
+        xp = state.xp
+        self._melt(state, history, step.temperature)
+        liquid = xp.flatnonzero(state.grain == LIQUID)
+        step.undercooled = liquid[step.temperature[liquid] < self.liquidus_temperature]
+        if self.solidification is not None:
+            self.solidification.advance(state, step)
+            new = step.undercooled[state.grain[step.undercooled] >= 0]
+            history.capture_time[new] = step.end
+        if self.coarsening is not None:
+            self.coarsening.advance(state, step)
+
+    def _melt(self, state, history, temperature):
+        """Take the grain of what is hot or gone, and give it to what appears."""
+        xp, grain = state.xp, state.grain
+        is_there = xp.isfinite(temperature)
+        gone = xp.flatnonzero(~is_there & (grain != ABSENT))
+        solid = gone[grain[gone] >= 0]
+        history.last[solid] = grain[solid]
+        grain[gone] = ABSENT
+        appearing = xp.flatnonzero(is_there & (grain == ABSENT))
+        grain[appearing] = history.last[appearing]
+        melting = xp.flatnonzero(
+            (temperature >= self.liquidus_temperature) & (grain >= 0)
+        )
+        if len(melting):
+            if self.solidification is None:
+                raise ValueError(
+                    f"{len(melting)} points melted, and there is no solidification part "
+                    "to freeze them. Pick one, or use a source that stays below the "
+                    f"liquidus of {self.liquidus_temperature} K."
+                )
+            history.last[melting] = grain[melting]
+            history.capture_time[melting] = np.nan
+            history.melted[melting] = True
+            grain[melting] = LIQUID
+
+    def _jump(self, state, history, temperature):
+        """The temperature changes and no time passes, also at the start."""
+        self._melt(state, history, temperature)
+        xp, grain = state.xp, state.grain
+        frozen = xp.flatnonzero(
+            (grain == LIQUID) & (temperature < self.liquidus_temperature)
+        )
+        grain[frozen] = history.last[frozen]
+        history.num_unknown += len(frozen)
+
+    def _finish(self, material, state, history, inside, numbers, rotations):
+        xp, grain = state.xp, state.grain
+        still_liquid = xp.flatnonzero(grain == LIQUID)
+        num_unknown = history.num_unknown + len(still_liquid)
+        if num_unknown:
+            warnings.warn(
+                f"{num_unknown} points were still liquid when the temperatures ended "
+                "or jumped. They have the grains they had before they melted. Let the "
+                "source go on until the metal is solid.",
+                stacklevel=3,
+            )
+        lost = xp.flatnonzero(grain < 0)
+        grain[lost] = history.last[lost]
+        new = _to_host(grain[inside])
+        fields = {
+            self.grain_label: numbers[new],
+            "capture_time": _to_host(history.capture_time[inside]),
+        }
+        belongs_to_grains = any(
+            region == self.grain_label and self.orientation_label in table.columns
+            for region, table in material._regional_fields.items()
+        )
+        if rotations is not None and not belongs_to_grains:
+            fields[self.orientation_label] = Orientation(rotations[new], "p")
+        melted = _to_host(history.melted[inside])
+        return forget(material, melted).create_fields(fields)
+
+
+@dataclass
+class _History:
+    last: object
+    capture_time: object
+    melted: object
+    num_unknown: int
+
+
+def _get_array_module(device):
+    if device == "cpu":
+        return np
+    import cupy
+
+    return cupy
+
+
+def _to_device(xp, values):
+    if isinstance(values, Scalar):
+        values = values.components
+    if xp is np:
+        values = _to_host(values)
+    return xp.asarray(values, dtype=float)
+
+
+def _to_host(values):
+    return values.get() if hasattr(values, "get") else np.asarray(values)

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from materialite.models.solidification_model import (
     SolidificationModel,
-    _get_axis_of_rank,
+    _get_axes_by_rank,
     _sort_by,
     grow_grains,
 )
@@ -132,11 +132,12 @@ def test_helpers_give_the_same_on_the_gpu():
 
     rng = np.random.default_rng(1)
     sizes = np.round(rng.random((500, 3)), 1)
+    on_cpu = _get_axes_by_rank(sizes, np)
+    on_gpu = _get_axes_by_rank(cupy.asarray(sizes), cupy)
     for rank in range(3):
         expected = np.argsort(-sizes, axis=1, kind="stable")[:, rank]
-        assert_array_equal(_get_axis_of_rank(sizes, rank, np), expected)
-        on_gpu = _get_axis_of_rank(cupy.asarray(sizes), rank, cupy)
-        assert_array_equal(on_gpu.get(), expected)
+        assert_array_equal(on_cpu[rank], expected)
+        assert_array_equal(on_gpu[rank].get(), expected)
     # Keys that differ in the sixteenth digit only: not sorted in single precision
     keys = [rng.random(2000), 1.0 + rng.integers(0, 50, 2000) * 1.0e-13]
     expected = np.lexsort(keys)
@@ -160,8 +161,9 @@ def test_without_cupy_the_gpu_is_refused(monkeypatch):
         run_quietly(SolidificationModel(tip_speed, use_gpu=True), material)
 
 
-def test_axis_of_rank_orders_equal_sizes_by_column():
+def test_axes_by_rank_order_equal_sizes_by_column():
     sizes = np.array([[2.0, 2.0, 1.0], [1.0, 3.0, 3.0], [5.0, 5.0, 5.0]])
-    assert_array_equal(_get_axis_of_rank(sizes, 0, np), [0, 1, 0])
-    assert_array_equal(_get_axis_of_rank(sizes, 1, np), [1, 2, 1])
-    assert_array_equal(_get_axis_of_rank(sizes, 2, np), [2, 0, 2])
+    axes = _get_axes_by_rank(sizes, np)
+    assert_array_equal(axes[0], [0, 1, 0])
+    assert_array_equal(axes[1], [1, 2, 1])
+    assert_array_equal(axes[2], [2, 0, 2])

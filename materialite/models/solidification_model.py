@@ -693,33 +693,37 @@ def grow_grains(
         """Rotation matrices of the crystals that points of the front have."""
         return kind_rotations[kinds[crystal[points]]]
 
-    def get_tips(points, rank=0):
+    def get_tips(points, ranks=(0,), point_rotations=None):
         """
         The corner of each envelope that is furthest ahead, where the liquid cools
         latest: its position, seen from the centre of the envelope in crystal axes,
-        and the liquidus time there. Or the corner that is second (``rank`` 1) or
-        third (2) of the three that point along the direction of cooling.
+        and the liquidus time there. Also for the corner that is second (rank 1)
+        or third (2) of the three that point along the direction of cooling, if
+        asked: a pair of position and time for each rank.
         """
         slope = slopes[points]
-        along_axes = xp.einsum("pji, pj -> pi", rotations_of(points), slope)
+        if point_rotations is None:
+            point_rotations = rotations_of(points)
+        along_axes = xp.einsum("pji, pj -> pi", point_rotations, slope)
         rows = xp.arange(len(points))
-        axis = _get_axis_of_rank(xp.abs(along_axes), rank, xp)
-        tips = xp.zeros((len(points), 3))
-        tips[rows, axis] = xp.sign(along_axes[rows, axis]) * sizes[points]
-        later = xp.sum(slope * (centers[points] - grid.get_positions(points)), axis=1)
-        later = later + sizes[points] * xp.abs(along_axes[rows, axis])
-        return tips, liquidus_time[points] + later
+        axes = _get_axes_by_rank(xp.abs(along_axes), xp)
+        point_sizes = sizes[points]
+        centre_later = xp.sum(
+            slope * (centers[points] - grid.get_positions(points)), axis=1
+        )
+        centre_time = liquidus_time[points]
+        found = []
+        for rank in ranks:
+            axis = axes[rank]
+            along = along_axes[rows, axis]
+            tips = xp.zeros((len(points), 3))
+            tips[rows, axis] = xp.sign(along) * point_sizes
+            later = centre_later + point_sizes * xp.abs(along)
+            found.append((tips, centre_time + later))
+        return found
 
-    def tip_liquidus_time(points):
-        return get_tips(points)[1]
-
-    def tip_undercooling(points, time):
-        # An envelope grows at the speed of its corner that is furthest ahead, which
-        # is in hotter liquid than the centre of its point. With the undercooling of
-        # the point, the front runs ahead by a part of the grid spacing, which is more
-        # than the distance by which a tilted grain trails an aligned one
-        at_corner = tip_liquidus_time(points)
-        return xp.maximum(cooling_rate[points] * (time - at_corner), 0.0)
+    # Where each point of the front is in the list of them
+    place_in_front = xp.zeros(num_points, dtype=np.int64)
 
     front = xp.empty(0, dtype=int)
     time = float(start_time)
@@ -759,9 +763,19 @@ def grow_grains(
         waiting = starters[num_started:]
         waiting = waiting[state[waiting] == _LIQUID]
 
+        # An envelope grows at the speed of its corner that is furthest ahead, which
+        # is in hotter liquid than the centre of its point. With the undercooling of
+        # the point, the front runs ahead by a part of the grid spacing, which is more
+        # than the distance by which a tilted grain trails an aligned one
+        corner_times = get_tips(growing)[0][1]
+        growing_rates = cooling_rate[growing]
+
+        def tip_undercooling(time):
+            return xp.maximum(growing_rates * (time - corner_times), 0.0)
+
         def fastest(time):
             # A trial step can overshoot, so this may ask past the end of a law
-            at_front = tip_undercooling(growing, time)
+            at_front = tip_undercooling(time)
             at_start = undercooling(waiting, time)
             return float(xp.max(trial_speed(xp.concatenate([at_front, at_start]))))
 
@@ -784,8 +798,8 @@ def grow_grains(
                 step = min(step, next_liquidus - time)
 
             speed = 0.5 * (
-                tip_speed(tip_undercooling(growing, time))
-                + tip_speed(tip_undercooling(growing, time + step))
+                tip_speed(tip_undercooling(time))
+                + tip_speed(tip_undercooling(time + step))
             )
             sizes[growing] += speed * step
             time = time + step
@@ -801,14 +815,16 @@ def grow_grains(
         # Else a grain whose tips pass between the points would trail by a part of
         # the spacing, and be overgrown by a grain that trails it in truth. Of two
         # tips in one point, the one that is further ahead wins
-        tips, tip_times = get_tips(front)
+        all_tips = get_tips(front, (0, 1, 2), front_rotations)
+        tips, tip_times = all_tips[0]
+        place_in_front[front] = xp.arange(len(front))
         for rank in range(3):
             # A crystal with two or three corners level, as at 45 degrees to the
             # direction of cooling, leads with each of them
             if rank == 0:
                 tied, level_tips, level_times = xp.arange(len(front)), tips, tip_times
             else:
-                level_tips, level_times = get_tips(front, rank)
+                level_tips, level_times = all_tips[rank]
                 margin = 1.0e-9 * slowness[front] * sizes[front]
                 tied = xp.nonzero(level_times >= tip_times - margin)[0]
                 level_tips, level_times = level_tips[tied], level_times[tied]
@@ -887,7 +903,7 @@ def grow_grains(
         leaders = order[last]
         leading_time[beside[leaders]] = beside_times[leaders]
         leading_kind[beside[leaders]] = beside_kinds[leaders]
-        own_times = tip_liquidus_time(captors)
+        own_times = tip_times[place_in_front[captors]]
         margin = 1.0e-9 * xp.abs(leading_time[captured])
         held_back = (
             xp.all(corners == 0, axis=1)
@@ -1002,19 +1018,22 @@ def _sort_by(xp, *keys):
     return xp.lexsort(xp.stack([xp.asarray(key, dtype=float) for key in keys]))
 
 
-def _get_axis_of_rank(sizes, rank, xp):
+def _get_axes_by_rank(sizes, xp):
     """
-    For each row of three sizes, the column of the largest (``rank`` 0), the second
-    or the third. Of equal sizes the first column comes first.
+    For each row of three sizes, the column of the largest, of the second and of the
+    third. Of equal sizes the first column comes first.
     """
-    ranks = xp.zeros(sizes.shape, dtype=np.int8)
-    for column in range(3):
-        for other in range(3):
-            ahead = sizes[:, other] > sizes[:, column]
-            if other < column:
-                ahead |= sizes[:, other] == sizes[:, column]
-            ranks[:, column] += ahead & (other != column)
-    return xp.argmax(ranks == rank, axis=1)
+    first, second, third = sizes[:, 0], sizes[:, 1], sizes[:, 2]
+    # The rank of a column: how many columns come before it
+    ranks = (
+        (second > first).astype(np.int8) + (third > first),
+        (first >= second).astype(np.int8) + (third > second),
+        (first >= third).astype(np.int8) + (second >= third),
+    )
+    return [
+        xp.where(ranks[0] == rank, 0, xp.where(ranks[1] == rank, 1, 2))
+        for rank in range(3)
+    ]
 
 
 def _get_new_envelopes(local, sizes, reach, corners=None):

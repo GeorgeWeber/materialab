@@ -732,8 +732,8 @@ class TensorIterator:
         # if they hold for the tensor. A field of a Material makes one for each point
         element = object.__new__(type(tensor))
         element.components = np.asarray(components)
-        element.dims_str = tensor.dims_str[1:]
         element.indices_str = tensor.indices_str[1:]
+        element.dims_str = tensor.dims_str[1:]
         return element
 
 

@@ -1671,18 +1671,28 @@ def test_directional_poissons_ratio(isotropic_stiffness_matrix):
     "tensor_type",
     [Scalar, Vector, Order2Tensor, Order2SymmetricTensor, Order4SymmetricTensor],
 )
-def test_iteration_gives_what_indexing_gives(tensor_type, shape, dims, rng):
-    components = rng.random(shape + np.shape(tensor_type.zero().components))
+@pytest.mark.parametrize("number_type", [float, np.float32, int])
+def test_iteration_gives_what_indexing_gives(
+    tensor_type, shape, dims, number_type, rng
+):
+    components = 9 * rng.random(shape + np.shape(tensor_type.zero().components))
+    components = components.astype(number_type)
     tensor = tensor_type(components, dims)
     elements = list(tensor)
     assert len(elements) == shape[0]
     for number, element in enumerate(elements):
         expected = tensor[number]
         assert type(element) is tensor_type
-        assert vars(element).keys() == vars(expected).keys()
+        assert list(vars(element)) == list(vars(expected))
         assert element.dims_str == expected.dims_str
         assert element.indices_str == expected.indices_str
         assert isinstance(element.components, np.ndarray)
+        assert element.components.dtype == expected.components.dtype
+        is_view, is_expected_view = (
+            np.shares_memory(each.components, tensor.components)
+            for each in (element, expected)
+        )
+        assert is_view == is_expected_view
         assert_array_equal(element.components, expected.components)
 
 

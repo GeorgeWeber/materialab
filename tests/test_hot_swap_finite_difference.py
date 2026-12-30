@@ -306,3 +306,33 @@ def test_gpu_gives_the_temperature_of_the_cpu():
     for (time, on_cpu), (time_on_gpu, on_gpu) in pairs:
         assert time == time_on_gpu
         np.testing.assert_allclose(on_gpu.get(), on_cpu, rtol=1e-9)
+
+
+@pytest.mark.parametrize("num_layers", [1, 2, 6])
+@pytest.mark.parametrize(
+    "dimensions, margin",
+    [([7, 6, 6], 2e-5), ([7, 6, 6], 0.0), ([2, 1, 6], 0.0), ([1, 5, 6], 0.0)],
+)
+def test_the_compiled_step_gives_the_numbers_of_the_array_step(
+    dimensions, margin, num_layers
+):
+    # The CPU and the GPU let heat flow with different code, which has to stay the same
+    # to the last digit. The margin makes the gaps unequal
+    material = Material(dimensions, spacing=[5e-6, 4e-6, 3e-6])
+    source = FiniteDifferenceTemperature(
+        line([0, 0, 0], [3e-5, 0, 0]), 1e-6, 2e-5, margin=margin, **LATENT_HEAT
+    )
+    compiled, arrays = source._make_body(material), source._make_body(material)
+    height = compiled._nodes[2][-dimensions[2] :][num_layers - 1]
+    rng = np.random.default_rng(0)
+    heat = source.volumetric_specific_heat * rng.uniform(300, 2500, compiled.heat.shape)
+    for body in (compiled, arrays):
+        body.add_layers_up_to(height)
+        body.heat[:] = heat
+    duration = 0.7 * compiled.longest_step
+    for _ in range(3):
+        compiled.take_step(duration)
+        arrays._update_temperature()
+        arrays._let_heat_flow_in_arrays(duration)
+    assert np.array_equal(compiled.heat, arrays.heat)
+    assert not np.array_equal(compiled.heat, heat)

@@ -65,8 +65,9 @@ class Image:
     """A field that both scans have, such as CT gray values or a pore segmentation.
 
     Gray values carry more than a black-and-white segmentation of the same scan: where a
-    surface lies, to a fraction of a point. Give gray values when you have them. Each scan is
-    scaled to its own range, so the two may differ in brightness and contrast.
+    surface lies, to a fraction of a point. Give gray values when you have them. The two scans
+    may differ in contrast, and in brightness by any smooth trend up to quadratic, such as
+    uneven illumination: neither is taken for motion.
 
     Parameters
     ----------
@@ -103,6 +104,24 @@ def rescaled(material, field):
     return ((values - low) / (high - low)).reshape(shape)
 
 
+def smooth_trends(shape):
+    """Every polynomial up to quadratic over a grid, one in each column."""
+    along = [np.linspace(-1, 1, n) for n in shape]
+    axes = [a.ravel() for a in np.meshgrid(*along, indexing="ij")]
+    columns = [np.ones(len(axes[0])), *axes]
+    columns += [a * b for i, a in enumerate(axes) for b in axes[i:]]
+    return np.stack(columns, 1)
+
+
+def match_brightness(second, first, trends, weight):
+    """What is left of second - first once first has been given the gain and the smooth
+    trend in brightness that bring it closest to second."""
+    design = np.column_stack([trends, first])
+    weighted = design * weight[:, None]
+    fit = np.linalg.lstsq(weighted.T @ design, weighted.T @ second, rcond=None)[0]
+    return second - design @ fit
+
+
 class _Image:
     noise_floor = 1e-4
 
@@ -111,6 +130,7 @@ class _Image:
         self.images = (first, second)
         self.grid_shape = first.shape
         self.points = point_positions(first.shape)
+        self.trends = smooth_trends(first.shape)
         self.reset()
 
         # Features (pores) are the smaller of the two phases. They are read from lightly
@@ -130,11 +150,50 @@ class _Image:
         self.gradients = np.gradient(self.second)
 
     def __call__(self, positions):
-        residual = sample(self.second, positions) - self.first
+        seen = sample(self.second, positions)
         gradient = np.stack([sample(g, positions) for g in self.gradients], -1)
         shape = np.array(self.second.shape)
         inside = np.all((positions > 1) & (positions < shape - 1), axis=1)
-        return residual[:, None], gradient[:, None, :], inside * self.changed
+        weight = inside * self.changed
+        residual = match_brightness(seen, self.first, self.trends, weight)
+        return residual[:, None], gradient[:, None, :], weight
+
+    def compare(self, positions):
+        """How well the second scan, read at these positions, agrees with the first.
+
+        Returns the correlation in the typical block of the first scan, between -1 and 1, and
+        the difference at every point, NaN where a point has left the second scan."""
+        first, second = self.images
+        inside = np.all(
+            (positions >= 0.5) & (positions <= np.array(second.shape) - 0.5), axis=1
+        ).reshape(first.shape)
+        difference = match_brightness(
+            sample(second, positions),
+            first.ravel(),
+            self.trends,
+            inside.ravel().astype(float),
+        )
+        difference = difference.reshape(first.shape)
+        difference[~inside] = np.nan
+
+        smooth_first = gaussian_filter(first, 1.0)
+        pulled = sample(self.smoothed, positions).reshape(first.shape)
+        side = int(max(3 * self.spacing, 16 if first.ndim == 2 else 10))
+        counts = [max(n // side, 1) for n in first.shape]
+        scores = []
+        for index in np.ndindex(*counts):
+            block = tuple(
+                slice(i * n // c, (i + 1) * n // c)
+                for i, n, c in zip(index, first.shape, counts)
+            )
+            use = inside[block]
+            a, b = smooth_first[block][use], pulled[block][use]
+            # a block with nothing to see, or mostly outside, says nothing
+            if use.mean() < 0.5 or a.std() < 0.3 * smooth_first.std():
+                continue
+            scores.append(np.corrcoef(a, b)[0, 1] if b.std() > 0 else 0.0)
+        score = float(np.median(scores)) if scores else 0.0
+        return score, difference.ravel()
 
     def reset(self):
         self.changed = np.ones(self.images[0].size)

@@ -38,10 +38,15 @@ def search(first, second, step=3.0):
     axes = tuple(range(len(size)))
     spectrum = np.conj(np.fft.rfftn(first, s=padded, axes=axes))
     positions = point_positions(first.shape)
-    near = [np.abs(np.fft.fftfreq(p, 1 / p)) <= n / 4 for p, n in zip(padded, size)]
-    allowed = near[0]
-    for axis in near[1:]:
+    # shifts up to half the scan, each weighed by how much of the scan still overlaps, so
+    # that chance agreement over a small overlap does not win
+    lags = [np.abs(np.fft.fftfreq(p, 1 / p)) for p in padded]
+    near = [lag <= n / 2 for lag, n in zip(lags, size)]
+    kept = [np.maximum(1 - lag / n, 0.5) for lag, n in zip(lags, size)]
+    allowed, overlap = near[0], kept[0]
+    for axis, share in zip(near[1:], kept[1:]):
         allowed = allowed[..., None] & axis
+        overlap = overlap[..., None] * share
 
     def rotation(angle):
         return turn(angle) if len(size) == 2 else np.eye(len(size))
@@ -52,7 +57,7 @@ def search(first, second, step=3.0):
         image = image - image.mean()
         transformed = np.fft.rfftn(image, s=padded, axes=axes)
         correlation = np.fft.irfftn(spectrum * transformed, s=padded, axes=axes)
-        correlation = np.where(allowed, correlation, -np.inf)
+        correlation = np.where(allowed, correlation / np.sqrt(overlap), -np.inf)
         peak_at = np.unravel_index(np.argmax(correlation), correlation.shape)
         peak = correlation[peak_at]
         shift = []

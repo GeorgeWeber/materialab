@@ -10,6 +10,7 @@ from materialite import (
 from materialite.models.registration import Image, Smooth
 from materialite.models.registration.smooth import SplineGrid
 from numpy.testing import assert_allclose
+from scipy.special import erfc
 
 
 def scans(
@@ -318,8 +319,90 @@ def test_prior_judges_volume_in_the_axes_of_the_material():
     turn = np.array([[cos, -sin], [sin, cos]])
     turned = control @ turn.T
     cost = lambda values, rotation: (
-        values.T.ravel() @ Smooth().roughness(grid, rotation) @ values.T.ravel()
+        values.T.ravel() @ Smooth(volume=3).roughness(grid, rotation) @ values.T.ravel()
     )
 
     assert_allclose(cost(turned, turn), cost(control, np.eye(2)))
     assert cost(turned, np.eye(2)) < 0.8 * cost(control, np.eye(2))
+
+
+def soft_scans(motion, size=128, noise=0.03, seed=0, scene_seed=0):
+    """Two noisy scans of round pores. The point at x in the first is at x + motion(x) in
+    the second, for any motion, because the pores are drawn from a formula."""
+    rng = np.random.default_rng(seed)
+    centers = np.random.default_rng(scene_seed).random((160, 2)) * (size + 80) - 40
+    points = np.moveaxis(np.indices((size, size)), 0, -1).reshape(-1, 2) + 0.5
+
+    def scan(positions):
+        distance = np.linalg.norm(positions[:, None] - centers, axis=2).min(1)
+        gray = 0.5 * erfc((distance - 3.0) / 1.1) + noise * rng.standard_normal(
+            len(positions)
+        )
+        return Material(dimensions=[size, size, 1]).create_fields({"gray": gray})
+
+    back = points - motion(points)
+    for _ in range(40):
+        back = (back + points - motion(back)) / 2
+    return scan(points), scan(back)
+
+
+def stretched(x):
+    return (x - 64) @ np.diag([0.02, -0.007])
+
+
+def test_keeps_strain_that_varies_from_place_to_place():
+    k = 2 * np.pi / 64
+
+    def wave(x):
+        return np.stack([0.03 / k * np.sin(k * x[:, 0]), 0 * x[:, 0]], 1)
+
+    reference_material, deformed_material = soft_scans(wave)
+    registered_material = reference_material.run(
+        Registration(deformed_material, "gray")
+    )
+
+    found = registered_material.extract("strain").cartesian[:, 0, 0]
+    true = 0.03 * np.cos(k * (np.arange(128) + 0.5)).repeat(128)
+    error = (found - true).reshape(128, 128)[12:-12, 12:-12]
+    assert np.sqrt((error**2).mean()) < 0.3 * 0.03
+
+
+def test_warns_when_the_scans_do_not_match():
+    reference_material, _ = soft_scans(stretched)
+    _, unrelated_material = soft_scans(stretched, seed=1, scene_seed=1)
+
+    with pytest.warns(UserWarning, match="do not match"):
+        registered_material = reference_material.run(
+            Registration(unrelated_material, "gray")
+        )
+
+    assert registered_material.state["match"] < 0.6
+
+
+def test_finds_a_shift_of_a_third_of_the_scan():
+    reference_material, deformed_material = soft_scans(
+        lambda x: np.zeros_like(x) + [42.0, -5.0]
+    )
+    registered_material = reference_material.run(
+        Registration(deformed_material, "gray")
+    )
+
+    assert registered_material.state["match"] > 0.9
+    assert_allclose(registered_material.state["shift"], [42.0, -5.0, 0.0], atol=0.1)
+    # points that left the second scan have nothing to be compared with
+    assert np.isnan(registered_material.extract("residual")).any()
+
+
+def test_brightness_that_varies_across_the_scan_is_not_strain():
+    reference_material, deformed_material = soft_scans(stretched)
+    ramp = deformed_material.extract("x") / 128
+    deformed_material = deformed_material.create_fields(
+        {"gray": deformed_material.extract("gray") + ramp}
+    )
+    registered_material = reference_material.run(
+        Registration(deformed_material, "gray")
+    )
+
+    assert_allclose(
+        np.diag(mean_strain(registered_material)), [0.02, -0.007, 0.0], atol=0.001
+    )

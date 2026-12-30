@@ -22,26 +22,23 @@ class Smooth:
     shorter than it are smoothed away. It is a length, so it keeps its meaning when the noise,
     the contrast or the number of points change.
 
-    A motion that changes volume unevenly costs more: plastic flow keeps volume, so where the
-    scans say little this is the better guess.
-
     Parameters
     ----------
     length : float, optional
         In points. By default it is chosen from the data: blocks of the scans are hidden, the
         motion is fitted to the rest, and the length that best predicts the hidden blocks is
-        kept. The candidates run from two thirds to two and a half times the typical distance
-        between features.
+        kept. The candidates run from a quarter to four times the typical distance between
+        features.
     node_spacing : int, default 8
         Distance between control points, in points.
-    volume : float, default 3.0
+    volume : float, default 0.0
         How much more uneven changes of volume are resisted than other bending. A uniform
-        change of volume is always free. Raise it to 10 for noisy scans of a flowing metal,
-        and set 0 for foams, growing damage or anything else whose volume varies from place
-        to place.
+        change of volume is always free. Plastic flow keeps volume, so 3 to 10 helps with
+        noisy scans of a flowing metal. It does harm where volume does vary from place to
+        place, as in elastic loading, foams or growing damage, so it is off by default.
     """
 
-    def __init__(self, length=None, node_spacing=8, volume=3.0):
+    def __init__(self, length=None, node_spacing=8, volume=0.0):
         self.length, self.node_spacing, self.volume = length, node_spacing, volume
 
     def roughness(self, grid, rotation):

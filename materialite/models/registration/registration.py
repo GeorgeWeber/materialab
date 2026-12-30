@@ -10,8 +10,11 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+import warnings
+
 import numpy as np
 import scipy.sparse as sp
+from scipy.linalg import solve
 from materialite.functions import strain_from_displacement
 from materialite.models.model import Model
 from materialite.tensor import Vector
@@ -65,6 +68,11 @@ class Registration(Model):
     >>> strain = material.extract("strain")
     """
 
+    # below this correlation of the two scans after registration, a warning is raised
+    smallest_match = 0.6
+    # points along each side of the box on which the smoothing length is chosen
+    largest_trial = {2: 128, 3: 40}
+
     def __init__(
         self,
         deformed_material,
@@ -85,7 +93,13 @@ class Registration(Model):
         self.start = start
         self.blurs = tuple(blurs)
 
-    def run(self, material, displacement_label="displacement", strain_label="strain"):
+    def run(
+        self,
+        material,
+        displacement_label="displacement",
+        strain_label="strain",
+        residual_label="residual",
+    ):
         axes = self._check_grids(material)
         shape = tuple(material.dimensions[a] for a in axes)
         spacing = material.spacing[axes[0]]
@@ -109,8 +123,11 @@ class Registration(Model):
         roughness = self.prior.roughness(grid, rotation)
         length = self.prior.length
         if length is None:
-            length = self._choose_length(terms, grid, roughness, rigid)
+            length = self._choose_length(material, axes, terms, rotation, rigid)
 
+        if length > 2 * grid.spacing:  # a smooth motion needs fewer control points
+            grid = SplineGrid(shape, length / 2)
+            roughness = self.prior.roughness(grid, rotation)
         control = self._fit(terms, grid, roughness, rigid, length)
         new_positions = rigid(positions) + grid.basis(shape).values(control)
 
@@ -122,9 +139,15 @@ class Registration(Model):
             displacement, material.dimensions, material.spacing
         )
 
-        result = material.create_fields(
-            {displacement_label: displacement, strain_label: strain}
-        )
+        fields = {displacement_label: displacement, strain_label: strain}
+        match = None
+        compared = [term for term in terms if hasattr(term, "compare")]
+        if compared:
+            moved = [rigid(t.points) + _motion(grid, control, t) for t in compared]
+            found = [t.compare(where) for t, where in zip(compared, moved)]
+            match = min(score for score, _ in found)
+            fields[residual_label] = found[0][1]
+        result = material.create_fields(fields)
         matrix, mean_first, mean_second = closest_rigid(positions, new_positions)
         whole_rotation = np.eye(3)
         whole_rotation[np.ix_(axes, axes)] = matrix
@@ -135,6 +158,15 @@ class Registration(Model):
         result.state["rotation"] = whole_rotation
         result.state["shift"] = whole_shift
         result.state["smoothing_length"] = float(length)
+        if match is not None:
+            result.state["match"] = match
+            if match < self.smallest_match:
+                warnings.warn(
+                    f"The two scans do not match well after registration (match {match:.2f}, "
+                    "where 1 is perfect and 0 is unrelated). The displacement and strain are "
+                    "not to be trusted. Check that the scans show the same region, look at "
+                    "the residual field, and if the motion is large give start."
+                )
         return result
 
     def _check_grids(self, material):
@@ -166,41 +198,99 @@ class Registration(Model):
                 return search(*term.images)
         return np.eye(len(axes)), np.zeros(len(axes))
 
-    def _choose_length(self, terms, grid, roughness, rigid, share=0.2, seed=0):
-        """Hide blocks, fit on the rest, keep the length that predicts what was hidden."""
+    def _choose_length(self, material, axes, terms, rotation, rigid, seed=0):
+        """Hide blocks, fit on the rest, keep the length that predicts what was hidden.
+
+        The blocks are dealt into three folds and each is hidden once, so every part of
+        the scans is predicted. Large scans are judged on a box from their middle, which
+        keeps the cost of choosing independent of their size."""
+        shape = [material.dimensions[axis] for axis in axes]
+        side = self.largest_trial[len(axes)]
+        if max(shape) > side and all(hasattr(term, "field") for term in self.match):
+            corner = np.array([max(n - side, 0) // 2 for n in shape])
+            box = material.crop_by_id(
+                **{
+                    "xyz"[axis]: (low, low + min(n, side) - 1)
+                    for axis, low, n in zip(axes, corner, shape)
+                }
+            )
+            shape = [min(n, side) for n in shape]
+            terms = self._bind(box, rotation, axes)
+            whole = rigid
+
+            def rigid(x):
+                return whole(x + corner)
+
         distances = [t.spacing for t in terms if hasattr(t, "spacing")]
+        grid = SplineGrid(shape, self.prior.node_spacing)
         if not distances:
             return 2.0 * grid.spacing
         spacing = min(distances)
         block = max(int(1.3 * spacing), 4)
         rng = np.random.default_rng(seed)
-        blocks = rng.random([n // block + 1 for n in grid.shape]) < share
+        fold_of = rng.integers(0, 3, [n // block + 1 for n in shape])
 
-        def is_hidden(points):
-            index = (points / block).astype(int).clip(0, np.array(blocks.shape) - 1)
-            return blocks[tuple(index.T)]
+        def folds(points):
+            index = (points / block).astype(int).clip(0, np.array(fold_of.shape) - 1)
+            return fold_of[tuple(index.T)]
 
-        hidden = [is_hidden(term.points) for term in terms]
-        if not all(0 < out.mean() < 1 for out in hidden):
+        which = [folds(term.points) for term in terms]
+        if any((w == fold).all() for w in which for fold in range(3)):
             return float(spacing)  # too small to hide anything
-        lengths = spacing * np.array([0.67, 1.0, 1.5, 2.5])
-        scores = np.zeros((len(lengths), len(terms)))
-        for row, length in enumerate(lengths):
-            control = self._fit(terms, grid, roughness, rigid, length, hidden)
-            for column, (term, out) in enumerate(zip(terms, hidden)):
-                if not out.any():
-                    continue
-                basis = grid.basis(getattr(term, "grid_shape", None) or term.points)
-                positions = rigid(term.points) + basis.values(control)
-                square = (term(positions)[0][out] ** 2).sum(1)
-                # a few changed or mismatched places must not decide
-                scores[row, column] = np.minimum(square, 0.25).mean()
-        relative = scores / np.maximum(scores.mean(0), 1e-30)
-        weights = [getattr(term, "weight", 1.0) for term in terms]
-        return float(lengths[np.argmin(relative @ weights)])
 
-    def _fit(self, terms, grid, roughness, rigid, length, hidden=None):
-        """Gauss-Newton on the control values, one level of blur after another."""
+        roughness = self.prior.roughness(grid, rotation)
+        lengths = spacing * np.array([0.25, 0.35, 0.5, 0.7, 1.0, 1.5, 2.5, 4.0])
+        lengths = np.unique(np.maximum(lengths, 0.5 * grid.spacing))
+
+        def misses(length):
+            """For each term, how badly the hidden blocks are predicted."""
+            total = np.zeros(len(terms))
+            for fold in range(3):
+                hidden = [w == fold for w in which]
+                control = self._fit(
+                    terms, grid, roughness, rigid, length, hidden, trial=True
+                )
+                for column, (term, out) in enumerate(zip(terms, hidden)):
+                    basis = grid.basis(getattr(term, "grid_shape", None) or term.points)
+                    positions = rigid(term.points) + basis.values(control)
+                    square = (term(positions)[0][out] ** 2).sum(1)
+                    # a few changed or mismatched places must not decide
+                    total[column] += np.minimum(square, 0.25).sum()
+            return total
+
+        middle = int(np.argmin(np.abs(lengths - 0.7 * spacing)))
+        found = {i: misses(lengths[i]) for i in {middle, len(lengths) - 1}}
+        unit = np.maximum(found[middle], 1e-30)
+        weights = np.array([getattr(term, "weight", 1.0) for term in terms])
+
+        def value(i):
+            if i not in found:
+                found[i] = misses(lengths[i])
+            return (found[i] / unit) @ weights
+
+        same = 1.005  # misses this close cannot be told apart
+        for step in (
+            -1,
+            1,
+        ):  # walk away from a middle length while it does not get worse
+            i = middle
+            while 0 <= i + step < len(lengths) and value(i + step) <= same * value(i):
+                i += step
+        # where the data cannot tell, the smoother motion
+        smallest = min(value(i) for i in found)
+        return float(lengths[max(i for i in found if value(i) <= same * smallest)])
+
+    def _bind(self, material, rotation, axes):
+        terms = [term.bind(material, self.deformed_material) for term in self.match]
+        turned = np.eye(3)
+        turned[np.ix_(axes, axes)] = rotation
+        _tell(terms, "align", turned)
+        return terms
+
+    def _fit(self, terms, grid, roughness, rigid, length, hidden=None, trial=False):
+        """Gauss-Newton on the control values, one level of blur after another. A trial,
+        which only compares lengths, stops sooner."""
+        smallest_step = 0.05 if trial else 0.02
         _tell(terms, "reset")
         d = grid.dimensions
         num_points = np.prod(grid.shape)
@@ -257,12 +347,13 @@ class Registration(Model):
                     [hessian[i][j] if i <= j else hessian[j][i].T for j in range(d)]
                     for i in range(d)
                 ]
-                matrix = (sp.bmat(blocks) + penalty).tocsc()
-                damping = 1e-6 * matrix.diagonal().mean()
+                data = sp.bmat(blocks)
+                # scaled by the data alone: a stiff penalty must not slow what it leaves free
+                damping = 1e-6 * data.diagonal().mean()
+                matrix = (data + penalty).tocsc()
                 matrix = matrix + damping * sp.identity(matrix.shape[0])
                 force = np.concatenate(gradient) + penalty @ control.T.ravel()
-                step = spsolve(matrix, -force, permc_spec="MMD_AT_PLUS_A")
-                step = step.reshape(d, -1).T
+                step = _solve(matrix, -force).reshape(d, -1).T
                 step *= min(1.0, blur / (np.abs(step).max() + 1e-12))
 
                 def cost(values):
@@ -282,12 +373,27 @@ class Registration(Model):
                 else:
                     break
                 control = control + step
-                if np.abs(step).max() < 0.02:
+                if np.abs(step).max() < smallest_step:
                     break
             if level >= 1:
                 for term, basis, start in zip(terms, bases, starts):
                     _tell([term], "update", start + basis.values(control))
         return control
+
+
+def _solve(matrix, right_side):
+    """Solve a symmetric positive system. In 3D, control points reach so many neighbors
+    that a dense factorization is much faster than a sparse one."""
+    size = matrix.shape[0]
+    if size <= 6000 and matrix.nnz > 0.03 * size**2:
+        return solve(matrix.toarray(), right_side, assume_a="pos")
+    return spsolve(matrix, right_side, permc_spec="MMD_AT_PLUS_A")
+
+
+def _motion(grid, control, term):
+    """The motion beyond the rigid guess, at the points of a term."""
+    basis = grid.basis(getattr(term, "grid_shape", None) or term.points)
+    return basis.values(control)
 
 
 def _tell(terms, method, *arguments):

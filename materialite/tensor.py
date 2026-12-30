@@ -719,11 +719,22 @@ class TensorIterator:
 
     def __next__(self):
         self.idx += 1
+        tensor = self.tensor
+        if not tensor.dims_str:
+            tensor._check_valid_slice(self.idx - 1)
         try:
-            return self.tensor[self.idx - 1]
+            components = tensor.components[self.idx - 1]
         except IndexError:
             self.idx = 0
             raise StopIteration
+
+        # The same as tensor[self.idx - 1], without checks that hold for every element
+        # if they hold for the tensor. A field of a Material makes one for each point
+        element = object.__new__(type(tensor))
+        element.components = np.asarray(components)
+        element.dims_str = tensor.dims_str[1:]
+        element.indices_str = tensor.indices_str[1:]
+        return element
 
 
 class Scalar(Tensor):

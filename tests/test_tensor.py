@@ -1664,3 +1664,28 @@ def test_directional_poissons_ratio(isotropic_stiffness_matrix):
         ).components,
         np.array([2.0 / 9.0] * num_repeats),
     )
+
+
+@pytest.mark.parametrize("shape, dims", [((0,), "p"), ((1,), "p"), ((3, 2), "ps")])
+@pytest.mark.parametrize(
+    "tensor_type",
+    [Scalar, Vector, Order2Tensor, Order2SymmetricTensor, Order4SymmetricTensor],
+)
+def test_iteration_gives_what_indexing_gives(tensor_type, shape, dims, rng):
+    components = rng.random(shape + np.shape(tensor_type.zero().components))
+    tensor = tensor_type(components, dims)
+    elements = list(tensor)
+    assert len(elements) == shape[0]
+    for number, element in enumerate(elements):
+        expected = tensor[number]
+        assert type(element) is tensor_type
+        assert vars(element).keys() == vars(expected).keys()
+        assert element.dims_str == expected.dims_str
+        assert element.indices_str == expected.indices_str
+        assert isinstance(element.components, np.ndarray)
+        assert_array_equal(element.components, expected.components)
+
+
+def test_tensor_without_dimensions_cannot_be_iterated():
+    with pytest.raises(ValueError, match="no dimensions"):
+        list(Vector([1.0, 2.0, 3.0]))

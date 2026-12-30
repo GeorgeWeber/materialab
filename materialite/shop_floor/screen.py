@@ -335,6 +335,18 @@ def _right(app):
                     with html.Tr(v_for="(x, n) in shown.numbers", key="n"):
                         html.Td("{{ x.label }}")
                         html.Td("{{ x.text }}")
+                with html.Div(v_if="shown.texture.figures.length", classes="texture"):
+                    html.H3("Pole figures")
+                    with html.Div(classes="poles"):
+                        with html.Div(v_for="f in shown.texture.figures", key="f.name"):
+                            html.Img(raw_attrs=raw(src="f.image", alt="'Pole figure ' + f.name"))
+                            html.Div("{{ '{' + f.name + '}' }}")
+                            html.Div("up to {{ f.peak.toFixed(1) }}", classes="quiet")
+                    with html.Div(classes="scale"):
+                        html.Span("0")
+                        html.I()
+                        html.Span("{{ shown.texture.highest.toFixed(1) }} × random")
+                    html.P("{{ shown.texture.words }} {{ shown.texture.verdict }}", classes="quiet")
             with html.Div(v_if="compare", classes="differences"):
                 with html.Div(classes="head"):
                     html.H3("Compared with")

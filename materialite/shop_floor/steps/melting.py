@@ -355,6 +355,7 @@ register(
         ),
         memory=lambda s, points: 700 * points,
         cut="x",
+        froze="capture_time",
         build=_hot_swap,
     )
 )

@@ -127,9 +127,11 @@ summary { cursor: pointer; font-size: 13px; padding: 2px 0; }
 
 /* result */
 .state { display: flex; gap: 7px; align-items: flex-start; margin-bottom: 8px; } .state.done { color: var(--good); } .state.failed, .state.crashed { color: var(--bad); }
-.right .chart, .right .differences, .head ~ .runs { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 8px; }
+.right .chart, .right .texture, .right .differences, .head ~ .runs { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 8px; }
 .chart .dot { opacity: 0; margin: 0; } .dot:hover, .chart .dot:hover { opacity: .45; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; } .legend i { display: inline-block; width: 22px; vertical-align: middle; margin-right: 5px; }
+.poles { display: flex; gap: 8px; margin: 6px 0; text-align: center; font-size: 12px; } .poles > div { flex: 1; min-width: 0; } .poles img { width: 100%; display: block; }
+.scale { display: flex; gap: 8px; align-items: center; font-size: 12px; } .scale i { flex: 1; height: 8px; background: linear-gradient(to right, #440154, #3b528b, #21918c, #5ec962, #fde725); } .texture p { font-size: 12px; margin: 6px 0 0; }
 .numbers { width: 100%; border-collapse: collapse; font-size: 13px; } .numbers td { padding: 3px 0; border-bottom: 1px solid #eceef0; } .numbers td:last-child { text-align: right; font-weight: 600; white-space: nowrap; }
 .run { display: flex; align-items: center; border-radius: 5px; padding: 3px 0 3px 6px; } .run.now { background: #e8eef6; box-shadow: inset 3px 0 var(--blue); } .run .names { background: none; border: 0; cursor: pointer; }
 .differences ul { margin: 4px 0 0 18px; font-size: 12.5px; }

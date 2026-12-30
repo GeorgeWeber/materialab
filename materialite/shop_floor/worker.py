@@ -27,6 +27,8 @@ import traceback
 import warnings
 from pathlib import Path
 
+import numpy as np
+
 RESULT = "result.json"
 
 
@@ -223,7 +225,24 @@ class Calculator:
         row = dict(id=s.id, kind=s.kind, title=s.step.title, seconds=seconds, kept=False, warnings=said[:8])  # fmt: skip
         row["curves"], row["numbers"] = _results(s, names)
         row["material"] = bridge.snapshot(material, folder / "arrays", self.states[n].fields)  # fmt: skip
+        row["texture"] = _texture(s, material)
         return row, material
+
+
+def _texture(s, material):
+    """Pole figures, if the step has left orientations. They are extra, so a failure costs no result."""
+    from . import texture
+
+    if "orientation" not in material.get_fields():
+        return None
+    try:
+        froze = s.step.froze
+        where = np.isfinite(np.asarray(material.extract(froze), float)) if froze else None  # fmt: skip
+        out = texture.look(material.extract("orientation"), where)
+    except Exception:
+        print("The pole figures could not be made:\n" + traceback.format_exc())
+        return None
+    return out and dict(out, of="the metal that melted" if froze else "the whole block")
 
 
 def _in_our_words(step, text):
@@ -260,8 +279,6 @@ def _copy_arrays(row, old, folder):
 
 
 def _results(s, names):
-    import numpy as np
-
     from .registry import Curve
     from .units import convert
 

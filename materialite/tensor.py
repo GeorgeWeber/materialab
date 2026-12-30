@@ -499,7 +499,14 @@ class Tensor(ABC):
         if dim is None and self.dims_str == "":
             return self
         axis, str_dims = self._dims_for_reduction(dim, "sum")
-        return type(self)(np.sum(self.components, axis=axis), str_dims)
+        if axis == self.components.ndim - 1:
+            return type(self)(np.sum(self.components, axis=axis), str_dims)
+        # einsum is several times faster than np.sum along a middle axis
+        indices = self.indices_str
+        return type(self)(
+            np.einsum(f"{indices}->{indices.replace(indices[axis], '')}", self.components),
+            str_dims,
+        )
 
     def _dims_for_reduction(self, dim, reduction_type):
         if dim is None:

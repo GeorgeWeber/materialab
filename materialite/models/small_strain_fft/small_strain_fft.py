@@ -69,7 +69,7 @@ class SmallStrainFFT(Model):
         output_times=None,
         global_tolerance=1.0e-3,
         strain_correction_tolerance=1.0e-2,
-        linear_solver_tolerance=1.0e-5,
+        linear_solver_tolerance=None,
         postprocessor=None,
         G_type="staggered",
     ):
@@ -177,11 +177,20 @@ class SmallStrainFFT(Model):
                 old_equilibrium_error = np.max([equilibrium_error, global_tolerance])
 
                 # Solve A * x = b for fluctuation strains
+                if linear_solver_tolerance is None:
+                    # No tighter than what is left of the equilibrium error needs
+                    solve_tolerance = np.clip(
+                        0.1 * global_tolerance / old_equilibrium_error, 1.0e-5, 1.0e-3
+                    )
+                else:
+                    solve_tolerance = linear_solver_tolerance
                 fluctuation_strain = self._get_fluctuation_strain(
-                    tangent, ndof, b, linear_solver_tolerance
+                    tangent, ndof, b, solve_tolerance
                 )
                 strain += fluctuation_strain
                 old_fluctuation_strain += fluctuation_strain
+                # Start the constitutive model near the stress this strain leads to
+                guess_stress += tangent @ fluctuation_strain
 
                 stress, tangent, constit_iters = (
                     self._constitutive_model.calculate_stress_and_tangent(

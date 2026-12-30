@@ -11,6 +11,7 @@
 
 """Heat conduction by finite differences, as a temperature source of Hot Swap."""
 
+import numba as nb
 import numpy as np
 from materialite.hot_swap.driver import get_array_module
 from scipy.special import ndtr
@@ -356,6 +357,17 @@ class _Body:
         if source.heat_of_fusion > 0:
             low = self._get_heat(source.solidus_temperature)
             high = self._get_heat(source.liquidus_temperature)
+            if self.xp is np:
+                _get_temperature_of(
+                    self.heat,
+                    self._temperature,
+                    self.num_layers,
+                    float(low),
+                    float(source.heat_of_fusion / (high - low)),
+                    float(source.heat_of_fusion),
+                    float(source.volumetric_specific_heat),
+                )
+                return temperature
             self.xp.subtract(heat, low, out=temperature)
             temperature *= source.heat_of_fusion / (high - low)
             self.xp.clip(temperature, 0, source.heat_of_fusion, out=temperature)
@@ -367,7 +379,19 @@ class _Body:
 
     def take_step(self, duration, position=None, power=0.0):
         """Let heat flow for a time, and add that of a laser at a position."""
-        temperature = self._update_temperature()
+        self._update_temperature()
+        if self.xp is np:
+            across = [duration * each.ravel() for each in self._conductances]
+            per_width = [each.ravel() for each in self._per_width]
+            _let_heat_flow(self.heat, self._temperature, *across, *per_width)
+        else:
+            self._let_heat_flow_in_arrays(duration)
+        if position is not None and power != 0:
+            self._add_beam(duration * power * self.source.absorptivity, position)
+
+    def _let_heat_flow_in_arrays(self, duration):
+        """The same as _let_heat_flow in whole arrays, as the GPU needs it."""
+        temperature = self._temperature[:, :, : self.num_layers]
         heat = self.heat[:, :, : self.num_layers]
         for axis in range(3):
             if len(self._gaps[axis]) == 0:
@@ -380,8 +404,6 @@ class _Body:
             per_width = self._per_width[axis]
             heat[before] += flow * per_width[before]
             heat[after] -= flow * per_width[after]
-        if position is not None and power != 0:
-            self._add_beam(duration * power * self.source.absorptivity, position)
 
     def _add_beam(self, energy, position):
         """Each point gets the heat that falls into the volume around it."""
@@ -407,6 +429,69 @@ class _Body:
             shares.append(self._along(axis, inside[place] / self.widths[axis][place]))
         x, y, z = shares
         self.heat[tuple(places)] += (energy * x) * y * z
+
+
+@nb.njit(cache=True)
+def _get_temperature_of(
+    heat, temperature, num_layers, solidus_heat, share, heat_of_fusion, heat_capacity
+):
+    """Fill in the temperature for each heat content, with latent heat.
+
+    A point has taken up the part ``share`` of its heat above that at the solidus, up to
+    the whole heat of fusion. The steps are those of _update_temperature in whole
+    arrays, so rounding is the same.
+    """
+    num_x, num_y, _ = heat.shape
+    for i in range(num_x):
+        for j in range(num_y):
+            total, result = heat[i, j, :num_layers], temperature[i, j, :num_layers]
+            for k in range(num_layers):
+                latent = (total[k] - solidus_heat) * share
+                latent = min(max(latent, 0.0), heat_of_fusion)
+                result[k] = (total[k] - latent) / heat_capacity
+
+
+@nb.njit(cache=True)
+def _let_heat_flow(
+    heat, temperature, over_x, over_y, over_z, per_width_x, per_width_y, per_width_z
+):
+    """Change the heat of each point by what flows to and from its six neighbors.
+
+    over_x, over_y and over_z are what flows over each gap for 1 K between its two
+    points, in J/m^2. There are as many layers as there are widths along z. The terms
+    are added in the order of _let_heat_flow_in_arrays, so rounding is the same.
+    """
+    num_x, num_y, num_z = len(per_width_x), len(per_width_y), len(per_width_z)
+    for i in range(num_x):
+        for j in range(num_y):
+            # One line of points along z. Each loop over it is simple enough for the
+            # compiler to do several points at once
+            here = temperature[i, j, :num_z]
+            total = heat[i, j, :num_z]
+            if i < num_x - 1:
+                there, over = temperature[i + 1, j], over_x[i]
+                per_width = per_width_x[i]
+                for k in range(num_z):
+                    total[k] += (there[k] - here[k]) * over * per_width
+            if i > 0:
+                there, over = temperature[i - 1, j], over_x[i - 1]
+                per_width = per_width_x[i]
+                for k in range(num_z):
+                    total[k] -= (here[k] - there[k]) * over * per_width
+            if j < num_y - 1:
+                there, over = temperature[i, j + 1], over_y[j]
+                per_width = per_width_y[j]
+                for k in range(num_z):
+                    total[k] += (there[k] - here[k]) * over * per_width
+            if j > 0:
+                there, over = temperature[i, j - 1], over_y[j - 1]
+                per_width = per_width_y[j]
+                for k in range(num_z):
+                    total[k] -= (here[k] - there[k]) * over * per_width
+            for k in range(num_z - 1):
+                total[k] += (here[k + 1] - here[k]) * over_z[k] * per_width_z[k]
+            for k in range(1, num_z):
+                total[k] -= (here[k] - here[k - 1]) * over_z[k - 1] * per_width_z[k]
 
 
 def _extend(positions, spacing, margins):

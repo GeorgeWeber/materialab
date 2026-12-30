@@ -212,6 +212,7 @@ def simulate_heat(
         watcher.liquidus = np.float32(liquidus)
     values = get_conditions(model.run(part), layers=layers[1])
     for watcher in watchers:
+        watcher.box.measured_layers = layers[1]
         point = _find_point(part, watcher.box.spot)
         watcher.box.conditions = {label: float(v[point]) for label, v in values.items()}
     return [watcher.box for watcher in watchers]
@@ -232,7 +233,9 @@ class GrainBox:
     metal : ndarray of bool, shape (nx, ny, nz)
         Which points are inside the part.
     conditions : dict of float
-        What ``get_conditions`` gives for the spot.
+        What ``get_conditions`` gives for the spot, with as many layers as are measured.
+    measured_layers : int
+        How many layers those are.
     measured : tuple of float
         Lowest and highest z of the layers that are measured, in m.
     passes : list of tuple
@@ -248,7 +251,7 @@ class GrainBox:
         # Height of the bottom of the lowest layer: below it is what was there before
         self._start = start
         self.passes = []
-        self.conditions = {}
+        self.conditions, self.measured_layers = {}, 4
 
     @property
     def axes(self):

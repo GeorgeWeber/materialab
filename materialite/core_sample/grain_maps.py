@@ -43,7 +43,9 @@ _COLUMNS = {
 }
 
 
-def measure_grains(boxes, model, site_densities=None, build="part", seed=0):
+def measure_grains(
+    boxes, model, site_densities=None, build="part", first_number=0, seed=0
+):
     """
     Grow the grains in boxes and measure them, twice for each site density.
 
@@ -64,7 +66,10 @@ def measure_grains(boxes, model, site_densities=None, build="part", seed=0):
         maps can be made for any density between them.
     build : str, default "part"
         A name for the part and its scan. ``GrainMaps`` tests what it has learned on
-        builds that it has not seen, so give each its own.
+        builds that it has not seen, so give each its own, and the same one to all boxes
+        of the same build.
+    first_number : int, default 0
+        Number of the first box. For more boxes of a build, go on where its table ends.
     seed : int, default 0
         Seed of the first of the two. The other has the next one.
 
@@ -72,15 +77,18 @@ def measure_grains(boxes, model, site_densities=None, build="part", seed=0):
     -------
     pandas.DataFrame
         One row for each time that grains were grown: ``build``, ``box`` (its number),
-        ``site_density``, the conditions of the box, what ``GrainBox.measure`` gives, and
-        ``is_settled``: whether the widths of the two agree within 15 % and the
-        elongations within 20 %, on average over the boxes with that site density. Join the
-        tables of several builds with ``pandas.concat``.
+        ``site_density``, the conditions of the box, ``measured_layers``, what
+        ``GrainBox.measure`` gives, and ``is_settled``. Grains have settled if the widths
+        of the two are at most 15 % apart and the elongations at most 20 %, on average
+        over the boxes with that site density, and no more than 50 % in the box itself.
+        Join the tables of several calls with ``pandas.concat``.
     """
     if site_densities is None:
         site_densities = [model.site_density]
+    if model.nucleation_undercooling is None:
+        raise ValueError("The model needs a nucleation_undercooling for new grains.")
     rows = []
-    for number, box in enumerate(boxes):
+    for number, box in enumerate(boxes, first_number):
         for density in np.atleast_1d(site_densities).astype(float):
             if not 0 < density < np.inf:
                 raise ValueError("Site densities must be above zero.")
@@ -97,15 +105,18 @@ def measure_grains(boxes, model, site_densities=None, build="part", seed=0):
                 for n, factor in enumerate((0.6, 1.7))
             ]
             start = {"build": build, "box": number, "site_density": density}
-            rows += [{**start, **box.conditions, **values} for values in pair]
+            start.update(box.conditions, measured_layers=box.measured_layers)
+            rows += [{**start, **values} for values in pair]
     rows = pd.DataFrame(rows)
     # One box alone scatters too much to tell
     is_settled = True
     for name, limit in (("width", 0.15), ("elongation", 0.2)):
-        values = np.log(rows[name].to_numpy())
-        apart = pd.Series(np.repeat(values[1::2] - values[::2], 2))
-        apart = apart.groupby(rows["site_density"]).transform("mean")
-        is_settled &= np.abs(apart) < np.log(1 + limit)
+        # A grain as long as the box has no end, and has not settled
+        values = rows[name].where(np.isfinite(rows[name])).to_numpy()
+        apart = np.abs(np.log(values[1::2] / values[::2]))
+        apart = pd.Series(np.repeat(np.where(np.isnan(apart), np.inf, apart), 2))
+        mean = apart.groupby(rows["site_density"]).transform("mean")
+        is_settled &= (mean < np.log(1 + limit)) & (apart < np.log(1.5))
     return rows.assign(is_settled=is_settled)
 
 
@@ -147,7 +158,10 @@ class GrainMaps(Model):
     - ``grain_width_error``, ``grain_elongation_error`` and ``grain_texture_error``: one
       standard deviation of what a box at that point would give.
     - ``is_like_boxes``: 1 where each condition is within the range of the boxes, or
-      beyond it by at most a tenth of the range. Elsewhere, with 0, the maps are a guess.
+      beyond it by at most a tenth of the range, and where the conditions together are no
+      further from the mean of the boxes than the furthest box, or by at most a tenth.
+      That distance is Mahalanobis's, so combinations that no box has count as far.
+      Elsewhere, with 0, the maps are a guess.
     - ``grain_site_density``: the site density that the maps are for.
 
     They are for the surroundings of a point, 0.2 mm wide and a few layers high, and not
@@ -165,8 +179,9 @@ class GrainMaps(Model):
 
     A form that needs more inputs is used only if its error on boxes it has not seen is
     more than 5 % below that of the best simpler one. These are the boxes of one build
-    after the other with three or more builds, and otherwise one box after the other.
-    With a single site density in the table the maps are for that one alone.
+    after the other. With a single build it is one box after the other, and then the scores
+    and the errors of the maps hold for that build alone: for another one they are too
+    small. With a single site density in the table the maps are for that one alone.
 
     **Errors.** All forms have an error that differs from box to box and one from row to
     row, both from the likelihood of the data. If the errors on unseen boxes are larger
@@ -180,7 +195,7 @@ class GrainMaps(Model):
     ==========  ============  ====  =========  ======  ======
     Quantity    density only  tilt  power law  linear  smooth
     ==========  ============  ====  =========  ======  ======
-    width       0.09          0.08  0.08       0.09    0.08
+    width       0.09          0.08  0.08       0.09    0.10
     elongation  0.16          0.08  0.16       0.09    0.08
     texture     0.19          0.12  0.19       0.12    0.11
     ==========  ============  ====  =========  ======  ======
@@ -220,6 +235,21 @@ class GrainMaps(Model):
                 "the boxes whose grains have settled."
             )
         self.site_density = float(site_density)
+        layers = np.unique(grains.get("measured_layers", 4))
+        if len(layers) > 1:
+            raise ValueError("All boxes need the same number of measured layers.")
+        self._layers = int(layers[0])
+        if not np.isfinite(grains[[*CONDITIONS, *QUANTITIES]].to_numpy(float)).all():
+            raise ValueError("The table of grains has values that are not finite.")
+        spans = grains.groupby(["build", "box"])[list(CONDITIONS)].agg(np.ptp)
+        is_mixed = (spans > 1e-6).any(axis=1)
+        if is_mixed.any():
+            build, box = spans.index[is_mixed][0]
+            raise ValueError(
+                f"Box {box} of build {build!r} has more than one set of conditions. Give "
+                "boxes of the same build different numbers, with first_number in "
+                "measure_grains, and different builds different names."
+            )
         # The times that grains were grown in the same box count as one
         keys = ["build", "box", "site_density"]
         names = [*CONDITIONS, *QUANTITIES]
@@ -230,9 +260,15 @@ class GrainMaps(Model):
         self._boxes = boxes.ngroup().to_numpy()
         if self._boxes.max() < 3:
             raise ValueError("The maps need boxes at four or more spots.")
-        self._range = table[list(CONDITIONS)].agg(["min", "max"]).to_numpy()
+        conditions = boxes[list(CONDITIONS)].first().to_numpy()
+        self._range = np.array([conditions.min(axis=0), conditions.max(axis=0)])
+        self._center = conditions.mean(axis=0)
+        spread = np.maximum(conditions.std(axis=0), 1e-9)
+        inverse = np.linalg.pinv(np.cov(conditions / spread, rowvar=False), rcond=1e-6)
+        self._metric = inverse / np.outer(spread, spread)
+        self._furthest = self._get_distances(conditions).max()
         builds = table.groupby("build").ngroup().to_numpy()
-        self._groups = builds if builds.max() >= 2 else self._boxes
+        self._groups = builds if builds.max() >= 1 else self._boxes
         self._choose(forms)
 
     @staticmethod
@@ -272,6 +308,11 @@ class GrainMaps(Model):
         self.scores = self.scores.reindex(QUANTITIES)
         self.scores = self.scores[[form for form in FORMS if form in self.scores]]
 
+    def _get_distances(self, conditions):
+        """Mahalanobis distances from the mean of the boxes."""
+        apart = conditions - self._center
+        return np.sqrt(np.maximum(np.sum(apart @ self._metric * apart, axis=1), 0))
+
     def _get_inputs(self, table, form):
         return np.column_stack([np.asarray(table[name]) for name in _COLUMNS[form]])
 
@@ -303,6 +344,7 @@ class GrainMaps(Model):
             (values >= self._range[0] - margin) & (values <= self._range[1] + margin),
             axis=1,
         )
+        is_like &= self._get_distances(values) <= 1.1 * self._furthest
         fields["is_like_boxes"] = np.zeros(material.num_points, dtype=int)
         fields["is_like_boxes"][known] = is_like
         fields["grain_site_density"] = np.where(known, self.site_density, np.nan)
@@ -351,6 +393,12 @@ class GrainMaps(Model):
             raise ValueError(
                 f"The boxes only have widths from {min(widths) * 1e6:.3g} to "
                 f"{max(widths) * 1e6:.3g} um there."
+            )
+        steps = np.diff(widths)
+        if not (np.all(steps < 0) or np.all(steps > 0)):
+            raise ValueError(
+                "The width does not only rise or only fall with the site density, so more "
+                "than one density can give it."
             )
         order = np.argsort(widths)
         return float(
@@ -424,7 +472,7 @@ class GrainMaps(Model):
 
     def _read(self, material):
         """The conditions where they are known, and where that is."""
-        conditions = get_conditions(material)
+        conditions = get_conditions(material, layers=self._layers)
         values = np.column_stack([conditions[label] for label in CONDITIONS])
         known = np.isfinite(values).all(axis=1)
         return values[known], known
@@ -470,7 +518,7 @@ class _Fit:
     # Variance of the coefficients of the trend beforehand: hardly any limit
     _LOOSE = 100.0
 
-    def __init__(self, inputs, values, boxes, form, start=None):
+    def __init__(self, inputs, values, boxes, form):
         self.inputs, self.values, self.boxes, self.form = inputs, values, boxes, form
         self._used = _find_used(inputs)
         self._middle, self._spread = inputs.mean(axis=0), inputs.std(axis=0)
@@ -481,14 +529,12 @@ class _Fit:
         count = self._x.shape[1] if form == "smooth" else 0
         self._middles = np.array([-0.5] * bool(count) + [1.1] * count + [-1.0, -1.0])
         limits = [(-5, 2)] * bool(count) + [(-1, 5)] * count + [(-5, 1), (-4, 1)]
-        starts = [start]
-        if start is None:
-            starts = [self._middles]
-            if count:
-                starts += [
-                    np.array([-2.0] + [2.0] * count + [-1.0, -1.5]),
-                    np.array([0.0] + [0.3] * count + [-1.5, -1.5]),
-                ]
+        starts = [self._middles]
+        if count:
+            starts += [
+                np.array([-2.0] + [2.0] * count + [-1.0, -1.5]),
+                np.array([0.0] + [0.3] * count + [-1.5, -1.5]),
+            ]
         results = [
             minimize(self._get_cost, each, method="L-BFGS-B", bounds=limits)
             for each in starts
@@ -500,10 +546,7 @@ class _Fit:
     def refit(self, chosen):
         """The same form for some of the rows."""
         inputs, values = self.inputs[chosen], self.values[chosen]
-        # An input can be the same in all of the rows that are left
-        is_same = np.array_equal(_find_used(inputs), self._used)
-        start = self._settings if is_same else None
-        return _Fit(inputs, values, self.boxes[chosen], self.form, start)
+        return _Fit(inputs, values, self.boxes[chosen], self.form)
 
     def _scale(self, inputs):
         used = self._used

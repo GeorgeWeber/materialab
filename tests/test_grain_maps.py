@@ -39,13 +39,22 @@ def get_truth(conditions, density, curved=False):
     return width, elongation, texture
 
 
-def make_table(builds=4, boxes=6, box_error=0.02, row_error=0.01, seed=0, curved=False):
+def make_table(
+    builds=4,
+    boxes=6,
+    box_error=0.02,
+    row_error=0.01,
+    seed=0,
+    curved=False,
+    build_error=0.0,
+):
     random = np.random.default_rng(seed)
     rows = []
     for build in range(builds):
+        of_build = build_error * random.normal(size=3)
         for box in range(boxes):
             conditions = LOW + random.random(4) * (HIGH - LOW)
-            shift = box_error * random.normal(size=3)
+            shift = of_build + box_error * random.normal(size=3)
             for density in DENSITIES:
                 truth = np.array(get_truth(conditions, density, curved))
                 errors = shift + row_error * random.normal(size=3)
@@ -103,7 +112,8 @@ def test_maps_give_the_rule_behind_the_boxes(maps):
     )
     np.testing.assert_allclose(result.extract("grain_texture"), texture, atol=0.05)
     np.testing.assert_array_equal(result.extract("grain_site_density"), 3e14)
-    np.testing.assert_array_equal(result.extract("is_like_boxes"), 1)
+    # All but some corners
+    assert result.extract("is_like_boxes").mean() > 0.95
 
 
 def test_the_simplest_form_that_is_good_enough_is_used(maps):
@@ -150,6 +160,125 @@ def test_errors_say_how_far_new_boxes_are_off():
             truth = new[name] if name == "texture" else np.log(new[name])
             ratios.append((guess - truth) / error)
     assert 0.75 < np.sqrt(np.mean(np.square(ratios))) < 1.25
+
+
+@pytest.mark.parametrize("builds", [2, 5])
+def test_errors_are_larger_where_builds_differ(builds):
+    """In a way that the conditions do not show. Boxes of the same build look alike, so only
+    a test on builds left out finds it."""
+    factors, ratios = [], []
+    for seed in range(6):
+        table = make_table(builds, boxes=8, seed=seed, build_error=0.15)
+        forms = dict.fromkeys(("width", "elongation", "texture"), "linear")
+        maps = GrainMaps(table, 3e14, forms)
+        new = make_table(20, boxes=2, seed=50 + seed, build_error=0.15)
+        new = new[new["site_density"] == 3e14]
+        values = new[list(CONDITIONS)].to_numpy()
+        guess, error = maps._predict("texture", values, 3e14)
+        ratios.append((guess - new["texture"]) / error)
+        fit = maps._fits["texture"]
+        factors.append(fit.factor)
+        np.testing.assert_allclose(
+            error, fit.factor * fit.predict(maps._fill("linear", values))[1]
+        )
+    assert np.median(factors) > 1.3
+    size = np.sqrt(np.mean(np.square(ratios)))
+    without = np.sqrt(np.mean(np.square(ratios) * np.square(factors)[:, None]))
+    assert size < 0.8 * without
+    if builds == 5:
+        assert 0.6 < size < 1.4
+
+
+def test_boxes_with_the_same_number_are_refused():
+    table, more = make_table(), make_table(seed=9)
+    with pytest.raises(ValueError, match="Box 0 of build '0' has more than one set"):
+        GrainMaps(pd.concat([table, more]), 3e14)
+    # The same boxes with another density are fine, and so are other numbers
+    more["box"] += 6
+    forms = dict.fromkeys(("width", "elongation", "texture"), "linear")
+    maps = GrainMaps(pd.concat([table, more]), 3e14, forms)
+    assert len(np.unique(maps._boxes)) == 48
+
+
+def test_combinations_that_no_box_has_are_marked():
+    """Each condition is within the range of the boxes, but gradient and speed only rise
+    together in them."""
+    table = make_table(builds=4, boxes=10)
+    share = (table["log_gradient"] - LOW[0]) / (HIGH[0] - LOW[0])
+    table["log_speed"] = LOW[1] + share * (HIGH[1] - LOW[1])
+    noise = np.random.default_rng(0).normal(size=(4, 10)) * 0.01
+    table["log_speed"] += noise[table["build"].astype(int), table["box"]]
+    forms = dict.fromkeys(("width", "elongation", "texture"), "linear")
+    maps = GrainMaps(table, 3e14, forms)
+    middle = (LOW + HIGH) / 2
+    low, high = middle.copy(), middle.copy()
+    low[0], high[0] = 6.7, 7.0
+    low[1], high[1] = -1.4, -1.1
+    assert maps.run(make_part(low=low, high=high)).extract("is_like_boxes").mean() < 0.5
+    same = make_part(low=middle, high=middle + 1e-6)
+    assert maps.run(same).extract("is_like_boxes").all()
+
+
+def test_the_conditions_are_over_the_measured_layers():
+    part = make_part()
+    table = make_table().assign(measured_layers=2)
+    maps = GrainMaps(table, 3e14)
+    conditions = get_conditions(part, layers=2)
+    np.testing.assert_array_equal(maps._read(part)[0][:, 2], conditions["tilt"])
+    table.loc[0, "measured_layers"] = 4
+    with pytest.raises(ValueError, match="same number of measured layers"):
+        GrainMaps(table, 3e14)
+
+
+def test_a_width_that_two_densities_give_is_refused(maps, monkeypatch):
+    def turn(name, values, density):
+        width = 1e-5 * (1 + np.log10(density / 3e14) ** 2)
+        return np.full(len(values), np.log(width)), None
+
+    monkeypatch.setattr(maps, "_predict", turn)
+    with pytest.raises(ValueError, match="more than one density"):
+        maps.find_site_density(make_part(), 1.1e-5)
+
+
+class FakeBox:
+    """A box whose grains have the measures that are given, one after the other."""
+
+    measured_layers = 4
+
+    def __init__(self, *measures):
+        self.conditions = dict(zip(CONDITIONS, LOW))
+        self.measures = list(measures)
+
+    def grow(self, model, seed, start_width):
+        return None
+
+    def measure(self, grown, **labels):
+        width, elongation = self.measures.pop(0)
+        return {"width": width, "elongation": elongation, "texture": 0.0}
+
+
+@pytest.mark.parametrize(
+    "pairs, expected",
+    [
+        ([[(1, 2), (1.05, 2.1)], [(1, 2), (0.95, 1.9)]], [True, True]),
+        # Opposite differences do not cancel
+        ([[(1, 2), (1.3, 2)], [(1.3, 2), (1, 2)]], [False, False]),
+        # One box alone among many
+        ([[(1, 2), (1.6, 2)]] + [[(1, 2), (1, 2)]] * 9, [False] + [True] * 9),
+        # Grains that go all the way through the box
+        ([[(1, np.inf), (1, np.inf)]], [False]),
+        ([[(1, 2), (1, 2)], [(1, np.inf), (1, 2)]], [False, False]),
+    ],
+)
+def test_grains_have_settled_when_both_starts_agree(pairs, expected):
+    model = SolidificationModel(
+        lambda undercooling: undercooling, 0.5, site_density=1e15,
+        nucleation_undercooling=5.0,
+    )  # fmt: skip
+    boxes = [FakeBox(*pair) for pair in pairs]
+    table = measure_grains(boxes, model, first_number=3)
+    np.testing.assert_array_equal(table["is_settled"], np.repeat(expected, 2))
+    np.testing.assert_array_equal(table["box"], 3 + np.repeat(range(len(pairs)), 2))
 
 
 def test_errors_grow_away_from_the_boxes(maps):
@@ -278,6 +407,8 @@ def test_tables_are_checked():
         GrainMaps(table[(table["build"] == "0") & (table["box"] < 3)], 3e14)
     with pytest.raises(ValueError, match="above zero"):
         GrainMaps(table, 0.0)
+    with pytest.raises(ValueError, match="not finite"):
+        GrainMaps(table.assign(elongation=np.inf), 3e14)
     table["is_settled"] = False
     with pytest.raises(ValueError, match="In no box"):
         GrainMaps(table, 3e14)
@@ -324,3 +455,5 @@ def test_measure_grains_makes_the_table():
     assert model.site_density == 1e15
     with pytest.raises(ValueError, match="above zero"):
         measure_grains([box], model, [0.0])
+    with pytest.raises(ValueError, match="needs a nucleation_undercooling"):
+        measure_grains([box], SolidificationModel(model.tip_speed), [1e15])

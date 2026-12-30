@@ -14,6 +14,7 @@ import warnings
 
 import numpy as np
 import pytest
+from scipy.interpolate import RegularGridInterpolator
 
 from materialite import Material
 from materialite.core_sample import (
@@ -223,6 +224,32 @@ def test_boxes_freeze_as_the_map_does(build):
         assert np.sum(np.isfinite(sizes)) >= 5
         np.testing.assert_allclose(np.nanmedian(rates), 1, atol=0.05)
         np.testing.assert_allclose(np.nanmedian(sizes), 1, atol=0.1)
+
+
+def test_boxes_freeze_when_the_map_does(build):
+    part, model, result, boxes = build
+    positions = np.asarray(part.extract(["x", "y", "z"]), dtype=float)
+    expected = np.asarray(result.extract("solidification_time"), dtype=float)
+    layers = np.rint(positions[:, 2] / SPACING[2] - 0.5)
+    path = model.laser_path
+    heights = np.unique(path.start_positions[:, 2])
+    for box in boxes:
+        late = []
+        for layer, points, times, _, _ in box.passes:
+            time = np.full(box.metal.shape, np.nan)
+            time.ravel()[points] = times
+            get_time = RegularGridInterpolator(box.axes, time, bounds_error=False)
+            # The times of a box count from the first scan of the layer
+            is_first = path.start_positions[:, 2] == heights[layer]
+            start = path.start_times[is_first].min()
+            late.append((start + get_time(positions) - expected)[layers == layer])
+        late = np.concatenate(late)
+        # Those that melted again in a later pass are far off
+        late = late[np.abs(late) < 3e-5]
+        assert len(late) >= 10
+        # The shortest time step is 6 us, so this sees heat or times that are one step off
+        assert np.abs(np.median(late)) < 2e-6
+        assert np.percentile(np.abs(late), 75) < 3e-6
 
 
 def test_a_box_has_the_walls_and_conditions_of_its_place(build):

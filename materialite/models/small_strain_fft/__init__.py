@@ -12,6 +12,7 @@
 
 from .elastic import Elastic
 from .elastic_viscoplastic import ElasticViscoplastic
+from .flow_model import FlowModel
 from .hardening_laws import armstrong_frederick, linear, perfect_plasticity, voce
 from .isotropic_elastic_plastic import IsotropicElasticPlastic
 from .load_schedule import LoadSchedule

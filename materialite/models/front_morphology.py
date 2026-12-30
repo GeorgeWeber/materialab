@@ -26,6 +26,13 @@ orientation.
 import warnings
 
 import numpy as np
+from materialite.alloy import (
+    SOLUTE_DRAG,
+    _interface,
+    absolute_stability,
+    constitutional_limit,
+    growth_law,
+)
 from materialite.models.model import Model
 
 #: The labels of ``FrontMorphology``, in the order of their numbers
@@ -192,12 +199,6 @@ class FrontMorphology(Model):
             ``trapping=False`` there is no range of banding: the planar limit is
             the banding limit.
         """
-        from materialite.alloy import (
-            absolute_stability,
-            constitutional_limit,
-            growth_law,
-        )
-
         law = growth_law(alloy, gradient, above="hold", **options)
         fast_limit = law.top[1]
         if not law.complete:
@@ -207,13 +208,13 @@ class FrontMorphology(Model):
                 "as above it."
             )
             fast_limit = np.inf
-        drag = {"drag": options["drag"]} if "drag" in options else {}
+        drag = options.get("drag", SOLUTE_DRAG)
         trapping = options.get("trapping", True)
-        banding_limit = absolute_stability(alloy, trapping=trapping, **drag)
+        banding_limit = absolute_stability(alloy, trapping=trapping, drag=drag)
         banding_limit = max(banding_limit, fast_limit)
         # Without solute trapping the temperature of a planar front only falls with
         # its speed: it is steady from absolute stability on
-        planar_limit = get_planar_limit(alloy, **drag) if trapping else 0.0
+        planar_limit = get_planar_limit(alloy, drag) if trapping else 0.0
         planar_limit = max(planar_limit, banding_limit)
         slow_limit = constitutional_limit(alloy, 1.0)
         return cls(slow_limit, fast_limit, banding_limit, planar_limit, label)
@@ -256,7 +257,7 @@ class FrontMorphology(Model):
         return material.create_fields({self.label: kind})
 
 
-def get_planar_front_temperature(alloy, speed, drag=None):
+def get_planar_front_temperature(alloy, speed, drag=SOLUTE_DRAG):
     """
     Temperature in K of a steady planar front of a dilute alloy.
 
@@ -275,18 +276,15 @@ def get_planar_front_temperature(alloy, speed, drag=None):
     alloy : DiluteAlloy
     speed : float or ndarray
         In m/s.
-    drag : float, optional
-        Solute drag coefficient. The default is that of ``materialite.alloy``.
+    drag : float, default 24/35
+        Solute drag coefficient, as in ``tip_kinetics`` of ``materialite.alloy``.
     """
-    from materialite import alloy as alloys
-
     speed = np.asarray(speed, dtype=float)
-    drag = alloys.SOLUTE_DRAG if drag is None else drag
     temperature = np.full(speed.shape, float(alloy.liquidus))
     # The diffusivity, and with it k and m, can depend on the temperature
     for _ in range(50):
         warm = np.maximum(temperature, 300.0)
-        parts = alloys._interface(alloy, speed, warm, drag=drag)
+        parts = _interface(alloy, speed, warm, drag=drag)
         solutal = sum(m * solute.content / k for solute, _, k, m in parts)
         new = alloy.solvent_melting + solutal - speed / alloy.kinetic_coefficient
         if np.allclose(new, temperature, rtol=0, atol=1.0e-9):
@@ -295,7 +293,7 @@ def get_planar_front_temperature(alloy, speed, drag=None):
     return new
 
 
-def get_planar_limit(alloy, drag=None, speeds=(1.0e-4, 1.0e3)):
+def get_planar_limit(alloy, drag=SOLUTE_DRAG, speeds=(1.0e-4, 1.0e3)):
     """
     Speed in m/s at which the temperature of a steady planar front is highest.
 
@@ -312,8 +310,8 @@ def get_planar_limit(alloy, drag=None, speeds=(1.0e-4, 1.0e3)):
     Parameters
     ----------
     alloy : DiluteAlloy
-    drag : float, optional
-        Solute drag coefficient. The default is that of ``materialite.alloy``.
+    drag : float, default 24/35
+        Solute drag coefficient, as in ``tip_kinetics`` of ``materialite.alloy``.
     speeds : tuple of float, default (1e-4, 1e3)
         Range of speeds to look in.
 

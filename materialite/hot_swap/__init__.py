@@ -16,7 +16,9 @@ Pick a temperature, a solidification rule and a coarsening rule, in any combinat
 See ``HotSwap``.
 """
 
+from .automaton import AutomatonSolidification
 from .driver import HotSwap, Rule, State, Step
+from .finite_difference import FiniteDifferenceTemperature
 from .potts import PottsCoarsening
 from .rodgers import RodgersSolidification
 from .temperature import ConvolutionTemperature, DirectionalTemperature

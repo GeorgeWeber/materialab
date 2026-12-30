@@ -668,9 +668,9 @@ def test_error_if_superellipsoid_inputs_have_different_lengths():
 def test_export_to_vtk(small_material, tmp_path):
     output_filename = tmp_path / "fields.vtk"
     small_material.export_to_vtk(output=output_filename)
-    with open(output_filename) as output_file:
-        dimensions = output_file.read().split("\n")[4].split()[1:]
-    assert dimensions == ["3", "4", "5"]
+    with open(output_filename, "rb") as output_file:
+        dimensions = output_file.read().split(b"\n")[4].split()[1:]
+    assert dimensions == [b"3", b"4", b"5"]
 
 
 def test_export_to_vtk_puts_cells_at_the_points(tmp_path):
@@ -724,6 +724,57 @@ def test_export_to_vtk_boolean_and_nan_fields(small_material, tmp_path):
     assert_array_equal(grid.cell_data["mask"], np.tile([0, 1], 12))
     assert_array_equal(grid.cell_data["gaps"], np.tile([2.5, np.nan], 12))
     assert_array_equal(grid.cell_data["last"], np.tile([0, 1], 12))
+
+
+def test_export_to_vtk_reads_back_every_kind_of_value(tmp_path):
+    material = Material(dimensions=[2, 3, 4], origin=[1, -2, 7], spacing=[0.5, 2, 3])
+    rng = np.random.default_rng(0)
+    values = {
+        "mask": material.extract("x_id") == 1,
+        "big_integer": 2**40 + np.arange(24),  # more digits than a 32-bit float holds
+        "negative_integer": -np.arange(24),
+        "decimal": rng.random(24) * 1.0e-7 + 0.1,
+        "tiny_and_huge": np.tile([1.0e-300, -1.0e300], 12),
+        "gaps": np.where(np.arange(24) % 3 == 0, np.nan, np.arange(24) / 7),
+        "infinite": np.tile([np.inf, -np.inf, 0.0], 8),
+        "all_nan": np.full(24, np.nan),
+    }
+    material = material.create_fields(
+        values | {"direction": Vector(rng.random((24, 3))), "last": np.arange(24)}
+    )
+    output_filename = tmp_path / "fields.vtk"
+
+    with pytest.warns(UserWarning, match="direction"):
+        material.export_to_vtk(output=output_filename)
+    grid = pv.read(output_filename)
+
+    # a field after the one with NaN, and after the skipped vector, is still there
+    assert "direction" not in grid.cell_data
+    assert set(values) | {"last", "x", "y", "z"} <= set(grid.cell_data.keys())
+    # cells of the file in the order of the points of the Material
+    points = np.c_[grid.cell_data["x"], grid.cell_data["y"], grid.cell_data["z"]]
+    assert_allclose(grid.cell_centers().points, points)
+    fields = material.get_fields().set_index(["x", "y", "z"])
+    order = list(map(tuple, points))
+    for label in [*values, "last"]:
+        expected = fields[label].loc[order].to_numpy().astype(float)
+        # exactly the same numbers, NaN where the Material has NaN
+        assert_array_equal(np.asarray(grid.cell_data[label]), expected)
+
+
+def test_export_to_vtk_file_is_binary_and_big_endian(tmp_path):
+    material = Material(dimensions=[2, 1, 1]).create_fields({"a": [1.5, np.nan]})
+    output_filename = tmp_path / "fields.vtk"
+    material.export_to_vtk(output=output_filename, labels=["a"])
+    contents = output_filename.read_bytes()
+
+    lines = contents.split(b"\n")
+    assert lines[0] == b"# vtk DataFile Version 2.0"
+    assert lines[2] == b"BINARY"
+    assert b"nan" not in contents.lower()
+    data = contents.split(b"SCALARS a double\nLOOKUP_TABLE default\n")[1]
+    assert_array_equal(np.frombuffer(data[:16], dtype=">f8"), [1.5, np.nan])
+    assert data[16:] == b"\n"
 
 
 def test_export_to_vtk_skips_non_numeric_fields(small_material, tmp_path):

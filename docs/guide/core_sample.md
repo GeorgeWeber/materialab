@@ -121,6 +121,7 @@ because nothing is printed over it and melts it again.
 - **For a keyhole, turn on [Deep End](deep_end.md).** The laser here is too wide for a full
   one. If yours makes one, there is a warning.
 - **For grains, take the places that stand out** and look at them with the models in
-  [Which model do I use?](which_model.md) The map makes no grains.
+  [Which model do I use?](which_model.md) The map makes no grains, but
+  [grain estimates](which_model.md#grain-estimates) can show you where to look first.
 
 `help(ThermalMap)` says how the map was checked against a finer simulation.

@@ -280,6 +280,16 @@ def test_limits_of_an_alloy_use_its_gradient_label_and_options():
     assert without_drag.planar_limit < 0.7 * low.planar_limit
 
 
+def test_limits_of_an_alloy_without_trapping_have_no_range_of_banding():
+    alloy = ALLOYS["Ni-5Nb"]
+    model = FrontMorphology.from_alloy(alloy, gradient=1.0e7, trapping=False)
+    assert_allclose(model.fast_limit, growth_law(alloy, 1.0e7, trapping=False).top[1])
+    assert_allclose(model.banding_limit, absolute_stability(alloy, trapping=False))
+    assert_allclose(model.banding_limit, 0.974, rtol=0.01)
+    assert model.banding_limit > 2 * absolute_stability(alloy)
+    assert model.planar_limit == model.banding_limit
+
+
 def test_planar_front_is_at_the_solidus_when_slow_and_hottest_at_the_planar_limit():
     alloy = ALLOYS["Ni-5Nb"]
     solute = alloy.solutes[0]

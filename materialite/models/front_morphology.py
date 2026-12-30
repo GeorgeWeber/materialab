@@ -94,7 +94,11 @@ class FrontMorphology(Model):
       the point froze in a jump of the temperature source, or it was still liquid
       when the source ended.
 
-    For Ni-5Nb the three limits are 0.26, 0.37 and 3.0 m/s.
+    For Ni-5Nb the three limits are 0.26, 0.37 and 3.0 m/s. In a single track of
+    it (285 W at 0.96 m/s, Rosenthal temperatures), by area of the section, 0.77 of
+    the melt is dendritic, 0.11 past the growth law, 0.11 where banding is possible
+    and none slow or fast planar. The two shares of 0.11 are upper-end figures, for
+    the reasons below.
 
     The speed is that of the liquidus isotherm along the thermal gradient. A grain
     whose <100> direction is tilted from the gradient needs a higher tip speed, so
@@ -122,8 +126,10 @@ class FrontMorphology(Model):
     .. [1] K. Ji, E. Dorari, A. J. Clarke and A. Karma, "Microstructural pattern
        formation during far-from-equilibrium alloy solidification",
        arXiv:2209.11352.
-    .. [2] "Mapping of microstructure transitions during rapid alloy solidification
-       using Bayesian-guided phase-field simulations", arXiv:2505.07752.
+    .. [2] J. Mancias, B. Vela, J. Flórez-Coronel, R. Tavakoli, D. Allaire, R.
+       Arróyave and D. Tourret, "Mapping of microstructure transitions during rapid
+       alloy solidification using Bayesian-guided phase-field simulations",
+       arXiv:2505.07752.
 
     The model of banding goes back to Carrard, Gremaud, Zimmermann and Kurz, Acta
     Metallurgica et Materialia 40 (1992) 983, which was not at hand for this.
@@ -182,7 +188,9 @@ class FrontMorphology(Model):
         label : str, default "front_kind"
         **options
             Options of ``growth_law``, such as ``drag`` and ``speeds``. The solute
-            drag is also that of the other two limits.
+            drag and ``trapping`` are also those of the other two limits. With
+            ``trapping=False`` there is no range of banding: the planar limit is
+            the banding limit.
         """
         from materialite.alloy import (
             absolute_stability,
@@ -200,8 +208,13 @@ class FrontMorphology(Model):
             )
             fast_limit = np.inf
         drag = {"drag": options["drag"]} if "drag" in options else {}
-        banding_limit = max(absolute_stability(alloy, **drag), fast_limit)
-        planar_limit = max(get_planar_limit(alloy, **drag), banding_limit)
+        trapping = options.get("trapping", True)
+        banding_limit = absolute_stability(alloy, trapping=trapping, **drag)
+        banding_limit = max(banding_limit, fast_limit)
+        # Without solute trapping the temperature of a planar front only falls with
+        # its speed: it is steady from absolute stability on
+        planar_limit = get_planar_limit(alloy, **drag) if trapping else 0.0
+        planar_limit = max(planar_limit, banding_limit)
         slow_limit = constitutional_limit(alloy, 1.0)
         return cls(slow_limit, fast_limit, banding_limit, planar_limit, label)
 

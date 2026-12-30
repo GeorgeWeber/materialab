@@ -610,3 +610,107 @@ def test_remelted_voxel_takes_full_time_to_solidify():
 
     first_solid_step = np.flatnonzero(grain_history != 2)[0]
     assert abs(first_solid_step - 92 - 100) <= 1
+
+
+@pytest.mark.parametrize(
+    "spacing, expected_steps",
+    [
+        ([5.0e-6, 5.0e-6, 5.0e-6], 100),
+        ([1.0e-5, 1.0e-5, 1.0e-5], 200),
+        ([5.0e-6, 1.5e-5, 5.0e-6], 300),
+    ],
+)
+def test_growth_speed_does_not_depend_on_voxel_size(spacing, expected_steps):
+    """Test the time to grow through one voxel between two solid voxels."""
+    material = Material(dimensions=[1, 3, 1], spacing=spacing)
+    material = material.create_fields({"grain": np.array([1, 2, 3])})
+    dt = 1.0e-5
+    growth_speed = 0.005
+    y = spacing[1]
+    # The first scan melts the middle voxel, the second is too far away to heat it
+    laser_path = LaserPath.from_list(
+        [
+            LaserPath.single_line_scan([-1e-5, y, 0], [1e-5, y, 0], 1.0, 0.5),
+            LaserPath.single_line_scan([1, 1, 1], [2, 1, 1], 1.0, 1e-9, 2.5 * dt),
+        ]
+    )
+    model = RosenthalSolidificationModel(
+        laser_path=laser_path,
+        solidification_properties={"prefactor": growth_speed / 1200**2, "exponent": 2},
+        time_step_duration=dt,
+        time_steps=400,
+        output_times=np.append((np.arange(400) - 0.5) * dt, 10.0),
+    )
+
+    grain_history = model.run(material).extract("grain_history").components[1, :400]
+
+    first_solid_step = np.flatnonzero(grain_history != 2)[0]
+    assert abs(first_solid_step - 2 - expected_steps) <= 1
+
+
+def test_output_times_shared_by_one_time_step(small_material, laser_path):
+    """Test that output times in the same time step give the same output."""
+    model = RosenthalSolidificationModel(
+        laser_path=laser_path,
+        time_step_duration=0.001,
+        output_times=[0.0042, 0.0044, 0.0046, 0.01],
+    )
+    reference_model = RosenthalSolidificationModel(
+        laser_path=laser_path, time_step_duration=0.001, output_times=[0.005, 0.01]
+    )
+
+    temperature = model.run(small_material).extract("temperature").components
+    reference = reference_model.run(small_material).extract("temperature").components
+
+    assert_array_equal(temperature, reference[:, [0, 0, 0, 1, 2]])
+
+
+def test_output_times_with_more_time_steps(small_material, laser_path):
+    """Test that the simulation may go on after the last output time."""
+    model = RosenthalSolidificationModel(
+        laser_path=laser_path,
+        time_step_duration=0.001,
+        time_steps=30,
+        output_times=[0.005],
+    )
+
+    temperature = model.run(small_material).extract("temperature").components
+
+    assert np.all(temperature >= model.initial_temperature)
+
+
+def test_output_times_not_reached(small_material, laser_path):
+    """Test that output times after the last time step give nan."""
+    model = RosenthalSolidificationModel(
+        laser_path=laser_path,
+        time_step_duration=0.001,
+        time_steps=10,
+        output_times=[0.005],
+    )
+
+    new_material = model.run(small_material)
+
+    for field in ["temperature", "grain_history"]:
+        history = new_material.extract(field).components
+        assert np.all(np.isfinite(history[:, 0]))
+        assert np.all(np.isnan(history[:, 1]))
+
+
+@pytest.mark.parametrize("num_voxels", range(1, 100))
+def test_end_of_path_is_output(num_voxels):
+    """Test that the last output is not lost to rounding of the last time step."""
+    velocity = 0.96
+    laser_path = LaserPath.single_line_scan(
+        start=[0, 0, 0], end=[num_voxels * 5.0e-6, 0, 0], velocity=velocity, power=50
+    )
+    model = RosenthalSolidificationModel(
+        laser_path=laser_path,
+        time_step_duration=5.0e-6 / velocity,
+        output_times=[0.0],
+    )
+    material = Material(dimensions=[2, 2, 1], spacing=[5.0e-6] * 3)
+    material = material.create_uniform_field("grain", 1)
+
+    temperature = model.run(material).extract("temperature").components
+
+    assert np.all(temperature[:, -1] >= model.initial_temperature)

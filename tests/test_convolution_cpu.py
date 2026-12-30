@@ -292,3 +292,76 @@ def test_conduction_keeps_heat_at_the_top_and_bottom_and_loses_it_at_the_sides(m
     assert heat_left((20, 20, 40)) == pytest.approx(1000.0, rel=1e-9)
     assert heat_left((0, 20, 20)) == pytest.approx(500.0, rel=0.2)
     assert heat_left((20, 40, 20)) == pytest.approx(500.0, rel=0.2)
+
+
+def test_saved_temperatures_carry_the_time_of_their_last_step(material):
+    # Until heat reaches the sides, the heat in the block is power times time
+    laser = LaserBeam(
+        material,
+        laser_power=20,
+        beam_x_radius=15e-6,
+        beam_y_radius=15e-6,
+        beam_z_radius=15e-6,
+        hatch_spacing=100,
+        scan_offset_start=-15,
+        hatch_offset_start=25,
+        hatch_offset_end=-25,
+        z_start=30,
+        time_between_scans=1e-3,
+        minimum_time_step=1e-3,
+    )
+    laser.create_build_path(material, adjust_domain=True)
+    model = ConvolutionModel(
+        time_steps=10, save_frequency=1, z_range=30, progress_bar=False
+    )
+    new_material = model.run(material, laser, "temperature")
+
+    times = new_material.state["time_history"]
+    assert times[0] == 0.0
+    heat_capacity = model.volumetric_specific_heat * 5e-6**3
+    for step, temperature in new_material.state["temperature_history"].items():
+        if step == 0:
+            continue
+        # The model never heats the first point of a path, so heating starts there
+        heat = heat_capacity * np.sum(temperature - 300.0)
+        np.testing.assert_allclose(
+            times[step] - laser.time[0], heat / (0.5 * 20), rtol=1e-3, atol=1e-15
+        )
+        np.testing.assert_allclose(times[step], laser.time[step - 1])
+
+
+@pytest.mark.parametrize("wait", [5e-6, 29e-6, 50e-6, 100e-6])
+def test_the_waits_in_the_path_last_as_long_as_asked(material, wait):
+    laser = LaserBeam(
+        material,
+        hatch_spacing=20,
+        num_layers=2,
+        z_start=20,
+        time_between_scans=wait,
+        time_between_layers=3 * wait,
+        minimum_time_step=20e-6,
+    )
+    laser.create_build_path(material, adjust_domain=True)
+
+    laser_off = laser.beam_power == 0
+    num_scans = np.unique(laser.scan_number).size
+    expected = num_scans * wait + 3 * wait
+    np.testing.assert_allclose(laser.dt_step[laser_off].sum(), expected)
+    np.testing.assert_allclose(laser.time[-1], np.sum(laser.dt_step))
+
+
+def test_a_hot_edge_is_not_extrapolated_out_of_the_material(material, laser):
+    # Hot at one side, as an earlier run can leave it
+    x = material.extract("x")
+    temperature = 300.0 + 1500.0 * np.exp(-((x / 15e-6) ** 2))
+    temperature += 500.0 * np.exp(-(((x - np.max(x) + 20e-6) / 15e-6) ** 2))
+    material = material.create_fields({"temperature": temperature})
+
+    laser.beam_power = np.zeros_like(laser.beam_power)
+    model = ConvolutionModel(time_steps=10, save_frequency=1, progress_bar=False)
+    new_material = model.run(material, laser, "temperature")
+
+    # With the laser off, nothing gets hotter or colder than it was at the start
+    for field in new_material.state["temperature_history"].values():
+        assert np.min(field) > 300.0 - 1e-6
+        assert np.max(field) < np.max(temperature) + 1e-6

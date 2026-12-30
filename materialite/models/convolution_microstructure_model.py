@@ -765,7 +765,7 @@ class ConvolutionMicrostructureGPUModel(Model):
         texture_selection_exponent=0.0,
     ):
 
-        max_size = 27
+        max_size = sub_neighbors.shape[1]
 
         new_spins = np.zeros(current_mushy_1D_sites.size, dtype=numba.int32)
         new_grab_distances = np.zeros(current_mushy_1D_sites.size)
@@ -1079,8 +1079,9 @@ class ConvolutionMicrostructureGPUModel(Model):
         return None
 
     def _update_time(self, laser):
-        laser.increment_time_step()
+        # The temperature has reached the time of the step just taken, not of the next
         self.time = laser.get_time()
+        laser.increment_time_step()
         self.dt = laser.get_dt_of_step()
         self.previous_time = self.time
         self.time_step += 1
@@ -1311,10 +1312,16 @@ class ConvolutionMicrostructureGPUModel(Model):
 def _get_neighbors(material, neighborhood_distance):
     points = material.extract(["x_id", "y_id", "z_id"])
     epsilon = 10 ** (-8)
+    max_distance = neighborhood_distance + epsilon
+    # Number of points within this distance on an endless grid, with the point itself
+    squares = np.arange(-int(max_distance), int(max_distance) + 1) ** 2
+    num_within = np.sum(
+        squares + squares[:, None] + squares[:, None, None] <= max_distance**2
+    )
     distances, neighbors = spatial.KDTree(points).query(
         points,
-        k=27,
-        distance_upper_bound=(neighborhood_distance + epsilon),
+        k=max(27, num_within),
+        distance_upper_bound=max_distance,
         workers=-1,
     )
     neighbors[distances == 0] = -1
@@ -1761,9 +1768,13 @@ class LaserBeam:
 
         time_between_tracks = self.time_between_scans
         extra_scan_steps = int(np.round(time_between_tracks / self.minimum_time_step))
+        if time_between_tracks > 0:
+            extra_scan_steps = max(extra_scan_steps, 1)
 
         time_between_layers = self.time_between_layers
         extra_layer_steps = int(np.round(time_between_layers / self.minimum_time_step))
+        if time_between_layers > 0:
+            extra_layer_steps = max(extra_layer_steps, 1)
 
         for i in range(scan_list.size):
 
@@ -1780,15 +1791,18 @@ class LaserBeam:
             z_between_scans = np.ones(extra_scan_steps) * z_scan[-1]
             power_between_scans = np.ones(extra_scan_steps) * 0.0
             layer_between_scans = np.ones(extra_scan_steps) * layer_scan[-1]
-            time_step_between_scans = np.ones(extra_scan_steps) * self.minimum_time_step
+            # Equal steps that add up to the whole wait
+            time_step_between_scans = np.ones(extra_scan_steps) * (
+                time_between_tracks / max(extra_scan_steps, 1)
+            )
 
             x_between_layers = np.ones(extra_layer_steps) * x_scan[-1]
             y_between_layers = np.ones(extra_layer_steps) * y_scan[-1]
             z_between_layers = np.ones(extra_layer_steps) * z_scan[-1]
             power_between_layers = np.ones(extra_layer_steps) * 0.0
             layer_between_layers = np.ones(extra_layer_steps) * layer_scan[-1]
-            time_step_between_layers = (
-                np.ones(extra_layer_steps) * self.minimum_time_step
+            time_step_between_layers = np.ones(extra_layer_steps) * (
+                time_between_layers / max(extra_layer_steps, 1)
             )
 
             next_point = np.max(np.where(scan_adjust == scan_list[i])) + 1

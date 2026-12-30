@@ -10,7 +10,8 @@
 # specific language governing permissions and limitations under the License.
 
 
-"""The grid of the convolution models against interpolation of every point in 3D."""
+"""The grid of the convolution models: coordinates against interpolation of every point
+in 3D, and the temperature of the nearest point outside of the Material."""
 
 import numpy as np
 import pytest
@@ -42,8 +43,8 @@ def test_grid_is_the_same_as_interpolating_every_point(dimensions, margins):
 
     x, y, z, temperature = extend_sideways(material, "temperature", *margins)
 
-    expected = interpolate_every_point(material, "temperature", *margins)
-    assert np.array_equal(temperature, expected)
+    values = material.extract("temperature").reshape(material.dimensions)
+    assert np.array_equal(temperature, np.pad(values, (*margins, (0, 0)), mode="edge"))
     for label, values in {"x": x, "y": y, "z": z}.items():
         expected = interpolate_every_point(material, label, *margins)
         np.testing.assert_allclose(

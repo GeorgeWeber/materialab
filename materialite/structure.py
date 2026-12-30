@@ -30,10 +30,8 @@ Conventions:
   its components in the axes of the Material, as everywhere in Materialite.
 - A unit cell is "cubic" (also "fcc", "bcc") or "hexagonal" (also "hcp"). Crystal directions are
   given in Cartesian crystal axes, with the hexagonal c axis along z and an a axis along x.
-- A periodic Material repeats after as many points as it has along an axis. Grains from
-  ``Material.create_voronoi(periodic=True)`` repeat after one point less, so the first and the
-  last layer of points are the same grains: crop off the last layer along each axis (for 25
-  points, ``material[:24, :24, :24]``) before using ``periodic=True`` here.
+- A periodic Material repeats after as many points as it has along an axis, as do the grains
+  from ``Material.create_voronoi(periodic=True)``.
 - A point of the grid stands for a box of the size of the spacing around it. In a Material that
   is one point thick, grains are described in the plane: "volume" is an area and "diameter" is
   the diameter of a circle.

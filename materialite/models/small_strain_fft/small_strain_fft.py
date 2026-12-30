@@ -561,9 +561,6 @@ class SmallStrainFFT(Model):
             tensor = np.einsum(
                 "pij, pjk, pkl -> pil", B, tensor_inv, B_star, optimize=True
             ).reshape(*freq_points, 6, 6)
-            Nx, Ny, Nz = self._dimensions
-            if Nx % 2 == 0 and Ny % 2 == 0 and Nz % 2 == 0:
-                tensor[Nx // 2, Ny // 2, -1, ...] = 0.0
             tensor = Order4SymmetricTensor(tensor.reshape(np.prod(freq_points), 6, 6), "p")
         else:
             A = np.einsum("im, jxyz, lxyz -> xyzijlm", np.eye(3), k, k, optimize=True)

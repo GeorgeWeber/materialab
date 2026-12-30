@@ -800,22 +800,21 @@ def test_boundaries_when_symmetry_writes_the_points_of_a_grain_differently():
     )
 
 
-def test_voronoi_grains_of_a_material_repeat_one_point_early():
-    # create_voronoi(periodic=True) repeats after one point less than the Material has
+def test_voronoi_grains_of_a_material_repeat_after_as_many_points_as_it_has():
     material = Material(dimensions=[25, 25, 25]).create_voronoi(
         40, rng=np.random.default_rng(0), periodic=True
     )
     regions = material.extract("region").reshape(25, 25, 25)
-    assert_array_equal(regions[0], regions[-1])
+    assert np.any(regions[0] != regions[-1])
 
-    whole = describe_grains(material[:24, :24, :24], periodic=True)
+    whole = describe_grains(material, periodic=True)
 
-    assert whole["volume"].sum() == 24**3
+    assert whole["volume"].sum() == 25**3
     assert not whole["on_border"].any()
     # Grains across the faces are whole. A few thin tips are pieces of their own, because
     # they touch their grain only at edges of points
-    cut = find_grains(material[:24, :24, :24], "region")
-    pieces = find_grains(material[:24, :24, :24], "region", periodic=True)
+    cut = find_grains(material, "region")
+    pieces = find_grains(material, "region", periodic=True)
     assert len(np.unique(cut.extract("grain"))) > 60
     assert 40 <= len(np.unique(pieces.extract("grain"))) < 48
 

@@ -1727,6 +1727,18 @@ class LaserBeam:
         self.time_step = 0
         self.dt_step = None
 
+        self.goldak_prefactor = (
+            6
+            * np.sqrt(3)
+            / (
+                np.pi
+                * np.sqrt(np.pi)
+                * self.beam_x_radius
+                * self.beam_y_radius
+                * self.beam_z_radius
+            )
+        )
+
     def create_build_path(self, material, adjust_domain=False, domain_epsilon=0.0):
         build = Build(self.dx)
         time_start_i = 0.0  # track start time for each layer

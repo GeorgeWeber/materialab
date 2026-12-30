@@ -60,18 +60,17 @@ class SolidStrain(Model):
     tens of percent.
 
     The two numbers are ratios to the strain around the pores, so they cannot be read where
-    that strain is too small to change the shape of a pore. A number whose standard error
-    exceeds ``largest_error`` is set to 1, which leaves that part of the strain as it is,
-    and a warning says so. On 192 x 192 test scans with 2% gray noise the numbers could be
-    read down to about 0.5% strain, and with 10% noise down to about 2%.
+    that strain is too small to change the shape of a pore. A number is set to 1, which
+    leaves that part of the strain as it is, and a warning says so, when it is negative or
+    its standard error is more than a fifth of it (but never less than 0.35 nor more than
+    1 is asked). On 192 x 192 test scans with 2% gray noise the numbers could be read down
+    to about 0.5% strain, and with 10% noise down to about 2%.
 
     Examples
     --------
     >>> material = reference_material.run(Registration(deformed_material, "gray"))
     >>> material = material.run(SolidStrain(deformed_material, "gray"))
     """
-
-    largest_error = 0.35
 
     def __init__(self, deformed_material, field="gray", porosity_length=8.0):
         self.deformed_material = deformed_material
@@ -106,7 +105,8 @@ class SolidStrain(Model):
         stretch, error = _pore_stretch(
             first, second, mapped.reshape(shape + (d,)), pores, centers
         )
-        unsure = ~(error <= self.largest_error)
+        allowed = np.clip(0.2 * stretch, 0.35, 1.0)
+        unsure = ~((error <= allowed) & (stretch >= 0))
         if unsure.any():
             part = " and ".join(np.array(["volume", "shape"])[unsure])
             warnings.warn(

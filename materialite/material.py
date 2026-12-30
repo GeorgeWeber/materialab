@@ -1630,11 +1630,12 @@ class Material:
             Output file path.
         labels : list, optional
             Specific field labels to export. If None, exports all fields.
+            The coordinates x, y and z are exported only if they are listed.
         """
-        if labels is None:
-            fields = self.get_fields().sort_values(by=["z", "y", "x"])
-        else:
-            fields = self.get_fields()[labels].sort_values(by=["z", "y", "x"])
+        # Sort before choosing the fields, so that labels need not include x, y and z
+        fields = self.get_fields().sort_values(by=["z", "y", "x"])
+        if labels is not None:
+            fields = fields[labels]
 
         # Material points are at the centers of the cells
         # A single layer given by its sizes has no spacing and keeps a thickness of 1

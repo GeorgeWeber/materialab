@@ -12,9 +12,8 @@
 
 """The layout: what is where on the screen. Everything it shows is in `server.state`, everything it calls in `App`."""
 
-from pyvista.trame.views import PyVistaRemoteView
 from trame.ui.vuetify3 import VAppLayout
-from trame.widgets import client, html
+from trame.widgets import client, html, vtk
 from trame.widgets import vuetify3 as v3
 
 from .style import STYLE
@@ -240,7 +239,9 @@ def _middle(app, ctrl):
             html.Span(classes="grow")
             button("ParaView", (app.choose_file, "['vti']"), "mdi-export-variant", "flat small", raw_attrs=['title="Save all fields of this step for ParaView (.vti)"'])  # fmt: skip
         with html.Div(classes="picture"):
-            the_view = PyVistaRemoteView(app.scene.plotter, interactive_ratio=1, style="width: 100%; height: 100%;")  # fmt: skip
+            # trame's own view: the one of PyVista moved to a package of its own in version 0.49
+            the_view = vtk.VtkRemoteView(app.scene.plotter.render_window, interactive_ratio=1, style="width: 100%; height: 100%;")  # fmt: skip
+            ctrl.on_server_ready.add(the_view.update)
             ctrl.view_update.add(the_view.update)
             with html.Div(v_if="!fields.length", classes="nothing"):
                 icon("mdi-cube-outline", size=54)

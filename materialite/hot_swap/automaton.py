@@ -44,14 +44,35 @@ class AutomatonSolidification(Rule):
       coarsening rule does not see it and leaves out that time.
     - A growth can end later than the time at which it is run, so a ``capture_time`` can
       be later than the last time of the source.
-    - The model gets the melt and one layer of points around it. By itself, on all of
-      the Material, it gives the same grains but for exact ties, which round-off
-      decides and which depend on where the block starts: 0 to 2 % of the melted points
-      in tests.
     - The model runs on the CPU, also with ``device="gpu"``. The melt is then copied
       each time that it runs.
+    - Where a powder point, with a ``solid`` of 0, gets hot, it stays powder. No part of
+      Hot Swap melts it. ``SolidificationConditions`` does, and sets ``solid`` to 1.
     - Boundaries depend on the grid, and nucleation has limits of its own: see
       ``SolidificationModel``.
+
+    For one melt under a laser, the grains are those of ``SolidificationConditions`` and
+    ``SolidificationModel`` called by themselves. They differ from that in these cases.
+    For scale, a ``step_fraction`` of 0.19 in place of 0.2 alone puts 10 to 15 % of the
+    melted points in another grain.
+
+    - **Tracks that overlap.** Called once for several tracks, the model only grows the
+      last melting of each point, from the grains before the first track. Here each
+      track grows from what the one before it left, as if the model were called after
+      each track. In tests with three tracks, 26 to 33 % of the melted points were in
+      another grain than after one call.
+    - **A melt pool that never vanishes.** The rule then runs the model many times, on
+      the part that has cooled by then, which grows without the metal that cools later.
+      In tests with three tracks and 17 to 38 runs of the model, 31 to 47 % of the
+      melted points were in another grain than after one call. With 17 and 19 runs, the
+      number of grains was the same to within 2 %.
+    - **Ties.** The model gets a block with the melt and one layer of points around it.
+      Where envelopes reach a point equally deep, round-off picks the grain, and that
+      depends on where the block starts. In tests it changed 0 to 2 % of the melted
+      points under a laser, and 10 to 12 % where a flat front reaches whole layers at
+      once, with the same number of grains.
+    - **Nucleation.** The sites are other random ones, and a field ``luck`` is neither
+      read nor renewed.
     """
 
     needs_orientations = True
@@ -75,6 +96,8 @@ class AutomatonSolidification(Rule):
         again = xp.flatnonzero(melts & xp.isfinite(self._liquidus_time))
         if len(again):
             self._grow(state)
+            froze = again[state.grain[again] >= 0]
+            state.last_grain[froze] = state.grain[froze]
             state.grain[again] = LIQUID
             state.capture_time[again] = np.nan
             self._liquidus_time[again] = np.nan

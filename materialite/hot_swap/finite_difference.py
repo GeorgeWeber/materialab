@@ -38,9 +38,10 @@ class FiniteDifferenceTemperature:
     beam_radius : float
         In m. The heat goes in as exp(-2 * (distance / beam_radius)**2), as in the
         convolution models.
-    beam_depth : float, default 0
-        As the radius, but for the depth below the surface. With 0 the heat goes in at
-        the surface.
+    beam_depth : float, optional
+        As the radius, but for the depth below the surface. By default the same as the
+        radius, as in the convolution models. With 0 the heat goes in at the surface,
+        which gives about twice the peak temperature.
     conductivity : float, default 10.0
         Thermal conductivity in W/(m K). The default is a round number, not the
         property of an alloy, as are the next two.
@@ -78,10 +79,21 @@ class FiniteDifferenceTemperature:
     temperature.
 
     The gaps between points are those of the Material inside of it. Outside of it, each
-    is 1.3 times as long as the one before, so a wide margin costs little. Against the
-    exact solution for a moving beam without latent heat, the peak was 0.2, 0.4, 0.5
-    and 1.5 % too high for a beam radius of 6, 4, 3 and 2 points, and the melt had the
-    right size to within 0.2 %. Heat of a beam that falls beside a narrow body is lost.
+    is 1.3 times as long as the one before, so a wide margin costs little. Heat of a beam
+    that falls beside a narrow body is lost.
+
+    Against the exact solution for a moving beam without latent heat, the peak was off
+    by this much. The melt had the right size to within 1.4 % in all of these cases.
+
+    ======================  ======  ======  ======  ======
+    Beam radius in points   2       3       4       6
+    ======================  ======  ======  ======  ======
+    Depth as the radius     +1.4 %  +1.0 %  +0.5 %  +0.2 %
+    Depth 0                 -13 %   -5.0 %  -3.4 %  -1.8 %
+    ======================  ======  ======  ======  ======
+
+    The beam moves by at most half its radius in one step of the solver, which keeps the
+    peak to within about 1 % where a fast beam meets a slow conductor.
 
     Examples
     --------
@@ -115,7 +127,7 @@ class FiniteDifferenceTemperature:
         laser_path,
         time_step,
         beam_radius,
-        beam_depth=0.0,
+        beam_depth=None,
         conductivity=10.0,
         volumetric_specific_heat=2.0e6,
         absorptivity=0.5,
@@ -135,6 +147,7 @@ class FiniteDifferenceTemperature:
         }.items():
             if not 0 < value < np.inf:
                 raise ValueError(f"{name} must be a number above zero.")
+        beam_depth = beam_radius if beam_depth is None else beam_depth
         for name, value in {
             "beam_depth": beam_depth,
             "heat_of_fusion": heat_of_fusion,
@@ -195,20 +208,24 @@ class FiniteDifferenceTemperature:
         number = max(int(np.ceil((end - start) / self.time_step - 1.0e-9)), 1)
         times = np.linspace(start, end, number + 1)
         path = self.laser_path
+        longest = body.longest_step
+        if scan is not None:
+            way = path.end_positions[scan] - path.start_positions[scan]
+            length = np.linalg.norm(way)
+            if length > 0:
+                longest = min(longest, 0.5 * self.beam_radius * (end - start) / length)
         for before, after in zip(times[:-1], times[1:]):
             parts = np.linspace(
                 before,
                 after,
-                int(np.ceil((after - before) / body.longest_step - 1.0e-9)) + 1,
+                int(np.ceil((after - before) / longest - 1.0e-9)) + 1,
             )
             for low, high in zip(parts[:-1], parts[1:]):
                 if scan is None:
                     body.take_step(high - low)
                     continue
                 share = (0.5 * (low + high) - start) / (end - start)
-                position = path.start_positions[scan] + share * (
-                    path.end_positions[scan] - path.start_positions[scan]
-                )
+                position = path.start_positions[scan] + share * way
                 body.take_step(high - low, position, path.powers[scan])
             yield float(after), body.get_temperature()
 
@@ -241,6 +258,7 @@ class _Body:
         self.xp = xp = get_array_module(source.device)
         nodes, inside = zip(*map(_extend, positions, spacing, margins))
         self._nodes = nodes
+        self._spacing = np.asarray(spacing, dtype=float)
         self._inside = inside
         self._num_points = tuple(len(x) for x in positions)
         shape = tuple(len(x) for x in nodes)
@@ -256,10 +274,14 @@ class _Body:
         self._edges = [
             np.concatenate([x[:1], 0.5 * (x[1:] + x[:-1]), x[-1:]]) for x in nodes
         ]
-        # A direction with one point has no edges of its own
-        self.widths = [
-            np.diff(e) if len(x) > 1 else np.ones(1) for e, x in zip(self._edges, nodes)
-        ]
+        # One point alone stands for metal as thick as the spacing, or for half of that
+        # if it is the lowest of several layers and the next is still to come
+        for axis, x in enumerate(nodes):
+            if len(x) == 1:
+                width = self._spacing[axis] / (2 if len(self._nodes[axis]) > 1 else 1)
+                low = x[0] - width * (1.0 if axis == 2 else 0.5)
+                self._edges[axis] = np.array([low, low + width])
+        self.widths = [np.diff(edges) for edges in self._edges]
         self._gaps = [np.diff(x) for x in nodes]
         fastest = 0.0
         for gaps, widths in zip(self._gaps, self.widths):
@@ -377,8 +399,6 @@ class _Body:
             else:
                 inside = np.zeros(len(edges) - 1)
                 inside[-1] = 1.0
-            if len(inside) == 1:
-                inside[:] = 1.0
             near = np.flatnonzero(inside > 1.0e-9)
             if len(near) == 0:
                 return  # The laser is outside of the body

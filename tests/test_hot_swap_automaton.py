@@ -121,6 +121,16 @@ def test_metal_that_melts_again_grows_from_metal_that_froze_before():
     assert np.all(once.extract("capture_time")[column] < 1.1e-3)
 
 
+@pytest.mark.filterwarnings("ignore:4 points were still liquid")
+def test_metal_that_melts_again_and_stays_liquid_gets_the_grain_in_between():
+    material, source, column, z = column_beside_a_hot_spot([1700.0, 1500.0, 1700.0])
+    new = HotSwap(source, LIQUIDUS, automaton())(material)
+    # The grain at the top had taken all of the column before it melted again
+    assert np.all(new.extract("grain")[column] == 7)
+    is_known = np.isfinite(new.extract("capture_time")[column])
+    np.testing.assert_array_equal(is_known, z[column] < 4)
+
+
 def test_liquid_that_no_grain_reaches_keeps_its_grain():
     material = grains([8, 8, 8], 10)
     # An island in powder
@@ -188,6 +198,40 @@ def test_new_grains_get_numbers_orientations_and_rows_in_the_table(by_grain):
     np.testing.assert_array_equal(again.extract("grain"), grain)
     other = HotSwap(source, LIQUIDUS, nucleating(), seed=6)(material)
     assert np.any(other.extract("grain") != grain)
+
+
+def test_new_grains_are_those_of_the_model_by_itself():
+    material = grains([12, 12, 12], 20)
+    hot = np.where(material.extract("z_id") > 0, 1700.0, 1500.0)
+    source = recorded([0, 1e-3], hot, 1400.0)
+    conditions = SolidificationConditions(source, LIQUIDUS)
+    seed = int(np.random.default_rng(5).integers(2**32))
+    model = SolidificationModel(
+        tip_speed, site_density=2e15, nucleation_undercooling=5.0, seed=seed
+    )
+    expected = model(conditions(material))
+    new = HotSwap(source, LIQUIDUS, nucleating(), seed=5)(material)
+    old_grains, new_grains = (
+        np.unique(m.extract("grain")).size for m in (material, new)
+    )
+    assert new_grains > old_grains + 20
+    np.testing.assert_array_equal(new.extract("grain"), expected.extract("grain"))
+    np.testing.assert_array_equal(
+        new.extract("orientation").rotation_matrix,
+        expected.extract("orientation").rotation_matrix,
+    )
+
+
+def test_new_grains_do_not_take_the_numbers_of_grains_far_away():
+    material = Material(dimensions=[24, 8, 8], spacing=[SPACING] * 3)
+    x = material.extract("x_id")
+    material = material.create_fields({"grain": np.where(x < 14, 0, x)})
+    material = material.assign_random_orientations(region_label="grain")
+    melts = (x > 0) & (x < 10)
+    source = recorded([0, 1e-3], np.where(melts, 1700.0, 1500.0), 1400.0)
+    grain = HotSwap(source, LIQUIDUS, nucleating())(material).extract("grain")
+    assert np.sum(grain[melts] > 23) > 50
+    assert set(grain[melts & (grain <= 23)]) <= {0}
 
 
 def test_new_grains_need_whole_numbers():

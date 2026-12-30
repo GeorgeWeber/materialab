@@ -94,6 +94,10 @@ class State:
     capture_time : array
         Time in s at which each point last became solid, NaN if it is liquid. A rule
         that knows it better than to one step writes it here together with the grain.
+    last_grain : array of int
+        The grain that each liquid or absent point had when it was last solid. A point
+        that never freezes gets it back. The driver writes it when solid melts. A rule
+        that freezes a point and melts it again in one ``advance`` does so itself.
     """
 
     xp: object
@@ -105,6 +109,7 @@ class State:
     liquidus_temperature: float
     rng: np.random.Generator
     capture_time: object = None
+    last_grain: object = None
 
     def add_grains(self, rotations):
         """New grains with these rotation matrices, which get the next rows."""
@@ -301,7 +306,6 @@ class HotSwap(Model):
         state = self._make_state(xp, material, rotations)
         inside = self._get_inside(state)
 
-        # The grain that each point had when it was last solid and there
         last = xp.full(len(state.grain), ABSENT)
         last[inside] = xp.asarray(grain)
         has_metal = xp.zeros(len(last), dtype=bool)
@@ -310,8 +314,8 @@ class HotSwap(Model):
         if "capture_time" in material.get_fields():
             capture_time[inside] = xp.asarray(material.extract("capture_time"))
         melted = xp.zeros(len(last), dtype=bool)
-        state.capture_time = capture_time
-        history = _History(last, melted, xp.zeros(0, dtype=int), 0)
+        state.capture_time, state.last_grain = capture_time, last
+        history = _History(melted, xp.zeros(0, dtype=int), 0)
 
         old_time, old = None, None
         for time, given in self.temperature.get_temperatures(material):
@@ -442,11 +446,11 @@ class HotSwap(Model):
         is_there = xp.isfinite(temperature)
         gone = xp.flatnonzero(~is_there & (grain != ABSENT))
         solid = gone[grain[gone] >= 0]
-        history.last[solid] = grain[solid]
+        state.last_grain[solid] = grain[solid]
         grain[gone] = ABSENT
         history.liquid = history.liquid[grain[history.liquid] == LIQUID]
         appearing = xp.flatnonzero(is_there & (grain == ABSENT))
-        grain[appearing] = history.last[appearing]
+        grain[appearing] = state.last_grain[appearing]
 
     def _melt(self, state, history, temperature):
         """Take the grain of the points that are at or above the liquidus."""
@@ -461,7 +465,7 @@ class HotSwap(Model):
                     "to freeze them. Pick one, or use a source that stays below the "
                     f"liquidus of {self.liquidus_temperature} K."
                 )
-            history.last[melting] = grain[melting]
+            state.last_grain[melting] = grain[melting]
             state.capture_time[melting] = np.nan
             history.melted[melting] = True
             grain[melting] = LIQUID
@@ -476,7 +480,7 @@ class HotSwap(Model):
         # Liquid that was below the liquidus before goes on freezing from there
         cold = self._get_undercooled(history, temperature)
         frozen = cold[before[cold] >= self.liquidus_temperature]
-        state.grain[frozen] = history.last[frozen]
+        state.grain[frozen] = state.last_grain[frozen]
         history.liquid = history.liquid[state.grain[history.liquid] == LIQUID]
         history.num_jumped += len(frozen)
 
@@ -498,7 +502,7 @@ class HotSwap(Model):
                 stacklevel=3,
             )
         lost = xp.flatnonzero(grain < 0)
-        grain[lost] = history.last[lost]
+        grain[lost] = state.last_grain[lost]
         new = to_host(grain[inside])
         belongs_to_grains = any(
             region == self.grain_label and self.orientation_label in table.columns
@@ -541,7 +545,6 @@ class HotSwap(Model):
 
 @dataclass
 class _History:
-    last: object
     melted: object
     # The points that are liquid now, in order
     liquid: object

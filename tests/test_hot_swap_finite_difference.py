@@ -66,7 +66,11 @@ def test_temperature_is_that_of_the_exact_moving_beam(start_x):
     middle, top = 13 * spacing, 13 * spacing
     path = line([start_x, middle, top], [end_x, middle, top])
     source = FiniteDifferenceTemperature(
-        path, 1e-5, radius, radius, CONDUCTIVITY, HEAT_CAPACITY
+        path,
+        1e-5,
+        radius,
+        conductivity=CONDUCTIVITY,
+        volumetric_specific_heat=HEAT_CAPACITY,
     )
     times, temperatures = get_all(source, material)
     exact = moving_gaussian_rise(
@@ -87,6 +91,67 @@ def test_temperature_is_that_of_the_exact_moving_beam(start_x):
     # The metal is the same on both sides of the track
     grid = rise.reshape(46, 27, 14)
     np.testing.assert_allclose(grid, grid[:, ::-1], rtol=1e-9)
+
+
+def test_a_fast_beam_does_not_skip_metal():
+    """In a slow conductor, the heat alone would let the beam jump by three radii."""
+    spacing, radius, end_x, conductivity = 7.5e-6, 30e-6, 3e-4, 1.0
+    material = Material(dimensions=[50, 21, 8], spacing=[spacing] * 3)
+    x, y, z = (material.extract(axis) for axis in "xyz")
+    middle, top = 10 * spacing, 7 * spacing
+    path = LaserPath.single_line_scan(
+        start=[0, middle, top], end=[end_x, middle, top], velocity=5.0, power=40.0
+    )
+    source = FiniteDifferenceTemperature(path, 1.0, radius, conductivity=conductivity)
+    times, temperatures = get_all(source, material)
+    exact = moving_gaussian_rise(
+        x - end_x,
+        y - middle,
+        top - z,
+        power=0.5 * 40.0,
+        velocity=5.0,
+        diffusivity=conductivity / HEAT_CAPACITY,
+        heat_capacity=HEAT_CAPACITY,
+        source_width=radius / 2,
+        time=times[-1],
+    )
+    rise = temperatures[-1] - 300.0
+    np.testing.assert_allclose(rise, exact, atol=0.02 * exact.max())
+
+
+@pytest.mark.parametrize("thin", ["y", "z"])
+def test_metal_one_point_thick_gets_as_hot_as_thicker_metal(thin):
+    """The beam is much wider and deeper than the metal, and no heat gets out."""
+
+    def get_last(number):
+        dimensions = [20, number, 3] if thin == "y" else [20, 3, number]
+        material = Material(dimensions=dimensions, spacing=[SPACING] * 3)
+        y, top = SPACING * (dimensions[1] // 2), SPACING * (dimensions[2] - 1)
+        source = FiniteDifferenceTemperature(
+            line([2e-5, y, top], [8e-5, y, top]), 1e-5, 50e-6, margin=0.0
+        )
+        rise = get_all(source, material)[1][-1] - 300.0
+        return rise.reshape(dimensions).mean(axis=(1, 2))
+
+    thin_metal = get_last(1)
+    assert thin_metal.max() > 1000.0
+    np.testing.assert_allclose(thin_metal, get_last(3), rtol=0.1)
+
+
+def test_a_second_layer_does_not_change_the_heat_of_the_first():
+    material = Material(dimensions=[20, 10, 2], spacing=[SPACING] * 3)
+    path = line([5e-5, 2e-5, 0], [6e-5, 2e-5, 0])
+    body = FiniteDifferenceTemperature(path, 1.0, 25e-6, margin=0.0)._make_body(
+        material
+    )
+    body.add_layers_up_to(0.0)
+    body.take_step(1e-6, np.array([5e-5, 2e-5, 0]), 40.0)
+    heat, first = body.get_total_heat(), body.get_temperature()[::2]
+    assert first.max() > 350.0
+    body.add_layers_up_to(SPACING)
+    assert body.get_total_heat() == pytest.approx(heat, rel=1e-9)
+    np.testing.assert_allclose(body.get_temperature()[::2], first)
+    np.testing.assert_allclose(body.get_temperature()[1::2], 300.0)
 
 
 def test_all_the_heat_of_the_laser_is_in_the_metal(monkeypatch):

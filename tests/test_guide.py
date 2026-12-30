@@ -7,7 +7,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 GUIDE = Path(__file__).parents[1] / "docs" / "guide"
-NUMBER = r"\d+(?:\.\d+)?"
+NUMBER = r"\d+(?:\.\d+)?(?:e[+-]\d+)?"
 
 
 @pytest.fixture
@@ -23,8 +23,9 @@ def run_page():
 
 # The warnings are part of what the page explains.
 @pytest.mark.filterwarnings("ignore::UserWarning")
-def test_getting_started_prints_what_it_says(run_page):
-    printed, expected = run_page("getting_started.md")
+@pytest.mark.parametrize("page", ["getting_started.md", "core_sample.md"])
+def test_page_prints_what_it_says(run_page, page):
+    printed, expected = run_page(page)
 
     assert re.sub(NUMBER, "#", printed) == re.sub(NUMBER, "#", expected)
     # Grain counts can move a little with the version of NumPy or the machine.

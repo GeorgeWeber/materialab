@@ -139,15 +139,22 @@ def test_better_aligned_grain_is_not_cut_into_on_a_coarse_grid(pair):
     strict=True,
     reason="On a grid too coarse for the grains to compete, the boundary of a grain "
     "that leans away from a better aligned one depends on the grid angle. At 2e6 K/m "
-    "and grid angles of 0 and 20 degrees, 0/20 degrees gives 10.8 and 8.5 degrees, "
-    "0/30 gives 15.1 and 11.5, 15/30 gives 21.3 and 15.1, and -15/30 gives 8.8 and "
-    "3.0. It gets worse as the grid gets coarser for the grains: at 5e6 K/m, 0/30 "
-    "gives 17.5 and 10.0, and -15/40 gives 12.7 and 3.1.",
+    "and grid angles of 0 and 20 degrees, 0/30 degrees gives 15.9 and 10.7 degrees, "
+    "15/30 gives 21.8 and 16.0, and -15/30 gives 8.9 and 2.8. It gets worse as the "
+    "grid gets coarser for the grains: at 5e6 K/m, 0/20 gives 17.4 and 10.1, 0/30 "
+    "gives 19.9 and 12.3, and -15/40 gives 14.3 and 5.4.",
 )
-@pytest.mark.parametrize("pair", [(0, 20), (0, 30), (15, 30), (-15, 30)])
+@pytest.mark.parametrize("pair", [(0, 30), (15, 30), (-15, 30)])
 def test_boundary_angle_does_not_depend_on_the_grid_angle_on_a_coarse_grid(pair):
     # The same limit as on the fine grid
     angles = [get_boundary_angle(*pair, lean, UNRESOLVED) for lean in LEANS]
+    assert abs(angles[1] - angles[0]) < 2.0
+
+
+def test_boundary_of_a_small_tilt_holds_on_this_coarse_grid():
+    # 0/20 degrees was among the pairs above until the choice between envelopes
+    # that are equally deep stopped hanging on rounding. At 5e6 K/m it fails too
+    angles = [get_boundary_angle(0, 20, lean, UNRESOLVED) for lean in LEANS]
     assert abs(angles[1] - angles[0]) < 2.0
 
 

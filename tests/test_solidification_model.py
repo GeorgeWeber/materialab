@@ -1344,3 +1344,128 @@ def test_nucleating_model_obeys_the_laws_of_a_model():
             skip=["grid", "time", "turn"],
         )
     report.assert_ok()
+
+
+def test_choice_between_envelopes_at_equal_depth_favors_no_direction():
+    from materialite.models.solidification_model import _mix
+
+    # Two envelopes that reach a point at once, one from each side along an axis of
+    # the grid. The one with the lower number of the mixing wins
+    dimensions = np.array([60, 50, 40])
+    strides = np.array([dimensions[1] * dimensions[2], dimensions[2], 1])
+    rng = np.random.default_rng(0)
+    ids = np.column_stack([rng.integers(1, size - 1, 20000) for size in dimensions])
+    captured = ids @ strides
+    for offset in ([1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, 0, 1], [1, 1, 1]):
+        ahead = captured + np.array(offset) @ strides
+        behind = captured - np.array(offset) @ strides
+        share = np.mean(_mix(ahead, captured) < _mix(behind, captured))
+        # Half, within four standard errors of 20000 draws
+        assert abs(share - 0.5) < 4 * 0.5 / np.sqrt(20000), offset
+
+
+def test_choice_between_envelopes_does_not_hang_on_the_last_digit():
+    # Two grains of the same orientation side by side reach the points between
+    # them at the same depth, but for rounding. Shifted by a part of a spacing in
+    # time, which changes the rounding, the same points go to the same grains
+    material, melted = melted_bar(tilts=(20, 20))
+    model = SolidificationModel(tip_speed)
+    plain = np.asarray(model(material).extract("grain"))
+    times = np.array(material.extract("liquidus_time").components)
+    shifted = material.create_fields({"liquidus_time": Scalar(times + 0.1237, "pe")})
+    assert_array_equal(np.asarray(model(shifted).extract("grain")), plain)
+
+
+def random_grains(kind, seed=0):
+    """
+    A melt over grains of random orientation, four points wide: a flat front in a
+    sheet ("2d") or a block ("3d"), or a melt pool that passes twice ("pool"), the
+    second time beside the first, so that part of the first is melted again.
+    """
+    rng = np.random.default_rng(seed)
+    dimensions = {"2d": [64, 1, 40], "3d": [16, 16, 18], "pool": [30, 24, 12]}[kind]
+    spacing = 5.0e-6
+    material = Material(dimensions=dimensions, spacing=[spacing] * 3)
+    num_points = material.num_points
+    ids = np.column_stack(np.unravel_index(np.arange(num_points), dimensions))
+    x, y, z = (ids * spacing).T
+    gradient = 1.0e7
+    liquidus_time = np.full((num_points, 2), np.nan)
+    melt_count = np.zeros(num_points, dtype=int)
+    if kind == "pool":
+        speed, top = 0.2, (dimensions[2] - 1) * spacing
+        for center in (9.5 * spacing, 14.5 * spacing):
+            radius = np.hypot(y - center, top - z)
+            inside = radius < 8 * spacing
+            time = x / speed + (8 * spacing - radius) / (0.3 * speed)
+            time = time + 1.0e-3 * melt_count.max()
+            liquidus_time[inside, melt_count[inside]] = time[inside]
+            melt_count[inside] += 1
+    else:
+        speed = 0.05
+        inside = ids[:, 2] >= 4
+        liquidus_time[inside, 0] = z[inside] / speed
+        melt_count[inside] = 1
+    cooling_rate = np.where(np.isfinite(liquidus_time), gradient * speed, np.nan)
+    grain = np.unique(ids // 4, axis=0, return_inverse=True)[1].ravel() + 1
+    angles = rng.uniform(0, 2 * np.pi, (grain.max(), 3))
+    orientations = Orientation.from_euler_angles(angles)
+    rotations = np.asarray(orientations.rotation_matrix)[grain - 1]
+    return material.create_fields(
+        {
+            "grain": grain,
+            "orientation": Orientation(rotations, "p"),
+            "liquidus_time": Scalar(liquidus_time, "pe"),
+            "cooling_rate": Scalar(cooling_rate, "pe"),
+            "melt_count": melt_count,
+        }
+    )
+
+
+def disturb(material, size, seed=7):
+    """The same conditions with each number changed by about ``size`` of itself."""
+    rng = np.random.default_rng(seed)
+    fields = {}
+    for label in ["liquidus_time", "cooling_rate"]:
+        values = np.asarray(material.extract(label).components)
+        noise = rng.uniform(-1, 1, values.shape)
+        fields[label] = Scalar(values * (1 + size * noise), "pe")
+    return material.create_fields(fields)
+
+
+def growth_law(undercooling):
+    return 1.09e-10 * undercooling**5.23
+
+
+@pytest.mark.parametrize("kind", ["2d", "3d", "pool"])
+@pytest.mark.parametrize("size", [1.0e-12, 1.0e-10])
+def test_grains_do_not_hang_on_the_last_digits_of_the_conditions(kind, size):
+    # Conditions from another machine, a GPU or a faster way to the same numbers
+    # differ in the last digits. With envelopes that tie, as those of one grain do
+    # all the time, that used to move a tenth of the melted points to another grain
+    material = random_grains(kind)
+    model = SolidificationModel(growth_law)
+    expected = np.asarray(run_quietly(model, material).extract("grain"))
+    found = np.asarray(run_quietly(model, disturb(material, size)).extract("grain"))
+    melted = np.asarray(material.extract("melt_count")) > 0
+    before = np.asarray(material.extract("grain"))
+    # Grains do compete here: many points end in a grain that was not under them
+    assert np.mean(expected[melted] != before[melted]) > 0.2
+    assert_array_equal(found, expected)
+
+
+def test_grains_with_nucleation_and_luck_do_not_hang_on_the_last_digits():
+    material = random_grains("3d", seed=1)
+    luck = np.random.default_rng(3).random(material.num_points)
+    material = material.create_fields({"luck": luck})
+    model = SolidificationModel(
+        growth_law, site_density=2.0e14, nucleation_undercooling=20.0,
+        nucleation_spread=5.0,
+    )
+    expected = run_quietly(model, material)
+    found = run_quietly(model, disturb(material, 1.0e-10))
+    grain = np.asarray(expected.extract("grain"))
+    assert np.sum(grain > np.asarray(material.extract("grain")).max()) > 20
+    assert_array_equal(found.extract("grain"), grain)
+    assert_array_equal(found.extract("luck"), expected.extract("luck"))
+

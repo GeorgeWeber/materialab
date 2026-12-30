@@ -2,14 +2,17 @@ import warnings
 
 import numpy as np
 import pytest
+import pyvista as pv
 from materialite import (
     Box,
     Material,
     Order2SymmetricTensor,
     Order4SymmetricTensor,
     Orientation,
+    Part,
     SlipSystem,
     Sphere,
+    reroll,
 )
 from materialite.models import (
     GrainCoarseningModel,
@@ -389,3 +392,21 @@ def test_filled_point_has_the_hardening_of_its_old_metal_only():
     assert_allclose(
         filled.extract("yield_stresses").components, 100.0 + 0.25 * hardening
     )
+
+
+@pytest.mark.parametrize("shape", [None, pv.Sphere(radius=20.3)])
+def test_part_with_pores_or_a_free_surface(shape):
+    def process(material):
+        material = material.create_voronoi(material.num_points / 6**3, label="grain")
+        luck = material.extract("luck")
+        solid = material.extract("inside") & (reroll(luck, 7) > 0.02)
+        material = material.create_fields({"solid": solid.astype(float)})
+        attempts = 4 * material.num_points
+        return material.run(GrainCoarseningModel(num_flip_attempts=attempts))
+
+    part, first = Part(shape, seed=1).run(process), np.array([10, 0, 0])
+    region = part.crop(*np.transpose([first, first + 9]))
+    whole = part._calculate(first - 40, first + 49).crop_by_id(*[(40, 49)] * 3)
+    assert 0 < np.mean(region.extract("solid")) < 1
+    for label in ("grain", "solid", "luck"):
+        assert_array_equal(region.extract(label), whole.extract(label))

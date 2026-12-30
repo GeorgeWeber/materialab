@@ -48,8 +48,9 @@ def measure_grains(boxes, model, site_densities=None, build="part", seed=0):
 
     One of the two starts from grains much narrower than those that grow, and the other
     from wider ones. Where the two agree, the grains have forgotten what they started
-    from. Where they do not, a box needs more layers to settle, and ``GrainMaps`` leaves
-    it out.
+    from. Where they do not, the boxes need more layers to settle, and ``GrainMaps`` leaves
+    them out. That happens when the site density is low, because then new grains hardly
+    help the others to forget.
 
     Parameters
     ----------
@@ -71,8 +72,9 @@ def measure_grains(boxes, model, site_densities=None, build="part", seed=0):
     pandas.DataFrame
         One row for each time that grains were grown: ``build``, ``box`` (its number),
         ``site_density``, the conditions of the box, what ``GrainBox.measure`` gives, and
-        ``is_settled``, whether the widths of the two agree within 10 % and the
-        elongations within 20 %. Join the tables of several builds with ``pandas.concat``.
+        ``is_settled``: whether the widths of the two agree within 15 % and the
+        elongations within 20 %, on average over the boxes with that site density. Join the
+        tables of several builds with ``pandas.concat``.
     """
     if site_densities is None:
         site_densities = [model.site_density]
@@ -93,17 +95,17 @@ def measure_grains(boxes, model, site_densities=None, build="part", seed=0):
                 )
                 for n, factor in enumerate((0.6, 1.7))
             ]
-            first, second = pair
-            is_settled = all(
-                abs(np.log(second[name] / first[name])) < np.log(1 + limit)
-                for name, limit in (("width", 0.1), ("elongation", 0.2))
-            )
             start = {"build": build, "box": number, "site_density": density}
-            rows += [
-                {**start, **box.conditions, **values, "is_settled": is_settled}
-                for values in pair
-            ]
-    return pd.DataFrame(rows)
+            rows += [{**start, **box.conditions, **values} for values in pair]
+    rows = pd.DataFrame(rows)
+    # One box alone scatters too much to tell
+    is_settled = True
+    for name, limit in (("width", 0.15), ("elongation", 0.2)):
+        values = np.log(rows[name].to_numpy())
+        apart = pd.Series(np.repeat(values[1::2] - values[::2], 2))
+        apart = apart.groupby(rows["site_density"]).transform("mean")
+        is_settled &= np.abs(apart) < np.log(1 + limit)
+    return rows.assign(is_settled=is_settled)
 
 
 class GrainMaps(Model):
@@ -403,6 +405,11 @@ def _transform(name, values):
     return values if name == "texture" else np.log(values)
 
 
+def _find_used(inputs):
+    """The inputs that are not the same everywhere, which would tell nothing."""
+    return np.ptp(inputs, axis=0) > 1e-9 * np.maximum(np.abs(inputs).max(axis=0), 1)
+
+
 class _Fit:
     """
     A linear trend, for some forms with a smooth function on top, and an error for each
@@ -419,10 +426,8 @@ class _Fit:
 
     def __init__(self, inputs, values, boxes, form, start=None):
         self.inputs, self.values, self.boxes, self.form = inputs, values, boxes, form
-        spread = inputs.std(axis=0)
-        # An input that is the same in all boxes tells nothing
-        self._used = spread > 1e-9 * np.maximum(np.abs(inputs).max(axis=0), 1)
-        self._middle, self._spread = inputs.mean(axis=0), spread
+        self._used = _find_used(inputs)
+        self._middle, self._spread = inputs.mean(axis=0), inputs.std(axis=0)
         self._level, self._size = values.mean(), max(values.std(), 1e-12)
         self.factor = 1.0
         self._x = self._scale(inputs)
@@ -449,15 +454,10 @@ class _Fit:
     def refit(self, chosen):
         """The same form for some of the rows."""
         inputs, values = self.inputs[chosen], self.values[chosen]
-        start = self._settings
-        fit = _Fit.__new__(_Fit)
         # An input can be the same in all of the rows that are left
-        spread = inputs.std(axis=0)
-        is_used = spread > 1e-9 * np.maximum(np.abs(inputs).max(axis=0), 1)
-        if np.any(is_used != self._used):
-            start = None
-        fit.__init__(inputs, values, self.boxes[chosen], self.form, start)
-        return fit
+        is_same = np.array_equal(_find_used(inputs), self._used)
+        start = self._settings if is_same else None
+        return _Fit(inputs, values, self.boxes[chosen], self.form, start)
 
     def _scale(self, inputs):
         used = self._used

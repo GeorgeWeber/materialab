@@ -34,6 +34,8 @@ For the grains themselves, ``simulate_heat`` follows the heat in small boxes at 
 ``measure_grains`` grows the grains in them, and ``GrainMaps`` learns from these boxes how
 wide, how long and how textured the grains are at all other points::
 
+    thermal_map = ThermalMap(path, liquidus_temperature=1609.0, ...)
+    part = part.run(thermal_map)
     boxes = simulate_heat(part, thermal_map, pick_spots(part, 6))
     grains = measure_grains(boxes, SolidificationModel(...), [1.2e14, 2.65e14, 6e14])
     part = part.run(GrainMaps(grains, site_density=2.65e14))

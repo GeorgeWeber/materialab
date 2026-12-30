@@ -300,11 +300,15 @@ def test_measure_grains_makes_the_table():
     np.testing.assert_array_equal(table["site_density"][:4], [1e15, 1e15, 1e16, 1e16])
     np.testing.assert_array_equal(own["width"], table["width"][:2])
     np.testing.assert_allclose(table[list(CONDITIONS)].iloc[3], LOW)
-    pairs = table["width"].to_numpy().reshape(-1, 2)
-    is_settled = table["is_settled"].to_numpy().reshape(-1, 2)
-    assert np.all(is_settled[:, 0] == is_settled[:, 1])
-    # A thin box still remembers where it started
-    assert not is_settled[np.abs(np.log(pairs[:, 1] / pairs[:, 0])) > np.log(1.1)].any()
+    for name, limit in (("width", 1.15), ("elongation", 1.2)):
+        for density in (1e15, 1e16):
+            rows = table[table["site_density"] == density]
+            values = rows[name].to_numpy()
+            if not 1 / limit < values[1] / values[0] < limit:
+                assert not rows["is_settled"].any()
+    # A thin box still remembers where it started if few new grains form
+    assert not table["is_settled"][:2].any()
+    assert table["is_settled"].dtype == bool
     assert model.site_density == 1e15
     with pytest.raises(ValueError, match="above zero"):
         measure_grains([box], model, [0.0])

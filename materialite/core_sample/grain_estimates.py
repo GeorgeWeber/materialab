@@ -144,10 +144,10 @@ class GrainEstimates(Model):
 
     In parts made with common beams the measured spacing is 0.5 to 1.4 times that of
     Kurz-Fisher and 1 to 3 times that of Hunt. At the bottom of the track Hunt is the
-    closer one. Both miss the narrow beam, by 2 to 9 times. Simulated cells in three
-    dimensions at about 1e7 K/m and 0.05 m/s are 0.62 [7]_ and 0.22 um [11]_ apart, where
-    Hunt gives 0.8. So take a factor of 2 to 3 as the error, and trust the order of places
-    in a part more than the values.
+    closer one, and for the narrow beam both are above the measurement. Simulated cells in
+    three dimensions at about 1e7 K/m and 0.05 m/s are 0.62 [7]_ and 0.22 um [11]_ apart,
+    where Hunt gives 0.8. So the formulas rank the places in a part, and for values within
+    better than a factor of 2 to 3 they need calibration with a measured spacing.
 
     **Coarsening** uses the cooling rate at the liquidus all the way down. As metal cools
     more slowly later on, the length is somewhat too short, but most of the growth is

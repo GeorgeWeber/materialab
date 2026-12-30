@@ -149,9 +149,11 @@ the grains coarsen. `get_likely_texture` finds the cube axes that fit the growth
 of many points best. Neither gives the width of the grains.
 
 *Limits.* Whether new grains form depends on the number of places where they can start,
-which is not known for 718, so you have to give it. `GrainEstimates.vary` shows how far the
-answer moves. The spacings are within a factor of 2 to 3 of most measurements in 718, and
-further off for a very narrow beam.
+which needs calibration for your alloy and process, so you have to give it.
+`GrainEstimates.vary` shows the answer for a range of values. The spacings come from
+published formulas for slow growth. Use them to compare places in a part, or calibrate them
+with a spacing that you measured. `help(GrainEstimates)` compares them with published
+measurements.
 
 ### FrontMorphology
 

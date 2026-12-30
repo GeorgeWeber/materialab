@@ -97,11 +97,16 @@ class VoxelElements:
             parts = merged
         return parts[""]
 
-    def gradient(self, parts):
-        """Gradient of the displacement at the element centers."""
+    def gradient(self, parts, along=""):
+        """
+        Gradient of the displacement at the element centers, or of the part of
+        the gradient that varies linearly along a direction. Its column d is
+        2 / h_d times the part linear in d (and in ``along``).
+        """
         gradient = Order2Tensor.zero()
-        for d in "xyz":
-            gradient = gradient + (parts[d] * (2.0 / self.spacing[d])).outer(BASIS[d])
+        for d in "xyz".replace(along, ""):
+            part = parts["".join(sorted(along + d))]
+            gradient = gradient + (part * (2.0 / self.spacing[d])).outer(BASIS[d])
         return gradient
 
     def stress_forces(self, stress):
@@ -115,45 +120,28 @@ class VoxelElements:
         """
         Forces of the parts of the strain that vary across an element.
 
-        The strain that varies linearly along a direction sees plane stress in
-        the two directions across it, with no shear into its own direction
-        (which would stiffen bending). The strain that varies bilinearly has one
-        component, in uniaxial stress. Neither resists a change of volume more
-        than a change of shape, so nearly incompressible materials don't lock.
-        The moduli are Scalars with one value per element.
+        The strain that varies linearly along a direction m sees plane stress in
+        the two directions across it, with no shear into m (which would stiffen
+        bending). The strain that varies bilinearly has one component, in
+        uniaxial stress. Neither resists a change of volume more than a change
+        of shape, so nearly incompressible materials don't lock. The moduli are
+        Scalars with one value per element.
         """
-        forces = dict()
-
-        def add(columns, stress, weight):
-            for d, key in columns:
-                force = (stress @ BASIS[d]) * (
-                    weight * self.volume * 2.0 / self.spacing[d]
-                )
-                forces[key] = forces[key] + force if key in forces else force
-
-        def strain_of(columns):
-            gradient = Order2Tensor.zero()
-            for d, key in columns:
-                gradient = gradient + (parts[key] * (2.0 / self.spacing[d])).outer(
-                    BASIS[d]
-                )
-            return gradient.sym
-
-        for direction in "xyz":
-            columns = [
-                (d, "".join(sorted(direction + d))) for d in "xyz" if d != direction
-            ]
-            across = Order2Tensor.identity() - BASIS[direction].outer(BASIS[direction])
-            strain = (across @ strain_of(columns) @ across).sym
-            stress = (
-                2.0 * shear_modulus * strain + (lame * strain.trace) * across.sym
+        forces = {key: Vector.zero() for key in ["xy", "xz", "yz", "xyz"]}
+        for m in "xyz":
+            across = Order2Tensor.identity() - BASIS[m].outer(BASIS[m])
+            strain = (across @ self.gradient(parts, along=m)).sym
+            stress = 2.0 * shear_modulus * strain + (lame * strain.trace) * across.sym
+            for d in "xyz".replace(m, ""):
+                key = "".join(sorted(m + d))
+                weight = self.volume * 2.0 / self.spacing[d] / 3.0
+                forces[key] = forces[key] + (stress @ BASIS[d]) * weight
+        for d in "xyz":
+            stretch = (parts["xyz"] * BASIS[d]) * (2.0 / self.spacing[d])
+            weight = self.volume * 2.0 / self.spacing[d] / 9.0
+            forces["xyz"] = forces["xyz"] + BASIS[d] * (
+                young_modulus * stretch * weight
             )
-            add(columns, stress, 1.0 / 3.0)
-        for direction in "xyz":
-            columns = [(direction, "xyz")]
-            axis = BASIS[direction].outer(BASIS[direction]).sym
-            stress = (young_modulus * (strain_of(columns) * axis)) * axis
-            add(columns, stress, 1.0 / 9.0)
         return forces
 
 
@@ -177,7 +165,5 @@ def plane_stress_moduli(bulk, shear):
         return numerator / positive
 
     young = divide(9.0 * bulk * shear, 3.0 * bulk + shear)
-    lame = divide(
-        2.0 * shear * (3.0 * bulk - 2.0 * shear), 3.0 * bulk + 4.0 * shear
-    )
+    lame = divide(2.0 * shear * (3.0 * bulk - 2.0 * shear), 3.0 * bulk + 4.0 * shear)
     return young, lame

@@ -112,9 +112,7 @@ class LoadSchedule:
         if not set(components) <= set("xyz"):
             raise ValueError(f"components must be made of x, y, z, got {components!r}")
         load_schedule = copy(self)
-        load_schedule.faces = self.faces + (
-            (face, displacement, traction, components),
-        )
+        load_schedule.faces = self.faces + ((face, displacement, traction, components),)
         return load_schedule
 
     def with_grips(self, direction="z"):

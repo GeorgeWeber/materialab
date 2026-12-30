@@ -392,16 +392,12 @@ class _Specimen:
         self.alive = count.apply(lambda c: np.where(c > 0, 1.0, 0.0))
 
         # Positions, measured from the low corner of the specimen
-        self.low = Vector(
-            material.origin - np.array([spacing[d] / 2.0 for d in "xyz"])
-        )
+        self.low = Vector(material.origin - np.array([spacing[d] / 2.0 for d in "xyz"]))
         lines = [spacing[d] * np.arange(n) for d, n in zip("xyz", elements.nodes)]
         self.positions = Vector(
             np.stack(np.meshgrid(*lines, indexing="ij"), axis=-1), "xyz"
         )
-        centers = [
-            spacing[d] * (np.arange(n) + 0.5) for d, n in zip("xyz", dimensions)
-        ]
+        centers = [spacing[d] * (np.arange(n) + 0.5) for d, n in zip("xyz", dimensions)]
         self.centers = Vector(
             np.stack(np.meshgrid(*centers, indexing="ij"), axis=-1), "xyz"
         )
@@ -615,9 +611,7 @@ class _Specimen:
             "displacement": displacement.stack("xyz", "p"),
         }
 
-    def solve(
-        self, tangent, hourglass_forces, boundary, mean_moduli, rhs, tolerance
-    ):
+    def solve(self, tangent, hourglass_forces, boundary, mean_moduli, rhs, tolerance):
         """Conjugate gradients on the linearized equilibrium."""
         elements = self.elements
         free, free_mean = boundary.free, self.free_mean

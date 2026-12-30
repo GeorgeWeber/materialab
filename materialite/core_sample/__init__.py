@@ -26,8 +26,12 @@ result is a Material again::
     path = scan_layers(part, power=285.0, speed=0.96, hatch_spacing=110e-6)
     part = part.run(ThermalMap(path, liquidus_temperature=1609.0, ...))
     part.export_to_vtk("bracket.vtk")
+
+``GrainEstimates`` then puts these conditions into formulas, for a first idea of the grains:
+columnar or equiaxed, the spacing of the dendrites, and how far the grains coarsen.
 """
 
+from .grain_estimates import GrainEstimates, get_likely_texture, get_spacings
 from .scan import scan_layers
 from .shape import read_shape
 from .thermal_map import ThermalMap

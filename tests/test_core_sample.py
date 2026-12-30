@@ -62,16 +62,18 @@ def get_length(vectors):
     return np.linalg.norm(vectors.components, axis=1)
 
 
-def get_exact(place, path, time, walls, last=None):
+def get_exact(place, path, time, walls, last=None, depths=30e-6):
     """
     Rise and its gradient in a block without a bottom whose sides are walls: the sum over
     all heat that the laser has given off, each bit of it a Gaussian that gets wider, with
     its mirror images in the walls. walls has the two ends of the block along x and y.
+    depths has the standard deviation in depth of the heat of all scans, or of each.
     """
     values = np.zeros(4)
-    widths = 40e-6, 40e-6, 30e-6
+    depths = np.broadcast_to(depths, path.n_scans)
     for n in range(path.n_scans if last is None else last):
         start, stop = path.start_times[n], min(path.end_times[n], time)
+        widths = 40e-6, 40e-6, depths[n]
         if stop <= start:
             continue
         # Closer together where the heat is young

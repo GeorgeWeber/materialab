@@ -7,12 +7,14 @@ with constant properties and no latent heat:
 - ``rosenthal_rise``: a point source that has been moving forever (Rosenthal).
 - ``moving_gaussian_rise``: a source of finite size that started a given time ago.
   It becomes the Rosenthal solution far from the source and after a long time.
+- ``moving_beam_rise``: the same for a flat top, a ring or an elliptical Gaussian.
 
 Grain growth: ``hillert_3d_pdf`` and ``hillert_2d_pdf`` are the grain size
 distributions of Hillert's mean field theory of normal grain growth.
 """
 
 import numpy as np
+from scipy.special import chndtr
 
 
 def rosenthal_rise(ahead, across, depth, power, velocity, diffusivity, heat_capacity):
@@ -39,9 +41,11 @@ def moving_gaussian_rise(
     source_width,
     time,
     num_points=2000,
+    source_depth=None,
 ):
     """As rosenthal_rise, for a source that has been on for `time` and whose heat
-    goes in as exp(-r^2 / (2 source_width^2)) around a point on the surface.
+    goes in as exp(-r^2 / (2 source_width^2)) around a point on the surface. With a
+    source_depth, that takes the place of source_width below the surface.
 
     Each bit of heat spreads as a Gaussian whose variance grows by
     2 * diffusivity * age, and the insulated surface doubles it. The integral over
@@ -55,14 +59,77 @@ def moving_gaussian_rise(
     rise = np.zeros(ahead.shape)
     for width, weight in zip(widths, weights):
         age = (width**2 - source_width**2) / (2 * diffusivity)
-        distance_squared = (ahead + velocity * age) ** 2 + across**2 + depth**2
+        distance_squared = (ahead + velocity * age) ** 2 + across**2
+        down = width
+        if source_depth is not None:
+            down = np.sqrt(source_depth**2 + width**2 - source_width**2)
         rise += (
             weight
             * (width / diffusivity)
-            * (2 * np.pi * width**2) ** -1.5
-            * np.exp(-distance_squared / (2 * width**2))
+            * (2 * np.pi) ** -1.5
+            / (width**2 * down)
+            * np.exp(-distance_squared / (2 * width**2) - depth**2 / (2 * down**2))
         )
     return 2 * power / heat_capacity * rise
+
+
+def spread_disc(radius):
+    """The intensity of a flat top after its heat has spread as a Gaussian with some
+    variance: the chance that a point that is moved by that much ends up in the disc,
+    which is a noncentral chi-squared distribution."""
+
+    def get_intensity(x, y, variance):
+        place, edge = (x**2 + y**2) / variance, radius**2 / variance
+        # Before it has spread much the edge is as sharp as at first
+        is_early = np.maximum(place, edge) > 2000
+        inside = chndtr(np.where(is_early, 1, edge), 2, np.where(is_early, 1, place))
+        inside = np.where(is_early, place < edge, inside)
+        return inside / (np.pi * radius**2)
+
+    return get_intensity
+
+
+def spread_ring(inner_radius, outer_radius):
+    """As spread_disc, for a disc less the one inside of it."""
+    inner, outer = spread_disc(inner_radius), spread_disc(outer_radius)
+    a, b = inner_radius**2, outer_radius**2
+    return lambda *places: (b * outer(*places) - a * inner(*places)) / (b - a)
+
+
+def spread_ellipse(radius_x, radius_y, angle):
+    """As spread_disc, for a Gaussian with two radii at 1/e^2 that is turned
+    counterclockwise by an angle in degrees."""
+    cos, sin = np.cos(np.deg2rad(angle)), np.sin(np.deg2rad(angle))
+
+    def get_intensity(x, y, variance):
+        along, across = x * cos + y * sin, y * cos - x * sin
+        a, b = radius_x**2 / 4 + variance, radius_y**2 / 4 + variance
+        power = -(along**2) / (2 * a) - across**2 / (2 * b)
+        return np.exp(power) / (2 * np.pi * np.sqrt(a * b))
+
+    return get_intensity
+
+
+def moving_beam_rise(
+    spread, ahead, across, depth, power, velocity, diffusivity, heat_capacity,
+    source_depth, time, time_off=0.0, num_points=200,
+):  # fmt: skip
+    """As moving_gaussian_rise, for a beam whose intensity after some spreading is given
+    by one of the functions above, and which went off a time ago at the place from which
+    ahead and across are measured."""
+    ahead, across, depth = [
+        np.asarray(each, dtype=float)[..., None]
+        for each in np.broadcast_arrays(ahead, across, depth)
+    ]
+    points, weights = np.polynomial.legendre.leggauss(num_points)
+    first, last = np.sqrt(time_off), np.sqrt(time_off + time)
+    roots = first + (points + 1) / 2 * (last - first)
+    weights = weights * (last - first) * roots
+    variance = 2 * diffusivity * roots**2
+    down = source_depth**2 + variance
+    rise = spread(ahead + velocity * (roots**2 - time_off), across, variance)
+    rise = rise * np.exp(-(depth**2) / (2 * down)) / np.sqrt(2 * np.pi * down)
+    return 2 * power / heat_capacity * (rise @ weights)
 
 
 def hillert_3d_pdf(u):

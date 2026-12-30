@@ -28,6 +28,8 @@ result is a Material again::
     part.export_to_vtk("bracket.vtk")
 """
 
+from .boxes import GrainBox, get_conditions, pick_spots, simulate_heat
+from .grain_maps import GrainMaps, measure_grains
 from .scan import scan_layers
 from .shape import read_shape
 from .thermal_map import ThermalMap

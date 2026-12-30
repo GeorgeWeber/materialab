@@ -1,0 +1,515 @@
+# Copyright 2026 Brodan Richter
+#
+# Licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+"""
+Maps of the grains over a whole part, learned from small boxes.
+
+``simulate_heat`` and ``GrainBox.grow`` simulate the grains in a few boxes of a part.
+``measure_grains`` does that for several boxes and site densities and puts the results in
+a table. ``GrainMaps`` learns from the table how the width, the shape and the texture of
+the grains depend on the conditions of freezing, and fills in all points of a part.
+"""
+
+import copy
+import warnings
+
+import numpy as np
+import pandas as pd
+from scipy.linalg import cho_factor, cho_solve
+from scipy.optimize import minimize
+
+from materialite.core_sample.boxes import CONDITIONS, _have_room, get_conditions
+from materialite.models.model import Model
+
+#: What the maps show
+QUANTITIES = "width", "elongation", "texture"
+#: The ways to describe a quantity, from the simplest on: see ``GrainMaps``
+FORMS = "density", "power law", "linear", "smooth"
+_DENSITY = "log_site_density"
+_COLUMNS = {
+    "density": (_DENSITY,),
+    "power law": ("log_gradient", "log_speed", _DENSITY),
+    "linear": (*CONDITIONS, _DENSITY),
+    "smooth": (*CONDITIONS, _DENSITY),
+}
+
+
+def measure_grains(boxes, model, site_densities=None, build="part", seed=0):
+    """
+    Grow the grains in boxes and measure them, twice for each site density.
+
+    One of the two starts from grains much narrower than those that grow, and the other
+    from wider ones. Where the two agree, the grains have forgotten what they started
+    from. Where they do not, a box needs more layers to settle, and ``GrainMaps`` leaves
+    it out.
+
+    Parameters
+    ----------
+    boxes : list of GrainBox
+        From ``simulate_heat``.
+    model : SolidificationModel
+        The growth law and the nucleation.
+    site_densities : array_like, optional
+        Site densities in 1/m^3 to use in place of that of the model. With several, the
+        maps can be made for any density between them.
+    build : str, default "part"
+        A name for the part and its scan. ``GrainMaps`` tests what it has learned on
+        builds that it has not seen, so give each its own.
+    seed : int, default 0
+        Seed of the first of the two. The other has the next one.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row for each time that grains were grown: ``build``, ``box`` (its number),
+        ``site_density``, the conditions of the box, what ``GrainBox.measure`` gives, and
+        ``is_settled``, whether the widths of the two agree within 10 % and the
+        elongations within 20 %. Join the tables of several builds with ``pandas.concat``.
+    """
+    if site_densities is None:
+        site_densities = [model.site_density]
+    rows = []
+    for number, box in enumerate(boxes):
+        for density in np.atleast_1d(site_densities).astype(float):
+            if not 0 < density < np.inf:
+                raise ValueError("Site densities must be above zero.")
+            this = copy.copy(model)
+            this.site_density = density
+            # Near the width that grains of In718 settle at with this density
+            width = 14e-6 * (2.65e14 / density) ** 0.25
+            pair = [
+                box.measure(
+                    box.grow(this, seed + n, factor * width),
+                    grain_label=model.grain_label,
+                    orientation_label=model.orientation_label,
+                )
+                for n, factor in enumerate((0.6, 1.7))
+            ]
+            first, second = pair
+            is_settled = all(
+                abs(np.log(second[name] / first[name])) < np.log(1 + limit)
+                for name, limit in (("width", 0.1), ("elongation", 0.2))
+            )
+            start = {"build": build, "box": number, "site_density": density}
+            rows += [
+                {**start, **box.conditions, **values, "is_settled": is_settled}
+                for values in pair
+            ]
+    return pd.DataFrame(rows)
+
+
+class GrainMaps(Model):
+    """
+    Width, shape and texture of the grains at every point of a part.
+
+    Parameters
+    ----------
+    grains : pandas.DataFrame
+        What the grains in the boxes are like, from ``measure_grains``, for one or more
+        builds. The more they differ in power, speed and shape, the more parts the maps
+        are good for.
+    site_density : float
+        Number of places per m^3 at which new grains can start in the melt, for the maps.
+        There is no default, because it is not known for In718 and the width hangs on it.
+        It must be within the range of the boxes. See ``find_site_density``.
+    forms : dict of str, optional
+        One of ``FORMS`` for some of the ``QUANTITIES``. By default, the boxes decide.
+
+    Attributes
+    ----------
+    forms : dict of str
+        The form used for each quantity.
+    scores : pandas.DataFrame
+        The error of each form for each quantity on boxes that it was not fitted to, as
+        the root of the mean square. For the width and the elongation it is that of the
+        natural logarithm, so 0.1 is about 10 %.
+
+    Notes
+    -----
+    The Material needs the fields of ``ThermalMap``. New fields, NaN in powder and where
+    nothing is known:
+
+    - ``grain_width`` in m, the mean distance between grain boundaries across the build
+      direction; ``grain_elongation``, the same distance along the build direction over
+      the width; and ``grain_texture``, 1 where all grains have a <100> direction along z
+      and 0 without texture. See ``GrainBox.measure``.
+    - ``grain_width_error``, ``grain_elongation_error`` and ``grain_texture_error``: one
+      standard deviation of what a box at that point would give.
+    - ``is_like_boxes``: 1 where each condition is within the range of the boxes, or
+      beyond it by at most a tenth of the range. Elsewhere, with 0, the maps are a guess.
+    - ``grain_site_density``: the site density that the maps are for.
+
+    They are for the surroundings of a point, 0.2 mm wide and a few layers high, and not
+    for single grains.
+
+    **Forms.** Each quantity is described by one of these, from the simplest on:
+
+    - ``density``: a power law of the site density, the same everywhere;
+    - ``power law``: of the site density, the thermal gradient and the front speed;
+    - ``linear``: also with the tilt of the gradient and the preheat;
+    - ``smooth``: the linear form and a smooth function of all inputs on top, as a Gaussian
+      process.
+
+    A form that needs more inputs is used only if its error on boxes it has not seen is
+    more than 5 % below that of the best simpler one. These are the boxes of one build
+    after the other with three or more builds, and otherwise one box after the other.
+    With a single site density in the table the maps are for that one alone.
+
+    **Errors.** All forms have an error that differs from box to box and one from row to
+    row, both from the likelihood of the data. If the errors on unseen boxes are larger
+    than predicted, all of them are made larger by the same factor.
+    """
+
+    def __init__(self, grains, site_density, forms=None):
+        if not 0 < site_density < np.inf:
+            raise ValueError("The site density must be above zero.")
+        missing = {"build", "box", "site_density", *CONDITIONS, *QUANTITIES} - set(grains)
+        if missing:
+            raise ValueError(f"The table of grains has no {', '.join(sorted(missing))}.")
+        forms = dict(forms or {})
+        if not set(forms) <= set(QUANTITIES) or not set(forms.values()) <= set(FORMS):
+            raise ValueError(f"forms must give one of {FORMS} for each of {QUANTITIES}.")
+        grains = self._leave_out_unsettled(grains)
+        low, high = grains["site_density"].min(), grains["site_density"].max()
+        if not low * 0.999 <= site_density <= high * 1.001:
+            raise ValueError(
+                f"The site density must be from {low:.3g} to {high:.3g} per m^3, as in "
+                "the boxes whose grains have settled."
+            )
+        self.site_density = float(site_density)
+        # The times that grains were grown in the same box count as one
+        keys = ["build", "box", "site_density"]
+        names = [*CONDITIONS, *QUANTITIES]
+        table = grains.groupby(keys, as_index=False)[names].mean()
+        table[_DENSITY] = np.log10(table["site_density"])
+        self._table = table
+        boxes = table.groupby(["build", "box"])
+        self._boxes = boxes.ngroup().to_numpy()
+        if self._boxes.max() < 3:
+            raise ValueError("The maps need boxes at four or more spots.")
+        self._range = table[list(CONDITIONS)].agg(["min", "max"]).to_numpy()
+        builds = table.groupby("build").ngroup().to_numpy()
+        self._groups = builds if builds.max() >= 2 else self._boxes
+        self._choose(forms)
+
+    @staticmethod
+    def _leave_out_unsettled(grains):
+        if "is_settled" not in grains:
+            return grains
+        is_settled = grains["is_settled"].astype(bool)
+        if not is_settled.any():
+            raise ValueError("In no box have the grains settled. Use more layers.")
+        if not is_settled.all():
+            densities = grains["site_density"][~is_settled].unique()
+            listed = ", ".join(f"{density:.3g}" for density in np.sort(densities))
+            warnings.warn(
+                f"{np.sum(~is_settled)} of {len(grains)} rows are left out, because their "
+                f"grains have not settled. Their site densities are {listed} per m^3.",
+                stacklevel=3,
+            )
+        return grains[is_settled]
+
+    def _choose(self, forms):
+        self.forms, self._fits, scores = {}, {}, []
+        for name in QUANTITIES:
+            values = _transform(name, self._table[name].to_numpy(dtype=float))
+            best = None
+            for form in [forms[name]] if name in forms else FORMS:
+                fit = _Fit(self._get_inputs(self._table, form), values, self._boxes, form)
+                error, factor = self._test(fit, values)
+                scores.append({"quantity": name, "form": form, "error": error})
+                if best is None or error < 0.95 * best[0]:
+                    best = error, factor, form, fit
+            _, factor, self.forms[name], self._fits[name] = best
+            self._fits[name].factor = factor
+        scores = pd.DataFrame(scores)
+        self.scores = scores.pivot(index="quantity", columns="form", values="error")
+        self.scores = self.scores.reindex(QUANTITIES)
+        self.scores = self.scores[[form for form in FORMS if form in self.scores]]
+
+    def _get_inputs(self, table, form):
+        return np.column_stack([np.asarray(table[name]) for name in _COLUMNS[form]])
+
+    def _test(self, fit, values):
+        """The error for boxes that were left out, and how much larger it is than it
+        should be."""
+        errors, expected = np.empty((2, len(values)))
+        for group in np.unique(self._groups):
+            out = self._groups == group
+            part = fit.refit(~out)
+            guess, expected[out] = part.predict(fit.inputs[out])
+            errors[out] = guess - values[out]
+        factor = np.sqrt(np.mean((errors / expected) ** 2))
+        return np.sqrt(np.mean(errors**2)), max(factor, 1.0)
+
+    def run(self, material):
+        values, known = self._read(material)
+        fields = {}
+        for name in QUANTITIES:
+            guess, error = self._predict(name, values, self.site_density)
+            if name != "texture":
+                guess = np.exp(guess)
+                error = guess * error
+            for label, each in ((name, guess), (f"{name}_error", error)):
+                fields[f"grain_{label}"] = np.full(material.num_points, np.nan)
+                fields[f"grain_{label}"][known] = each
+        margin = 0.1 * (self._range[1] - self._range[0])
+        is_like = np.all(
+            (values >= self._range[0] - margin) & (values <= self._range[1] + margin),
+            axis=1,
+        )
+        fields["is_like_boxes"] = np.zeros(material.num_points, dtype=int)
+        fields["is_like_boxes"][known] = is_like
+        fields["grain_site_density"] = np.where(known, self.site_density, np.nan)
+        if known.any() and not is_like.all():
+            warnings.warn(
+                f"At {np.mean(~is_like):.0%} of the points the conditions are outside "
+                "those of the boxes. They have 0 in the field is_like_boxes. Add boxes at "
+                "the spots of next_spots.",
+                stacklevel=3,
+            )
+        return material.create_fields(fields)
+
+    def find_site_density(self, material, width, where=None):
+        """
+        The site density with which the maps have a measured width of grains.
+
+        Parameters
+        ----------
+        material : Material
+            The part in which it was measured, with the fields of ``ThermalMap``.
+        width : float
+            Mean distance in m between grain boundaries along lines across the build
+            direction.
+        where : array_like of bool, optional
+            The points of the part where it was measured. By default, all.
+
+        Returns
+        -------
+        float
+            In 1/m^3, for the parameter ``site_density``.
+        """
+        values, known = self._read(material)
+        if where is not None:
+            values = values[np.asarray(where, dtype=bool)[known]]
+        if not len(values):
+            raise ValueError("No point there has known conditions.")
+        values = values[:: 1 + len(values) // 5000]
+        low, high = self._table["site_density"].agg(["min", "max"])
+        densities = np.geomspace(low, high, 41)
+        # As many boundaries as in all points together
+        widths = [
+            1 / np.mean(np.exp(-self._predict("width", values, density)[0]))
+            for density in densities
+        ]
+        if not min(widths) <= width <= max(widths):
+            raise ValueError(
+                f"The boxes only have widths from {min(widths) * 1e6:.3g} to "
+                f"{max(widths) * 1e6:.3g} um there."
+            )
+        order = np.argsort(widths)
+        return float(
+            np.exp(np.interp(np.log(width), np.log(widths)[order], np.log(densities)[order]))
+        )  # fmt: skip
+
+    def next_spots(self, material, number=1, layers=(4, 4, 3), seed=0):
+        """
+        The spots of a part at which more boxes would help the maps most.
+
+        Each is the one after which the errors of the maps are smallest on average over
+        the part, in all three quantities, with the ones before it already there.
+
+        Parameters
+        ----------
+        material : Material
+            The part with the fields of ``ThermalMap``.
+        number : int, default 1
+            How many spots.
+        layers : tuple of int, default (4, 4, 3)
+            Layers of the boxes, as for ``simulate_heat``.
+        seed : int, default 0
+            Of the points of the part that are looked at, if it has many.
+
+        Returns
+        -------
+        ndarray, shape (number, 3)
+            Positions in m.
+        """
+        values, known = self._read(material)
+        positions = np.asarray(material.extract(["x", "y", "z"]), dtype=float)[known]
+        has_room = np.flatnonzero(_have_room(material, positions, layers))
+        if len(has_room) < number:
+            raise ValueError("Too few points have room for the layers of a box.")
+        random = np.random.default_rng(seed)
+        spots = random.permutation(has_room)[: max(400, number)]
+        others = random.permutation(len(values))[:600]
+        gains = [
+            (self._fits[name], self._fill(name, values[spots]), self._fill(name, values[others]))
+            for name in QUANTITIES
+        ]  # fmt: skip
+        gains = [fit.get_covariances(*inputs) for fit, *inputs in gains]
+        chosen = []
+        for _ in range(number):
+            total = 0
+            for between, across, own in gains:
+                gain = across**2 / (np.diag(between) + own)[:, None]
+                total = total + gain.mean(axis=1)
+            total[chosen] = -1
+            best = int(np.argmax(total))
+            chosen.append(best)
+            for n, (between, across, own) in enumerate(gains):
+                share = between[:, best] / (between[best, best] + own)
+                gains[n] = (
+                    between - np.outer(share, between[best]),
+                    across - np.outer(share, across[best]),
+                    own,
+                )
+        return positions[spots[chosen]]
+
+    def _read(self, material):
+        """The conditions where they are known, and where that is."""
+        conditions = get_conditions(material)
+        values = np.column_stack([conditions[label] for label in CONDITIONS])
+        known = np.isfinite(values).all(axis=1)
+        return values[known], known
+
+    def _fill(self, name, values, site_density=None):
+        """The inputs of the form of a quantity for some conditions."""
+        density = self.site_density if site_density is None else site_density
+        table = dict(zip(CONDITIONS, values.T))
+        table[_DENSITY] = np.full(len(values), np.log10(density))
+        return self._get_inputs(table, self.forms[name])
+
+    def _predict(self, name, values, site_density):
+        fit = self._fits[name]
+        guess, error = np.empty((2, len(values)))
+        for start in range(0, len(values), 20000):
+            part = slice(start, start + 20000)
+            guess[part], error[part] = fit.predict(
+                self._fill(name, values[part], site_density)
+            )
+        return guess, error * fit.factor
+
+
+def _transform(name, values):
+    return values if name == "texture" else np.log(values)
+
+
+class _Fit:
+    """
+    A linear trend, for some forms with a smooth function on top, and an error for each
+    box and for each row, all as one Gaussian process.
+
+    Its settings are the logarithms of the size of the smooth part, the lengths over which
+    it changes for each input, and the sizes of the two errors. All are in units of the
+    spread of the data. The most likely ones are used, with a weak preference for a smooth
+    part that changes slowly.
+    """
+
+    # Variance of the coefficients of the trend beforehand: hardly any limit
+    _LOOSE = 100.0
+
+    def __init__(self, inputs, values, boxes, form, start=None):
+        self.inputs, self.values, self.boxes, self.form = inputs, values, boxes, form
+        spread = inputs.std(axis=0)
+        # An input that is the same in all boxes tells nothing
+        self._used = spread > 1e-9 * np.maximum(np.abs(inputs).max(axis=0), 1)
+        self._middle, self._spread = inputs.mean(axis=0), spread
+        self._level, self._size = values.mean(), max(values.std(), 1e-12)
+        self.factor = 1.0
+        self._x = self._scale(inputs)
+        self._y = (values - self._level) / self._size
+        count = self._x.shape[1] if form == "smooth" else 0
+        self._middles = np.array([-0.5] * bool(count) + [1.1] * count + [-1.0, -1.0])
+        limits = [(-5, 2)] * bool(count) + [(-1, 5)] * count + [(-5, 1), (-4, 1)]
+        starts = [start]
+        if start is None:
+            starts = [self._middles]
+            if count:
+                starts += [
+                    np.array([-2.0] + [2.0] * count + [-1.0, -1.5]),
+                    np.array([0.0] + [0.3] * count + [-1.5, -1.5]),
+                ]
+        results = [
+            minimize(self._get_cost, each, method="L-BFGS-B", bounds=limits)
+            for each in starts
+        ]
+        self._settings = min(results, key=lambda result: result.fun).x
+        self._factor = cho_factor(self._get_matrix(self._settings), lower=True)
+        self._weights = cho_solve(self._factor, self._y)
+
+    def refit(self, chosen):
+        """The same form for some of the rows."""
+        inputs, values = self.inputs[chosen], self.values[chosen]
+        start = self._settings
+        fit = _Fit.__new__(_Fit)
+        # An input can be the same in all of the rows that are left
+        spread = inputs.std(axis=0)
+        is_used = spread > 1e-9 * np.maximum(np.abs(inputs).max(axis=0), 1)
+        if np.any(is_used != self._used):
+            start = None
+        fit.__init__(inputs, values, self.boxes[chosen], self.form, start)
+        return fit
+
+    def _scale(self, inputs):
+        used = self._used
+        return (inputs[:, used] - self._middle[used]) / self._spread[used]
+
+    def _get_shared(self, a, b, settings):
+        """How the values at two sets of points vary together, without the errors."""
+        shared = self._LOOSE * (1 + a @ b.T)
+        if self.form == "smooth":
+            lengths = np.exp(settings[1:-2])
+            a, b = a / lengths, b / lengths
+            apart = np.sum(a**2, axis=1)[:, None] + np.sum(b**2, axis=1) - 2 * a @ b.T
+            shared += np.exp(2 * settings[0] - 0.5 * np.maximum(apart, 0))
+        return shared
+
+    def _get_matrix(self, settings):
+        matrix = self._get_shared(self._x, self._x, settings)
+        matrix += np.exp(2 * settings[-2]) * (self.boxes[:, None] == self.boxes)
+        matrix[np.diag_indices_from(matrix)] += np.exp(2 * settings[-1])
+        return matrix
+
+    def _get_cost(self, settings):
+        try:
+            factor = cho_factor(self._get_matrix(settings), lower=True)
+        except np.linalg.LinAlgError:
+            return 1e9
+        cost = 0.5 * self._y @ cho_solve(factor, self._y)
+        cost += np.sum(np.log(np.diag(factor[0])))
+        return cost + 0.5 * np.sum((settings - self._middles) ** 2)
+
+    def _get_own(self):
+        """Variance of what only one box and one row have."""
+        return np.sum(np.exp(2 * self._settings[-2:]))
+
+    def predict(self, inputs):
+        """The values at new places, and their errors."""
+        x = self._scale(inputs)
+        shared = self._get_shared(x, self._x, self._settings)
+        variance = self._LOOSE * (1 + np.sum(x**2, axis=1)) + self._get_own()
+        if self.form == "smooth":
+            variance += np.exp(2 * self._settings[0])
+        variance -= np.sum(shared * cho_solve(self._factor, shared.T).T, axis=1)
+        guess = self._level + self._size * (shared @ self._weights)
+        return guess, self._size * np.sqrt(np.maximum(variance, 1e-12))
+
+    def get_covariances(self, spots, others):
+        """How the errors vary together among spots, and between them and other places, and
+        the variance that only a box has. In units of the spread of the data."""
+        a, b = self._scale(spots), self._scale(others)
+        known = self._get_shared(a, self._x, self._settings)
+        share = cho_solve(self._factor, known.T)
+        between = self._get_shared(a, a, self._settings) - known @ share
+        across = self._get_shared(b, a, self._settings)
+        across -= self._get_shared(b, self._x, self._settings) @ share
+        return between, across.T, self._get_own()

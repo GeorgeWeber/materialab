@@ -159,6 +159,65 @@ def test_labels_and_state_keys_can_be_named_data(tmp_path):
     assert loaded_material.state == material.state
 
 
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"run": {"data": [1.0, 2.0]}},
+        {"data": [1.0, 2.0]},  # the whole state has the shape
+        {"run": {"data": "Scalar", "type": "Scalar"}},
+        {"run": {"data": [1.0], "type": "Scalar", "dims": "p"}},
+        {"runs": [{"data": [1.0]}, {"data": {"data": 2.0}}]},
+        {"run": {"data": None}},
+        {"fit": {"data": [1.0, 2.0], "source": "tensile test"}},
+    ],
+)
+def test_state_dictionaries_shaped_like_encoded_arrays(tmp_path, state):
+    material = Material(dimensions=[2, 2, 2])
+    material.state = state
+    file = tmp_path / "material.json"
+
+    write_to_json(material, file)
+
+    assert read_from_json(file).state == state
+    assert material.state is state  # writing leaves the state alone
+    assert "_materialite_plain_dict" not in str(state)
+
+
+def test_arrays_and_tensors_next_to_plain_data_dictionaries(tmp_path):
+    material = Material(dimensions=[2, 2, 2])
+    material.state = {
+        "run": {"data": np.array([1.0, 2.0])},
+        "array": np.array([3.0, 4.0]),
+        "scalar": Scalar(5.0),
+    }
+    file = tmp_path / "material.json"
+
+    write_to_json(material, file)
+    state = read_from_json(file).state
+
+    assert state["run"] == {"data": [1.0, 2.0]}
+    assert state["array"] == [3.0, 4.0]
+    assert isinstance(state["scalar"], Scalar)
+    assert_allclose(state["scalar"].components, 5.0)
+
+
+def test_file_without_marked_dictionaries_is_unchanged(tmp_path):
+    # a file as written before: an entry of the encoder's shape is an array
+    file = tmp_path / "material.json"
+    file.write_text(
+        '{"metadata": {"origin": [0, 0, 0], "dimensions": [1, 1, 1], '
+        '"spacing": [1, 1, 1]}, "state": {"a": {"data": [1.0, 2.0]}}}'
+    )
+    assert read_from_json(file).state == {"a": [1.0, 2.0]}
+
+
+def test_marker_key_is_refused_on_writing(tmp_path):
+    material = Material(dimensions=[2, 2, 2])
+    material.state = {"run": {"_materialite_plain_dict": 1}}
+    with pytest.raises(ValueError, match="_materialite_plain_dict"):
+        write_to_json(material, tmp_path / "material.json")
+
+
 def test_numpy_scalars_in_state(tmp_path):
     residual, tolerance = np.float64(1e-9), 1e-6
     state = {

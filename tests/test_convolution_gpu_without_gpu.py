@@ -1,5 +1,8 @@
 """The two GPU convolution models, run on any machine. See cupy_stand_in.py."""
 
+import sys
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 from cupy_stand_in import load_gpu_model
@@ -109,3 +112,10 @@ def test_a_short_path_does_not_shorten_later_runs(gpu):
     gpu.run(material, gpu.laser(material), model)
 
     assert max(model.temperature_history) == 40
+
+
+def test_a_model_that_cannot_be_imported_is_an_error_where_there_is_a_gpu(monkeypatch):
+    # NumPy must not take the place of CuPy there: the GPU would go untested
+    monkeypatch.setitem(sys.modules, "cupy", Mock(is_available=lambda: True))
+    with pytest.raises(ModuleNotFoundError, match="no_such_model"):
+        load_gpu_model("no_such_model")

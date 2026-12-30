@@ -15,10 +15,13 @@
 import numpy as np
 import pytest
 import scipy.ndimage
+from materialite.models.convolution_model import ConvolutionModel, LaserBeam
 from materialite.models.discrete_gaussian import (
     discrete_gaussian_weights,
     smooth_window,
 )
+
+from materialite import Material
 
 
 def smooth_with_scipy(values, weights, outside):
@@ -40,7 +43,7 @@ def test_smooth_window_equals_scipy(shape, variance):
     weights = discrete_gaussian_weights(variance)
     smooth = smooth_window(values, weights, outside=300)
     expected = smooth_with_scipy(values, weights, 300)
-    np.testing.assert_allclose(smooth, expected, rtol=1e-14)
+    assert np.array_equal(smooth, expected)
     assert np.array_equal(values, before)
 
 
@@ -51,4 +54,26 @@ def test_smooth_window_of_a_part_of_an_array_into_given_memory():
     smooth = smooth_window(whole[:, :, 3:7], weights, 300.0, out=out)
     assert smooth is out
     expected = smooth_with_scipy(whole[:, :, 3:7], weights, 300.0)
-    np.testing.assert_allclose(smooth, expected, rtol=1e-14)
+    assert np.array_equal(smooth, expected)
+
+
+@pytest.mark.filterwarnings("ignore")
+def test_metal_that_stays_solid_is_as_warm_with_latent_heat_as_without():
+    material = Material([16, 14, 10], spacing=[5e-6] * 3)
+    start = np.random.default_rng(0).uniform(300.0, 1000.0, material.num_points)
+    material = material.create_fields({"temperature": start})
+    laser = LaserBeam(material, z_start=10, laser_power=0.5, laser_velocity=1.0)
+    laser.create_build_path(material, adjust_domain=True)
+
+    def run(**settings):
+        model = ConvolutionModel(
+            z_range=10, time_steps=6, progress_bar=False, **settings
+        )
+        return model.run(material, laser, "temperature").extract("temperature")
+
+    latent = {"vapor_temperature": 3000.0, "heat_of_fusion": 2e9}
+    latent.update({"heat_of_vapor": 5e10, "melt_range": 25.0, "vapor_range": 10.0})
+    without = run()
+    assert without.max() < 1400.0
+    assert not np.allclose(without, start, rtol=1e-2)
+    np.testing.assert_allclose(run(enthalpy_props=latent), without, rtol=1e-12)

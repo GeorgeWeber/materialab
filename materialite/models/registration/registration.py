@@ -57,6 +57,29 @@ class Registration(Model):
     rotation @ (x - middle) + middle + shift, to the nearest rigid motion) and
     ``smoothing_length`` in points.
 
+    Check ``state["match"]`` and ``state["unmatched"]`` before using a result. Once one scan
+    is laid on the other they are compared block by block: ``match`` is the correlation in
+    the typical block, ``unmatched`` the share of blocks that do not correlate, and the
+    ``residual`` field shows where. A warning is raised when the match is below 0.6 or more
+    than 8% of blocks are unmatched. A good match does not by itself prove that the strain
+    is right.
+
+    Limits, measured on virtual pore scans of 192 x 192 points with about 14 points between
+    pores:
+
+    - Strain that varies over a short distance is smoothed away. A wave of strain five or six
+      pore spacings long came back within about 15% of its size. One three spacings long
+      could be lost altogether.
+    - Shifts up to half the scan and uniform stretches up to 20% were found. Larger ones were
+      not tested.
+    - In 3D the time and memory grow quickly with size (about 4 minutes and 3 GB for a
+      128-point cube on one core).
+
+    On a real bending test (an example shipped with SUN-DIC), small loads agreed with patch
+    tracking to a tenth of a point, but the largest deflection, about 40 points, was missed by
+    about 19. On clean scans a carefully tuned elastix registration was more accurate than
+    this model.
+
     The method is global digital image correlation (Besnard, Hild and Roux, Exp. Mech. 46,
     2006) on a B-spline free-form deformation (Rueckert et al., IEEE TMI 18, 1999), solved by
     Gauss-Newton from coarse to fine.
@@ -68,8 +91,10 @@ class Registration(Model):
     >>> strain = material.extract("strain")
     """
 
-    # below this correlation of the two scans after registration, a warning is raised
+    # a warning is raised below this correlation of the two scans after registration, or
+    # when more than this share of their blocks does not correlate at all
     smallest_match = 0.6
+    largest_unmatched = 0.08
     # points along each side of the box on which the smoothing length is chosen
     largest_trial = {2: 128, 3: 40}
 
@@ -145,7 +170,9 @@ class Registration(Model):
         if compared:
             moved = [rigid(t.points) + _motion(grid, control, t) for t in compared]
             found = [t.compare(where) for t, where in zip(compared, moved)]
-            match = min(score for score, _ in found)
+            blocks = [scores if len(scores) else np.zeros(1) for scores, _ in found]
+            match = float(min(np.median(scores) for scores in blocks))
+            unmatched = float(max(np.mean(scores < 0.3) for scores in blocks))
             fields[residual_label] = found[0][1]
         result = material.create_fields(fields)
         matrix, mean_first, mean_second = closest_rigid(positions, new_positions)
@@ -160,12 +187,23 @@ class Registration(Model):
         result.state["smoothing_length"] = float(length)
         if match is not None:
             result.state["match"] = match
+            result.state["unmatched"] = unmatched
+            problem = None
             if match < self.smallest_match:
+                problem = (
+                    f"do not match well (match {match:.2f}, where 1 is perfect and 0 is "
+                    "unrelated), so the displacement and strain are not to be trusted"
+                )
+            elif unmatched > self.largest_unmatched:
+                problem = (
+                    f"do not match in {100 * unmatched:.0f}% of the blocks compared, where "
+                    "the displacement and strain are not to be trusted"
+                )
+            if problem:
                 warnings.warn(
-                    f"The two scans do not match well after registration (match {match:.2f}, "
-                    "where 1 is perfect and 0 is unrelated). The displacement and strain are "
-                    "not to be trusted. Check that the scans show the same region, look at "
-                    "the residual field, and if the motion is large give start."
+                    f"After registration the two scans {problem}. Check that they show the "
+                    "same region, look at the residual field, and if the motion is large "
+                    "give start."
                 )
         return result
 
@@ -268,7 +306,7 @@ class Registration(Model):
                 found[i] = misses(lengths[i])
             return (found[i] / unit) @ weights
 
-        same = 1.005  # misses this close cannot be told apart
+        same = 1.001  # misses this close cannot be told apart
         for step in (
             -1,
             1,

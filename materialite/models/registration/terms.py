@@ -161,8 +161,9 @@ class _Image:
     def compare(self, positions):
         """How well the second scan, read at these positions, agrees with the first.
 
-        Returns the correlation in the typical block of the first scan, between -1 and 1, and
-        the difference at every point, NaN where a point has left the second scan."""
+        Returns the correlation in each small block of the first scan that has features in
+        it, between -1 and 1, and the difference at every point, NaN where a point has left
+        the second scan."""
         first, second = self.images
         inside = np.all(
             (positions >= 0.5) & (positions <= np.array(second.shape) - 0.5), axis=1
@@ -178,7 +179,9 @@ class _Image:
 
         smooth_first = gaussian_filter(first, 1.0)
         pulled = sample(self.smoothed, positions).reshape(first.shape)
-        side = int(max(3 * self.spacing, 16 if first.ndim == 2 else 10))
+        smallest, largest = (16, 32) if first.ndim == 2 else (10, 20)
+        side = int(min(max(3 * self.spacing, smallest), largest))
+        features = self.solid if self.solid.mean() <= 0.5 else ~self.solid
         counts = [max(n // side, 1) for n in first.shape]
         scores = []
         for index in np.ndindex(*counts):
@@ -187,13 +190,14 @@ class _Image:
                 for i, n, c in zip(index, first.shape, counts)
             )
             use = inside[block]
-            a, b = smooth_first[block][use], pulled[block][use]
             # a block with nothing to see, or mostly outside, says nothing
-            if use.mean() < 0.5 or a.std() < 0.3 * smooth_first.std():
+            if use.mean() < 0.5 or features[block][use].sum() < 10:
+                continue
+            a, b = smooth_first[block][use], pulled[block][use]
+            if a.std() < 0.3 * smooth_first.std():
                 continue
             scores.append(np.corrcoef(a, b)[0, 1] if b.std() > 0 else 0.0)
-        score = float(np.median(scores)) if scores else 0.0
-        return score, difference.ravel()
+        return np.array(scores), difference.ravel()
 
     def reset(self):
         self.changed = np.ones(self.images[0].size)

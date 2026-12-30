@@ -29,8 +29,9 @@ others work on a small block.
 | The grains after a layer of powder melts onto the metal | `SolidificationConditions` and `SolidificationModel`, run once for each track. Hot Swap never turns powder (`solid` = 0) into metal |
 | How much the answer depends on the model | `HotSwap`, with one part exchanged at a time |
 | Whether grains grow further in the hot solid | `HotSwap` with `PottsCoarsening` |
-| How deep the melt pool is when the laser makes a keyhole | [Deep End](deep_end.md), an option of `FiniteDifferenceTemperature` and `ThermalMap` |
+| How deep the melt pool is when the laser makes a keyhole | [Deep End](deep_end.md), an option of `FiniteDifferenceTemperature`, `ThermalMap` and the convolution models |
 | Which places in a part freeze differently | Core Sample: `ThermalMap` |
+| Where a part may have columnar or equiaxed grains, and how fine the dendrites are | Core Sample's grain estimates: `GrainEstimates` |
 | Where the front may not be dendritic | `FrontMorphology` |
 | How a grain structure coarsens in the solid, without a laser | `GrainCoarseningModel` |
 | How fast dendrites grow in my alloy | `growth_law` in `materialite.alloy` |
@@ -69,8 +70,9 @@ the alloy, and hands the result to `SolidificationModel` or Hot Swap.
 *What to know.* It is for dilute alloys with straight liquidus and solidus lines. Two example
 alloys are included, and 718 is not one of them: Ni-5Nb stands in for it. The law ends at
 a top speed, about 0.26 m/s for Ni-5Nb with the default settings. Points that need more get
-that speed and a warning. The top speed depends on two settings that you can change: the
-solute drag (`drag`) and the trapping speed of the solute (`trapping_speed`).
+that speed and a warning. The top speed depends on two values that you can change: the
+solute drag, which is the setting `drag` of `growth_law`, and the trapping speed, which is a
+property of each `Solute` of the alloy (`trapping_speed`).
 
 ### SolidificationConditions
 
@@ -134,6 +136,21 @@ turn on [Deep End](#deep-end). It works best for comparing places within a part.
 walls are the easiest case. For metal that hangs over loose powder, use a finer spacing.
 `help(ThermalMap)` says how it was checked against a finer simulation.
 
+#### Grain estimates
+
+`from materialite.core_sample import GrainEstimates, get_likely_texture`
+
+`GrainEstimates` puts the map into formulas and quickly gives an estimate for each point:
+columnar or equiaxed grains, the spacing of the dendrites and, if you give the coarsening
+constants, how far the grains coarsen. `get_likely_texture` finds the cube axes that best fit
+the growth directions of many points. Neither gives the width of the grains.
+
+*What to know.* Whether new grains form depends on the number of places where they can start.
+That needs calibration for your alloy and process, so you have to give it, and
+`GrainEstimates.vary` shows the answer for a range of values. The spacings come from published
+formulas for slow growth. Use them to compare places in a part, or calibrate them with a
+spacing that you measured. `help(GrainEstimates)` has the formulas and their sources.
+
 ### Deep End
 
 `column_share=...` in `FiniteDifferenceTemperature` and in `ThermalMap`
@@ -177,7 +194,7 @@ which finds the conditions on the CPU even when the source runs on a GPU.
 | Source | Good for | Leaves out |
 |---|---|---|
 | `RosenthalTemperature` | Quick first look at one track | Beam size, latent heat, cooling after a scan, heat from earlier tracks |
-| `FiniteDifferenceTemperature` | Several tracks, a beam with a size, latent heat, a keyhole with [Deep End](deep_end.md) | Properties that change with temperature, heat lost from the surface |
+| `FiniteDifferenceTemperature` | Several tracks, a beam with a size and a [shape](#beam-shapes), latent heat, a keyhole with [Deep End](deep_end.md) | Properties that change with temperature, heat lost from the surface |
 | `ConvolutionTemperature` | The same physics as the convolution models | Heat that leaves through the bottom of its window, which reflects it |
 | `DirectionalTemperature` | Testing a growth rule against theory: a fixed gradient at a fixed speed | The laser |
 | `FieldTemperature` | A temperature history from another program | |
@@ -188,6 +205,26 @@ freeze.
 
 `RosenthalTemperature` and `FieldTemperature` are in `materialite.models`, the others in
 `materialite.hot_swap`.
+
+### Beam shapes
+
+The laser is a round Gaussian by default. `FiniteDifferenceTemperature` and Core Sample's
+`ThermalMap` also take a `beam_shape` in place of the `beam_radius`:
+
+```python
+from materialite.models import BeamShape
+
+flat = BeamShape.flat_top(50e-6)
+ring = BeamShape.ring(inner_radius=30e-6, outer_radius=50e-6)
+ellipse = BeamShape.elliptical(radius_x=60e-6, radius_y=30e-6, angle=45)
+```
+
+`BeamShape.from_file("beam.csv", pixel_size=2e-6)` takes a measured beam, from a table or a
+gray picture. Crop the picture to about 2.5 radii around the beam, and subtract what the
+camera shows without the beam with `background`.
+
+`RosenthalTemperature` has a laser without a size, so it cannot have a shape. The beams of
+the convolution models are Gaussian.
 
 ## Models that do it all in one
 

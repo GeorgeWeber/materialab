@@ -128,6 +128,10 @@ that warning because it leaves the column off on purpose.
 
 `help(FiniteDifferenceTemperature)` says how the option was checked against measured tracks,
 and `help(materialite.models.keyhole)` has the law for the depth and where it was measured.
-`RosenthalTemperature` and the convolution models do not have this option.
+
+The convolution models have `column_share` too, and so has Hot Swap's
+`ConvolutionTemperature`. They do not warn about a keyhole while it is off. With it on they
+need a deep window, and a warning names a `z_range` that is enough.
+`RosenthalTemperature` does not have this option.
 
 Next: [Which model do I use?](which_model.md)

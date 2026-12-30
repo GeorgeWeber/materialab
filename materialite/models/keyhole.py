@@ -119,6 +119,7 @@ def get_column_depths(
     share,
     beam_depth,
     *properties,
+    is_round=True,
     stacklevel=2,
     depth_name="beam_depth",
 ):
@@ -131,7 +132,9 @@ def get_column_depths(
     warning if a scan makes a keyhole that is deeper.
 
     powers are those that the metal absorbs, and properties are the last four parameters
-    of ``get_keyhole_number``. depth_name is what the user knows beam_depth as.
+    of ``get_keyhole_number``. is_round is False for a beam that is not a round Gaussian,
+    for which the law was not measured: the warning then does not advise to use it.
+    depth_name is what the user knows beam_depth as.
     """
     powers, speeds = np.asarray(powers, dtype=float), np.asarray(speeds, dtype=float)
     moves = speeds > 0
@@ -153,14 +156,24 @@ def get_column_depths(
     depths = get_keyhole_depth(powers, speeds, *properties)
     is_deep = moves & (numbers > _KEYHOLE) & (depths > beam_depth)
     if np.any(is_deep):
+        depth = np.ceil(depths[is_deep].max() * 1e6)
+        depth = f"{depth:.0f} um or more ends this warning."
+        advice = (
+            "Set column_share to send a part of the heat down the keyhole. If "
+            f"{depth_name} is meant to stand in for the keyhole, a depth of {depth}"
+        )
+        if not is_round:
+            advice = (
+                "These numbers are those of a round Gaussian beam of the same size, and "
+                "for this beam_shape only a rough guide. "
+                f"Set {depth_name} from a measurement of this beam; a depth of {depth}"
+            )
         warnings.warn(
             f"With these settings the laser digs a keyhole in {is_deep.sum()} of "
             f"{len(powers)} scans (keyhole number up to {numbers[is_deep].max():.1f}; "
             f"keyholes start at about {_KEYHOLE:g}), but the heat goes in only "
             f"{beam_depth * 1e6:.0f} um deep. The melt pool will be too shallow: do not "
-            "trust its depth. Set column_share to send a part of the heat down the "
-            f"keyhole. If {depth_name} is meant to stand in for the keyhole, a depth of "
-            f"{np.ceil(depths[is_deep].max() * 1e6):.0f} um or more ends this warning.",
+            f"trust its depth. {advice}",
             stacklevel=stacklevel + 1,
         )
     return np.full(len(powers), float(beam_depth))

@@ -42,7 +42,13 @@ For example, markers whose positions are known in both scans::
 """
 
 import numpy as np
-from scipy.ndimage import binary_dilation, gaussian_filter, label, map_coordinates
+from scipy.ndimage import (
+    binary_dilation,
+    gaussian_filter,
+    label,
+    map_coordinates,
+    spline_filter,
+)
 
 
 def active_axes(material):
@@ -146,11 +152,20 @@ class _Image:
     def level(self, blur):
         first, second = self.images
         self.first = gaussian_filter(first, blur).ravel()
-        self.second = gaussian_filter(second, blur)
-        self.gradients = np.gradient(self.second)
+        smoothed = gaussian_filter(second, blur)
+        self.gradients = np.gradient(smoothed)
+        # Read with a cubic spline: linear interpolation averages noise away between points,
+        # which rewards a motion for bending points there.
+        self.second = spline_filter(smoothed, order=3, mode="nearest")
 
     def __call__(self, positions):
-        seen = sample(self.second, positions)
+        seen = map_coordinates(
+            self.second,
+            (positions - 0.5).T,
+            order=3,
+            mode="nearest",
+            prefilter=False,
+        )
         gradient = np.stack([sample(g, positions) for g in self.gradients], -1)
         shape = np.array(self.second.shape)
         inside = np.all((positions > 1) & (positions < shape - 1), axis=1)

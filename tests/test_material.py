@@ -1119,6 +1119,26 @@ def test_crop_includes_the_ends_of_a_range_despite_rounding(
         assert_allclose(cropped.origin[axis], expected_x_origin)
 
 
+def test_crop_includes_the_ends_of_a_range_with_negative_spacing():
+    # points at x = 0, -1, -2
+    material = Material(dimensions=[3, 1, 1], spacing=[-1, 1, 1])
+
+    # A range that ends on a point keeps it. The tolerance must widen the range
+    # whatever the sign of the spacing.
+    for coordinate in [0, -1, -2]:
+        cropped = material.crop(x=(coordinate, coordinate))
+        assert cropped.num_points == 1
+        assert_allclose(cropped.extract("x"), [coordinate])
+
+    # A crop to several points with a negative spacing is refused when the new
+    # Material is built (as in crop_by_id). It must not lose its ends silently.
+    try:
+        num_points = material.crop(x=(-2, 0)).num_points
+    except ValueError:
+        num_points = None
+    assert num_points in (None, 3)
+
+
 def test_material_is_unchanged_when_crop_has_no_input(material):
     material = material.create_random_integer_field("field", 0, 100)
     submaterial = material.crop()

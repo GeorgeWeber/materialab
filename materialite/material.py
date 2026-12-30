@@ -1408,7 +1408,7 @@ class Material:
         x_range = (self.origin[0], np.inf) if x is None else x
         y_range = (self.origin[1], np.inf) if y is None else y
         z_range = (self.origin[2], np.inf) if z is None else z
-        tol = 1.0e-6 * self.spacing
+        tol = 1.0e-6 * np.abs(self.spacing)
         in_range = np.ones(len(fields), dtype=bool)
         for label, (low, high), t in zip("xyz", [x_range, y_range, z_range], tol):
             coordinate = fields[label].to_numpy()

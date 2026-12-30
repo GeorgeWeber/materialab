@@ -4,7 +4,8 @@ This page takes you from an empty folder to a simulated grain structure: one las
 track over a block of nickel alloy 718, and the grains that grow back into the melt. It
 needs no GPU. The code runs in under a minute on a laptop with four cores.
 
-Read next: [Which model do I use?](which_model.md)
+Read next: [Which model do I use?](which_model.md) If you would rather click than write code,
+see [Shop Floor](shop_floor.md) after the install.
 
 ## Install
 
@@ -241,7 +242,7 @@ not trust the shape of any one grain.
 
 - The temperature is that of a point heat source in a thick plate with constant
   properties: no melt flow, no evaporation, no latent heat and no keyhole. A real melt pool
-  can be much deeper.
+  can be much deeper: see [Deep End](deep_end.md).
 - The absorptivity is assumed, and the growth law is that of a stand-in alloy.
 - No new grains nucleate in the melt, unless you give `SolidificationModel` a
   `site_density`.

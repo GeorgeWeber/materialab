@@ -121,8 +121,11 @@ because nothing is printed over it and melts it again.
   and at 93 % or more in parts with overhangs, but at only 64 % for AlSi10Mg. Preheat is off
   by more than 50 K at up to 6 % of the points (15 % for AlSi10Mg).
 - **These errors are for the heat equation alone.** The model has no melt flow, no
-  evaporation, no latent heat and no keyhole. It has not been compared with a measurement.
-  Compare places in a part, and do not rely on the value at one of them.
+  evaporation and no latent heat. Only the melt pools of single tracks have been compared
+  with measurements, not a part. Compare places in a part, and do not rely on the value at
+  one of them.
+- **There is no keyhole unless you ask for one.** The laser here is too wide for a
+  full one. If yours makes one, there is a warning, and [Deep End](deep_end.md) says what to do.
 - **The absorptivity and the beam radius here are assumed.** Put in those of your machine.
 - **It makes no grains.** It tells you which places are worth a closer look with the models
   in [Which model do I use?](which_model.md)

@@ -1,7 +1,8 @@
 # Which model do I use?
 
 This page is about going from a laser to grains. If you have not run anything yet, start
-with [Getting started](getting_started.md).
+with [Getting started](getting_started.md), or with [Shop Floor](shop_floor.md), which runs
+most of these models from the browser without code.
 
 The models form a chain. Each step reads what the one before it left in the `Material`:
 
@@ -28,6 +29,7 @@ others work on a small block.
 | The grains after a layer of powder melts onto the metal | `SolidificationConditions` and `SolidificationModel`, run once for each track. Hot Swap never turns powder (`solid` = 0) into metal |
 | How much the answer depends on the model | `HotSwap`, with one part exchanged at a time |
 | Whether grains grow further in the hot solid | `HotSwap` with `PottsCoarsening` |
+| How deep the melt pool is when the laser makes a keyhole | [Deep End](deep_end.md), an option of `FiniteDifferenceTemperature` and `ThermalMap` |
 | Which places in a part freeze differently | Core Sample: `ThermalMap` |
 | Where the front may not be dendritic | `FrontMorphology` |
 | How a grain structure coarsens in the solid, without a laser | `GrainCoarseningModel` |
@@ -129,9 +131,10 @@ it was liquid (`melt_count`, which counts the first melting too).
 Use it to find the places in a part that differ, such as a thin wall and a solid block.
 [This example](core_sample.md) compares the two.
 
-*Limits.* It makes no grains. It has no latent heat, no melt flow and no keyhole, and it
-has not been compared with a measurement. Compare places within a part, and do not rely on
-the value at one of them. Against a finer simulation of the same heat flow:
+*Limits.* It makes no grains. It has no latent heat and no melt flow, and no keyhole unless
+you turn on [Deep End](#deep-end). Only single tracks have been compared with measurements,
+not a part. Compare places within a part, and do not rely on the value at one of them.
+Against a finer simulation of the same heat flow:
 
 - Over loose powder it is too hot, by 10 to 55 K at the median, depending on the case. In
   blocks and walls the difference is 5 to 6 K.
@@ -141,6 +144,19 @@ the value at one of them. Against a finer simulation of the same heat flow:
   AlSi10Mg.
 
 `help(ThermalMap)` has the full table.
+
+### Deep End
+
+`column_share=...` in `FiniteDifferenceTemperature` and in `ThermalMap`
+
+Sends part of the heat of the laser down a column, as a keyhole does. It is off unless you
+set it, and both sources warn when the laser would make a keyhole. [This
+example](deep_end.md) compares it with a measured track.
+
+*Limits.* It needs two numbers that have to be fitted to measured melt pools. The ones we
+have, an absorptivity of 0.7 and a share of 0.6, are for keyholes on bare plates of alloy
+718. There the mean error in depth is 9 %, on the tracks of the fit. Where the laser makes no
+keyhole they give a pool about twice as deep as measured, as on tracks of alloy 625.
 
 ### FrontMorphology
 
@@ -164,13 +180,13 @@ as a metallographer would report them.
 
 ## Temperature sources
 
-All of these work with Hot Swap. They work with `SolidificationConditions` too, but there
-`FiniteDifferenceTemperature` and `ConvolutionTemperature` must run on the CPU.
+All of these work with Hot Swap. They work with `SolidificationConditions` too,
+which finds the conditions on the CPU even when the source runs on a GPU.
 
 | Source | Good for | Leaves out |
 |---|---|---|
 | `RosenthalTemperature` | Quick first look at one track | Beam size, latent heat, cooling after a scan, heat from earlier tracks |
-| `FiniteDifferenceTemperature` | Several tracks, a beam with a size, latent heat | Properties that change with temperature, heat lost from the surface |
+| `FiniteDifferenceTemperature` | Several tracks, a beam with a size, latent heat, a keyhole with [Deep End](deep_end.md) | Properties that change with temperature, heat lost from the surface |
 | `ConvolutionTemperature` | The same physics as the convolution models | Heat that leaves downward: the bottom of its window (`z_range`) reflects heat, so long runs get too warm |
 | `DirectionalTemperature` | Testing a growth rule against theory: a fixed gradient at a fixed speed | The laser |
 | `FieldTemperature` | A temperature history from another program | |
@@ -205,9 +221,9 @@ The other two are in `materialite.models.convolution_gpu_model` and
 
 ## What none of them do
 
-- No melt flow and no keyhole. Where a real melt pool is a deep keyhole, these are too
-  shallow unless you make the heat go deeper yourself.
+- No melt flow and no vapor. Where the laser makes a keyhole, the melt pool is too shallow
+  unless you turn on [Deep End](deep_end.md).
 - The grains do not change the temperature.
-- They are checked against theory and against one another, not against measured grain maps.
-  Use them to compare cases, and check against your own measurements before you rely on a
-  number.
+- They are checked against theory and against one another, and the melt pools of Deep End
+  against single tracks. Use them to compare cases, and check against your own measurements
+  before you rely on a number.

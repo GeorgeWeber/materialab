@@ -1,7 +1,6 @@
-# Copyright 2025 United States Government as represented by the Administrator of the
-# National Aeronautics and Space Administration.  All Rights Reserved.
+# Copyright 2026 Brodan Richter
 #
-# The Materialite platform is licensed under the Apache License, Version 2.0
+# Licensed under the Apache License, Version 2.0
 # (the "License"); you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
 #
@@ -11,6 +10,8 @@
 # specific language governing permissions and limitations under the License.
 
 """Steps that make a material or read one from a file."""
+
+from materialite.util import camel_to_snake
 
 from ..files import dream3d_contents, evpfft_shape, guess, spparks_shape
 from ..registry import Field, Setting, Shape, Step, register
@@ -97,9 +98,8 @@ def _dream3d(w, s):
 
 
 def _snake(path):
-    """As `materialite.util.camel_to_snake`, for the last part of a path in the file."""
-    name = path.split("/")[-1]
-    return "".join("_" + c.lower() if c.isupper() else c for c in name).lstrip("_")
+    """The name that `import_dream3d` gives to the last part of a path in the file."""
+    return camel_to_snake(path.split("/")[-1])
 
 
 def _dream3d_fill(settings, name):

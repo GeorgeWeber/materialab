@@ -228,9 +228,7 @@ class FlowModel:
                             relaxation[k][points], state_errors[k][points], error
                         )
                     state_errors[k][points] = error
-                    weight = relaxation[k][points].reshape(
-                        -1, *[1] * (error.ndim - 1)
-                    )
+                    weight = relaxation[k][points].reshape(-1, *[1] * (error.ndim - 1))
                     state[k][points] = x[k][kept] + weight * error
 
                 # A converged point takes the whole step

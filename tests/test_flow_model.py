@@ -197,7 +197,9 @@ def test_state_that_acts_strongly_on_itself(isotropic_stiffness):
     strength = constitutive_model.state_variables["strength"].components[0]
     rate = (np.sqrt(3) * tau / strength) ** 10
     flow = np.sqrt(3) / 2 * rate
-    assert_allclose(tau, 2 * SHEAR_MODULUS * (strain - time_increment * flow), rtol=1e-3)
+    assert_allclose(
+        tau, 2 * SHEAR_MODULUS * (strain - time_increment * flow), rtol=1e-3
+    )
     assert_allclose(
         strength, 400.0 - 500.0 * time_increment * (strength - 50.0) * rate, rtol=1e-3
     )

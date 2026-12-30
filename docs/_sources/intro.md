@@ -38,11 +38,9 @@ git clone https://github.com/nasa/materialite.git
 cd materialite
 
 # Create and activate conda environment
+# (on macOS, use environment-macos.yml, which leaves out CuPy)
 conda env create -f environment.yml
 conda activate materialite
-
-# Optional: run the install script to add materialite to PYTHONPATH
-python install.py
 ```
 
 *Future releases will be available on conda-forge and PyPI.*

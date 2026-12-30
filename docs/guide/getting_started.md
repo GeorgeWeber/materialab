@@ -9,9 +9,9 @@ see [Shop Floor](shop_floor.md) after the install.
 
 ## Install
 
-You need Git and Python 3.10 or newer. The process-structure models on this page are on
-the branch `lab` of this repository. They are not in NASA's `materialite` repository or
-on the branch `main`.
+You need Git and Python 3.10 to 3.14. (`h5py`, which the package needs, has no build for 3.15
+yet.) The process-structure models on this page are on the branch `lab` of this repository.
+They are not in NASA's `materialite` repository or on the branch `main`.
 
 ```bash
 git clone -b lab https://github.com/GeorgeWeber/materialab.git
@@ -28,8 +28,8 @@ python -c "import materialite; print('ready')"
 ```
 
 If you prefer conda, `conda env create -f environment.yml` and `conda activate
-materialite` do the same and also install CuPy for a GPU. conda-forge has no CuPy for
-macOS, so on a Mac use the commands above, or take the line `cupy` out of the file first.
+materialite` do the same and also install CuPy for a GPU. On a Mac, use the file
+`environment-macos.yml`, which leaves out CuPy.
 
 You can paste the code below into a notebook, or into one file and run that. In a
 file, each plot opens a window, and the script goes on when you close it.

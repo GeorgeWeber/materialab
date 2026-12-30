@@ -34,7 +34,15 @@ def test_wrong_count_or_nan_is_refused(pore):
 def test_solid_is_the_share_of_metal(pore):
     share = pore.material(16).extract("solid")
     assert share.min() == 0 and share.max() == 1
-    assert share.mean() == pytest.approx(1 - 4 / 3 * np.pi * 0.25**3, abs=1e-3)
+    radius = pore.problem["pore"]["radius"]
+    assert share.mean() == pytest.approx(1 - 4 / 3 * np.pi * radius**3, abs=2e-3)
+
+
+def test_the_points_are_in_the_metal_of_the_box(pore):
+    radius = pore.problem["pore"]["radius"]
+    distance = np.linalg.norm(pore.points - 0.5, axis=1)
+    assert distance.min() > radius - 1e-5
+    assert pore.points.min() >= 0 and pore.points.max() <= 1
 
 
 def test_read_interpolates_the_stress_in_the_metal(pore):
@@ -51,7 +59,9 @@ def test_read_interpolates_the_stress_in_the_metal(pore):
     everywhere = material.create_fields(
         {"stress": Order2SymmetricTensor(components, "p"), "solid": 1.0}
     )
-    np.testing.assert_allclose(pore.read(everywhere), pore.points @ [1.0, 2.0, 3.0])
+    # the interpolation wraps round the periodic box, so compare away from the faces
+    inside = pore.points[np.all(np.abs(pore.points - 0.5) < 0.5 - 1 / 32, axis=1)]
+    np.testing.assert_allclose(pore.read(everywhere, inside), inside @ [1.0, 2.0, 3.0])
 
 
 def test_unknown_name():

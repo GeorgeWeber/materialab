@@ -141,7 +141,7 @@ if __name__ == "__main__":
         )
 
     if len(sys.argv) > 1:
-        reference, _ = body_fitted(8, (1, 2))
+        reference, _ = body_fitted(7, (2, 2))
         score = {name: value for name, _, value, _ in rows}
         styles = [
             ("textbook: infinite body", "#eda100", "Textbook, infinite body"),

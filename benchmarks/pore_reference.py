@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy import sparse
-from scipy.sparse.linalg import spsolve
+from scipy.sparse.linalg import splu
 
 H = 0.5  # half of the box side
 
@@ -57,6 +57,17 @@ def graded(r):
     return (3.0**r - 1) / 2
 
 
+def solve(matrix, rhs):
+    """Direct solve that keeps the symmetry, which saves much memory."""
+    factor = splu(
+        matrix.tocsc(),
+        permc_spec="MMD_AT_PLUS_A",
+        diag_pivot_thresh=0.0,
+        options={"SymmetricMode": True},
+    )
+    return factor.solve(rhs)
+
+
 def block_map(axis, s, t, r, radius):
     """Point of the block that ends on the outer face normal to `axis`."""
     i, j = (axis + 1) % 3, (axis + 2) % 3
@@ -69,7 +80,7 @@ def block_map(axis, s, t, r, radius):
 
 
 class PoreFEM:
-    def __init__(self, order, elements=(1, 1), radius=0.25, poisson=0.3, modulus=1.0):
+    def __init__(self, order, elements=(1, 1), radius=0.4, poisson=0.3, modulus=1.0):
         self.order, self.radius = order, radius
         self.na, self.nr = elements  # elements across a block, and outwards
         self.mu = modulus / (2 * (1 + poisson))
@@ -154,7 +165,7 @@ class PoreFEM:
         )
         force = np.zeros(free.sum() + 3)
         force[-3:] = np.array(mean_stress) * H**2
-        reduced = spsolve((T.T @ self.K @ T).tocsc(), force, permc_spec="MMD_AT_PLUS_A")
+        reduced = solve(T.T @ self.K @ T, force)
         self.mean_strain = reduced[-3:] / H
         self.u = (T @ reduced).reshape(-1, 3)
         return self
@@ -168,11 +179,7 @@ class PoreFEM:
         u[outer] = displacement(self.x).ravel()[outer]
         u[np.isclose(self.x, 0).ravel()] = 0
         free = ~fixed
-        u[free] = spsolve(
-            self.K[free][:, free].tocsc(),
-            -self.K[free][:, fixed] @ u[fixed],
-            permc_spec="MMD_AT_PLUS_A",
-        )
+        u[free] = solve(self.K[free][:, free], -self.K[free][:, fixed] @ u[fixed])
         self.u = u.reshape(-1, 3)
         return self
 
@@ -216,7 +223,7 @@ class ClassicalCavity:
     (Southwell and Gough 1926; Goodier 1933), built from three Papkovich-Neuber
     potentials whose strengths are set by the traction-free surface."""
 
-    def __init__(self, radius=0.25, poisson=0.3, modulus=1.0, stress=1.0):
+    def __init__(self, radius=0.4, poisson=0.3, modulus=1.0, stress=1.0):
         self.radius, self.nu, self.T = radius, poisson, stress
         self.mu = modulus / (2 * (1 + poisson))
         self.lam = 2 * self.mu * poisson / (1 - 2 * poisson)
@@ -301,19 +308,6 @@ class ClassicalCavity:
         return sigma
 
 
-def probe_points(radius=0.25):
-    """Points relative to the pore centre: three spheres, meridians 0 and 45 degrees."""
-    points = []
-    for factor in (1.0, 1.2, 1.5):
-        points.append((0, 0, factor * radius))
-        for azimuth in (0, 45):
-            for polar in (15, 30, 45, 60, 75, 90):
-                a, b = np.radians(polar), np.radians(azimuth)
-                direction = (np.sin(a) * np.cos(b), np.sin(a) * np.sin(b), np.cos(a))
-                points.append(tuple(factor * radius * np.array(direction)))
-    return np.round(np.array(points), 6)
-
-
 def outside(points, radius):
     """Push points that rounding left just inside the pore back onto its surface."""
     norm = np.linalg.norm(points, axis=1, keepdims=True)
@@ -321,31 +315,30 @@ def outside(points, radius):
 
 
 if __name__ == "__main__":
-    points = outside(probe_points(), 0.25)
-    nu = 0.3
+    path = Path(__file__).parents[1] / "materialite" / "benchmarks" / "pore.json"
+    problem = json.loads(path.read_text())
+    radius, nu = problem["pore"]["radius"], problem["material"]["poisson_ratio"]
+    points = outside(np.array(problem["points"]) - 0.5, radius)
+    stored = np.array(problem["reference"]["szz"])
     kt = (27 - 15 * nu) / (2 * (7 - 5 * nu))
-    exact = ClassicalCavity(poisson=nu)
-    print(
-        f"classical: residual {exact.residual:.1e}, equator",
-        exact.stress([[0.25, 0, 0]])[0, 2, 2],
-        "formula",
-        kt,
-    )
+    exact = ClassicalCavity(radius=radius, poisson=nu)
+    equator = exact.stress([[radius, 0, 0]])[0, 2, 2]
+    print(f"classical: residual {exact.residual:.1e}, equator {equator}, formula {kt}")
+    # order, elements across a block, elements outwards
     for order, na, nr in [
-        [int(v) for v in s.split(",")] for s in sys.argv[1:] or ["9,1,2"]
+        [int(v) for v in mesh.split(",")] for mesh in sys.argv[1:] or ["7,2,2", "6,3,2"]
     ]:
         t0 = time.time()
-        fem = PoreFEM(order, (na, nr), poisson=nu)
+        fem = PoreFEM(order, (na, nr), radius=radius, poisson=nu)
         fem.solve_given_boundary(exact.displacement)
         check = np.abs(fem.stress(points)[:, 2, 2] - exact.stress(points)[:, 2, 2])
         fem.solve_periodic()
         szz = fem.stress(points)[:, 2, 2]
-        peak = fem.stress([[0.25, 0, 0]])[0, 2, 2]
+        peak = fem.stress([[radius, 0, 0]])[0, 2, 2]
         print(
             f"order {order} elements {na}x{nr}: dofs {3 * len(fem.x)}, "
-            f"check against classical max {check.max():.2e} mean {check.mean():.2e}, "
-            f"periodic equator {peak:.6f}, mean strain {fem.mean_strain}, {time.time() - t0:.1f} s"
+            f"check against classical {check.max():.1e}, periodic equator {peak:.5f}, "
+            f"mean strain zz {fem.mean_strain[2]:.6f}, "
+            f"largest difference from pore.json {np.abs(szz - stored).max():.1e}, "
+            f"{time.time() - t0:.0f} s"
         )
-    stored = Path(__file__).parents[1] / "materialite" / "benchmarks" / "pore.json"
-    stored = json.loads(stored.read_text())["reference"]["szz"]
-    print(f"largest difference from pore.json: {np.abs(szz - stored).max():.1e}")

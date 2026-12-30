@@ -20,9 +20,9 @@ import matplotlib.pyplot as plt
 import numba
 import numpy as np
 from materialite.models import Model
+from materialite.models.convolution_grid import extend_sideways
 from materialite.models.discrete_gaussian import discrete_gaussian_weights
 from scipy import spatial
-from scipy.interpolate import RegularGridInterpolator
 from tqdm import trange
 
 from materialite import Material
@@ -562,7 +562,6 @@ class ConvolutionMicrostructureGPUModel(Model):
         return spin_field, successful_flip_attempts, recorded_energy
 
     def _update_liquid_and_mushy_sites(self):
-        domain_size = self._temperature.sub_set.size
         domain_shape = self._temperature.sub_set.shape
         melt_temp = self.melt_temperature
 
@@ -570,27 +569,16 @@ class ConvolutionMicrostructureGPUModel(Model):
         Axr = np.zeros([3, 3])
         Ax = np.identity(3)
 
-        # Set new liquid sites to 2
-        new_liquid_sites = cp.where(self._temperature.sub_set >= self.melt_temperature)
-        self._solidification.sub_set[new_liquid_sites] = 2
-
-        # Set new mushy sites to 1
-        new_mushy_sites = cp.where(
-            (self._temperature.sub_set < melt_temp)
-            & (self._solidification.sub_set == 2)
-        )
-        self._solidification.sub_set[new_mushy_sites] = 1
-
-        # Get all current mushy sites
-        current_mushy_sites = cp.where(self._solidification.sub_set == 1)
+        # Liquid sites are 2, and those that have cooled below melting are now mushy, 1
+        temperature = self._temperature.sub_set
+        status = self._solidification.sub_set
+        is_liquid = temperature >= melt_temp
+        has_cooled = (status == 2) & (temperature < melt_temp)
+        status[:] = cp.where(is_liquid, 2, cp.where(has_cooled, 1, status))
 
         # Get 1D positions of mushy and liquid sites
-        current_mushy_1D_sites = cp.asnumpy(
-            indices_3d_to_1d(current_mushy_sites, domain_shape)
-        )
-        new_liquid_1D_sites = cp.asnumpy(
-            indices_3d_to_1d(new_liquid_sites, domain_shape)
-        )
+        current_mushy_1D_sites = cp.asnumpy(cp.flatnonzero(status == 1))
+        new_liquid_1D_sites = cp.asnumpy(cp.flatnonzero(is_liquid))
 
         # Update sites that are newly liquid to have a spin of 0
         self._spin.sub_vector[new_liquid_1D_sites] = 0
@@ -602,18 +590,10 @@ class ConvolutionMicrostructureGPUModel(Model):
             return None
 
         # Get temperature and temperature gradients of 1D sites
-        dT = cp.gradient(self._temperature.sub_set, self.dx, edge_order=2)
-        dTdx = dT[0]
-        dTdy = dT[1]
-        dTdz = dT[2]
-
-        dTdx_mushy_1D = cp.asnumpy(dTdx.reshape(domain_size)[current_mushy_1D_sites])
-        dTdy_mushy_1D = cp.asnumpy(dTdy.reshape(domain_size)[current_mushy_1D_sites])
-        dTdz_mushy_1D = cp.asnumpy(dTdz.reshape(domain_size)[current_mushy_1D_sites])
-
-        T_mushy_1D = cp.asnumpy(
-            self._temperature.sub_set.reshape(domain_size)[current_mushy_1D_sites]
+        places, T_mushy_1D, dT_mushy_1D = self._get_temperature_and_gradient(
+            current_mushy_1D_sites
         )
+        dTdx_mushy_1D, dTdy_mushy_1D, dTdz_mushy_1D = dT_mushy_1D
 
         # Calculate undercooling at local 1D sites
         undercooling = self.melt_temperature - T_mushy_1D
@@ -655,7 +635,7 @@ class ConvolutionMicrostructureGPUModel(Model):
 
         self._spin.sub_vector[current_mushy_1D_sites] = new_spins
         self._grab_distance.sub_vector[current_mushy_1D_sites] = new_grab_distances
-        self._solidification.sub_set[current_mushy_sites] = new_solid_status
+        cp.put(self._solidification.super_set, places, cp.asarray(new_solid_status))
 
         # Flip the new sites to help smooth domain
         site_ids = current_mushy_1D_sites[successfully_solidified]
@@ -675,6 +655,54 @@ class ConvolutionMicrostructureGPUModel(Model):
             )
 
         return None
+
+    def _get_temperature_and_gradient(self, sites):
+        """Temperature and its gradient at a few sites of the window.
+
+        The same as cp.gradient with edge_order=2, which works on the whole window.
+
+        Parameters
+        ----------
+        sites : array of int, shape (n,), on the CPU
+            Flat positions in the window.
+
+        Returns
+        -------
+        places : cupy array of int, shape (n,)
+            Flat positions of the sites in the arrays of the whole domain.
+        temperature : array, shape (n,), on the CPU
+        gradient : list of three arrays, shape (n,), on the CPU
+        """
+        window = self._temperature.sub_set.shape
+        if min(window) < 3:
+            raise ValueError(
+                f"The window has {window} points along x, y and z, but the thermal "
+                "gradient needs at least 3 along each."
+            )
+        _, ny, nz = self._temperature.super_set.shape
+        ids = np.unravel_index(sites, window)
+        ids_in_domain = (ids[0], ids[1], ids[2] + self.domain.z_sub_adjustment[0])
+        strides = (ny * nz, nz, 1)
+        here = sum(i * stride for i, stride in zip(ids_in_domain, strides))
+        # The three points in a row that each slope is taken from: around the site, or
+        # from the site inwards where it is at an end of the window
+        places = [here]
+        for i, number, stride in zip(ids, window, strides):
+            first = here + (np.clip(i - 1, 0, number - 3) - i) * stride
+            places.extend([first, first + stride, first + 2 * stride])
+        # One trip to the GPU and back for all of them
+        places = cp.asarray(np.stack(places))
+        values = cp.asnumpy(cp.take(self._temperature.super_set, places))
+
+        gradient, dx = [], self.dx
+        for axis, (i, number) in enumerate(zip(ids, window)):
+            t0, t1, t2 = values[1 + 3 * axis : 4 + 3 * axis]
+            slope = (t2 - t0) / (2.0 * dx)
+            at_start = -1.5 / dx * t0 + 2.0 / dx * t1 + -0.5 / dx * t2
+            at_end = 0.5 / dx * t0 + -2.0 / dx * t1 + 1.5 / dx * t2
+            slope = np.where(i == 0, at_start, slope)
+            gradient.append(np.where(i == number - 1, at_end, slope))
+        return places[0], values[0], gradient
 
     def _nucleate_sites(
         self,
@@ -1550,74 +1578,18 @@ class Domain:
         # These should act on fields that have initial values, rather than
         # resultant fields (like phase or enthalpy). Those can be handled
         # with the field class by passing in the domain
-
-        # the data to interpolate
-        x = self.material.fields["x"].to_numpy().reshape(self.material.dimensions)
-        y = self.material.fields["y"].to_numpy().reshape(self.material.dimensions)
-        z = self.material.fields["z"].to_numpy().reshape(self.material.dimensions)
-        temp = (
-            self.material.fields[temperature_label]
-            .to_numpy()
-            .reshape(self.material.dimensions)
+        x, y, z, temperature = extend_sideways(
+            self.material,
+            temperature_label,
+            self.x_adjustment_amount,
+            self.y_adjustment_amount,
         )
-
-        # the inputs / x, y, z positional data
-        x_id = np.unique(self.material.fields["x_id"].to_numpy())
-        y_id = np.unique(self.material.fields["y_id"].to_numpy())
-        z_id = np.unique(self.material.fields["z_id"].to_numpy())
-
-        x_interp = RegularGridInterpolator(
-            (x_id, y_id, z_id), x, method="linear", bounds_error=False, fill_value=None
+        # The coordinates take no memory for the points that repeat them
+        x_field, y_field, z_field = (
+            Field(self, cp.broadcast_to(cp.array(values), temperature.shape))
+            for values in (x, y, z)
         )
-
-        y_interp = RegularGridInterpolator(
-            (x_id, y_id, z_id), y, method="linear", bounds_error=False, fill_value=None
-        )
-
-        z_interp = RegularGridInterpolator(
-            (x_id, y_id, z_id), z, method="linear", bounds_error=False, fill_value=None
-        )
-
-        temp_interp = RegularGridInterpolator(
-            (x_id, y_id, z_id),
-            temp,
-            method="linear",
-            bounds_error=False,
-            fill_value=None,
-        )
-
-        x_new_id = np.concatenate(
-            (
-                np.arange(x_id[0] - self.x_adjustment_amount[0], x_id[0]),
-                x_id,
-                np.arange(x_id[-1] + 1, x_id[-1] + 1 + self.x_adjustment_amount[1]),
-            ),
-            axis=0,
-        )
-
-        y_new_id = np.concatenate(
-            (
-                np.arange(y_id[0] - self.y_adjustment_amount[0], y_id[0]),
-                y_id,
-                np.arange(y_id[-1] + 1, y_id[-1] + 1 + self.y_adjustment_amount[1]),
-            ),
-            axis=0,
-        )
-
-        z_new_id = z_id
-
-        xv, yv, zv = np.meshgrid(x_new_id, y_new_id, z_new_id, indexing="ij")
-        points = np.column_stack((xv.flatten(), yv.flatten(), zv.flatten()))
-
-        x_new = cp.array(x_interp(points).reshape(self.super_dimensions))
-        y_new = cp.array(y_interp(points).reshape(self.super_dimensions))
-        z_new = cp.array(z_interp(points).reshape(self.super_dimensions))
-        temp_new = cp.array(temp_interp(points).reshape(self.super_dimensions))
-
-        x_field = Field(self, x_new)
-        y_field = Field(self, y_new)
-        z_field = Field(self, z_new)
-        temp_field = Field(self, temp_new)
+        temp_field = Field(self, cp.array(temperature))
 
         return x_field, y_field, z_field, temp_field
 
@@ -2034,18 +2006,17 @@ class LaserBeam:
             + (z - self.z_pos[self.time_step]) ** 2
         )
 
-    def _gaussian_beam(self, x, y, z):
+    def _get_beam_profiles(self, x, y, z):
+        """The shape of the beam along each axis. Their product is the whole beam."""
         # x, y and z are a regular 3D grid: x changes only along the first axis, y
-        # along the second and z along the third. Each term is worked out along
-        # its own axis and the sum fills the grid, which takes far fewer passes
-        # over the grid than working out every term at every point
+        # along the second and z along the third, so one line of each is enough
         x_offset = x[:, :1, :1] - self.x_pos[self.time_step]
         y_offset = y[:1, :, :1] - self.y_pos[self.time_step]
         z_offset = z[:1, :1, :] - self.z_pos[self.time_step]
-        return cp.exp(
-            -2 * x_offset**2 / self.beam_x_radius**2
-            + -2 * y_offset**2 / self.beam_y_radius**2
-            + -2 * z_offset**2 / self.beam_z_radius**2
+        return (
+            cp.exp(-2 * x_offset**2 / self.beam_x_radius**2),
+            cp.exp(-2 * y_offset**2 / self.beam_y_radius**2),
+            cp.exp(-2 * z_offset**2 / self.beam_z_radius**2),
         )
 
     def heat_input(self, x, y, z, voxel_volume=None):
@@ -2061,13 +2032,15 @@ class LaserBeam:
         # spacing the laser was built with is only right for that grid.
         if voxel_volume is None:
             voxel_volume = self.dx**3
-        q_beam = self.goldak_prefactor * self._gaussian_beam(x, y, z)
-        normalization_coeff = cp.sum(q_beam * voxel_volume)
-        if normalization_coeff == 0:
-            q_beam = 0
-        else:
-            q_beam = q_beam * self.beam_power[self.time_step] / normalization_coeff
-        return q_beam
+        along_x, along_y, along_z = self._get_beam_profiles(x, y, z)
+        in_x, in_y, in_z = along_x.sum(), along_y.sum(), along_z.sum()
+        if in_x * in_y * in_z == 0:
+            return 0  # the beam is too far away
+        # The sum of a product of profiles is the product of their sums. Each profile
+        # is divided by its own, which stays finite for a beam that is far away
+        power_density = self.beam_power[self.time_step] / voxel_volume
+        along_yz = (along_y / in_y) * (along_z / in_z)
+        return power_density * (along_x / in_x) * along_yz
 
     def plot_1d_beam_shape(self, direction="x"):
         if direction == "x":

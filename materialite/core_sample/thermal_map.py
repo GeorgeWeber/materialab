@@ -133,7 +133,8 @@ class ThermalMap(Model):
       gradient within 5 %.
     - In blocks, round pillars, slanted edges and inner corners, against finite
       differences on a grid four times finer: 5 to 14 K at the median point, and below
-      40 K at nine out of ten. The finite differences are off by 5 to 10 K themselves.
+      40 K at nine out of ten. Part of it is the error of the finite differences: in
+      a block they differ by 5 to 7 K where the exact solution differs by under 2 K.
     - In the first layer that hangs over powder, on both sides of a wall that holds it:
       45 K at the median point and 160 K at one out of ten, too hot. In the second
       layer, 35 and 58 K.

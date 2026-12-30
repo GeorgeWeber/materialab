@@ -47,4 +47,4 @@ Repository = "https://github.com/nasa/materialite"
 Issues = "https://github.com/nasa/materialite/issues"
 
 [tool.setuptools.package-data]
-materialite = ["data/*.json"]
+materialite = ["data/*.json", "benchmarks/*.json"]

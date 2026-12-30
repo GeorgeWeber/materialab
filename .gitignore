@@ -3,6 +3,7 @@
 *.ph
 *.json
 !materialite/data/*.json
+!materialite/benchmarks/*.json
 output
 __pycache__*
 *.vtk

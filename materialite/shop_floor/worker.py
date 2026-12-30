@@ -16,6 +16,7 @@ Messages to the screen: ("machine", dict), ("ready",), ("step", n, how), ("progr
 ("log", text), ("saved", n), ("done", status). Results are read from the folder, never from the pipe.
 """
 
+import ctypes
 import io
 import json
 import os
@@ -51,12 +52,7 @@ def write_json(path, data):
 def machine():
     """Graphics card and free memory, as plain data for `checks.Machine`."""
     out = dict(gpu=False, gpu_name="", gpu_problem="", gpu_free=None, memory_free=None)
-    try:
-        import psutil
-
-        out["memory_free"] = int(psutil.virtual_memory().available)
-    except ImportError:
-        pass
+    out["memory_free"] = free_memory()
     if os.environ.get("SHOP_FLOOR_NO_GPU"):
         out["gpu_problem"] = "switched off by SHOP_FLOOR_NO_GPU"
         return out
@@ -76,6 +72,33 @@ def machine():
     except Exception as problem:  # cupy has many ways to fail without a card
         out["gpu_problem"] = str(problem).split("\n")[0][:200] or type(problem).__name__
     return out
+
+
+def free_memory():
+    """In bytes, or None if this computer does not say."""
+    try:
+        if sys.platform == "win32":
+            state = _WindowsMemory(length=ctypes.sizeof(_WindowsMemory))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(state)):
+                return int(state.free)
+        elif sys.platform.startswith("linux"):
+            text = Path("/proc/meminfo").read_text()
+            return 1024 * int(re.search(r"MemAvailable:\s*(\d+) kB", text)[1])
+    except (OSError, TypeError, AttributeError):
+        pass
+    return None
+
+
+class _WindowsMemory(ctypes.Structure):
+    """MEMORYSTATUSEX"""
+
+    _fields_ = [
+        ("length", ctypes.c_uint32),
+        ("load", ctypes.c_uint32),
+        ("total", ctypes.c_uint64),
+        ("free", ctypes.c_uint64),
+        ("others", ctypes.c_uint64 * 5),
+    ]
 
 
 def free_gpu():

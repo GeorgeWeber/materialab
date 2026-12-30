@@ -11,6 +11,8 @@
 
 """Hot Swap as a step: heat, solidification and coarsening are chosen one by one."""
 
+import math
+
 from ..registry import Field, Need, Number, Setting, Step, register
 from .change import SEED
 from .make import GRAIN, orientation
@@ -33,13 +35,15 @@ GRADIENT = ("heat", "directional")
 def _path(w, s):
     """A LaserPath over all layers, the last one at the top of the block."""
     LaserPath = w.use("materialite.models", "LaserPath")
-    size = w.let("size", w.material.sizes)
+    # A block that was cropped or moved does not start at 0
+    low = w.let("low", w.material.origin)
+    high = w.let("high", low + w.material.sizes)
     # The pool of the Rosenthal formula vanishes with the laser, so it leaves the block
     after = s.overrun if s.heat == "rosenthal" else 0.0
     scan = dict(
         hatch_spacing=s.hatch,
-        x_bounds=[s.edge, size[0] - s.edge],
-        y_bounds=[s.edge, size[1] - s.edge],
+        x_bounds=[low[0] + s.edge, high[0] - s.edge],
+        y_bounds=[low[1] + s.edge, high[1] - s.edge],
         velocity=s.speed,
         power=s.power,
         delay_between_scans=s.pause,
@@ -53,7 +57,7 @@ def _path(w, s):
         later = {"start_time": layers[-1].total_time + s.pause} if layers else {}
         path = LaserPath.angled_raster_scan(
             angle=s.shown("angle") + n * s.shown("turn"),
-            z_height=size[2] - below if below else size[2],
+            z_height=high[2] - below if below else high[2],
             **later,
             **{"**": scan},
         )
@@ -208,6 +212,22 @@ def _hot_swap(w, s):
 # -------------------------------------------------------------------------------- the form
 
 
+def _count_tries(s, before):
+    """Too many tries of the Potts model take forever; the model itself does not say so."""
+    x, y, z = (d * before.voxel for d in before.dimensions)
+    if s["heat"] == "directional":
+        time = 1.5 * z / (s["pull"] * 1e-3)
+    else:
+        length = max(x, y) + 2e-6 * s["overrun"] * (s["heat"] == "rosenthal")
+        lines = max(min(x, y) / (s["hatch"] * 1e-6), 1)
+        time = s["layers"] * lines * (length / (s["speed"] * 1e-3) + s["pause"] * 1e-3)
+    slowed = math.exp(-s["activation"] * 1e3 / (8.314 * s["liquidus"]))
+    tries = s["K_0"] / (before.voxel**2 * s["K_MC"]) * slowed * time * before.points
+    if tries > 1e10:
+        level = "error" if tries > 1e12 else "warning"
+        yield level, "activation", f"With these coarsening constants the model would make about {tries:.0e} tries, which takes {'far too long' if level == 'error' else 'minutes or longer'}. Check K_0, K_MC and the activation energy."  # fmt: skip
+
+
 def _look(s, before):
     if s["solidus"] >= s["liquidus"]:
         yield "error", "solidus", "Melting has to start below the liquidus."
@@ -220,6 +240,8 @@ def _look(s, before):
     if before is None:
         return
     yield from only_cubes(before)
+    if s["coarsening"] == "potts":
+        yield from _count_tries(s, before)
     if s["heat"] == "directional":
         return
     um = before.voxel * 1e6
@@ -290,8 +312,8 @@ SETTINGS = (
     Setting("density", "Density", SHEET, unit="kg/m3", default=8190.0, low=1e-6, group="Metal", advanced=True, when=WITH_LASER),
     Setting("heat_capacity", "Specific heat", "That of IN718 near 1400 K, from its property sheet.", unit="J/(kg K)", default=635.0, low=1e-6, group="Metal", advanced=True, when=WITH_LASER),
     Setting("law", "Growth law", "How fast the solid grows at an undercooling ΔT. That of the sheet is calculated, and measured drops grew more slowly.", kind="choice", default="sheet", choices=LAWS, group="Grains", advanced=True),
-    Setting("growth", "Growth law, factor a", "In m/s, for ΔT in K.", default=1.09e-10, low=0.0, group="Grains", advanced=True, when=POWER_LAW),
-    Setting("growth_power", "Growth law, exponent b", default=5.23, low=0.0, group="Grains", advanced=True, when=POWER_LAW),
+    Setting("growth", "Growth law, factor a", "In m/s, for ΔT in K.", default=1.09e-10, low=1e-30, group="Grains", advanced=True, when=POWER_LAW),
+    Setting("growth_power", "Growth law, exponent b", default=5.23, low=0.01, group="Grains", advanced=True, when=POWER_LAW),
     Setting("smoothing", "Smoothing chances per new voxel", "Evens out the boundary of what has just frozen.", kind="integer", default=1, low=0, high=100, group="Grains", advanced=True, when=("growing", "rodgers")),
     Setting("sites", "New grains in the melt", "Places per volume where a new grain can start; 0 for none.", unit="1/mm3", default=0.0, low=0.0, group="Grains", when=AUTOMATON),
     Setting("undercooling", "They start below the liquidus by", "On average.", unit="K difference", default=50.0, low=0.0, group="Grains", advanced=True, when=AUTOMATON),

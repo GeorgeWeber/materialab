@@ -37,7 +37,7 @@ class Setting:
     """One line of a form.
 
     kind: number, integer, switch, choice, text, field (name of a field of the material), file, item (something
-        inside the chosen file), sizes (three integers), place (three numbers).
+        inside the chosen file), name (of a file in the folder of the run), sizes (three integers), place (three numbers).
     unit: in which people type it. into: the unit that the model takes, if that is not the SI unit.
     arg: "target.argument" or "target.argument.key" that takes the value as it is; target is a name in
         `Step.targets`. Several may be given. feeds: the same, for a value that is worked on first.
@@ -100,6 +100,7 @@ class Field:
     meaning: str = ""
     kind: str = "number"
     of: str = ""
+    wrapped: bool = False  # a `Scalar` and not an array, which some models cannot read
 
 
 @dataclass(frozen=True)
@@ -156,6 +157,7 @@ class Step:
     fill(settings, name): other settings to change when the setting `name` was changed.
     progress(settings, line): share of the step that is done, read from a line that the model writes, or None.
     hears: (pattern, text) for warnings of the model that need other words here; {0} is the first group of the pattern.
+    arrays: fields that the model reads if they are there, but only as arrays; see `Field.wrapped`.
     covers: names of materialite that this step makes available.
     """
 
@@ -177,6 +179,7 @@ class Step:
     gpu: object = lambda s: False
     progress: object = None
     hears: tuple = ()
+    arrays: tuple = ()
     memory: object = (
         None  # function of (settings, points): bytes needed at the same time
     )

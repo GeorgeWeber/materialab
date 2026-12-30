@@ -50,6 +50,7 @@ register(
             Setting("turned", "Give each grain a random orientation", "Needed for pull tests and for orientation colours.", kind="switch", feeds="turn.region_label", default=True, advanced=True),
             SEED,
         ),  # fmt: skip
+        memory=lambda s, points: (1400 if s["periodic"] else 300) * points,
         build=_voronoi,
         makes=lambda s: [GRAIN] + ([orientation("grain")] if s["turned"] else []),
         look=lambda s, before: [("warning", "grains", f"{units.plain(s['grains'])} grains in {units.plain(before.points)} voxels: less than 8 voxels per grain is too coarse to show their shape.")]
@@ -74,6 +75,7 @@ register(
             Setting("grains", "Different numbers", "Voxels get a number from 1 to this. Neighbours with the same number count as one grain.", kind="integer", feeds="random.high", default=20, low=1, high=10_000_000),
             SEED,
         ),  # fmt: skip
+        memory=lambda s, points: 200 * points,
         build=_random_grains,
         makes=lambda s: [GRAIN],
     )
@@ -135,6 +137,7 @@ register(
             SEED,
         ),  # fmt: skip
         makes=lambda s: [SPIN, orientation("spin")],
+        memory=lambda s, points: 250 * points,
         build=_spins,
     )
 )
@@ -349,13 +352,6 @@ register(
 )
 
 
-def _file_name(name):
-    """A recipe may come from somebody else: it must not write outside the folder of the run."""
-    if not name.strip(" .") or any(c in name for c in '/\\:*?"<>|'):
-        return [("error", "file", "Give a plain file name, without a folder.")]
-    return []
-
-
 def _export(w, s):
     w.let("", w.material.export_to_evpfft(output=s.file))
 
@@ -368,10 +364,9 @@ register(
         purpose="Writes angles, grain and phase of every voxel as input for the EVPFFT code.",
         covers=("Material.export_to_evpfft",),
         targets={"write": MATERIAL + ".export_to_evpfft"},
-        settings=(Setting("file", "File name", "The file is written into the folder of the run.", kind="text", arg="write.output", default="evpfft.txt"),),  # fmt: skip
+        settings=(Setting("file", "File name", "The file is written into the folder of the run.", kind="name", arg="write.output", default="evpfft.txt"),),  # fmt: skip
         needs=lambda s: [Need("orientation", "the file holds angles"), Need("grain", "the file holds grain numbers"),
                          Need("phase", "the file holds phase numbers; add 'Same number everywhere' with the value 1")],  # fmt: skip
-        look=lambda s, before: _file_name(s["file"]),
         build=_export,
     )
 )

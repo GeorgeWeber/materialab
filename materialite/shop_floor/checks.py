@@ -28,7 +28,7 @@ class Fix:
     label: str
     step: str  # id of the step
     add: str = ""  # kind of the step to put in front of it
-    change: tuple = ()  # ((setting, value), ...)
+    change: tuple = ()  # ((setting, value), ...), of the new step if there is one
 
 
 @dataclass(frozen=True)
@@ -129,7 +129,7 @@ def one(setting, value):
     """Problems of a single setting, as (level, text)."""
     if setting.kind == "file":
         return _file(setting, value)
-    if setting.kind in ("text", "field") and not value and ("",) != tuple(c[0] for c in setting.choices):  # fmt: skip
+    if setting.kind in ("text", "name", "field") and not value and ("",) != tuple(c[0] for c in setting.choices):  # fmt: skip
         return [("error", f"{setting.label}: something has to be entered.")]
     if setting.kind == "item" and not value and not setting.advanced:
         return [("note", f"{setting.label}: nothing chosen, so this part of the file is not read.")]  # fmt: skip
@@ -188,6 +188,10 @@ def _needs(s, state):
         elif need.of and there.of != need.of:
             fixes = (Fix(f"Add '{STEPS['spins'].title}' before it", s.id, add="spins"),)
             out.append(Problem("error", f"The field '{need.name}' belongs to '{there.of or 'the voxels'}', and this step needs one orientation for every {need.of}.", s.id, fixes=fixes))  # fmt: skip
+    for name in s.step.arrays:
+        if name in state.fields and state.fields[name].wrapped:
+            fix = Fix(f"Remove '{name}' before it", s.id, add="remove", change=(("field", name),))  # fmt: skip
+            out.append(Problem("error", f"This model cannot read the field '{name}' as the step before has left it, and would stop with an error. It does not need the field, so remove it first.", s.id, fixes=(fix,)))  # fmt: skip
     seen, only = set(), []
     for p in out:  # one step may bring all that is missing
         kinds = {f.add for f in p.fixes}

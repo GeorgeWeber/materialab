@@ -16,6 +16,21 @@ import functools
 from pathlib import Path
 
 
+def is_elsewhere(path):
+    """
+    Whether Windows would ask another computer for this path, as in \\\\host\\share.
+
+    Only looking whether such a file exists already sends the name of the user to that computer.
+    """
+    path = path.strip().replace("/", "\\")
+    return path.startswith(("\\\\", "\\??\\"))
+
+
+def is_plain_name(name):
+    """Whether this is the name of a file without a folder."""
+    return bool(name.strip(" .")) and not any(c in name for c in '/\\:*?"<>|')
+
+
 def _stamp(path):
     try:
         s = Path(path).stat()

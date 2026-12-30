@@ -170,7 +170,7 @@ All of these work with Hot Swap. They work with `SolidificationConditions` too, 
 | Source | Good for | Leaves out |
 |---|---|---|
 | `RosenthalTemperature` | Quick first look at one track | Beam size, latent heat, cooling after a scan, heat from earlier tracks |
-| `FiniteDifferenceTemperature` | Several tracks, a beam with a size, latent heat | Properties that change with temperature, heat lost from the surface |
+| `FiniteDifferenceTemperature` | Several tracks, a beam with a size and a [shape](#beam-shapes), latent heat | Properties that change with temperature, heat lost from the surface |
 | `ConvolutionTemperature` | The same physics as the convolution models | Heat that leaves downward: the bottom of its window (`z_range`) reflects heat, so long runs get too warm |
 | `DirectionalTemperature` | Testing a growth rule against theory: a fixed gradient at a fixed speed | The laser |
 | `FieldTemperature` | A temperature history from another program | |
@@ -180,6 +180,25 @@ its end with the laser off, in which the metal can freeze.
 
 `RosenthalTemperature` and `FieldTemperature` are in `materialite.models`, the others in
 `materialite.hot_swap`.
+
+### Beam shapes
+
+The laser is a round Gaussian by default. `FiniteDifferenceTemperature` and Core Sample's
+`ThermalMap` also take a `beam_shape` in place of the `beam_radius`:
+
+```python
+from materialite.models import BeamShape
+
+flat = BeamShape.flat_top(50e-6)
+ring = BeamShape.ring(inner_radius=30e-6, outer_radius=50e-6)
+ellipse = BeamShape.elliptical(radius_x=60e-6, radius_y=30e-6, angle=45)
+```
+
+`BeamShape.from_file("beam.csv", pixel_size=2e-6)` takes a measured beam, from a table or a
+gray picture. Subtract what the camera shows without the beam with `background`.
+
+`RosenthalTemperature` has a laser without a size, so it cannot have a shape. The beams of
+the convolution models are Gaussian.
 
 ## Models that do it all in one
 

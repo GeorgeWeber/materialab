@@ -2079,7 +2079,43 @@ def test_model_with_a_sharing_distance_obeys_the_laws_of_a_model():
     check_model(model, material, skip=["grid", "time"]).assert_ok()
 
 
-@pytest.mark.parametrize("distance", [-1.0e-7, np.nan, np.inf])
+def test_point_that_two_grains_reach_together_goes_to_the_one_that_covers_it_most():
+    # Two grains side by side with a column between them that cools much later, so
+    # that both have grown over its points when these reach the liquidus. Neither
+    # gets there first, and only the choice between envelopes decides. The left
+    # one is turned about the direction of cooling: it leads, but reaches sideways
+    # with an edge. The right one trails, and reaches sideways with a corner
+    dimensions, spacing = [3, 1, 4], 2.0e-6
+    ids = get_ids(dimensions)
+    x, z = ids[:, 0], ids[:, 2]
+    turned, tilted = rotation("z", 45), rotation("x", 10)
+    seeds = np.nonzero((x != 1) & (z == 0))[0]
+    for part, winner in [(0.0, 0), (1.5, 2)]:
+        crystal, _, _ = grow_grains(
+            dimensions,
+            [spacing] * 3,
+            melted=np.ones(len(ids), dtype=bool),
+            liquidus_time=(z + 40.0 * (x == 1)) * spacing / PULL_SPEED,
+            cooling_rate=np.full(len(ids), 2.0e6 * PULL_SPEED),
+            rotations=np.where((x < 1)[:, None, None], turned, tilted),
+            tip_speed=tip_speed,
+            seeds=seeds,
+            sharing_distance=part * get_trailing_distance(10),
+        )
+        assert_array_equal(x[crystal[x == 1]], winner)
+
+
+@pytest.mark.parametrize("distance", [-1.0e-7, np.nan, np.inf, None, "1e-7"])
 def test_sharing_distance_that_is_not_a_length_is_refused(distance):
-    with pytest.raises(ValueError, match="sharing_distance must be a length"):
+    with pytest.raises(ValueError, match="sharing_distance must be a length in m"):
         SolidificationModel(tip_speed, sharing_distance=distance)
+
+
+def test_warns_of_a_sharing_distance_in_micrometres():
+    material, _ = melted_bar(num_z=20, num_melted=10)
+    with pytest.warns(UserWarning, match="longer than the longest side"):
+        SolidificationModel(tip_speed, sharing_distance=0.3)(material)
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("always")
+        SolidificationModel(tip_speed, sharing_distance=3.0e-7)(material)
+    assert not [w for w in shown if "sharing_distance" in str(w.message)]

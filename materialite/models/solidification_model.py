@@ -31,6 +31,7 @@ References
 import bisect
 import dataclasses
 import warnings
+from numbers import Real
 from typing import NamedTuple
 
 import numpy as np
@@ -239,14 +240,15 @@ class SolidificationModel(Model):
       or the thermal gradient, though the distance by which a grain trails does.
     - It acts where grains grow apart, on who fills the opening. For tilts of 0 and
       30 degrees at 2e6 K/m and 0.05 m/s, where the second trails by 0.63
-      micrometres, the leader widens by 15.3, 15.9 and 15.5 degrees at spacings of
-      2, 1 and 0.5 micrometres without it, and by 8.1, 9.5 and 9.4 with 1.1 times
-      the 0.63. The boundary of grains that grow toward each other moved by less
-      than a degree in the cases tried, with spacings down to a quarter of the
-      distance by which one trails.
+      micrometres, the leader widens by 16.0, 16.2 and 15.4 degrees at spacings of
+      2, 1 and 0.5 micrometres without it, and by 9.4, 9.8 and 9.4 with 1.1 times
+      the 0.63. That is in a sheet of two points, 100 micrometres wide and 150 high,
+      with each grain under half of the width. The boundary of grains that grow
+      toward each other moved by less than a degree in the cases tried, with
+      spacings down to a quarter of the distance by which one trails.
     - Well above the distance by which grains trail, the boundary depends on the
       grid again: with 1.5 times the 0.63 micrometres, the same three spacings give
-      -0.1, 5.4 and 8.8 degrees. So calibrate it at the spacing that is to be used.
+      0.0, 5.1 and 8.9 degrees. So calibrate it at the spacing that is to be used.
     - Without a thermal gradient no grain is ahead, and it changes nothing.
 
     Where two tracks overlap, the liquidus time jumps, and points next to the jump
@@ -427,6 +429,7 @@ class SolidificationModel(Model):
         has_orientations_of_grains = self._has_orientations_of_grains(material)
         self._warn_of_unknown_conditions(material)
         self._warn_of_coarse_grid(material, melted, liquidus_time, cooling_rate)
+        self._warn_of_long_sharing_distance(material)
         grains = np.array(material.extract(self.grain_label))
         rotations = material.extract(self.orientation_label).rotation_matrix
         has_solid = "solid" in material.get_fields()
@@ -631,12 +634,22 @@ class SolidificationModel(Model):
                 "not by how far: see the notes of SolidificationModel."
             )
 
+    def _warn_of_long_sharing_distance(self, material):
+        longest = np.max(np.multiply(material.dimensions, material.spacing))
+        if self.sharing_distance > longest:
+            _warn_every_run(
+                f"The sharing_distance of {self.sharing_distance:.3g} m is longer than "
+                f"the longest side of the Material, {longest:.3g} m, so all grains "
+                "count as level. It is a length in m: 1 micrometre is 1.0e-6."
+            )
+
 
 def _check_sharing_distance(distance):
     # Written so that NaN is refused too
-    if not 0 <= distance < np.inf:
+    if not (isinstance(distance, Real) and 0 <= distance < np.inf):
         raise ValueError(
-            f"sharing_distance must be a length in m of 0 or more, not {distance}."
+            "sharing_distance must be a length in m of 0 or more, or 0 for none, not "
+            f"{distance!r}."
         )
 
 

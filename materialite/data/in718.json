@@ -113,7 +113,7 @@
       "origin": "recommended",
       "source": "valencia2008",
       "where": "Table 9",
-      "note": "At room temperature. Not checked against the printed table. Soffel et al. 2021 quote the same value from Pottlacher et al. (2002). Agazhanov et al. 2019 measured 8170 with an uncertainty of 80, which is the uncertainty here. Wei et al. 2019 and Knapp et al. 2019 use 8100 as an input.",
+      "note": "At room temperature. Not checked against the printed table. Soffel et al. 2021 quote the same value from Pottlacher et al. (2002). Agazhanov et al. 2019 measured 8170 with an uncertainty of 80, which is the uncertainty here. The survey ORNL/TM-9616 (Pawel and Williams 1985) gives 8240 at 293 K. Wei et al. 2019 and Knapp et al. 2019 use 8100 as an input.",
       "sha256": "47793d23a74b88d3e114c8b21ff78f3998b1e5feb88660e89d602b2231ba1874"
     },
     "thermal_conductivity": {
@@ -121,24 +121,24 @@
       "values": [9.94, 11.59, 13.24, 14.91, 16.61, 18.34, 22.72, 23.61, 24.47, 25.32],
       "units": "W/(m K)",
       "valid": [298.0, 1375.0],
-      "relative_uncertainty": 0.1,
+      "relative_uncertainty": 0.12,
       "origin": "measured",
       "source": "agazhanov2019",
       "where": "Table 2",
-      "note": "The authors calculate it from the diffusivity, density and specific heat that they measured, and state an uncertainty of 3 to 5 %. The measurements end near 1375 K, and the range is not extended to the solidus at 1533 K. The row at 1400 K is the authors' own and lies past that end. Precipitates form and dissolve between 800 and 1100 K, where the source has no rows and the line between them is straight. The survey ORNL/TM-9616 (Pawel and Williams 1985) reads 7 to 10 % higher, with 10.9, 12.7 and 14.2 at 300, 400 and 500 K for aged material; the uncertainty of 10 % follows from that. The curve that Ansari Dezfoli et al. 2021 quote from Mills (2002) is 12 % lower at 298 K and 11 % higher at 1400 K.",
+      "note": "The authors calculate it from the diffusivity, density and specific heat that they measured, and state an uncertainty of 3 to 5 %. The measurements end near 1375 K, and the range is not extended to the solidus at 1533 K. The row at 1400 K is the authors' own and lies past that end. The source gives no conductivity between 800 and 1100 K, where the alloy goes through a solid-state phase transformation (760 to 1180 K on heating in the expansion measurements), and the line between them is straight. The row at 1100 K is the authors' own, but it extends their fit for high temperatures (Eq. 10), which starts at 1173 K. Their fits of diffusivity (to 980 K) and specific heat (to 900 K), with a density interpolated between the rows, would give about 21.6 at 900 K, 9 % above the line, and about 23.2 at 980 K, 11 % above. The specific heat there includes heat of the transformation, so these are not used as rows. The uncertainty of 12 % covers them. The survey ORNL/TM-9616 (Pawel and Williams 1985) reads 7 to 10 % higher, with 10.9, 12.7 and 14.2 at 300, 400 and 500 K for aged material. The curve that Ansari Dezfoli et al. 2021 quote from Mills (2002) is 12 % lower at 298 K and 11 % higher at 1400 K.",
       "sha256": "bd7bcf9c0c26992d6d5faa8f6973d8dcd4201dbfc06b00365520c5253b8e6395"
     },
     "specific_heat": {
-      "temperatures": [298.0, 400.0, 500.0, 600.0, 700.0, 800.0, 1100.0, 1200.0, 1300.0, 1400.0],
-      "values": [425.0, 447.0, 468.0, 489.0, 510.0, 531.0, 635.0, 635.0, 635.0, 634.0],
+      "temperatures": [298.0, 400.0, 500.0, 600.0, 700.0, 800.0, 850.0, 900.0, 1070.0, 1100.0, 1200.0, 1300.0, 1400.0],
+      "values": [425.0, 447.0, 468.0, 489.0, 510.0, 531.0, 565.0, 592.0, 635.0, 635.0, 635.0, 635.0, 634.0],
       "units": "J/(kg K)",
       "valid": [298.0, 1361.0],
       "relative_uncertainty": 0.03,
       "origin": "measured",
       "source": "agazhanov2019",
-      "where": "Table 2",
-      "note": "Measured by differential scanning calorimetry, with a stated uncertainty of 2 to 3 %, which is the uncertainty here. The fit of the authors ends at 1361 K, and the range is not extended to the solidus at 1533 K. The row at 1400 K is the authors' own and lies past that end. Precipitates form and dissolve between 800 and 1100 K, where the source has no rows and the line between them is straight. At 900 K the authors' fit gives 592 and the line here 566. The survey ORNL/TM-9616 (Pawel and Williams 1985) reads 2 to 3 % higher, with 436, 456 and 479 at 300, 400 and 500 K, from Brooks et al. (1978). The ASM Handbook chapter (Valencia and Quested 2008) gives 435 at 298 K.",
-      "sha256": "b0fa4fe81f85d15bb479035f888a1cf38daf7d1664f00eaae52bb6525ac8184f"
+      "where": "Table 2, and Eqs. 2 and 3 at 850, 900 and 1070 K",
+      "note": "Measured by differential scanning calorimetry, with a stated uncertainty of 2 to 3 %, which is the uncertainty here. The fit of the authors ends at 1361 K, and the range is not extended to the solidus at 1533 K. The row at 1400 K is the authors' own and lies past that end. The rows of Table 2 are values of the authors' fits (Eqs. 1 and 3), and the rows at 850, 900 and 1070 K are values of their fits too, at the ends of the ranges of Eqs. 2 and 3 and halfway through Eq. 2. The authors give no fit between 900 and 1070 K, where the alloy goes through a solid-state phase transformation, and the line there is straight. The specific heat they measured there is an effective one that includes heat of the transformation, with peaks that differ between heating and cooling. The line leaves those peaks out, and the uncertainty does not cover them. The survey ORNL/TM-9616 (Pawel and Williams 1985) reads 2 to 3 % higher, with 436, 456 and 479 at 300, 400 and 500 K, from Brooks et al. (1978). The ASM Handbook chapter (Valencia and Quested 2008) gives 435 at 298 K.",
+      "sha256": "88859bd3d5b013cf39b1a42b3e8d2344fa5ea53b9e415c90d278a11750c23834"
     },
     "liquid_specific_heat": {
       "value": 720.0,

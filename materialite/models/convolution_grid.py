@@ -20,8 +20,8 @@ from scipy.interpolate import RegularGridInterpolator
 def extend_sideways(material, temperature_label, x_margins, y_margins):
     """Coordinates and temperature on a grid that is wider than the Material.
 
-    Outside of the Material the coordinates go on in a straight line from its last two
-    points. The temperature there is that of the nearest point in the Material.
+    Outside of the Material the coordinates go on with its spacing, also along an axis
+    with one point. The temperature there is that of the nearest point in the Material.
 
     Parameters
     ----------
@@ -51,8 +51,9 @@ def extend_sideways(material, temperature_label, x_margins, y_margins):
         return get_columns(np.stack(columns, axis=-1))
 
     # One line of points is enough for each coordinate
-    x = interpolate(get_grid("x")[:, :, :1], new_x_id, new_y_id[:1])
-    y = interpolate(get_grid("y")[:, :, :1], new_x_id[:1], new_y_id)
+    dx, dy, _ = material.spacing
+    x = get_grid("x")[0, 0, 0] + (new_x_id[:, None, None] - x_id[0]) * dx
+    y = get_grid("y")[0, 0, 0] + (new_y_id[None, :, None] - y_id[0]) * dy
     z = interpolate(get_grid("z"), new_x_id[:1], new_y_id[:1])
     # Extrapolating a hot spot gives values below zero or far too high
     inside_x = np.clip(new_x_id, x_id[0], x_id[-1])

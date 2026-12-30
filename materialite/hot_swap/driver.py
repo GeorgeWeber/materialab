@@ -149,6 +149,9 @@ class Step:
     """
     A piece of time in which the temperature of each point changes linearly.
 
+    The arrays are only good during a call. The driver may change them afterwards, for
+    example where a point appears, so a rule that keeps one must keep a copy.
+
     Attributes
     ----------
     start, end : float
@@ -169,11 +172,6 @@ class Step:
     @property
     def duration(self):
         return self.end - self.start
-
-    def get_temperature(self, points, time):
-        """Temperature of points at a time within the step."""
-        before, after = self.before[points], self.temperature[points]
-        return before + (time - self.start) / self.duration * (after - before)
 
 
 class HotSwap(Model):
@@ -321,6 +319,7 @@ class HotSwap(Model):
         capture_time = xp.full(len(last), np.nan)
         if "capture_time" in material.get_fields():
             capture_time[inside] = xp.asarray(material.extract("capture_time"))
+        no_metal = xp.flatnonzero(~has_metal)
         melted = xp.zeros(len(last), dtype=bool)
         state.capture_time, state.last_grain = capture_time, last
         history = _History(melted, xp.zeros(0, dtype=int), 0)
@@ -328,15 +327,16 @@ class HotSwap(Model):
         old_time, old = None, None
         try:
             for time, given in self.temperature.get_temperatures(material):
-                time, new = float(time), xp.full(len(last), np.nan)
+                time = float(time)
                 given = _to_device(xp, given).reshape(-1)
                 if len(given) != material.num_points:
                     raise ValueError(
                         "The source must give one temperature for each point of the "
                         "Material."
                     )
-                new[inside] = given
-                new[~has_metal] = np.nan
+                new = self._add_rim(state, given)
+                if len(no_metal):
+                    new[no_metal] = np.nan
                 if old is None:
                     for part in parts:
                         part.start(state)
@@ -405,15 +405,20 @@ class HotSwap(Model):
         places = x[:, None, None] * sx + y[None, :, None] * sy + z[None, None, :] * sz
         return places.reshape(-1)
 
+    def _add_rim(self, state, given):
+        """The temperatures of the Material in an array with the rim, which is NaN."""
+        new = state.xp.full([n + 2 * RIM for n in state.dimensions], np.nan)
+        new[RIM:-RIM, RIM:-RIM, RIM:-RIM] = given.reshape(state.dimensions)
+        return new.reshape(-1)
+
     def _cross(self, state, history, whole, parts):
         """Go from one temperature of the source to the next."""
-        xp, start = state.xp, whole.start
+        start = whole.start
         # A point that appears or goes away does so at once
-        whole.before = xp.where(
-            xp.isfinite(whole.before), whole.before, whole.temperature
-        )
-        self._update_presence(state, history, whole.temperature)
-        at_start = whole.before
+        appearing = self._update_presence(state, history, whole.temperature)
+        if len(appearing):
+            whole.before[appearing] = whole.temperature[appearing]
+        at_start, change = whole.before, None
         for _ in range(_MOST_PIECES):
             rest = Step(start, whole.end, at_start, whole.temperature)
             rest.undercooled = self._get_undercooled(history, rest.temperature)
@@ -423,7 +428,10 @@ class HotSwap(Model):
                 return
             end = start + float(longest)
             share = (end - whole.start) / whole.duration
-            at_end = whole.before + share * (whole.temperature - whole.before)
+            if change is None:
+                change = whole.temperature - whole.before
+            at_end = share * change
+            at_end += whole.before
             self._advance(state, history, Step(start, end, at_start, at_end))
             start, at_start = end, at_end
         raise RuntimeError(
@@ -453,7 +461,11 @@ class HotSwap(Model):
         return liquid[temperature[liquid] < self.liquidus_temperature]
 
     def _update_presence(self, state, history, temperature):
-        """Take the grain of points that go away, and give it to those that appear."""
+        """
+        Take the grain of points that go away, and give it to those that appear.
+
+        Returns the points that appear.
+        """
         xp, grain = state.xp, state.grain
         is_there = xp.isfinite(temperature)
         gone = xp.flatnonzero(~is_there & (grain != ABSENT))
@@ -463,6 +475,7 @@ class HotSwap(Model):
         history.liquid = history.liquid[grain[history.liquid] == LIQUID]
         appearing = xp.flatnonzero(is_there & (grain == ABSENT))
         grain[appearing] = state.last_grain[appearing]
+        return appearing
 
     def _melt(self, state, history, temperature):
         """Take the grain of the points that are at or above the liquidus."""

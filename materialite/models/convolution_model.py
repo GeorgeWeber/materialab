@@ -12,18 +12,25 @@
 
 import copy
 import random
-import warnings
 
 import matplotlib.pyplot as plt
 import numba
 import numpy as np
-import scipy
 from tqdm import trange
 
 from materialite import Material
 from materialite.models import Model
+from materialite.models.convolution_checks import (
+    check_path_is_on_the_cpu,
+    check_voxels_are_cubic,
+    warn_if_time_step_is_long,
+    warn_if_z_range_is_shallow,
+)
 from materialite.models.convolution_grid import extend_sideways
-from materialite.models.discrete_gaussian import discrete_gaussian_weights
+from materialite.models.discrete_gaussian import (
+    discrete_gaussian_weights,
+    smooth_window,
+)
 from materialite.models.memory import forget
 
 
@@ -67,6 +74,14 @@ class ConvolutionModel(Model):
       temperature is not affected. A warning is issued above a third; a shorter
       step along the path (``laser_step_voxel_fraction`` of the LaserBeam)
       brings the peak down.
+
+    The last digits of a temperature are not the same on every machine or in every
+    version. A result that turns on them can change with them: the phase of a point that
+    is exactly at the melting temperature, or the grain of a point in a grain model that
+    settles ties by the last digit. With the ``SolidificationModel``, up to about a
+    fifth of the melted points of a run went to another grain, while grain counts and
+    the mean undercooling hardly moved. Compare such runs by averages, not point by
+    point.
     """
 
     def __init__(
@@ -115,6 +130,8 @@ class ConvolutionModel(Model):
         self.adjust_xy_extra_voxels = adjust_xy_extra_voxels
         self.z_range = int(z_range)
         self.progress_bar = progress_bar
+        # The memory that _conduct writes to, the same at every step
+        self._conducted = np.empty(0)
 
     def run(self, material, laser, temperature_label):
         laser = laser._with_time_steps(material)
@@ -152,12 +169,8 @@ class ConvolutionModel(Model):
 
     def _initiate_temperature_simulation(self, material, laser, temperature_label):
         # The model uses the x spacing for all three directions
-        spacing = np.asarray(material.spacing, dtype=float)
-        if not np.allclose(spacing, spacing[0], rtol=1e-9, atol=0.0):
-            raise ValueError(
-                f"The voxel spacing is {spacing.tolist()}, but this model needs cubic "
-                "voxels. Use a Material with the same spacing in x, y and z."
-            )
+        check_voxels_are_cubic(material)
+        check_path_is_on_the_cpu(laser)
 
         if self.auto_assign_fields:
             material = material.create_uniform_field(
@@ -180,12 +193,15 @@ class ConvolutionModel(Model):
         )
         self._phase = Field(self.domain, phase_temp)
         self._has_melted = False
+        self._conducted = np.empty(0)  # not that of an earlier run or of a copy
 
         self.dx = material.spacing[0]
         self.origin = material.origin
         self.voxel_volume = np.prod(material.spacing)
-        self._warn_if_z_range_is_shallow(material, laser)
-        self._warn_if_time_step_is_long(laser)
+        warn_if_z_range_is_shallow(
+            material, laser, self.z_range, self.thermal_diffusivity
+        )
+        warn_if_time_step_is_long(laser, self.thermal_diffusivity)
 
         self.time = 0.0
         self.previous_time = 0.0
@@ -275,7 +291,12 @@ class ConvolutionModel(Model):
         return None
 
     def _conduct(self, temperature):
-        """The temperature after conducting heat for the time step self.dt."""
+        """The temperature after conducting heat for the time step self.dt.
+
+        The result is always in the same array, which the next call writes to. Copy it
+        to keep it, and never pass it back in: _conduct(_conduct(temperature)) would
+        read its input while writing over it, and give a wrong result with no error.
+        """
         # The discrete Gaussian has the right variance at any time step, where a
         # sampled Gaussian spreads too little under about one voxel
         variance = (
@@ -284,37 +305,28 @@ class ConvolutionModel(Model):
         weights = discrete_gaussian_weights(variance)
         # The sides are held at the initial temperature; the top and the bottom
         # of the window reflect heat
-        for axis, mode in enumerate(["constant", "constant", "reflect"]):
-            temperature = scipy.ndimage.correlate1d(
-                temperature,
-                weights,
-                axis=axis,
-                mode=mode,
-                cval=self.initial_temperature,
-            )
-        return temperature
+        if self._conducted.shape != temperature.shape:
+            self._conducted = np.empty(temperature.shape)
+        return smooth_window(
+            temperature, weights, self.initial_temperature, out=self._conducted
+        )
+
+    def _get_beam_heating(self, laser):
+        """The rise in temperature that the beam gives in the time step self.dt."""
+        if not laser.get_power() > 0.0001:
+            return 0.0
+        heating = laser.heat_input(
+            self._x.sub_set, self._y.sub_set, self._z.sub_set, self.voxel_volume
+        )
+        heating *= self.dt / self.volumetric_specific_heat * self.power_absorptivity
+        return heating
 
     def _take_temperature_time_step(self, laser):
 
         if self.dt != 0:
-            if laser.get_power() > 0.0001:
-                dtemp_beam = (
-                    self.dt
-                    / self.volumetric_specific_heat
-                    * self.power_absorptivity
-                    * laser.heat_input(
-                        self._x.sub_set,
-                        self._y.sub_set,
-                        self._z.sub_set,
-                        self.voxel_volume,
-                    )
-                )
-            else:
-                dtemp_beam = 0.0
-
-            dtemp_diffusion = self._conduct(self._temperature.sub_set)
-
-            self._temperature.sub_set[:, :, :] = dtemp_beam + dtemp_diffusion
+            temperature = self._conduct(self._temperature.sub_set)
+            temperature += self._get_beam_heating(laser)
+            self._temperature.sub_set[:, :, :] = temperature
 
         self._phase.sub_set[:, :, :] = self._update_phase_field(
             self._temperature.sub_set[:, :, :], self.melt_temperature
@@ -325,27 +337,12 @@ class ConvolutionModel(Model):
     def _take_enthalpy_time_step(self, laser):
 
         if self.dt != 0:
-            if laser.get_power() > 0.0001:
-                dtemp_beam = (
-                    self.dt
-                    / self.volumetric_specific_heat
-                    * self.power_absorptivity
-                    * laser.heat_input(
-                        self._x.sub_set,
-                        self._y.sub_set,
-                        self._z.sub_set,
-                        self.voxel_volume,
-                    )
-                )
-            else:
-                dtemp_beam = 0.0
+            dtemp = self._conduct(self._temperature.sub_set)
+            dtemp -= self._temperature.sub_set
+            dtemp += self._get_beam_heating(laser)
+            dtemp *= self.volumetric_specific_heat
 
-            dtemp_diffusion = self._conduct(self._temperature.sub_set)
-            dtemp_diffusion = dtemp_diffusion - self._temperature.sub_set
-
-            dtemp = dtemp_beam + dtemp_diffusion
-
-            self._enthalpy.sub_set[:, :, :] += dtemp * self.volumetric_specific_heat
+            self._enthalpy.sub_set[:, :, :] += dtemp
             self._temperature.sub_set[:, :, :] = np.interp(
                 self._enthalpy.sub_set[:, :, :], self.enth_interp, self.temp_interp
             )
@@ -455,109 +452,6 @@ class ConvolutionModel(Model):
             self._enthalpy._update_sub_set()
 
         return None
-
-    def _warn_if_z_range_is_shallow(self, material, laser):
-        dx = material.spacing[0]
-        # The window is the z_range voxels below the current layer, cut off at the
-        # top and at the bottom of the material. Use the highest layer in the path.
-        top_layer = int(np.round((np.max(laser.z_pos) - material.origin[2]) / dx))
-        if self.z_range >= top_layer:
-            return None  # the window reaches the bottom of the material
-
-        # A layer above the material leaves that much less of the window inside it
-        voxels_above = max(top_layer - material.dimensions[2], 0)
-        window_depth = max(self.z_range - voxels_above, 0) * dx
-        beam_diameter = 2 * max(laser.beam_x_radius, laser.beam_y_radius)
-        transit_time = beam_diameter / _scan_speed(laser)
-        required_depth = 2 * np.sqrt(4 * self.thermal_diffusivity * transit_time)
-
-        if window_depth < required_depth:
-            suggested = int(np.ceil(required_depth / dx)) + voxels_above
-            suggested = min(suggested, top_layer)
-            warnings.warn(
-                f"z_range={self.z_range} voxels gives a thermal window "
-                f"{window_depth * 1e6:.0f} um deep, but heat penetrates about "
-                f"{required_depth * 1e6:.0f} um while the beam passes. The window "
-                "bottom reflects heat, so the melt pool will run hot. "
-                f"Use z_range >= {suggested}.",
-                UserWarning,
-            )
-        return None
-
-    def _warn_if_time_step_is_long(self, laser):
-        # The heat of a time step is put in at its end, with the shape of the
-        # beam, and has not spread when the temperature is read. Conduction
-        # spreads heat by sqrt(2 * diffusivity * dt) in a step. Where that is
-        # not small beside the beam, the peak under the beam reads high
-        time_step = _beam_on_time_step(laser)
-        if time_step is None:
-            return None
-        spread = np.sqrt(2 * self.thermal_diffusivity * time_step)
-        radius = min(laser.beam_x_radius, laser.beam_y_radius)
-        if spread > radius / 3:
-            # Rounded down, so that the time step it names does not warn
-            suggested = _round_down(radius**2 / (18 * self.thermal_diffusivity), 3)
-            fraction = _round_down(suggested * _scan_speed(laser) / laser.dx, 2)
-            warnings.warn(
-                f"Heat spreads {spread * 1e6:.3g} um in one time step of "
-                f"{time_step * 1e6:.3g} us, which is more than a third of the beam "
-                f"radius of {radius * 1e6:.3g} um. The heat of a step is put in at "
-                "its end, so the peak temperature under the beam will read more "
-                "than about a quarter too high (three times too high when the "
-                "spread equals the radius). Away from the beam the temperature is "
-                f"not affected. Use a time step of {suggested * 1e6:.3g} us or less "
-                "along the path. For a path built by LaserBeam at this speed that "
-                f"is a laser_step_voxel_fraction of {fraction:.2g} or less.",
-                UserWarning,
-            )
-        return None
-
-
-def _round_down(value, digits):
-    """The value rounded down to that many significant digits."""
-    if not value > 0:
-        return value
-    digit = 10.0 ** (np.floor(np.log10(value)) - digits + 1)
-    return np.floor(value / digit) * digit
-
-
-def _beam_on_time_step(laser):
-    """A time step that 9 in 10 of the steps with the beam on do not exceed [s].
-
-    None for a path on which the beam is never on.
-    """
-    duration = np.diff(np.asarray(laser.time))
-    beam_on = (np.asarray(laser.beam_power)[1:] > 0) & (duration > 0)
-    if not np.any(beam_on):
-        return None
-    # Not the mean, which a few long waits would raise, and not the median,
-    # which would miss a path where a fifth of the steps are long
-    return float(np.percentile(duration[beam_on], 90))
-
-
-def _scan_speed(laser):
-    """The speed of the beam along its path while it is on [m/s].
-
-    Taken from the path itself, because an imported path need not move at the
-    laser_velocity the LaserBeam was made with.
-    """
-    x, y, time, power = (
-        np.asarray(values)
-        for values in (laser.x_pos, laser.y_pos, laser.time, laser.beam_power)
-    )
-    distance = np.hypot(np.diff(x), np.diff(y))
-    duration = np.diff(time)
-    # The steps that end with the beam on, also those where it stays in place
-    beam_on = (power[1:] > 0) & (duration > 0)
-    if not np.any(beam_on) or distance[beam_on].sum() == 0:
-        return laser.laser_velocity
-    # The usual speed of a step. Jumps between scan lines do not move it
-    speed = float(np.median(distance[beam_on] / duration[beam_on]))
-    if speed == 0:
-        # The beam mostly stays in place and hops on: take its speed overall
-        speed = float(distance[beam_on].sum() / duration[beam_on].sum())
-    return speed
-
 
 class Domain:
     def __init__(self, material, laser, xy_radii_multi, xy_extra_voxels):
@@ -1017,18 +911,17 @@ class LaserBeam:
             + (z - self.z_pos[self.time_step]) ** 2
         )
 
-    def _gaussian_beam(self, x, y, z):
+    def _get_beam_profiles(self, x, y, z):
+        """The shape of the beam along each axis. Their product is the whole beam."""
         # x, y and z are a regular 3D grid: x changes only along the first axis, y
-        # along the second and z along the third. Each term is worked out along
-        # its own axis and the sum fills the grid, which takes far fewer passes
-        # over the grid than working out every term at every point
+        # along the second and z along the third, so one line of each is enough
         x_offset = x[:, :1, :1] - self.x_pos[self.time_step]
         y_offset = y[:1, :, :1] - self.y_pos[self.time_step]
         z_offset = z[:1, :1, :] - self.z_pos[self.time_step]
-        return np.exp(
-            -2 * x_offset**2 / self.beam_x_radius**2
-            + -2 * y_offset**2 / self.beam_y_radius**2
-            + -2 * z_offset**2 / self.beam_z_radius**2
+        return (
+            np.exp(-2 * x_offset**2 / self.beam_x_radius**2),
+            np.exp(-2 * y_offset**2 / self.beam_y_radius**2),
+            np.exp(-2 * z_offset**2 / self.beam_z_radius**2),
         )
 
     def heat_input(self, x, y, z, voxel_volume=None):
@@ -1044,13 +937,15 @@ class LaserBeam:
         # spacing the laser was built with is only right for that grid.
         if voxel_volume is None:
             voxel_volume = self.dx**3
-        q_beam = self.goldak_prefactor * self._gaussian_beam(x, y, z)
-        normalization_coeff = np.sum(q_beam * voxel_volume)
-        if normalization_coeff == 0:
-            q_beam = 0
-        else:
-            q_beam = q_beam * self.beam_power[self.time_step] / normalization_coeff
-        return q_beam
+        along_x, along_y, along_z = self._get_beam_profiles(x, y, z)
+        in_x, in_y, in_z = along_x.sum(), along_y.sum(), along_z.sum()
+        if in_x * in_y * in_z == 0:
+            return 0  # the beam is too far away
+        # The sum of a product of profiles is the product of their sums. Each profile
+        # is divided by its own, which stays finite for a beam that is far away
+        power_density = self.beam_power[self.time_step] / voxel_volume
+        along_yz = (along_y / in_y) * (along_z / in_z)
+        return power_density * (along_x / in_x) * along_yz
 
     def plot_1d_beam_shape(self, direction="x"):
         if direction == "x":

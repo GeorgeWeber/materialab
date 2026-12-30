@@ -171,12 +171,11 @@ def _step(app):
         html.P("{{ s.purpose }}", classes="purpose")
         html.P("{{ s.note }}", v_if="s.note", classes="purpose note")
         with html.Div(v_for="p in s.problems", key="p.index", classes=("['problem', p.level]",)):  # fmt: skip
-            icon(("p.level == 'error' ? 'mdi-alert-circle' : p.level == 'warning' ? 'mdi-alert' : 'mdi-information-outline'",))  # fmt: skip
+            _problem_icon()
             with html.Div():
                 html.Span("{{ p.text }}")
                 with html.Div(v_if="p.fixes.length", classes="fixes"):
-                    with html.Button(v_for="(f, n) in p.fixes", key="n", classes="b small", type="button", click=(app.apply_fix, "[p.index, n]")):  # fmt: skip
-                        html.Span("{{ f }}")
+                    _fixes(app)
         with html.Div(v_for="r in s.basic", key="r.name"):
             _setting(app)
         with html.Details(v_if="s.more_count", raw_attrs=raw(open="s.more_wrong || undefined")):  # fmt: skip
@@ -191,6 +190,15 @@ def _step(app):
             tool("mdi-content-copy", "Copy this step", (app.copy_step, "[s.id]"), disabled=("s.starts",))  # fmt: skip
             tool("mdi-delete-outline", "Remove this step", (app.remove_step, "[s.id]"))
             html.Span("{{ s.makes }}", v_if="s.makes", classes="makes")
+
+
+def _problem_icon():
+    icon(("p.level == 'error' ? 'mdi-alert-circle' : p.level == 'warning' ? 'mdi-alert' : 'mdi-information-outline'",))  # fmt: skip
+
+
+def _fixes(app):
+    with html.Button(v_for="(f, n) in p.fixes", key="n", classes="b small", type="button", click=(app.apply_fix, "[p.index, n]")):  # fmt: skip
+        html.Span("{{ f }}")
 
 
 def _setting(app):
@@ -444,12 +452,11 @@ def _dialogs(app):
         with html.Div(classes="scroll"):
             html.P("Nothing is wrong. Press Run.", v_if="!problems.length")
             with html.Div(v_for="p in problems", key="p.index", classes=("['problem', p.level]",)):  # fmt: skip
-                icon(("p.level == 'error' ? 'mdi-alert-circle' : p.level == 'warning' ? 'mdi-alert' : 'mdi-information-outline'",))  # fmt: skip
+                _problem_icon()
                 with html.Div():
                     html.Span("{{ p.where ? p.where + ': ' : '' }}{{ p.text }}")
                     with html.Div(classes="fixes"):
-                        with html.Button(v_for="(f, n) in p.fixes", key="n", classes="b small", type="button", click=(app.apply_fix, "[p.index, n]")):  # fmt: skip
-                            html.Span("{{ f }}")
+                        _fixes(app)
                         with html.Button(v_if="p.step", classes="b small flat", type="button", click=(app.go_to, "[p.step]")):  # fmt: skip
                             html.Span("Go to the step", click="dialog = ''")
     with _dialog("script", "This recipe as a Python script", 860):

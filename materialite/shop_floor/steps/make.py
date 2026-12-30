@@ -15,9 +15,11 @@ from materialite.util import camel_to_snake
 
 from ..files import dream3d_contents, evpfft_shape, guess, spparks_shape
 from ..registry import Field, Setting, Shape, Step, register
+from ..units import convert
 
 GRAIN = Field("grain", "", "grain number", "label")
 MATERIAL = "materialite.material:Material"
+AXES = (("x", "x"), ("y", "y"), ("z", "z"))
 
 
 def orientation(of=""):
@@ -59,7 +61,7 @@ register(
 
 def _to_metres(w, material, unit):
     """Files give lengths in a unit of their own; the models want metres."""
-    factor = {"um": 1e-6, "mm": 1e-3, "m": 1.0}[unit]
+    factor = convert(1.0, unit, "m")
     if factor != 1.0:
         material = w.let(
             "material",
@@ -120,9 +122,7 @@ def _dream3d_shape(s, before):
     if size is None:
         return None
     cubic = max(spacing) - min(spacing) <= 1e-6 * max(spacing)
-    return Shape(
-        size, spacing[0] * {"um": 1e-6, "mm": 1e-3, "m": 1.0}[s["length"]], cubic
-    )
+    return Shape(size, spacing[0] * convert(1.0, s["length"], "m"), cubic)
 
 
 register(

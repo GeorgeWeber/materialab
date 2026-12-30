@@ -173,6 +173,45 @@ def test_each_warning_of_the_model_shows_once_with_its_largest_numbers():
     assert f"{len(sizes)} times" in messages[0]
 
 
+class Failing:
+    """Melts and freezes a block, and then has no more temperatures to give."""
+
+    def get_temperatures(self, material):
+        hot = np.where(material.extract("x_id") < 4, 1700.0, 1400.0)
+        yield 0.0, hot + 5 * material.extract("z_id")
+        yield 1e-3, np.full(material.num_points, 1400.0)
+        raise RuntimeError("the source broke")
+
+
+def test_the_warnings_of_the_model_show_also_if_the_source_fails():
+    simulate = HotSwap(Failing(), LIQUIDUS, automaton())
+    with pytest.warns(UserWarning, match="A grain tilted") as caught:
+        with pytest.raises(RuntimeError, match="the source broke"):
+            simulate(grains([8, 8, 8], 10))
+    assert len(caught) == 1
+
+
+def test_the_warnings_of_the_model_show_also_if_it_fails_itself():
+    calls = []
+
+    def speed(undercooling):
+        calls.append(1)
+        warnings.warn("The law has a limit.")
+        if len(calls) > 3:
+            raise RuntimeError("the law broke")
+        return tip_speed(undercooling)
+
+    material = grains([8, 8, 8], 10)
+    hot = np.where(material.extract("x_id") < 4, 1700.0, 1400.0)
+    source = recorded([0, 1e-3], hot, 1400.0)
+    simulate = HotSwap(
+        source, LIQUIDUS, AutomatonSolidification(SolidificationModel(speed))
+    )
+    with pytest.warns(UserWarning, match="has a limit. .The model said this 4 times"):
+        with pytest.raises(RuntimeError, match="the law broke"):
+            simulate(material)
+
+
 def test_liquid_that_no_grain_reaches_keeps_its_grain():
     material = grains([8, 8, 8], 10)
     # An island in powder

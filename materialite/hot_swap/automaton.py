@@ -49,8 +49,8 @@ class AutomatonSolidification(Rule):
     - A growth can end later than the time at which it is run, so a ``capture_time`` can
       be later than the last time of the source.
     - The model runs on the CPU, also with ``device="gpu"``. The melt is then copied
-      each time that it runs. Its warnings are shown at the end: each kind once, with
-      how often it came and the largest numbers.
+      each time that it runs. Its warnings are shown when ``HotSwap`` ends, also with
+      an error: each kind once, with how often it came and the largest numbers.
     - Where a powder point, with a ``solid`` of 0, gets hot, it stays powder. No part of
       Hot Swap melts it. ``SolidificationModel`` does, and sets ``solid`` to 1.
     - Boundaries depend on the grid, and nucleation has limits of its own: see
@@ -85,13 +85,13 @@ class AutomatonSolidification(Rule):
 
     def __init__(self, model):
         self.model = model
+        self._warnings = {}
 
     def start(self, state):
         xp = state.xp
         self._liquidus_time = xp.full(len(state.grain), np.nan)
         self._cooling_rate = xp.full(len(state.grain), np.nan)
         self._has_new = False
-        self._warnings = {}
 
     def advance(self, state, step):
         xp, liquidus = state.xp, state.liquidus_temperature
@@ -125,11 +125,15 @@ class AutomatonSolidification(Rule):
     def finish(self, state):
         if self._has_new:
             self._grow(state)
-        self._show_warnings()
 
-    def _show_warnings(self):
-        """Each kind once, as the runs of the model say the same with other numbers."""
-        for alike in self._warnings.values():
+    def close(self):
+        """
+        Show the warnings of the model, each kind once.
+
+        The runs of the model often say the same with other numbers.
+        """
+        gathered, self._warnings = self._warnings, {}
+        for alike in gathered.values():
             worst = max(alike, key=_get_numbers)
             message = str(worst.message)
             if len(alike) > 1:
@@ -185,10 +189,12 @@ class AutomatonSolidification(Rule):
             model.seed = int(state.rng.integers(2**32))
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            new = model(material)
-        for warning in caught:
-            kind = warning.category, _NUMBER.sub("", str(warning.message))
-            self._warnings.setdefault(kind, []).append(warning)
+            try:
+                new = model(material)
+            finally:
+                for warning in caught:
+                    kind = warning.category, _NUMBER.sub("", str(warning.message))
+                    self._warnings.setdefault(kind, []).append(warning)
 
         grown = np.asarray(new.extract("grain"))
         capture_time = np.asarray(new.extract("capture_time"))

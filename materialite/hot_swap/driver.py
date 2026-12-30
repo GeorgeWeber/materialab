@@ -65,6 +65,14 @@ class Rule:
         only give grains to points that have cooled below the liquidus.
         """
 
+    def close(self):
+        """
+        Say what is left to say, and let go of what is not needed any more.
+
+        The driver always calls this at the end, also when a run stops with an error,
+        which can be before ``start``.
+        """
+
 
 @dataclass
 class State:
@@ -318,30 +326,34 @@ class HotSwap(Model):
         history = _History(melted, xp.zeros(0, dtype=int), 0)
 
         old_time, old = None, None
-        for time, given in self.temperature.get_temperatures(material):
-            time, new = float(time), xp.full(len(last), np.nan)
-            given = _to_device(xp, given).reshape(-1)
-            if len(given) != material.num_points:
-                raise ValueError(
-                    "The source must give one temperature for each point of the "
-                    "Material."
-                )
-            new[inside] = given
-            new[~has_metal] = np.nan
+        try:
+            for time, given in self.temperature.get_temperatures(material):
+                time, new = float(time), xp.full(len(last), np.nan)
+                given = _to_device(xp, given).reshape(-1)
+                if len(given) != material.num_points:
+                    raise ValueError(
+                        "The source must give one temperature for each point of the "
+                        "Material."
+                    )
+                new[inside] = given
+                new[~has_metal] = np.nan
+                if old is None:
+                    for part in parts:
+                        part.start(state)
+                elif time < old_time:
+                    raise ValueError("The times of the source must not decrease.")
+                if old is not None and time > old_time:
+                    self._cross(state, history, Step(old_time, time, old, new), parts)
+                else:
+                    self._jump(state, history, old, new)
+                old_time, old = time, new
             if old is None:
-                for part in parts:
-                    part.start(state)
-            elif time < old_time:
-                raise ValueError("The times of the source must not decrease.")
-            if old is not None and time > old_time:
-                self._cross(state, history, Step(old_time, time, old, new), parts)
-            else:
-                self._jump(state, history, old, new)
-            old_time, old = time, new
-        if old is None:
-            raise ValueError("The source gave no temperatures.")
-        for part in parts:
-            part.finish(state)
+                raise ValueError("The source gave no temperatures.")
+            for part in parts:
+                part.finish(state)
+        finally:
+            for part in parts:
+                part.close()
         self._note_captures(state, history, history.liquid, old_time)
         return self._finish(material, state, history, inside, numbers)
 

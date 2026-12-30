@@ -146,8 +146,6 @@ def _classes(path):
 
 
 def _exported(path):
-    if path.name != "__init__.py":
-        return set()
     names = set()
     for node in ast.parse(path.read_text(encoding="utf-8")).body:
         if isinstance(node, ast.ImportFrom) and node.level:

@@ -12,8 +12,8 @@
 """Core Sample as steps: the shape of a part, and the conditions in which it solidified."""
 
 from ..registry import Field, Number, Setting, Shape, Step, register
+from ..units import convert
 
-UNITS = {"mm": 1e-3, "um": 1e-6, "m": 1.0}
 SOLID = Field("solid", "", "1 metal, 0 powder", "label")
 FROM_SHEET = "That of IN718 near 1400 K, from its property sheet."
 
@@ -24,7 +24,8 @@ def _part(w, s):
     spacing = [s.voxel, s.voxel, s.layer]
     if s.shape == "file":
         read_shape = w.use("materialite.core_sample", "read_shape")
-        w.let("material", read_shape(s.file, spacing=spacing, scale=UNITS[s.length]))
+        scale = convert(1.0, s.length, "m")
+        w.let("material", read_shape(s.file, spacing=spacing, scale=scale))
         return
     Material = w.use("materialite", "Material")
     count = _count(s._shown)

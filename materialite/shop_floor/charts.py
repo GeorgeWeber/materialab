@@ -47,10 +47,10 @@ def curve(series, width=268, height=210, title=""):
     big = width > 400
     size, left, top, bottom = (13, 66, 14, 48) if big else (11, 52, 10, 38)
     right = 14
-    xs = nice(min(min(s["x"]) for s in series), max(max(s["x"]) for s in series), 6 if big else 4)  # fmt: skip
-    ys = nice(min(0.0, min(min(s["y"]) for s in series)), max(max(s["y"]) for s in series), 6 if big else 4)  # fmt: skip
-    if min(min(s["y"]) for s in series) > 0.5 * max(max(s["y"]) for s in series):
-        ys = nice(min(min(s["y"]) for s in series), max(max(s["y"]) for s in series), 5)
+    count = 6 if big else 4
+    xs = nice(min(min(s["x"]) for s in series), max(max(s["x"]) for s in series), count)
+    low, high = min(min(s["y"]) for s in series), max(max(s["y"]) for s in series)
+    ys = nice(low, high, 5) if low > 0.5 * high else nice(min(0.0, low), high, count)
     w, h = width - left - right, height - top - bottom
 
     def px(v):

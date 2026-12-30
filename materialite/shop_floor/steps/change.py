@@ -12,9 +12,10 @@
 """Steps that add fields to a material, cut it or write it to a file."""
 
 from .. import units
+from ..bridge import COORDINATES
 from ..registry import Field, Need, Setting, Shape, Step, register
 from ..units import convert
-from .make import GRAIN, MATERIAL, orientation
+from .make import AXES, GRAIN, MATERIAL, orientation
 
 SEED = Setting("seed", "Seed", "Start of the random numbers. The same seed gives the same result; another one gives another sample.",
                kind="integer", default=1, low=0, high=2**31 - 1)  # fmt: skip
@@ -171,7 +172,7 @@ register(
 def _bad_name(name, setting):
     if not name.isidentifier():
         return [("error", setting, "Use letters, digits and _ only, and start with a letter.")]  # fmt: skip
-    if name in ("x", "y", "z", "x_id", "y_id", "z_id"):
+    if name in COORDINATES:
         return [("error", setting, f"'{name}' is a coordinate of the voxels. Choose another name.")]  # fmt: skip
     return []
 
@@ -341,7 +342,7 @@ register(
         covers=("add_ipf_colors_field",),
         targets={"add": "materialite.get_ipf_colors:add_ipf_colors_field"},
         settings=(
-            Setting("direction", "Colour by the crystal direction along", kind="choice", feeds="add.direction", default="z", choices=(("x", "x"), ("y", "y"), ("z", "z"))),
+            Setting("direction", "Colour by the crystal direction along", kind="choice", feeds="add.direction", default="z", choices=AXES),
             Setting("cell", "Crystal", kind="choice", arg="add.unit_cell", choices=(("cubic", "cubic"), ("hcp", "hexagonal"))),
         ),  # fmt: skip
         needs=lambda s: [Need("orientation", "the colours stand for crystal orientations")],  # fmt: skip

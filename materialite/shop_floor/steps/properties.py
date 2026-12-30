@@ -12,15 +12,16 @@
 """Models that go from a grain structure to stress and strain."""
 
 import re
+from dataclasses import replace
 
 from ..registry import Curve, Field, Need, Number, Setting, Step, register
+from .make import AXES
 
 FFT = "materialite.models.small_strain_fft"
 STRESS, STRAIN = Field("stress", "MPa", "stress"), Field("strain", "", "strain")
 EXAMPLE = (
     "Example value of the notebook on constitutive models; use that of your metal."
 )
-AXES = (("x", "x"), ("y", "y"), ("z", "z"))
 CUBIC = (
     Setting("C11", "Elastic constant C11", EXAMPLE, unit="GPa", into="MPa", arg="stiffness.C11", default=243.3, low=1e-6, group="Metal", advanced=True, when=("behaviour", ("crystal", "elastic"))),
     Setting("C12", "Elastic constant C12", EXAMPLE, unit="GPa", into="MPa", arg="stiffness.C12", default=156.7, low=0.0, group="Metal", advanced=True, when=("behaviour", ("crystal", "elastic"))),
@@ -216,7 +217,7 @@ register(
         settings=(
             Setting("direction", "Strain along", kind="choice", feeds="model.applied_strain", default="z", choices=AXES),
             Setting("strain", "Strain", "Without a change of volume: the other two directions get minus half of it.", unit="%", feeds="model.applied_strain", default=0.1, low=1e-9, high=100.0),
-        ) + tuple(Setting(c.name, c.label, c.help, unit=c.unit, into=c.into, arg=c.arg, default=c.default, low=c.low, group=c.group) for c in CUBIC),  # fmt: skip
+        ) + tuple(replace(c, advanced=False, when=None) for c in CUBIC),  # fmt: skip
         needs=lambda s: [Need("orientation", "stiffness depends on it")],
         makes=lambda s: [STRESS],
         build=_decoupled,

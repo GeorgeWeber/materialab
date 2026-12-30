@@ -21,6 +21,8 @@ from .make import GRAIN
 TEMPERATURE = Field(
     "temperature", "K", "temperature at the end of the run, after cooling"
 )
+PHASE = Field("phase", "", "0 solid, 1 melting, 2 liquid, above: vapour", "label")
+MODEL_SEED = replace(SEED, arg="model.seed")
 
 # ------------------------------------------------------------------------------------ grain growth
 
@@ -58,7 +60,7 @@ register(
             Setting("only_neighbours", "Try only grains next to the voxel", "Off: any grain number is tried, which is much slower.", kind="switch", arg="model.only_neighbors", advanced=True),
             Setting("largest", "Grain numbers to try", "Only if grains that are not next to the voxel are tried: 0 up to this minus 1.", kind="integer", arg="model.max_grain_id", low=1, advanced=True, when=("only_neighbours", False)),
             Setting("record", "Record the energy every", "Attempts between two points of the curve; 0 for no curve.", kind="integer", arg="model.record_frequency", low=0, advanced=True),
-            Setting("seed", SEED.label, SEED.help, kind="integer", arg="model.seed", default=1, low=0, high=2**31 - 1),
+            MODEL_SEED,
         ),  # fmt: skip
         needs=lambda s: [Need(s["grains"], "it holds the grains that grow")],
         makes=lambda s: [Field(s["grains"], "", "grain number", "label"), Field("mobility", "", "chance that a flip is tried; 1 everywhere unless given"),
@@ -241,12 +243,12 @@ register(
         gpu=lambda s: True,
         note="A spin is an orientation, not a grain number. Spin 0 means liquid.",
         settings=laser_settings(MICRO) + GROWTH
-        + (Setting("seed", SEED.label, SEED.help, kind="integer", arg="model.seed", default=1, low=0, high=2**31 - 1),),  # fmt: skip
+        + (MODEL_SEED,),  # fmt: skip
         needs=lambda s: [Need("spin", "it holds the orientation of the metal before the laser"), Need("orientation", "the spins point into this list", "spin")],  # fmt: skip
         makes=lambda s: [
             SPIN,
             TEMPERATURE,
-            Field("phase", "", "0 solid, 1 melting, 2 liquid, above: vapour", "label"),
+            PHASE,
         ]
         + ([Field("grain_origin", "", "0: grain was there before; above: number of the new grain", "label")] if s["sites"] > 0 else []),  # fmt: skip
         look=look_at_laser,
@@ -310,7 +312,7 @@ register(
             ),
         )
         + laser_settings(HEAT["cpu"]),  # fmt: skip
-        makes=lambda s: [TEMPERATURE, Field("phase", "", "0 solid, 1 melting, 2 liquid, above: vapour", "label")],  # fmt: skip
+        makes=lambda s: [TEMPERATURE, PHASE],  # fmt: skip
         look=look_at_laser,
         memory=lambda s, points: 200 * points * 2.5,
         results=lambda s: (Number("hottest", "Hottest voxel", "K"), Number("time", "Time since the start", "ms")),  # fmt: skip

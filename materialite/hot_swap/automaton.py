@@ -1,0 +1,153 @@
+# Copyright 2026 Brodan Richter
+#
+# Licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+"""The cellular automaton of ``SolidificationModel`` as a rule of Hot Swap."""
+
+import copy
+
+import numpy as np
+from materialite.hot_swap.driver import LIQUID, RIM, Rule, to_host
+from materialite.material import Material
+from materialite.tensor import Orientation
+
+
+class AutomatonSolidification(Rule):
+    """
+    Let grains grow along their <100> directions, with ``SolidificationModel``.
+
+    The model grows a melt from when each point cooled through the liquidus and how
+    fast, and wants to know that for all of the melt before it starts. So this rule
+    writes both down as the metal cools, and lets the model run when no liquid is above
+    the liquidus any more. In a build whose melt pool never vanishes, it also runs
+    just before a point melts again that has cooled but not been grown yet.
+
+    Parameters
+    ----------
+    model : SolidificationModel
+        The model with its growth law, and with nucleation if it has a
+        ``site_density``. Its labels, its ``seed`` and a field ``luck`` are not used:
+        the labels and the random numbers are those of ``HotSwap``.
+
+    Notes
+    -----
+    - After a point has cooled through the liquidus, the model takes its cooling rate
+      as constant. The temperatures that the source gives later do not count.
+    - Until the model runs, the metal that has cooled is liquid to the other parts. A
+      coarsening rule does not see it and leaves out that time.
+    - A growth can end later than the time at which it is run, so a ``capture_time`` can
+      be later than the last time of the source.
+    - The model gets the melt and one layer of points around it. By itself, on all of
+      the Material, it gives the same grains but for exact ties, which round-off
+      decides and which depend on where the block starts: 0 to 2 % of the melted points
+      in tests.
+    - The model runs on the CPU, also with ``device="gpu"``. The melt is then copied
+      each time that it runs.
+    - Boundaries depend on the grid, and nucleation has limits of its own: see
+      ``SolidificationModel``.
+    """
+
+    needs_orientations = True
+
+    def __init__(self, model):
+        self.model = model
+
+    def start(self, state):
+        xp = state.xp
+        self._liquidus_time = xp.full(len(state.grain), np.nan)
+        self._cooling_rate = xp.full(len(state.grain), np.nan)
+        self._has_new = False
+
+    def advance(self, state, step):
+        xp, liquidus = state.xp, state.liquidus_temperature
+        is_liquid = state.grain == LIQUID
+        is_hot = is_liquid & (step.temperature >= liquidus)
+        # Metal that cooled and melts again froze in between. The metal around it that
+        # is to grow now has to find it solid
+        melts = is_hot | (is_liquid & (step.before >= liquidus))
+        again = xp.flatnonzero(melts & xp.isfinite(self._liquidus_time))
+        if len(again):
+            self._grow(state)
+            state.grain[again] = LIQUID
+            state.capture_time[again] = np.nan
+            self._liquidus_time[again] = np.nan
+
+        points = step.undercooled
+        points = points[state.grain[points] == LIQUID]
+        points = points[step.before[points] >= liquidus]
+        if len(points):
+            before = step.before[points]
+            drop = before - step.temperature[points]
+            share = (before - liquidus) / drop
+            self._liquidus_time[points] = step.start + share * step.duration
+            self._cooling_rate[points] = drop / step.duration
+            self._has_new = True
+        if self._has_new and not is_hot.any():
+            self._grow(state)
+
+    def finish(self, state):
+        if self._has_new:
+            self._grow(state)
+
+    def _grow(self, state):
+        """Run the model on the metal that has cooled, and on what is around it."""
+        xp = state.xp
+        self._has_new = False
+        has_cooled = xp.isfinite(self._liquidus_time) & (state.grain == LIQUID)
+        melt = xp.flatnonzero(has_cooled)
+        if not len(melt):
+            return
+        # A block with one layer of points around the melt
+        places = [to_host(place) for place in state.get_places(melt)]
+        x, y, z = (
+            np.arange(max(p.min() - 1, RIM), min(p.max() + 2, RIM + number))
+            for p, number in zip(places, state.dimensions)
+        )
+        sx, sy, sz = state.strides
+        block = x[:, None, None] * sx + y[None, :, None] * sy + z[None, None, :] * sz
+        dimensions, block = block.shape, xp.asarray(block.reshape(-1))
+
+        grain, liquidus_time, cooling_rate = (
+            to_host(values[block])
+            for values in (state.grain, self._liquidus_time, self._cooling_rate)
+        )
+        melted = to_host(has_cooled[block])
+        rotations = to_host(state.rotations)
+        num_grains = len(rotations)
+        # New grains are numbered on from the largest number
+        given = np.where(grain >= 0, grain, num_grains - 1)
+        material = Material(dimensions=dimensions, spacing=[state.spacing] * 3)
+        material = material.create_fields(
+            {
+                "grain": given,
+                "orientation": Orientation(rotations[given], "p"),
+                "solid": np.where((grain >= 0) | melted, 1.0, 0.0),
+                "liquidus_time": np.where(melted, liquidus_time, np.nan),
+                "cooling_rate": np.where(melted, cooling_rate, np.nan),
+            }
+        )
+        model = copy.copy(self.model)
+        model.grain_label, model.orientation_label = "grain", "orientation"
+        if model.site_density > 0:
+            model.seed = int(state.rng.integers(2**32))
+        new = model(material)
+
+        grown = np.asarray(new.extract("grain"))
+        capture_time = np.asarray(new.extract("capture_time"))
+        num_new = grown.max() + 1 - num_grains
+        if num_new > 0:
+            of_points = new.extract("orientation").rotation_matrix
+            _, first = np.unique(grown, return_index=True)
+            state.add_grains(of_points[first[-num_new:]])
+        froze = np.flatnonzero(melted & np.isfinite(capture_time))
+        points = block[xp.asarray(froze)]
+        state.grain[points] = xp.asarray(grown[froze])
+        state.capture_time[points] = xp.asarray(capture_time[froze])
+        self._liquidus_time[points] = np.nan

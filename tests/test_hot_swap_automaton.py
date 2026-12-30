@@ -1,0 +1,217 @@
+# Copyright 2026 Brodan Richter
+#
+# Licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+import numpy as np
+import pytest
+from materialite.hot_swap import (
+    AutomatonSolidification,
+    FiniteDifferenceTemperature,
+    HotSwap,
+    PottsCoarsening,
+)
+from materialite.models import (
+    LaserPath,
+    SolidificationConditions,
+    SolidificationModel,
+)
+from test_hot_swap import LIQUIDUS, SOURCES, SPACING, grains, needs_gpu, recorded
+from test_hot_swap import tip_speed
+
+from materialite import Material, Orientation
+
+pytestmark = pytest.mark.filterwarnings("ignore:A grain tilted by 20 degrees")
+
+
+def automaton(**more):
+    return AutomatonSolidification(SolidificationModel(tip_speed, **more))
+
+
+def finite_difference():
+    path = LaserPath.single_line_scan(
+        start=[3e-5, 5e-5, 5.5e-5], end=[9e-5, 5e-5, 5.5e-5], velocity=0.5, power=25.0
+    )
+    return FiniteDifferenceTemperature(
+        path,
+        4e-6,
+        25e-6,
+        cooling_time=4e-4,
+        heat_of_fusion=1.5e9,
+        solidus_temperature=1533.0,
+        liquidus_temperature=LIQUIDUS,
+    )
+
+
+ALL_SOURCES = {**SOURCES, "finite difference": finite_difference}
+
+
+@pytest.mark.parametrize("source", ["rosenthal", "convolution"])
+def test_one_melt_grows_as_in_the_model_by_itself(source):
+    material = grains([24, 20, 12], 30)
+    conditions = SolidificationConditions(SOURCES[source](), LIQUIDUS)
+    expected = SolidificationModel(tip_speed)(conditions(material))
+    new = HotSwap(SOURCES[source](), LIQUIDUS, automaton())(material)
+    assert np.isfinite(new.extract("capture_time")).sum() > 1000
+    for field in ("grain", "capture_time"):
+        np.testing.assert_array_equal(new.extract(field), expected.extract(field))
+    np.testing.assert_array_equal(
+        new.extract("orientation").rotation_matrix,
+        expected.extract("orientation").rotation_matrix,
+    )
+
+
+@pytest.mark.parametrize("source", ALL_SOURCES)
+def test_works_with_every_source_and_with_coarsening(source, recwarn):
+    material = grains([24, 20, 12], 30)
+    # Much faster than in a real alloy, so that it shows in this short time
+    potts = PottsCoarsening(Q=285e3, K_0=900.0, K_MC=0.27695)
+    new = HotSwap(ALL_SOURCES[source](), LIQUIDUS, automaton(), potts)(material)
+    before, after = material.extract("grain"), new.extract("grain")
+    froze = np.isfinite(new.extract("capture_time"))
+    assert 300 < froze.sum() < material.num_points
+    assert np.any(before[~froze] != after[~froze])
+    assert not [w for w in recwarn if "before they melted" in str(w.message)]
+
+
+def column_beside_a_hot_spot(temperatures_of_top, seconds=1e-3):
+    """
+    A column of eight points beside one that stays liquid, with nothing in between.
+
+    It freezes from the top, where one point stays solid. The lower half cools once. The
+    upper half, between that and the solid, has the temperatures given.
+    """
+    material = Material(dimensions=[3, 1, 8], spacing=[SPACING] * 3)
+    x, z = material.extract("x_id"), material.extract("z_id")
+    material = material.create_fields({"grain": np.where(x == 0, z, 10 + z)})
+    material = material.create_fields({"solid": np.where(x == 1, 0.0, 1.0)})
+    material = material.create_uniform_field("orientation", Orientation.identity())
+    column = (x == 0) & (z < 7)
+    all_temperatures = []
+    for step, top in enumerate(temperatures_of_top):
+        temperature = np.full(24, 1000.0)
+        cooling = 1700.0 - 2.0 * z if step == 0 else 1500.0 - 2.0 * z
+        temperature[column] = np.where(z >= 4, top - 2.0 * z, cooling)[column]
+        temperature[(x == 2) & (z == 7)] = 1700.0
+        all_temperatures.append(temperature)
+    times = seconds * np.arange(len(temperatures_of_top))
+    return material, recorded(times, *all_temperatures), column, z
+
+
+@pytest.mark.filterwarnings("ignore:1 points were still liquid")
+def test_metal_that_melts_again_grows_from_metal_that_froze_before():
+    """The hot spot keeps the melt alive, so the model must not wait for its end."""
+    tops = [1700.0, 1500.0, 1400.0, 1700.0, 1500.0, 1400.0]
+    material, source, column, z = column_beside_a_hot_spot(tops)
+    new = HotSwap(source, LIQUIDUS, automaton())(material)
+    capture_time = new.extract("capture_time")
+    lower, upper = column & (z < 4), column & (z >= 4)
+    assert np.all((capture_time[lower] > 0) & (capture_time[lower] < 1.1e-3))
+    assert np.all((capture_time[upper] > 3e-3) & (capture_time[upper] < 4.1e-3))
+    assert np.all(new.extract("grain")[column] == 7)
+    # Without the second melting, all of it has frozen in the first cooling
+    material, source, column, _ = column_beside_a_hot_spot(tops[:3])
+    once = HotSwap(source, LIQUIDUS, automaton())(material)
+    assert np.all(once.extract("capture_time")[column] < 1.1e-3)
+
+
+def test_liquid_that_no_grain_reaches_keeps_its_grain():
+    material = grains([8, 8, 8], 10)
+    # An island in powder
+    is_metal = np.all(np.abs(material.extract(["x_id", "y_id", "z_id"]) - 3.5) < 2, 1)
+    material = material.create_fields({"solid": is_metal.astype(float)})
+    source = recorded([0, 1e-3, 2e-3], 1700.0, 1500.0, 1400.0)
+    with pytest.warns(UserWarning) as caught:
+        new = HotSwap(source, LIQUIDUS, automaton())(material)
+    messages = [str(w.message) for w in caught]
+    assert any("64 points were still liquid" in message for message in messages)
+    assert any("64 melted points were not reached" in message for message in messages)
+    np.testing.assert_array_equal(new.extract("grain"), material.extract("grain"))
+    assert np.all(np.isnan(new.extract("capture_time")))
+
+
+def test_no_grain_grows_from_points_that_are_not_there():
+    material = Material(dimensions=[8, 8, 20], spacing=[SPACING] * 3)
+    height = material.extract("z_id")
+    # Grain 3 is on top of the melt, in powder
+    grain = np.select([height < 4, height < 14], [1, 2], 3)
+    material = material.create_fields(
+        {"grain": grain, "solid": np.where(height < 14, 1.0, 0.0)}
+    )
+    material = material.assign_random_orientations(region_label="grain")
+    hot = np.where((height >= 4) & (height < 14), 1700.0, 1500.0)
+    source = recorded([0, 1e-3], hot, 1500.0)
+    new = HotSwap(source, LIQUIDUS, automaton())(material)
+    np.testing.assert_array_equal(new.extract("grain"), np.where(height < 14, 1, 3))
+
+
+def nucleating():
+    return automaton(site_density=2e15, nucleation_undercooling=5.0)
+
+
+@pytest.mark.parametrize("by_grain", [True, False])
+def test_new_grains_get_numbers_orientations_and_rows_in_the_table(by_grain):
+    material = grains([16, 16, 16], 20)
+    if not by_grain:
+        fields = {name: material.extract(name) for name in ("grain", "orientation")}
+        material = Material(dimensions=[16] * 3, spacing=[SPACING] * 3)
+        material = material.create_fields(fields)
+    old = material.extract("grain")
+    # Two melts with a time between them in which all is solid
+    left = material.extract("x_id") < 8
+    hot = [np.where(side, 1700.0, 1400.0) for side in (left, ~left)]
+    source = recorded([0, 1e-3, 2e-3, 3e-3], hot[0], 1400.0, hot[1], 1400.0)
+    material = material.create_fields({"solid": np.ones(material.num_points)})
+    new = HotSwap(source, LIQUIDUS, nucleating(), seed=5)(material)
+    grain = new.extract("grain")
+
+    is_new = grain > old.max()
+    assert is_new[left].sum() > 100 and is_new[~left].sum() > 100
+    rotations = new.extract("orientation").rotation_matrix
+    numbers, first, inverse = np.unique(grain, return_index=True, return_inverse=True)
+    np.testing.assert_allclose(rotations, rotations[first][inverse.reshape(-1)])
+    # No two of the new grains are alike, also not one of each melt
+    kinds = np.unique(rotations[first][numbers > old.max()].round(6), axis=0)
+    assert len(kinds) == np.sum(numbers > old.max())
+    if by_grain:
+        table = new.extract_regional_field("grain")
+        assert table["grain"].is_unique
+        assert set(numbers) <= set(table["grain"])
+
+    again = HotSwap(source, LIQUIDUS, nucleating(), seed=5)(material)
+    np.testing.assert_array_equal(again.extract("grain"), grain)
+    other = HotSwap(source, LIQUIDUS, nucleating(), seed=6)(material)
+    assert np.any(other.extract("grain") != grain)
+
+
+def test_new_grains_need_whole_numbers():
+    material = grains([8, 8, 8], 5)
+    fields = {
+        "grain": material.extract("grain") + 0.5,
+        "orientation": material.extract("orientation"),
+    }
+    material = Material(dimensions=[8] * 3, spacing=[SPACING] * 3).create_fields(fields)
+    hot = np.where(material.extract("z_id") > 2, 1700.0, 1500.0)
+    source = recorded([0, 1e-3], hot, 1400.0)
+    with pytest.raises(ValueError, match="whole numbers as grain labels"):
+        HotSwap(source, LIQUIDUS, nucleating())(material)
+
+
+@needs_gpu
+def test_gpu_gives_the_grains_of_the_cpu():
+    material = grains([24, 20, 12], 30)
+
+    def run(device):
+        source = SOURCES["rosenthal"]()
+        simulate = HotSwap(source, LIQUIDUS, nucleating(), device=device)
+        return simulate(material)
+
+    on_cpu, on_gpu = run("cpu"), run("gpu")
+    for field in ("grain", "capture_time"):
+        np.testing.assert_array_equal(on_gpu.extract(field), on_cpu.extract(field))

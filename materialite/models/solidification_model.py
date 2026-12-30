@@ -209,8 +209,9 @@ class SolidificationModel(Model):
     liquidus passes a millionth of the spacing count as one time. So the grains do
     not hang on the last digits of the conditions: with conditions changed by 1
     part in 10^12 or in 10^10, as by another machine or a GPU, every point got
-    the same grain in the cases tried with one track or one front. That is measured, not proved: a point whose
-    envelopes differ by just that millionth can still go either way. The number
+    the same grain in the cases tried with one track or one front. That is
+    measured, not proved: a point whose envelopes differ by just that millionth
+    can still go either way. The number
     is made from the places of the two points on the grid, counted from the origin
     of the Material, so a block cut out of a Material with the melt and a layer of
     points around it gives the grains of the whole, if its origin says where it

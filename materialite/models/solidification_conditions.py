@@ -61,10 +61,12 @@ class RosenthalTemperature:
     Notes
     -----
     On a GPU the temperatures differ from those of the CPU in the last digits, by
-    less than 1 part in 10^12, since its exponential rounds differently. That can
-    change grains downstream: ``SolidificationModel`` settles envelopes at equal
-    depth by the last digit, and its grains from GPU and CPU conditions differed at
-    0 to 8% of the melted points in five cases.
+    less than 1 part in 10^12, since its exponential rounds differently.
+    ``SolidificationModel`` does not settle ties between grains by the last digit:
+    for one track, its grains from GPU and from CPU conditions were the same at
+    every point. Before it had a rule for ties they differed at 0 to 8% of the
+    melted points in five cases. Runs with several tracks can still differ, as
+    the notes of ``SolidificationModel`` say.
 
     The temperature of a point does not depend on which other points are worked out.
     Before December 2026 it did, in the last digits and for scans slanted to the grid.

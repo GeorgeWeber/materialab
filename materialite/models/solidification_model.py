@@ -378,9 +378,7 @@ class SolidificationModel(Model):
             seeds=sites,
             seed_undercoolings=site_undercoolings,
             absent=absent,
-            # Half a spacing goes up for every point, where rounding to the even
-            # number would send two blocks of one grid, one point apart, to one place
-            origin=np.floor(material.origin / material.spacing + 0.5).astype(int),
+            origin=_get_origin(material),
         )
         top = _get_top(self.tip_speed)
         if top is not None:
@@ -1018,6 +1016,20 @@ def grow_grains(
         front = np.concatenate([front, captured])
 
     return crystal, capture_time, capture_undercooling
+
+
+def _get_origin(material):
+    """
+    The place of the first point of the Material, counted in points.
+
+    Half a spacing goes up for every block, where rounding to the even number would
+    send two blocks of one grid, one point apart, to one place. And it does so within
+    the tolerance for a tie: a block cut out of a Material that starts at half a
+    spacing has its origin there but for rounding, which must not say whether it
+    goes up.
+    """
+    places = np.asarray(material.origin) / np.asarray(material.spacing)
+    return np.floor(places + 0.5 + _TIE).astype(int)
 
 
 def _choose(captured, depth, cover, mixed, nearly, best):

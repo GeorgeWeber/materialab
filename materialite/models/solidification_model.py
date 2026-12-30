@@ -23,12 +23,16 @@ References
 ----------
 .. [1] Ch.-A. Gandin and M. Rappaz, "A 3D cellular automaton algorithm for the
    prediction of dendritic grain growth", Acta Materialia 45, 2187-2195, 1997.
+.. [2] M. Rappaz and Ch.-A. Gandin, "Probabilistic modelling of microstructure
+   formation in solidification processes", Acta Metallurgica et Materialia 41,
+   345-360, 1993.
 """
 
 import dataclasses
 import warnings
 
 import numpy as np
+from materialite.luck import reroll
 from materialite.models.memory import forget
 from materialite.models.model import Model
 from materialite.tensor import Orientation
@@ -68,6 +72,15 @@ class SolidificationModel(Model):
     the side of a neighbor's envelope covers its center. The temperature is not
     changed by the growth.
 
+    With a ``site_density``, new grains nucleate in the melt ahead of the front. A
+    melted point has a nucleation site with the chance that a volume of its size
+    holds one or more. Each site has an undercooling at which it becomes active,
+    drawn from a normal distribution. If the point is still liquid when it reaches
+    that undercooling, a grain with a random orientation starts to grow there. So
+    grains nucleate where the front is at a larger undercooling than the sites
+    need, as at a fast front or in a low thermal gradient, and none do where the
+    front gets to the sites first.
+
     Parameters
     ----------
     tip_speed : callable
@@ -80,6 +93,17 @@ class SolidificationModel(Model):
         Field with the grain number of each point.
     orientation_label : str, default "orientation"
         Field with the crystal orientation of each point.
+    site_density : float, default 0
+        Number of sites per m^3 of melt at which a new grain can nucleate. With the
+        default, no grains nucleate.
+    nucleation_undercooling : float, optional
+        Mean undercooling in K at which the sites become active. Needed with a
+        ``site_density`` above 0.
+    nucleation_spread : float, default 0
+        Standard deviation in K of the undercoolings at which the sites become
+        active, which are normally distributed.
+    seed : int, optional
+        Seed of the random numbers of nucleation, for a Material without ``luck``.
 
     Notes
     -----
@@ -172,6 +196,36 @@ class SolidificationModel(Model):
     Orientations that belong to other regions than the grains, such as phases, are
     refused.
 
+    Nucleation follows Rappaz and Gandin [2]_ with one family of sites in the bulk
+    of the melt. What to know when using it:
+
+    - A point holds one site at most, so the number of new grains does not depend
+      on the grid spacing only while the site density times the volume of a point
+      is well below 1. At 1e15 sites per m^3, a spacing of 2.5 micrometres gives
+      98% of the sites and one of 10 micrometres 63%.
+    - The share of the melt that new grains take does depend on the spacing where
+      the front is only a few points behind the sites, as in a steep gradient: a
+      new grain takes its own point and often its neighbors before the front is
+      there. At 1e7 K/m, with sites at 20 K and a front at 45 K, the share was 0.38,
+      0.04 and 0.01 at spacings of 5, 2.5 and 1.25 micrometres. Read a small share
+      on a coarse grid as a floor set by the grid.
+    - An undercooling drawn below 0 counts as 0, so with a spread near the mean a
+      part of the grains starts at the liquidus: 7 of 40 with 5 +- 5 K.
+    - New grains get the grain numbers after the largest one of the points and of
+      the table of grains, in the order of their points, so grain labels must be
+      whole numbers. Their first point has the undercooling of the site as its
+      ``capture_undercooling``. In a table of the grains they get rows, with their
+      orientation if the table has orientations, and nothing in its other columns.
+      A column of whole numbers becomes one of floating point numbers by that.
+    - The random numbers follow from the ``luck`` of the points if the Material has
+      it, and the luck is then renewed, so that a remelt gets other sites. Without
+      ``luck`` they follow from ``seed`` alone: the same seed gives the same sites
+      and orientations in every run, also where a later layer or track melts the
+      same points again. Give each such run a seed of its own.
+    - The orientations are drawn in the axes of the Material, so a turned Material
+      gets other new grains of the same distribution.
+    - The latent heat of the new grains does not change the temperature.
+
     ``capture_time`` and ``capture_undercooling`` are those of this run only. A
     second run, such as for the next layer, sets them to NaN outside of its own
     melt, so keep the fields of the first run under another name if they are needed.
@@ -211,11 +265,32 @@ class SolidificationModel(Model):
         step_fraction=0.2,
         grain_label="grain",
         orientation_label="orientation",
+        site_density=0.0,
+        nucleation_undercooling=None,
+        nucleation_spread=0.0,
+        seed=None,
     ):
+        # Written so that NaN is refused too
+        if not (0 <= site_density < np.inf and 0 <= nucleation_spread < np.inf):
+            raise ValueError(
+                "site_density and nucleation_spread must be numbers of 0 or more."
+            )
+        if site_density > 0 and nucleation_undercooling is None:
+            raise ValueError(
+                "Grains nucleate at an undercooling: give nucleation_undercooling."
+            )
+        if nucleation_undercooling is not None and not (
+            0 <= nucleation_undercooling < np.inf
+        ):
+            raise ValueError("nucleation_undercooling must be a number of 0 or more.")
         self.tip_speed = tip_speed
         self.step_fraction = step_fraction
         self.grain_label = grain_label
         self.orientation_label = orientation_label
+        self.site_density = site_density
+        self.nucleation_undercooling = nucleation_undercooling
+        self.nucleation_spread = nucleation_spread
+        self.seed = seed
 
     def run(self, material):
         labels = [self.grain_label, self.orientation_label]
@@ -228,6 +303,12 @@ class SolidificationModel(Model):
         self._warn_of_coarse_grid(material, melted, liquidus_time, cooling_rate)
         grains = np.array(material.extract(self.grain_label))
         rotations = material.extract(self.orientation_label).rotation_matrix
+        luck = self._get_luck(material)
+        sites, site_undercoolings, site_rotations = self._get_sites(
+            luck, melted, np.prod(material.spacing)
+        )
+        rotations = np.array(rotations)
+        rotations[sites] = site_rotations
 
         crystal, capture_time, capture_undercooling = grow_grains(
             dimensions=material.dimensions,
@@ -238,6 +319,8 @@ class SolidificationModel(Model):
             rotations=rotations,
             tip_speed=self.tip_speed,
             step_fraction=self.step_fraction,
+            seeds=sites,
+            seed_undercoolings=site_undercoolings,
         )
         top = _get_top(self.tip_speed)
         if top is not None:
@@ -256,14 +339,75 @@ class SolidificationModel(Model):
             )
         # A point takes after the point whose crystal it has, or after itself
         source = np.where(still_liquid, np.arange(len(crystal)), crystal)
+        # A site at which a grain nucleated has its own crystal. The new grains are
+        # numbered on from the largest grain number, in the order of their points
+        nucleated = sites[crystal[sites] == sites]
+        new_grains = self._get_new_grain_numbers(material, grains, len(nucleated))
+        grains = grains.copy()
+        grains[nucleated] = new_grains
         fields = {
             self.grain_label: grains[source],
             "capture_time": capture_time,
             "capture_undercooling": capture_undercooling,
         }
+        if "luck" in material.get_fields() and self.site_density > 0:
+            # The next step must not get the same random numbers
+            fields["luck"] = reroll(luck, 0)
+        if self.grain_label in material._regional_fields and len(nucleated) > 0:
+            # The table of the grains needs a row for each new grain
+            rows = {self.grain_label: new_grains}
+            if has_orientations_of_grains:
+                new_orientations = Orientation(rotations[nucleated], "p")
+                rows[self.orientation_label] = new_orientations
+            material = material.update_regional_field(self.grain_label, rows)
         if not has_orientations_of_grains:
             fields[self.orientation_label] = Orientation(rotations[source], "p")
         return forget(material, melted).create_fields(fields)
+
+    def _get_new_grain_numbers(self, material, grains, num_new):
+        """Numbers for new grains, after the largest of the points and of the table."""
+        if num_new == 0:
+            return np.empty(0, dtype=grains.dtype)
+        known = [grains]
+        if self.grain_label in material._regional_fields:
+            # A grain with no points left still has its row in the table of grains
+            table = material._regional_fields[self.grain_label]
+            known.append(table[self.grain_label].to_numpy())
+        if not all(np.issubdtype(numbers.dtype, np.integer) for numbers in known):
+            raise ValueError(
+                f"New grains are numbered on from the largest '{self.grain_label}', "
+                "which needs whole numbers as grain labels."
+            )
+        largest = max(int(np.max(numbers)) for numbers in known)
+        return largest + 1 + np.arange(num_new)
+
+    def _get_luck(self, material):
+        """One random number for each point, from which those of nucleation follow."""
+        if "luck" in material.get_fields():
+            luck = np.asarray(material.extract("luck"), dtype=float)
+            return luck if self.seed is None else reroll(luck, self.seed)
+        return np.random.default_rng(self.seed).random(material.num_points)
+
+    def _get_sites(self, luck, melted, volume):
+        """
+        The melted points with a nucleation site, the undercooling at which each
+        becomes active and the rotation matrix of the grain that would form there.
+        """
+        if self.site_density == 0:
+            return np.empty(0, dtype=int), np.empty(0), np.empty((0, 3, 3))
+        # A point has a site, or more, with the chance of a Poisson distribution
+        chance = -np.expm1(-self.site_density * volume)
+        sites = np.nonzero(melted & (reroll(luck, 1) < chance))[0]
+        luck = luck[sites]
+        # A normally distributed number from two uniform ones (Box and Muller)
+        radius = np.sqrt(-2.0 * np.log1p(-reroll(luck, 2)))
+        normal = radius * np.cos(2 * np.pi * reroll(luck, 3))
+        undercoolings = self.nucleation_undercooling + self.nucleation_spread * normal
+        z1, cos_x2, z3 = [reroll(luck, roll) for roll in (4, 5, 6)]
+        angles = [2 * np.pi * z1, np.arccos(2 * cos_x2 - 1), 2 * np.pi * z3]
+        orientations = Orientation.from_euler_angles(np.column_stack(angles))
+        rotations = orientations.rotation_matrix.reshape(-1, 3, 3)
+        return sites, np.maximum(undercoolings, 0.0), rotations
 
     def _has_orientations_of_grains(self, material):
         owners = [
@@ -405,6 +549,7 @@ def grow_grains(
     tip_speed,
     step_fraction=0.2,
     seeds=(),
+    seed_undercoolings=None,
 ):
     """
     Grow crystals into the melted points of a regular grid.
@@ -427,7 +572,10 @@ def grow_grains(
         The largest part of a grid spacing an envelope may grow in one time step.
     seeds : sequence of int
         Melted points that start a crystal of their own, with the rotation given for
-        them, when they reach the liquidus.
+        them, if they are still liquid by then.
+    seed_undercoolings : sequence of float, optional
+        Undercooling in K at which each seed starts. The default is 0: at the
+        liquidus.
 
     Returns
     -------
@@ -502,12 +650,21 @@ def grow_grains(
     # Melted points that start to grow when they reach the liquidus: those next to
     # material that did not melt, which take its crystal, and the seeds
     edge, edge_parents = _find_edge_of_melt(grid, state)
-    # A seed at the edge of the melt is a seed, not a part of its neighbor
-    keep = ~np.isin(edge, seeds)
+    if seed_undercoolings is None:
+        seed_undercoolings = np.zeros(len(seeds))
+    seed_undercoolings = np.asarray(seed_undercoolings, dtype=float)
+    if np.any(seed_undercoolings < 0) or len(seed_undercoolings) != len(seeds):
+        raise ValueError("Each seed needs an undercooling of 0 or more to start at.")
+    # A seed at the edge of the melt that starts at the liquidus is a seed, not a
+    # part of its neighbor. One that starts later has grown from its neighbor by then
+    keep = ~np.isin(edge, seeds[seed_undercoolings == 0])
     starters = np.concatenate([edge[keep], seeds])
     parents = np.concatenate([edge_parents[keep], seeds])
-    order = np.argsort(liquidus_time[starters], kind="stable")
-    starters, parents = starters[order], parents[order]
+    start_undercoolings = np.concatenate([np.zeros(np.sum(keep)), seed_undercoolings])
+    start_times = liquidus_time[starters] + start_undercoolings / cooling_rate[starters]
+    order = np.argsort(start_times, kind="stable")
+    starters, parents, start_times = starters[order], parents[order], start_times[order]
+    start_undercoolings = start_undercoolings[order]
     num_started = 0
 
     front = np.empty(0, dtype=int)
@@ -516,25 +673,28 @@ def grow_grains(
     # When the next liquid neighbor of the front cools to the liquidus
     next_liquidus = np.inf
     while True:
-        # Start the points that have reached the liquidus
-        end = np.searchsorted(liquidus_time[starters], time, side="right")
+        # Start the points that have reached the liquidus, or the undercooling at
+        # which they start, if nothing has grown into them
+        end = np.searchsorted(start_times, time, side="right")
         new = starters[num_started:end]
         new_parents = parents[num_started:end]
-        num_started = end
         still = state[new] == _LIQUID
+        new_times = start_times[num_started:end][still]
+        new_undercoolings = start_undercoolings[num_started:end][still]
+        num_started = end
         new, new_parents = new[still], new_parents[still]
         state[new] = _FRONT
         crystal[new] = new_parents
         centers[new] = grid.get_positions(new)
         sizes[new] = 0.0
-        capture_time[new] = liquidus_time[new]
-        capture_undercooling[new] = 0.0
+        capture_time[new] = new_times
+        capture_undercooling[new] = new_undercoolings
         front = np.concatenate([front, new])
 
         if len(front) == 0:
             if num_started == len(starters):
                 break
-            time = liquidus_time[starters[num_started]]
+            time = start_times[num_started]
             continue
 
         # An envelope that covers all neighbors of its point has no need to grow. It
@@ -563,7 +723,7 @@ def grow_grains(
                 step = step / 2
             if num_started < len(starters):
                 # Not far past the next point that starts to grow
-                next_start = liquidus_time[starters[num_started]]
+                next_start = start_times[num_started]
                 step = min(step, max(next_start - time, 0.0) + 0.5 * step)
             if len(growing) == 0 and next_liquidus > time:
                 step = min(step, next_liquidus - time)

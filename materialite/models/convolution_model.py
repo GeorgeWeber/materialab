@@ -18,11 +18,11 @@ import matplotlib.pyplot as plt
 import numba
 import numpy as np
 import scipy
-from scipy.interpolate import RegularGridInterpolator
 from tqdm import trange
 
 from materialite import Material
 from materialite.models import Model
+from materialite.models.convolution_grid import extend_sideways
 from materialite.models.discrete_gaussian import discrete_gaussian_weights
 from materialite.models.memory import forget
 
@@ -592,74 +592,18 @@ class Domain:
         # These should act on fields that have initial values, rather than
         # resultant fields (like phase or enthalpy). Those can be handled
         # with the field class by passing in the domain
-
-        # the data to interpolate
-        x = self.material.fields["x"].to_numpy().reshape(self.material.dimensions)
-        y = self.material.fields["y"].to_numpy().reshape(self.material.dimensions)
-        z = self.material.fields["z"].to_numpy().reshape(self.material.dimensions)
-        temp = (
-            self.material.fields[temperature_label]
-            .to_numpy()
-            .reshape(self.material.dimensions)
+        x, y, z, temperature = extend_sideways(
+            self.material,
+            temperature_label,
+            self.x_adjustment_amount,
+            self.y_adjustment_amount,
         )
-
-        # the inputs / x, y, z positional data
-        x_id = np.unique(self.material.fields["x_id"].to_numpy())
-        y_id = np.unique(self.material.fields["y_id"].to_numpy())
-        z_id = np.unique(self.material.fields["z_id"].to_numpy())
-
-        x_interp = RegularGridInterpolator(
-            (x_id, y_id, z_id), x, method="linear", bounds_error=False, fill_value=None
+        # The coordinates take no memory for the points that repeat them
+        x_field, y_field, z_field = (
+            Field(self, np.broadcast_to(values, temperature.shape))
+            for values in (x, y, z)
         )
-
-        y_interp = RegularGridInterpolator(
-            (x_id, y_id, z_id), y, method="linear", bounds_error=False, fill_value=None
-        )
-
-        z_interp = RegularGridInterpolator(
-            (x_id, y_id, z_id), z, method="linear", bounds_error=False, fill_value=None
-        )
-
-        temp_interp = RegularGridInterpolator(
-            (x_id, y_id, z_id),
-            temp,
-            method="linear",
-            bounds_error=False,
-            fill_value=None,
-        )
-
-        x_new_id = np.concatenate(
-            (
-                np.arange(x_id[0] - self.x_adjustment_amount[0], x_id[0]),
-                x_id,
-                np.arange(x_id[-1] + 1, x_id[-1] + 1 + self.x_adjustment_amount[1]),
-            ),
-            axis=0,
-        )
-
-        y_new_id = np.concatenate(
-            (
-                np.arange(y_id[0] - self.y_adjustment_amount[0], y_id[0]),
-                y_id,
-                np.arange(y_id[-1] + 1, y_id[-1] + 1 + self.y_adjustment_amount[1]),
-            ),
-            axis=0,
-        )
-
-        z_new_id = z_id
-
-        xv, yv, zv = np.meshgrid(x_new_id, y_new_id, z_new_id, indexing="ij")
-        points = np.column_stack((xv.flatten(), yv.flatten(), zv.flatten()))
-
-        x_new = x_interp(points).reshape(self.super_dimensions)
-        y_new = y_interp(points).reshape(self.super_dimensions)
-        z_new = z_interp(points).reshape(self.super_dimensions)
-        temp_new = temp_interp(points).reshape(self.super_dimensions)
-
-        x_field = Field(self, x_new)
-        y_field = Field(self, y_new)
-        z_field = Field(self, z_new)
-        temp_field = Field(self, temp_new)
+        temp_field = Field(self, temperature)
 
         return x_field, y_field, z_field, temp_field
 

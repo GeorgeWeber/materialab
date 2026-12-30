@@ -1,0 +1,62 @@
+# Copyright 2026 Brodan Richter
+#
+# Licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+
+"""The grid of the convolution models, which may reach past the sides of the Material."""
+
+import numpy as np
+from scipy.interpolate import RegularGridInterpolator
+
+
+def extend_sideways(material, temperature_label, x_margins, y_margins):
+    """Coordinates and temperature on a grid that is wider than the Material.
+
+    Outside of the Material they go on in a straight line from its last two points.
+
+    Parameters
+    ----------
+    material : Material
+    temperature_label : str
+    x_margins, y_margins : sequence of two int
+        Points to add before the first and after the last one, along x and y.
+
+    Returns
+    -------
+    x, y, z : array, of shape (nx, 1, 1), (1, ny, 1) and (1, 1, nz)
+    temperature : array, shape (nx, ny, nz)
+    """
+
+    def get_grid(label):
+        return material.fields[label].to_numpy().reshape(material.dimensions)
+
+    x_id, y_id = get_grid("x_id")[:, 0, 0], get_grid("y_id")[0, :, 0]
+    new_x_id, new_y_id = _extend(x_id, x_margins), _extend(y_id, y_margins)
+
+    def interpolate(values, new_x_id, new_y_id):
+        # Nothing is added along z, so a whole column of points goes at once
+        get_columns = RegularGridInterpolator(
+            (x_id, y_id), values, method="linear", bounds_error=False, fill_value=None
+        )
+        columns = np.meshgrid(new_x_id, new_y_id, indexing="ij")
+        return get_columns(np.stack(columns, axis=-1))
+
+    # One line of points is enough for each coordinate
+    x = interpolate(get_grid("x")[:, :, :1], new_x_id, new_y_id[:1])
+    y = interpolate(get_grid("y")[:, :, :1], new_x_id[:1], new_y_id)
+    z = interpolate(get_grid("z"), new_x_id[:1], new_y_id[:1])
+    return x, y, z, interpolate(get_grid(temperature_label), new_x_id, new_y_id)
+
+
+def _extend(numbers, margins):
+    first, last = numbers[0], numbers[-1]
+    before = np.arange(first - margins[0], first)
+    after = np.arange(last + 1, last + 1 + margins[1])
+    return np.concatenate((before, numbers, after))

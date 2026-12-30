@@ -18,6 +18,7 @@ import pytest
 from materialite import Material
 from materialite.core_sample import GrainBox, GrainMaps, get_conditions, measure_grains
 from materialite.core_sample.boxes import CONDITIONS
+from materialite.core_sample.grain_maps import FORMS
 from materialite.models import SolidificationModel
 from materialite.tensor import Vector
 
@@ -109,7 +110,7 @@ def test_the_simplest_form_that_is_good_enough_is_used(maps):
         "elongation": "linear",
         "texture": "linear",
     }
-    assert list(maps.scores.columns) == ["density", "power law", "linear", "smooth"]
+    assert list(maps.scores.columns) == list(FORMS)
     scores = maps.scores.loc["texture"]
     assert scores["linear"] < 0.3 * scores["power law"]
     # No better than the error that each box has
@@ -215,7 +216,7 @@ def test_next_spots_are_where_boxes_are_missing():
     # No box where the gradient, and so x, is in the upper half
     middle = (LOW + HIGH) / 2
     table = table[table["log_gradient"] < middle[0]]
-    maps = GrainMaps(table, 3e14, forms={"texture": "linear", "elongation": "linear"})
+    maps = GrainMaps(table, 3e14)
     part = make_part()
     first = maps.next_spots(part, 1, layers=(2, 2, 2))
     spots = maps.next_spots(part, 3, layers=(2, 2, 2))
@@ -243,7 +244,7 @@ def test_a_box_at_the_next_spot_helps_more_than_most():
             more._x = np.vstack([fit._x, fit._scale(np.array([row]))])
             more.boxes = np.append(fit.boxes, 99)
             more._factor = np.linalg.inv(more._get_matrix(fit._settings))
-            x = fit._scale(maps._fill(name, conditions))
+            x = fit._scale(maps._fill("linear", conditions))
             shared = fit._get_shared(x, more._x, fit._settings)
             total += np.mean(
                 100 * (1 + np.sum(x**2, axis=1))

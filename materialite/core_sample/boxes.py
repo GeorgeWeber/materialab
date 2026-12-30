@@ -448,6 +448,7 @@ class GrainBox:
             width = self.spacing * across[1] / across[0]
             length = self.spacing * lines[2, 1] / lines[2, 0]
             lower_width, upper_width = counts[:, 1] / counts[:, 0]
+            trend = upper_width / lower_width - 1
         table = grown.extract_regional_field(grain_label)
         rotations = Orientation.from_list(table[orientation_label].tolist())
         cosines = np.abs(rotations.rotation_matrix[:, 2, :])
@@ -461,7 +462,7 @@ class GrainBox:
             "elongation": float(length / width),
             "texture": float((share @ np.sum(cosines**4, axis=1) - 0.6) / 0.4),
             "near_z": float(share @ near / chance),
-            "trend": float(upper_width / lower_width - 1),
+            "trend": float(trend),
             "num_grains": int(np.sum(volumes > 0)),
         }
 

@@ -32,10 +32,11 @@ from materialite.models.model import Model
 #: What the maps show
 QUANTITIES = "width", "elongation", "texture"
 #: The ways to describe a quantity, from the simplest on: see ``GrainMaps``
-FORMS = "density", "power law", "linear", "smooth"
+FORMS = "density", "tilt", "power law", "linear", "smooth"
 _DENSITY = "log_site_density"
 _COLUMNS = {
     "density": (_DENSITY,),
+    "tilt": ("tilt", _DENSITY),
     "power law": ("log_gradient", "log_speed", _DENSITY),
     "linear": (*CONDITIONS, _DENSITY),
     "smooth": (*CONDITIONS, _DENSITY),
@@ -155,8 +156,10 @@ class GrainMaps(Model):
     **Forms.** Each quantity is described by one of these, from the simplest on:
 
     - ``density``: a power law of the site density, the same everywhere;
+    - ``tilt``: a straight line in the tilt of the gradient, and in the logarithm of the
+      site density;
     - ``power law``: of the site density, the thermal gradient and the front speed;
-    - ``linear``: also with the tilt of the gradient and the preheat;
+    - ``linear``: straight lines in all of these and the preheat;
     - ``smooth``: the linear form and a smooth function of all inputs on top, as a Gaussian
       process.
 
@@ -327,7 +330,9 @@ class GrainMaps(Model):
         The spots of a part at which more boxes would help the maps most.
 
         Each is the one after which the errors of the maps are smallest on average over
-        the part, in all three quantities, with the ones before it already there.
+        the part, in all three quantities, with the ones before it already there. The
+        errors are those of the ``linear`` form for all quantities, so that the boxes also
+        cover conditions that the maps do not depend on so far.
 
         Parameters
         ----------
@@ -353,11 +358,13 @@ class GrainMaps(Model):
         random = np.random.default_rng(seed)
         spots = random.permutation(has_room)[: max(400, number)]
         others = random.permutation(len(values))[:600]
-        gains = [
-            (self._fits[name], self._fill(name, values[spots]), self._fill(name, values[others]))
-            for name in QUANTITIES
-        ]  # fmt: skip
-        gains = [fit.get_covariances(*inputs) for fit, *inputs in gains]
+        inputs = [self._fill("linear", values[ids]) for ids in (spots, others)]
+        gains = []
+        for name in QUANTITIES:
+            known = _transform(name, self._table[name].to_numpy(dtype=float))
+            table = self._get_inputs(self._table, "linear")
+            fit = _Fit(table, known, self._boxes, "linear")
+            gains.append(fit.get_covariances(*inputs))
         chosen = []
         for _ in range(number):
             total = 0
@@ -383,12 +390,12 @@ class GrainMaps(Model):
         known = np.isfinite(values).all(axis=1)
         return values[known], known
 
-    def _fill(self, name, values, site_density=None):
-        """The inputs of the form of a quantity for some conditions."""
+    def _fill(self, form, values, site_density=None):
+        """The inputs of a form for some conditions."""
         density = self.site_density if site_density is None else site_density
         table = dict(zip(CONDITIONS, values.T))
         table[_DENSITY] = np.full(len(values), np.log10(density))
-        return self._get_inputs(table, self.forms[name])
+        return self._get_inputs(table, form)
 
     def _predict(self, name, values, site_density):
         fit = self._fits[name]
@@ -396,7 +403,7 @@ class GrainMaps(Model):
         for start in range(0, len(values), 20000):
             part = slice(start, start + 20000)
             guess[part], error[part] = fit.predict(
-                self._fill(name, values[part], site_density)
+                self._fill(self.forms[name], values[part], site_density)
             )
         return guess, error * fit.factor
 

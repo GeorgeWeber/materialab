@@ -15,10 +15,10 @@ import warnings
 import numpy as np
 import scipy.sparse as sp
 from scipy.linalg import solve
+from scipy.sparse.linalg import cg, spsolve
 from materialite.functions import strain_from_displacement
 from materialite.models.model import Model
 from materialite.tensor import Vector
-from scipy.sparse.linalg import spsolve
 
 from .rigid import closest_rigid, search
 from .smooth import Smooth, SplineGrid
@@ -259,6 +259,9 @@ class Registration(Model):
             def rigid(x):
                 return whole(x + corner)
 
+        # Images decide the length when there are any: they are sampled everywhere, while
+        # terms such as orientation maps say something only along grain boundaries.
+        terms = [t for t in terms if hasattr(t, "compare")] or terms
         distances = [t.spacing for t in terms if hasattr(t, "spacing")]
         grid = SplineGrid(shape, self.prior.node_spacing)
         if not distances:
@@ -391,7 +394,7 @@ class Registration(Model):
                 matrix = (data + penalty).tocsc()
                 matrix = matrix + damping * sp.identity(matrix.shape[0])
                 force = np.concatenate(gradient) + penalty @ control.T.ravel()
-                step = _solve(matrix, -force).reshape(d, -1).T
+                step = _solve(matrix, -force, d).reshape(d, -1).T
                 step *= min(1.0, blur / (np.abs(step).max() + 1e-12))
 
                 def cost(values):
@@ -419,12 +422,20 @@ class Registration(Model):
         return control
 
 
-def _solve(matrix, right_side):
+def _solve(matrix, right_side, dimensions):
     """Solve a symmetric positive system. In 3D, control points reach so many neighbors
-    that a dense factorization is much faster than a sparse one."""
+    that a sparse factorization fills in badly: a dense one is much faster for small
+    systems, and conjugate gradients for large ones."""
     size = matrix.shape[0]
     if size <= 6000 and matrix.nnz > 0.03 * size**2:
         return solve(matrix.toarray(), right_side, assume_a="pos")
+    if dimensions == 3:
+        # a step only has to point well downhill: the fit iterates anyway
+        preconditioner = sp.diags(1.0 / matrix.diagonal())
+        step, _ = cg(
+            matrix.tocsr(), right_side, rtol=1e-2, maxiter=1000, M=preconditioner
+        )
+        return step
     return spsolve(matrix, right_side, permc_spec="MMD_AT_PLUS_A")
 
 

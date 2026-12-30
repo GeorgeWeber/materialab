@@ -25,10 +25,11 @@ Numbers are kept in the unit in which they are typed, and the file says which un
 import json
 import math
 import os
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import units
+from . import files, units
 from .registry import STEPS, Values
 from .script import Script
 
@@ -138,7 +139,8 @@ class Recipe:
             raise RecipeError("This is not a recipe of Shop Floor.")
         if not isinstance(data.get("version"), int) or data["version"] > VERSION:
             raise RecipeError(f"This recipe was written by a newer version ({data.get('version')}).")  # fmt: skip
-        out = cls(str(data.get("name", "Recipe"))[:200], str(data.get("about", ""))[:2000])  # fmt: skip
+        name = readable(str(data.get("name", "")))[:200].strip() or "Recipe"
+        out = cls(name, readable(str(data.get("about", "")), lines=True)[:2000])
         rows = data.get("steps")
         if not isinstance(rows, list):
             raise RecipeError("The recipe has no list of steps.")
@@ -187,13 +189,18 @@ def check_type(setting, value):
         if not isinstance(value, bool):
             raise ValueError("yes or no is expected")
         return value
-    if kind in ("text", "field", "file", "item"):
+    if kind in ("text", "field", "file", "item", "name"):
         if value is None:
             return ""
         if not isinstance(value, str) or len(value) > 1000:
             raise ValueError("a text is expected")
-        if any(ord(c) < 32 for c in value):
+        if readable(value) != value:
             raise ValueError("a text on one line is expected")
+        # A recipe may come from somebody else, so these are refused before anything looks at the file
+        if kind == "file" and files.is_elsewhere(value):
+            raise ValueError("files on another computer are not opened; copy the file to this one, or give its folder a drive letter")  # fmt: skip
+        if kind == "name" and not files.is_plain_name(value):
+            raise ValueError("a plain file name is expected, without a folder")
         return value
     if kind == "choice":
         allowed = [c[0] for c in setting.choices]
@@ -225,6 +232,11 @@ def _number(value, whole):
             raise ValueError(f"a whole number is expected, not {value}")
         return int(value)
     return value
+
+
+def readable(text, lines=False):
+    """The text without characters that no file can hold or that end a line; lines: keep the ends of lines."""
+    return "".join(c for c in text if (lines and c == "\n") or unicodedata.category(c) not in ("Cc", "Cs"))  # fmt: skip
 
 
 def _plain(text):

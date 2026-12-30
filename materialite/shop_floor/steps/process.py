@@ -12,6 +12,8 @@
 
 """Models that go from a process to a grain structure."""
 
+from dataclasses import replace
+
 from .. import units
 from ..registry import Curve, Field, Need, Number, Setting, Step, register
 from .change import SEED, SPIN
@@ -62,6 +64,7 @@ register(
         needs=lambda s: [Need(s["grains"], "it holds the grains that grow")],
         makes=lambda s: [Field(s["grains"], "", "grain number", "label"), Field("mobility", "", "chance that a flip is tried; 1 everywhere unless given"),
                          Field("temperature", "", "not used by this model; 1 everywhere unless given")],  # fmt: skip
+        arrays=("temperature", "mobility"),
         look=lambda s, before: _enough_attempts(s, before),
         memory=lambda s, points: 27 * 24 * points,
         results=lambda s: (Curve("Grain boundary energy", ("attempts", "Flip attempts", "million"), ("energy", "Unlike neighbours per voxel", "")),) if s["record"] else (),  # fmt: skip
@@ -327,10 +330,12 @@ IN625 = "Value for Inconel 625 from the Rosenthal notebook."
 
 def _rosenthal(w, s):
     LaserPath = w.use("materialite.models", "LaserPath")
-    corner, size = w.material.origin, w.material.sizes
+    # A block that was cropped or moved does not start at 0
+    low = w.let("low", w.material.origin)
+    high = w.let("high", low + w.material.sizes)
     scan = s.arguments("path")
     scan.pop("angle")
-    scan.update(x_bounds=[corner[0], size[0]], y_bounds=[corner[1], size[1]], domain_offset=s.hatch / 2)  # fmt: skip
+    scan.update(x_bounds=[low[0], high[0]], y_bounds=[low[1], high[1]], domain_offset=s.hatch / 2)  # fmt: skip
     scan = w.let("scan", scan, "The same for every layer")
     layers = []
     for n in range(s.layers):
@@ -341,7 +346,7 @@ def _rosenthal(w, s):
                 f"layer_{n + 1}",
                 LaserPath.angled_raster_scan(
                     angle=s.angle + n * s.turn,
-                    z_height=size[2] - below if below else size[2],
+                    z_height=high[2] - below if below else high[2],
                     **more,
                     **{"**": scan},
                 ),
@@ -386,7 +391,7 @@ register(
             SEED,
         ),  # fmt: skip
         needs=lambda s: [Need("grain", "it holds the grains before the laser")],
-        makes=lambda s: [GRAIN, TEMPERATURE],
+        makes=lambda s: [GRAIN, replace(TEMPERATURE, wrapped=True)],
         look=lambda s, before: _look_at_rosenthal(s, before),
         memory=lambda s, points: 900 * points,
         build=_rosenthal,

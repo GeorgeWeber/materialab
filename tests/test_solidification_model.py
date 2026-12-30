@@ -555,6 +555,30 @@ def test_small_envelope_is_handed_on_whole():
     assert_allclose(centers, 0.0, atol=1e-15)
 
 
+def test_point_level_with_two_corners_takes_the_same_one_whatever_the_last_digit():
+    # Else rounding picks the corner, and with it where the grain grows on from
+    local = np.array([[3.0, 3.0, 1.0], [3.0, 3.0 + 1e-12, 1.0]])
+    local = np.vstack([local, [3.0 + 1e-12, 3.0, 1.0]])
+    _, centers = _get_new_envelopes(local, np.full(3, 10.0), reach=1.0)
+    assert_array_equal(np.argmax(np.abs(centers), axis=1), 0)
+    assert_array_equal(centers[1:], centers[:1].repeat(2, axis=0))
+
+
+def test_origin_of_a_block_must_be_three_whole_numbers_of_points():
+    given = dict(
+        dimensions=[3, 1, 4],
+        melted=np.arange(12) % 4 > 0,
+        liquidus_time=np.where(np.arange(12) % 4 > 0, 1.0e-3, np.nan),
+        cooling_rate=1.0e5,
+    )
+    expected = grow_upright(**given)[0]
+    assert_array_equal(grow_upright(**given, origin=[3, -2, 0])[0], expected)
+    assert_array_equal(grow_upright(**given, origin=[3.0, -2.0, 0.0])[0], expected)
+    for origin in ([0.9, 0, 0], [1, 2], 5, [np.nan, 0, 0]):
+        with pytest.raises(ValueError, match="three whole numbers of points"):
+            grow_upright(**given, origin=origin)
+
+
 def test_large_envelope_is_cut_down_to_its_nearest_corner():
     # Next to the +x corner of an envelope with half diagonal 10, and to its -y one
     local = np.array([[9.5, 0.4, 0.0], [0.4, -9.5, 0.0]])
@@ -1477,22 +1501,34 @@ def crop(material, start, stop):
     return block.create_fields(fields), inside
 
 
-@pytest.mark.parametrize("kind", ["2d", "pool"])
-def test_block_cut_out_of_the_material_gives_the_grains_of_the_whole(kind):
-    # As Hot Swap runs the model: on the melt with a layer of points around it. The
-    # choice between equal envelopes is made from places in the whole Material
-    material = random_grains(kind)
-    fields = {}
+def with_last_conditions(material, origin=(0.0, 0.0, 0.0)):
+    """The Material with only the last freezing of each point, at this origin."""
+    fields = {"grain": np.asarray(material.extract("grain"))}
+    fields["orientation"] = material.extract("orientation")
     for label in ["liquidus_time", "cooling_rate"]:
         last = np.nanmax(material.extract(label).components, axis=1)
         fields[label] = Scalar(last[:, np.newaxis], "pe")
-    material = material.create_fields(fields).remove_field("melt_count")
+    moved = Material(
+        dimensions=material.dimensions,
+        spacing=material.spacing,
+        origin=np.multiply(origin, material.spacing),
+    )
+    return moved.create_fields(fields)
+
+
+@pytest.mark.parametrize("kind", ["2d", "pool"])
+@pytest.mark.parametrize("origin", [(0, 0, 0), (0.5, 0.5, 0.5), (-2.5, 7, 1.5)])
+def test_block_cut_out_of_the_material_gives_the_grains_of_the_whole(kind, origin):
+    # As Hot Swap runs the model: on the melt with a layer of points around it. The
+    # choice between equal envelopes is made from places in the whole Material. An
+    # origin at half a spacing is rounded alike for the whole and for the block
+    material = with_last_conditions(random_grains(kind), origin)
     melted = np.isfinite(material.extract("liquidus_time").components[:, 0])
     dimensions = np.asarray(material.dimensions)
     ids = np.column_stack(np.unravel_index(np.arange(material.num_points), dimensions))
     start = np.maximum(ids[melted].min(axis=0) - 1, 0)
     stop = np.minimum(ids[melted].max(axis=0) + 2, dimensions)
-    assert np.any(start > 0)
+    assert np.any(start > 0) and np.any(start % 2 == 1)
     block, inside = crop(material, start, stop)
     model = SolidificationModel(growth_law)
     whole = np.asarray(run_quietly(model, material).extract("grain"))
@@ -1587,8 +1623,9 @@ def test_level_corners_do_not_hang_on_the_last_digits():
     assert_array_equal(found, expected)
 
 
+@pytest.mark.parametrize("nucleating", [False, True])
 @pytest.mark.parametrize("size", [1.0e-12, 1.0e-10])
-def test_melt_without_a_gradient_does_not_hang_on_the_last_digits(size):
+def test_melt_without_a_gradient_does_not_hang_on_the_last_digits(size, nucleating):
     # All of the melt cools at once and grows from the grains around it
     material = random_grains("3d")
     melted = np.asarray(material.extract("melt_count")) > 0
@@ -1597,8 +1634,18 @@ def test_melt_without_a_gradient_does_not_hang_on_the_last_digits(size):
         "cooling_rate": Scalar(np.where(melted, 1.0e5, np.nan)[:, None], "pe"),
     }
     material = material.create_fields(fields).remove_field("melt_count")
-    model = SolidificationModel(growth_law)
+    more = {}
+    if nucleating:
+        more = dict(
+            site_density=2.0e14,
+            nucleation_undercooling=20.0,
+            nucleation_spread=5.0,
+            seed=5,
+        )
+    model = SolidificationModel(growth_law, **more)
     expected = np.asarray(run_quietly(model, material).extract("grain"))
     found = np.asarray(run_quietly(model, disturb(material, size)).extract("grain"))
+    if nucleating:
+        assert np.sum(expected > np.asarray(material.extract("grain")).max()) > 20
     assert_array_equal(found, expected)
 

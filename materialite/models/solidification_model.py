@@ -37,12 +37,12 @@ from materialite.models.memory import forget
 from materialite.models.model import Model
 from materialite.tensor import Orientation
 
-# An absent point has no metal: powder, a layer that is not there yet, or a gap
 # Part of the grid spacing within which two distances count as equal
 _TIE = 1.0e-6
 # Difference in temperature from one point to the next, in K, below which the
 # liquid has no thermal gradient
 _NO_GRADIENT = 1.0e-6
+# An absent point has no metal: powder, a layer that is not there yet, or a gap
 _SOLID, _LIQUID, _FRONT, _ABSENT = 0, 1, 2, 3
 # The tilt for which the model warns that the grid is too coarse for competition
 _TILT = np.deg2rad(20.0)
@@ -217,6 +217,17 @@ class SolidificationModel(Model):
     was. Liquid whose temperature differs by less than a millionth of a kelvin
     from one point to the next counts as having no thermal gradient.
 
+    The limits that are known. The margins are a millionth of the spacing and of
+    the time in which the liquidus crosses a point, so they cover changes of 1
+    part in 10^10 only while the times are no more than some thousand times that
+    crossing time: in a test with three tracks 0.03 s apart, at 0.5 m/s on a 5 um
+    grid, such changes moved 2 to 5 % of the melted points, and none with the
+    tracks 0.2 ms apart. Times counted from long before the melt lose the digits
+    that tell neighbors apart: all times later by 1000 s moved 2 % of those
+    points, and none later by 10 s. With nucleation, a block has other sites than the
+    whole Material. An origin that is not a whole number of spacings is rounded
+    to the nearest, a half upward.
+
     If the Material has the field ``melt_count`` of ``SolidificationConditions``, the
     model warns of points that were melted without known conditions of freezing,
     such as those still liquid when a track ends inside the Material. They are not
@@ -363,7 +374,9 @@ class SolidificationModel(Model):
             seeds=sites,
             seed_undercoolings=site_undercoolings,
             absent=absent,
-            origin=np.rint(material.origin / material.spacing).astype(int),
+            # Half a spacing goes up for every point, where rounding to the even
+            # number would send two blocks of one grid, one point apart, to one place
+            origin=np.floor(material.origin / material.spacing + 0.5).astype(int),
         )
         top = _get_top(self.tip_speed)
         if top is not None:
@@ -683,7 +696,13 @@ def grow_grains(
     capture_time = np.full(num_points, np.nan)
     capture_undercooling = np.full(num_points, np.nan)
     grid = _Grid(dimensions, spacing)
-    origin = np.asarray(origin, dtype=np.int64)
+    whole = np.asarray(origin)
+    is_whole = whole.shape == (3,) and np.all(np.isfinite(whole))
+    if not is_whole or not np.all(whole == np.rint(whole)):
+        raise ValueError(
+            f"The origin must be three whole numbers of points, not {origin}."
+        )
+    origin = whole.astype(np.int64)
 
     def undercooling(points, time):
         return np.maximum(cooling_rate[points] * (time - liquidus_time[points]), 0.0)
@@ -701,7 +720,14 @@ def grow_grains(
     # together, as on both sides of a track, the last digit says which one a time
     # step finds below the liquidus and which one waits for the next step
     moving = slowness[melted & (slowness > 0)]
-    soon = _TIE * smallest * np.median(moving) if len(moving) else 0.0
+    if len(moving):
+        soon = _TIE * smallest * np.median(moving)
+    elif np.any(melted):
+        # Without a gradient, the time in which the liquid cools by as little as
+        # counts as no difference from one point to the next
+        soon = _NO_GRADIENT / np.median(cooling_rate[melted])
+    else:
+        soon = 0.0
     trial_speed = _for_trial_steps(tip_speed)
     # Points with the same number have the same crystal orientation
     kinds = np.unique(rotations.reshape(num_points, 9), axis=0, return_inverse=True)[1]
@@ -1053,7 +1079,10 @@ def _get_new_envelopes(local, sizes, reach, corners=None):
     # Fold into the octant with the face x + y + z = size, and drop onto that face
     folded = np.abs(local)
     on_face = folded + ((sizes - folded.sum(axis=1)) / 3)[:, np.newaxis]
-    nearest = np.argmax(on_face, axis=1)
+    # The first of the corners that are as near as the nearest, so that rounding
+    # does not pick between corners that the point is level with
+    nearly = on_face.max(axis=1) - _TIE * reach
+    nearest = np.argmax(on_face >= nearly[:, np.newaxis], axis=1)
     rows = np.arange(len(local))
     if corners is not None:
         given = np.any(corners != 0, axis=1)

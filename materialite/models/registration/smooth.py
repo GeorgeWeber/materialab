@@ -22,6 +22,9 @@ class Smooth:
     shorter than it are smoothed away. It is a length, so it keeps its meaning when the noise,
     the contrast or the number of points change.
 
+    A motion that changes volume unevenly costs more: plastic flow keeps volume, so where the
+    scans say little this is the better guess.
+
     Parameters
     ----------
     length : float, optional
@@ -31,10 +34,26 @@ class Smooth:
         between features.
     node_spacing : int, default 8
         Distance between control points, in points.
+    volume : float, default 3.0
+        How much more uneven changes of volume are resisted than other bending. A uniform
+        change of volume is always free. Raise it to 10 for noisy scans of a flowing metal,
+        and set 0 for foams, growing damage or anything else whose volume varies from place
+        to place.
     """
 
-    def __init__(self, length=None, node_spacing=8):
-        self.length, self.node_spacing = length, node_spacing
+    def __init__(self, length=None, node_spacing=8, volume=3.0):
+        self.length, self.node_spacing, self.volume = length, node_spacing, volume
+
+    def roughness(self, grid, rotation):
+        """What the motion costs: a quadratic form of its control values, one axis after
+        another, as a sparse matrix.
+
+        The control values are the motion beyond a first rigid guess, whose rotation is
+        given: volume is a matter of the motion as the material sees it, turned back."""
+        each_axis = sp.block_diag([grid.bending()] * grid.dimensions)
+        back = sp.kron(rotation.T, sp.identity(int(np.prod(grid.sizes))))
+        change = grid.volume_gradient() @ back
+        return (each_axis + self.volume * (change.T @ change)).tocsr()
 
 
 class SplineGrid:
@@ -85,6 +104,23 @@ class SplineGrid:
                     )
                 total = total + (1 if a == b else 2) * (difference.T @ difference)
         return total.tocsr()
+
+    def volume_gradient(self):
+        """Differences of the divergence of the control values, from the control values of
+        all axes to all the differences, as a sparse matrix."""
+
+        def difference(sizes, axis):
+            """Difference along one axis, mean of the two neighbors along the others."""
+            out = sp.identity(1)
+            for other, size in enumerate(sizes):
+                stencil = [-1.0, 1.0] if other == axis else [0.5, 0.5]
+                out = sp.kron(out, sp.diags(stencil, [0, 1], shape=(size - 1, size)))
+            return out
+
+        axes = range(self.dimensions)
+        divergence = sp.hstack([difference(self.sizes, a) for a in axes])
+        cells = [size - 1 for size in self.sizes]
+        return sp.vstack([difference(cells, a) @ divergence for a in axes]).tocsr()
 
 
 class _Scattered:

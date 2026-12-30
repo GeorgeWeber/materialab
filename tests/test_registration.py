@@ -8,6 +8,7 @@ from materialite import (
     Vector,
 )
 from materialite.models.registration import Image, Smooth
+from materialite.models.registration.smooth import SplineGrid
 from numpy.testing import assert_allclose
 
 
@@ -306,3 +307,19 @@ def test_pore_stretch_is_taken_out_of_the_strain():
     assert_allclose(
         mean - volume_part, (strain - volume) * (1 - share * (beta - 1)), rtol=0.08
     )
+
+
+def test_prior_judges_volume_in_the_axes_of_the_material():
+    """Turning the whole motion with its rigid guess does not change what it costs."""
+    grid = SplineGrid((32, 24), 8)
+    along_x = np.indices(grid.sizes)[0].ravel()
+    control = np.stack([along_x**2, 0 * along_x], 1).astype(float)  # uneven volume
+    cos, sin = np.cos(0.7), np.sin(0.7)
+    turn = np.array([[cos, -sin], [sin, cos]])
+    turned = control @ turn.T
+    cost = lambda values, rotation: (
+        values.T.ravel() @ Smooth().roughness(grid, rotation) @ values.T.ravel()
+    )
+
+    assert_allclose(cost(turned, turn), cost(control, np.eye(2)))
+    assert cost(turned, np.eye(2)) < 0.8 * cost(control, np.eye(2))

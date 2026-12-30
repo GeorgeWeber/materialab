@@ -106,12 +106,12 @@ class Registration(Model):
             return (x - middle) @ rotation.T + middle + shift
 
         grid = SplineGrid(shape, self.prior.node_spacing)
-        bending = grid.bending()
+        roughness = self.prior.roughness(grid, rotation)
         length = self.prior.length
         if length is None:
-            length = self._choose_length(terms, grid, bending, rigid)
+            length = self._choose_length(terms, grid, roughness, rigid)
 
-        control = self._fit(terms, grid, bending, rigid, length)
+        control = self._fit(terms, grid, roughness, rigid, length)
         new_positions = rigid(positions) + grid.basis(shape).values(control)
 
         offset = (self.deformed_material.origin - material.origin)[axes]
@@ -166,7 +166,7 @@ class Registration(Model):
                 return search(*term.images)
         return np.eye(len(axes)), np.zeros(len(axes))
 
-    def _choose_length(self, terms, grid, bending, rigid, share=0.2, seed=0):
+    def _choose_length(self, terms, grid, roughness, rigid, share=0.2, seed=0):
         """Hide blocks, fit on the rest, keep the length that predicts what was hidden."""
         distances = [t.spacing for t in terms if hasattr(t, "spacing")]
         if not distances:
@@ -186,7 +186,7 @@ class Registration(Model):
         lengths = spacing * np.array([0.67, 1.0, 1.5, 2.5])
         scores = np.zeros((len(lengths), len(terms)))
         for row, length in enumerate(lengths):
-            control = self._fit(terms, grid, bending, rigid, length, hidden)
+            control = self._fit(terms, grid, roughness, rigid, length, hidden)
             for column, (term, out) in enumerate(zip(terms, hidden)):
                 if not out.any():
                     continue
@@ -199,7 +199,7 @@ class Registration(Model):
         weights = [getattr(term, "weight", 1.0) for term in terms]
         return float(lengths[np.argmin(relative @ weights)])
 
-    def _fit(self, terms, grid, bending, rigid, length, hidden=None):
+    def _fit(self, terms, grid, roughness, rigid, length, hidden=None):
         """Gauss-Newton on the control values, one level of blur after another."""
         _tell(terms, "reset")
         d = grid.dimensions
@@ -251,26 +251,22 @@ class Registration(Model):
                     / num_points
                     * stiffness
                     * grid.spacing ** (d - 4)
-                    * bending
+                    * roughness
                 )
                 blocks = [
                     [hessian[i][j] if i <= j else hessian[j][i].T for j in range(d)]
                     for i in range(d)
                 ]
-                for i in range(d):
-                    blocks[i][i] = blocks[i][i] + penalty
-                matrix = sp.bmat(blocks, format="csc")
+                matrix = (sp.bmat(blocks) + penalty).tocsc()
                 damping = 1e-6 * matrix.diagonal().mean()
                 matrix = matrix + damping * sp.identity(matrix.shape[0])
-                force = np.concatenate(
-                    [gradient[i] + penalty @ control[:, i] for i in range(d)]
-                )
+                force = np.concatenate(gradient) + penalty @ control.T.ravel()
                 step = spsolve(matrix, -force, permc_spec="MMD_AT_PLUS_A")
                 step = step.reshape(d, -1).T
                 step *= min(1.0, blur / (np.abs(step).max() + 1e-12))
 
                 def cost(values):
-                    total = (values * (penalty @ values)).sum()
+                    total = values.T.ravel() @ (penalty @ values.T.ravel())
                     for term, basis, start, weight in zip(
                         terms, bases, starts, weights
                     ):

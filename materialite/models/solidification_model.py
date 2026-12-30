@@ -123,11 +123,17 @@ class SolidificationModel(Model):
     If the Material has the field ``solid``, a point where it is 0 and that did not
     melt has no crystal to grow from: powder, a layer that is not laid yet, or a
     pore. Its grain is a placeholder. No grain grows from it into the melt, and it
-    is left as it is. A melted point is liquid whatever its ``solid`` was. Where a
-    grain captured a point whose ``solid`` was 0, it is 1 in the returned Material,
-    as in ``RosenthalSolidificationModel``, so that the next layer can grow from it.
-    A melted point that no grain reached keeps its value. Without the field, every
-    point is solid, and none is added.
+    is left as it is. Only 0 means no metal: a point with a share between 0 and 1,
+    which a surface cuts, is solid here. A melted point is liquid whatever its
+    ``solid`` was. Where a grain captured a point whose ``solid`` was 0, it is 1 in
+    the returned Material, as in ``RosenthalSolidificationModel``, so that the next
+    layer can grow from it. The field keeps its type, such as whole numbers, where
+    that model returns floating point numbers. A melted point that no grain reached
+    keeps its value, and its grain: if it was solid, a later run of the model grows
+    from it as from any solid point. Without the field, every point is solid, and
+    none is added. ``solid`` given by region, in a table, is read as well, but the
+    model cannot write to it: if powder of such a Material melts, give ``solid`` by
+    point.
 
     A grain whose <100> direction is tilted by an angle psi from the direction of
     cooling trails an aligned grain by the distance
@@ -192,8 +198,11 @@ class SolidificationModel(Model):
     not periodic: nothing grows across its sides.
 
     If the Material has the field ``melt_count`` of ``SolidificationConditions``, the
-    model warns of points that were melted without known conditions of freezing.
-    They are not grown, and the grains around them grow from them as from solid.
+    model warns of points that were melted without known conditions of freezing,
+    such as those still liquid when a track ends inside the Material. They are not
+    grown, and the grains around them grow from them as from solid. If their
+    ``solid`` was 0, as for melted powder, they stay without metal and nothing
+    grows from them: let the tracks run on past the Material to avoid that.
 
     A melted point that no grain can reach, such as melt with no solid around it,
     keeps its grain and orientation, and a warning says how many there are. These
@@ -366,8 +375,16 @@ class SolidificationModel(Model):
         if has_solid:
             # What a grain captured is metal now, whatever it was before it melted
             solid = np.array(material.extract("solid"))
-            solid[melted & ~still_liquid & (solid == 0)] = 1
-            fields["solid"] = solid
+            now_metal = melted & ~still_liquid & (solid == 0)
+            if np.any(now_metal):
+                if "solid" not in material.fields.columns:
+                    raise ValueError(
+                        'Powder melted and became solid, but the field "solid" is '
+                        "given by region, in a table, where the model cannot set it "
+                        "for single points. Give it by point."
+                    )
+                solid[now_metal] = 1
+                fields["solid"] = solid
         if "luck" in material.get_fields() and self.site_density > 0:
             # The next step must not get the same random numbers
             fields["luck"] = reroll(luck, 0)
@@ -450,13 +467,23 @@ class SolidificationModel(Model):
         num_known = np.isfinite(events.reshape(len(events), -1)).sum(axis=1)
         # A point with an earlier known event is regrown from that event
         melt_count = np.asarray(material.extract("melt_count"))
-        num_unknown = np.sum((melt_count > 0) & (num_known == 0))
+        unknown = (melt_count > 0) & (num_known == 0)
+        num_unknown = np.sum(unknown)
         if num_unknown:
-            warnings.warn(
+            message = (
                 f"{num_unknown} points were melted without known conditions of "
                 "freezing, such as those still liquid at the end of a scan. They keep "
                 "their grains, and other grains grow from them as from solid."
             )
+            if "solid" in material.get_fields():
+                num_absent = np.sum(unknown & (self.get_solid(material) == 0))
+                if num_absent:
+                    message += (
+                        f" {num_absent} of them have no metal (solid is 0), such as "
+                        "melted powder: they stay so, and nothing grows from them. "
+                        "Let the tracks run on past the Material to avoid that."
+                    )
+            warnings.warn(message)
 
     def _warn_of_coarse_grid(self, material, melted, liquidus_time, cooling_rate):
         if not np.any(melted):

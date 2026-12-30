@@ -1073,6 +1073,119 @@ def test_share_of_a_point_that_a_surface_cuts_and_unreached_powder_are_kept():
     assert np.isnan(np.asarray(result.extract("capture_time"))[island][0])
 
 
+def test_points_with_a_share_of_metal_below_one_grow_into_the_melt():
+    # The unmelted points above the melt are cut by a surface: half solid
+    material, melted, top = bar_under_powder()
+    halved = material.create_fields({"solid": np.where(top, 0.5, 1.0)})
+    result = run_quietly(SolidificationModel(tip_speed), halved)
+    as_solid = run_quietly(SolidificationModel(tip_speed), material)
+    grain = np.asarray(result.extract("grain"))
+    assert np.mean(grain[melted] == 9) > 0.5
+    assert_array_equal(grain, np.asarray(as_solid.extract("grain")))
+    assert_array_equal(np.asarray(result.extract("solid")), np.where(top, 0.5, 1.0))
+
+
+@pytest.mark.parametrize("values", [[-0.5, 1.0], [1.0, 2.0], [0.0, 0.0]])
+def test_field_solid_out_of_range_or_zero_everywhere_is_refused(values):
+    material, melted, powder = bar_under_powder()
+    wrong = material.create_fields({"solid": np.where(powder, *values)})
+    with pytest.raises(ValueError, match='field "solid"'):
+        run_quietly(SolidificationModel(tip_speed), wrong)
+
+
+def test_field_solid_keeps_its_type():
+    material, melted, powder = bar_under_powder()
+    for dtype in (np.int64, bool):
+        solid = np.where(powder | melted, 0, 1).astype(dtype)
+        result = run_quietly(
+            SolidificationModel(tip_speed), material.create_fields({"solid": solid})
+        )
+        after = np.asarray(result.extract("solid"))
+        assert after.dtype == dtype
+        assert_array_equal(after, np.where(powder, 0, 1))
+
+
+def test_unreached_solid_point_stays_solid_and_the_next_run_grows_from_it():
+    # A melted point walled in by powder that was solid before: no grain reaches it
+    material, melted, powder = bar_under_powder()
+    z = get_positions([16, 3, 40], SPACING)[:, 2]
+    island = powder & (z > 38.5 * SPACING)
+    island[np.nonzero(island)[0][1:]] = False
+    solid = np.where(powder & ~island, 0, 1)
+    liquidus_time = np.array(material.extract("liquidus_time").components)[:, 0]
+    cooling_rate = np.array(material.extract("cooling_rate").components)[:, 0]
+    liquidus_time[island], cooling_rate[island] = 0.0, GRADIENT * PULL_SPEED
+    material = material.create_fields(
+        {
+            "solid": solid,
+            "liquidus_time": Scalar(liquidus_time[:, np.newaxis], "pe"),
+            "cooling_rate": Scalar(cooling_rate[:, np.newaxis], "pe"),
+        }
+    )
+    with pytest.warns(UserWarning, match="1 melted points were not reached"):
+        result = SolidificationModel(tip_speed)(material)
+    assert_array_equal(np.asarray(result.extract("solid")), solid)
+    assert np.asarray(result.extract("grain"))[island][0] == 9
+
+    # Next, the powder around the island melts, and freezes from the island outward
+    around = powder & ~island & (z > 37.5 * SPACING)
+    liquidus_time = np.where(around, 1.0, np.nan)
+    cooling_rate = np.where(around, GRADIENT * PULL_SPEED, np.nan)
+    again = result.create_fields(
+        {
+            "liquidus_time": Scalar(liquidus_time[:, np.newaxis], "pe"),
+            "cooling_rate": Scalar(cooling_rate[:, np.newaxis], "pe"),
+        }
+    )
+    after = run_quietly(SolidificationModel(tip_speed), again)
+    assert np.all(np.asarray(after.extract("grain"))[around] == 9)
+    assert np.all(np.asarray(after.extract("solid"))[around] == 1)
+    assert np.all(np.isfinite(np.asarray(after.extract("capture_time"))[around]))
+
+
+def test_solid_given_by_region_is_read_and_left_alone():
+    material, melted, powder = bar_under_powder()
+    grain = np.asarray(material.extract("grain"))
+    by_region = material.create_fields(
+        {"part": np.where(powder, 2, 1)}
+    ).create_regional_fields("part", {"part": [1, 2], "solid": [1, 0]})
+    result = run_quietly(SolidificationModel(tip_speed), by_region)
+    assert set(np.asarray(result.extract("grain"))[melted]) == {1, 2}
+    assert_array_equal(np.asarray(result.extract("solid")), np.where(powder, 0, 1))
+    assert "solid" in result.get_fields()
+    assert_array_equal(np.asarray(result.extract("grain"))[powder], grain[powder])
+
+
+def test_melted_powder_with_solid_given_by_region_is_refused():
+    material, melted, powder = bar_under_powder()
+    by_region = material.create_fields(
+        {"part": np.where(powder | melted, 2, 1)}
+    ).create_regional_fields("part", {"part": [1, 2], "solid": [1, 0]})
+    with pytest.raises(ValueError, match="Give it by point"):
+        run_quietly(SolidificationModel(tip_speed), by_region)
+
+
+def test_warning_says_how_many_points_without_known_conditions_have_no_metal():
+    material, melted, powder = bar_under_powder()
+    # Powder that was liquid once and froze in a jump, which leaves no event
+    melt_count = np.where(melted | powder, 1, 0)
+    material = material.create_fields(
+        {"melt_count": melt_count, "solid": np.where(powder, 0, 1)}
+    )
+    with pytest.warns(UserWarning, match="have no metal") as record:
+        SolidificationModel(tip_speed)(material)
+    message = next(str(w.message) for w in record if "no metal" in str(w.message))
+    assert message.startswith(f"{np.sum(powder)} points were melted without known")
+    assert f" {np.sum(powder)} of them have no metal" in message
+    assert "past the Material" in message
+
+    # Without powder among them, the warning is as before
+    all_solid = material.create_fields({"solid": np.ones(len(melt_count))})
+    with pytest.warns(UserWarning, match="without known conditions") as record:
+        SolidificationModel(tip_speed)(all_solid)
+    assert not any("no metal" in str(w.message) for w in record)
+
+
 def test_no_grain_nucleates_in_powder_and_none_grows_from_it():
     material, melted, powder = bar_under_powder()
     with_powder = material.create_fields({"solid": np.where(powder, 0, 1)})

@@ -16,7 +16,13 @@ import pandas as pd
 import pytest
 
 from materialite import Material
-from materialite.core_sample import GrainBox, GrainMaps, get_conditions, measure_grains
+from materialite.core_sample import (
+    GrainBox,
+    GrainMaps,
+    get_conditions,
+    measure_grains,
+    pick_spots,
+)
 from materialite.core_sample.boxes import CONDITIONS
 from materialite.core_sample.grain_maps import FORMS
 from materialite.models import SolidificationModel
@@ -200,23 +206,55 @@ def test_boxes_with_the_same_number_are_refused():
     assert len(np.unique(maps._boxes)) == 48
 
 
-def test_combinations_that_no_box_has_are_marked():
-    """Each condition is within the range of the boxes, but gradient and speed only rise
-    together in them."""
-    table = make_table(builds=4, boxes=10)
-    share = (table["log_gradient"] - LOW[0]) / (HIGH[0] - LOW[0])
-    table["log_speed"] = LOW[1] + share * (HIGH[1] - LOW[1])
-    noise = np.random.default_rng(0).normal(size=(4, 10)) * 0.01
-    table["log_speed"] += noise[table["build"].astype(int), table["box"]]
-    forms = dict.fromkeys(("width", "elongation", "texture"), "linear")
-    maps = GrainMaps(table, 3e14, forms)
-    middle = (LOW + HIGH) / 2
-    low, high = middle.copy(), middle.copy()
-    low[0], high[0] = 6.7, 7.0
-    low[1], high[1] = -1.4, -1.1
-    assert maps.run(make_part(low=low, high=high)).extract("is_like_boxes").mean() < 0.5
-    same = make_part(low=middle, high=middle + 1e-6)
-    assert maps.run(same).extract("is_like_boxes").all()
+DENSITY_ONLY = dict.fromkeys(("width", "elongation", "texture"), "density")
+
+
+@pytest.mark.parametrize("boxes", [4, 5, 6, 12, 20])
+@pytest.mark.parametrize("scatter", [0, 1e-4, 1e-2])
+def test_combinations_that_no_box_has_are_marked(boxes, scatter):
+    """Tilt and preheat only rise together in the boxes, some with no scatter at all."""
+    table = make_table(builds=1, boxes=boxes, seed=boxes)
+    share = (table["tilt"] - LOW[2]) / (HIGH[2] - LOW[2])
+    share += scatter * np.random.default_rng(0).normal(size=boxes)[table["box"]]
+    table["preheat"] = LOW[3] + share * (HIGH[3] - LOW[3])
+    maps = GrainMaps(table, 3e14, DENSITY_ONLY)
+    low, high = maps._range
+    middle = table[list(CONDITIONS)].mean().to_numpy()
+    corner = middle.copy()
+    corner[2:] = low[2], high[3]
+
+    # One spot of the same conditions everywhere
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        marks = [
+            maps.run(make_part((3, 3, 3), low=each, high=each)).extract("is_like_boxes")
+            for each in (middle, corner)
+        ]
+    assert marks[0].all()
+    assert not marks[1].any()
+
+
+@pytest.mark.parametrize("boxes", [5, 6, 12, 20])
+def test_few_boxes_do_not_mark_everything(boxes):
+    """How much more is marked than by the range of each condition alone, in a part whose
+    boxes are where pick_spots puts them."""
+    part = make_part((16, 16, 10))
+    spots = pick_spots(part, boxes, layers=(0, 4, 0))
+    values = read_conditions(part)
+    positions = np.asarray(part.extract(["x", "y", "z"]), dtype=float)
+    points = [np.argmin(np.sum((positions - spot) ** 2, axis=1)) for spot in spots]
+    table = make_table(1, boxes)
+    table[list(CONDITIONS)] = values[points][table["box"]]
+    maps = GrainMaps(table, 3e14, DENSITY_ONLY)
+
+    margin = 0.1 * (maps._range[1] - maps._range[0])
+    is_in_range = np.all(
+        (values >= maps._range[0] - margin) & (values <= maps._range[1] + margin),
+        axis=1,
+    )
+    is_like = maps.run(part).extract("is_like_boxes").astype(bool)
+    assert np.all(is_in_range[is_like])
+    assert np.mean(is_in_range & ~is_like) < 0.1
 
 
 def test_the_conditions_are_over_the_measured_layers():
@@ -267,7 +305,8 @@ class FakeBox:
         ([[(1, 2), (1.6, 2)]] + [[(1, 2), (1, 2)]] * 9, [False] + [True] * 9),
         # Grains that go all the way through the box
         ([[(1, np.inf), (1, np.inf)]], [False]),
-        ([[(1, 2), (1, 2)], [(1, np.inf), (1, 2)]], [False, False]),
+        # One such box does not count against the others
+        ([[(1, 2), (1, 2)], [(1, np.inf), (1, 2)]], [True, False]),
     ],
 )
 def test_grains_have_settled_when_both_starts_agree(pairs, expected):

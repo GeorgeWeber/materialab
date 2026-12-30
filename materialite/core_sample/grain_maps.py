@@ -115,7 +115,8 @@ def measure_grains(
         values = rows[name].where(np.isfinite(rows[name])).to_numpy()
         apart = np.abs(np.log(values[1::2] / values[::2]))
         apart = pd.Series(np.repeat(np.where(np.isnan(apart), np.inf, apart), 2))
-        mean = apart.groupby(rows["site_density"]).transform("mean")
+        known = apart.where(np.isfinite(apart))
+        mean = known.groupby(rows["site_density"]).transform("mean")
         is_settled &= (mean < np.log(1 + limit)) & (apart < np.log(1.5))
     return rows.assign(is_settled=is_settled)
 
@@ -158,10 +159,10 @@ class GrainMaps(Model):
     - ``grain_width_error``, ``grain_elongation_error`` and ``grain_texture_error``: one
       standard deviation of what a box at that point would give.
     - ``is_like_boxes``: 1 where each condition is within the range of the boxes, or
-      beyond it by at most a tenth of the range, and where the conditions together are no
-      further from the mean of the boxes than the furthest box, or by at most a tenth.
-      That distance is Mahalanobis's, so combinations that no box has count as far.
-      Elsewhere, with 0, the maps are a guess.
+      beyond it by at most a tenth of the range, and where they are not combined in a way
+      that is far from all boxes. For that, the Mahalanobis distance from the mean of the
+      boxes is at most 3, or 1.1 times that of the furthest box. Elsewhere, with 0, the
+      maps are a guess. Four or five boxes cover little, so with them much of a part has 0.
     - ``grain_site_density``: the site density that the maps are for.
 
     They are for the surroundings of a point, 0.2 mm wide and a few layers high, and not
@@ -211,6 +212,11 @@ class GrainMaps(Model):
     depend on the growth law and the nucleation of the ``SolidificationModel``, which need
     calibration. Without it, use the maps to compare places.
     """
+
+    # Scatter that each condition of the boxes has at least, as a share of its range
+    _FLOOR = 0.2
+    # With few boxes all are about equally far from their mean, and closer than this
+    _LEAST_LIMIT = 3.0
 
     def __init__(self, grains, site_density, forms=None):
         if not 0 < site_density < np.inf:
@@ -263,10 +269,14 @@ class GrainMaps(Model):
         conditions = boxes[list(CONDITIONS)].first().to_numpy()
         self._range = np.array([conditions.min(axis=0), conditions.max(axis=0)])
         self._center = conditions.mean(axis=0)
-        spread = np.maximum(conditions.std(axis=0), 1e-9)
-        inverse = np.linalg.pinv(np.cov(conditions / spread, rowvar=False), rcond=1e-6)
-        self._metric = inverse / np.outer(spread, spread)
-        self._furthest = self._get_distances(conditions).max()
+        # In units of the range. The floor keeps the distance from being about nothing but
+        # chance with few boxes, and from being blind where two conditions are the same
+        size = np.maximum(self._range[1] - self._range[0], 1e-9)
+        apart = (conditions - self._center) / size
+        covariance = apart.T @ apart / len(apart) + self._FLOOR**2 * np.eye(len(size))
+        self._metric = np.linalg.inv(covariance) / np.outer(size, size)
+        furthest = self._get_distances(conditions).max()
+        self._limit = max(1.1 * furthest, self._LEAST_LIMIT)
         builds = table.groupby("build").ngroup().to_numpy()
         self._groups = builds if builds.max() >= 1 else self._boxes
         self._choose(forms)
@@ -344,7 +354,7 @@ class GrainMaps(Model):
             (values >= self._range[0] - margin) & (values <= self._range[1] + margin),
             axis=1,
         )
-        is_like &= self._get_distances(values) <= 1.1 * self._furthest
+        is_like &= self._get_distances(values) <= self._limit
         fields["is_like_boxes"] = np.zeros(material.num_points, dtype=int)
         fields["is_like_boxes"][known] = is_like
         fields["grain_site_density"] = np.where(known, self.site_density, np.nan)

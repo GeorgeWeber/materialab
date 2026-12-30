@@ -191,6 +191,7 @@ def test_tables_that_can_be_read_wrongly_are_refused(tmp_path):
         ("1,5\t2,3\n4,5\t1,0\n", "decimal commas"),
         ("1,5 2,3\n4,5 1,0\n", "decimal commas"),
         ("a,b\n1,2\n", "Row 1 .* not a number.*headers"),
+        ("# x (um), y (um)\n1,2\n", "Row 1 .* not a number.*headers"),
         ("1,2\n3,?\n", "Row 2 .* not a number"),
         ("1,,2\n1,,2\n", "Row 1 .* nothing in column 2"),
         ("1,2,\n1,2,\n", "Row 1 .* nothing in column 3"),
@@ -200,7 +201,7 @@ def test_tables_that_can_be_read_wrongly_are_refused(tmp_path):
         path.write_text(text)
         with pytest.raises(ValueError, match=match):
             BeamShape.from_file(path, 2e-6)
-    rows = "0, 0, 0,0\n0, 1, 1e0,0\n\n0,0,0,0\n"
+    rows = "0, 0, 0e-3,0\n0, 1, 1e0,0\n\n0,0,0,0\n"
     for table in (rows, rows.replace(", ", ";").replace(",", ";"), rows.replace(",", " ")):
         path.write_text(table)
         assert BeamShape.from_file(path, 3e-6).extent == pytest.approx(3e-6)

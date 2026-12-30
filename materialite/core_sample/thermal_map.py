@@ -198,14 +198,18 @@ class ThermalMap(Model):
 
     **Other beam shapes.** A ``beam_shape`` goes onto the same fine grids as the round
     beam. These get finer for a ring, a narrow ellipse or a sharp picture, and slower with
-    it: a track took about 3 times as long with a flat top as with the round beam, and 40
-    times as long with a ring. There is a warning from about 10 times on.
+    it: a track took about 3 times as long with a flat top as with the round beam, and 30
+    to 40 times as long with a ring, which depends on the machine. There is a warning from
+    about 10 times on.
 
     Against the exact solutions for one track with beams of 80 um radius, 60 um deep, on a
     block with points of 50 by 50 by 40 um, the temperature at which points freeze is
     within 1 K and the gradient within 0.5 % for a flat top, a ring with an inner radius of
-    0.6 of the outer one, and ellipses. For rings with 0.8 and 0.9 it is within 4 K and
-    3 %, but 2 of 54 points melt that should stay 2 and 21 K below the liquidus.
+    0.6 of the outer one, and ellipses. Thinner rings are worse at single points, and how
+    much depends on where the track is between the points. With inner radii of 0.8 and 0.9,
+    2 of about 50 points melted that should have stayed below the liquidus, by up to about
+    30 K. Next to the end of a track with 0.8 a point was off by 16 K, and with 0.9 the
+    gradient was off by up to a third.
 
     The law for keyholes was measured with round Gaussian beams. For another shape it takes
     the ``radius`` of the shape, and there is a warning if a ``column_share`` relies on it.

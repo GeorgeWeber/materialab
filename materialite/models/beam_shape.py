@@ -301,6 +301,12 @@ def _read_table(text):
     """The numbers of a table, or an error that says where it has something else."""
     lines = [line.strip(" \r") for line in text.split("\n")]
     lines = [line for line in lines if line.strip()]
+    # Letters in the first line, but for those of numbers such as 1e-3
+    if lines and re.search(r"[^\W\d_]", re.sub(r"[\d.][eE][-+]?\d", "", lines[0])):
+        raise ValueError(
+            "Row 1 of the table has something that is not a number: "
+            f"{lines[0][:40]!r}. Leave out headers."
+        )
     marks = {mark.strip(" ") for line in lines for mark in _MARK.findall(line)}
     if len(marks) > 1:
         raise ValueError(

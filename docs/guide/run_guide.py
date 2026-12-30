@@ -10,7 +10,7 @@
 # specific language governing permissions and limitations under the License.
 
 """
-Run the Python code of a page of the guide, and draw its pictures again::
+Run the Python code of the guide, and draw its pictures again::
 
     python docs/guide/run_guide.py
 
@@ -56,4 +56,5 @@ def run_page(page, save_pictures=False):
 
 if __name__ == "__main__":
     plt.switch_backend("Agg")
-    print(run_page("getting_started.md", save_pictures=True)[0])
+    for page in sorted(GUIDE.glob("*.md")):
+        print(run_page(page.name, save_pictures=True)[0])

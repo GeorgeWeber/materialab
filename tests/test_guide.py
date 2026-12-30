@@ -1,13 +1,23 @@
+# Copyright 2026 Brodan Richter
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may not use this
+# file except in compliance with the License. You may obtain a copy of the License at
+# http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
 import importlib.util
 import re
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import pytest
-from numpy.testing import assert_allclose
 
 GUIDE = Path(__file__).parents[1] / "docs" / "guide"
-NUMBER = r"\d+(?:\.\d+)?"
+PAGES = sorted(page.name for page in GUIDE.glob("*.md"))
 
 
 @pytest.fixture
@@ -21,28 +31,23 @@ def run_page():
     plt.switch_backend(backend)
 
 
-# The warnings are part of what the page explains.
+# The warnings are part of what the pages explain.
 @pytest.mark.filterwarnings("ignore::UserWarning")
-def test_getting_started_prints_what_it_says(run_page):
-    printed, expected = run_page("getting_started.md")
+@pytest.mark.parametrize("page", PAGES)
+def test_page_prints_what_it_says(run_page, page):
+    printed, expected = run_page(page)
 
-    assert re.sub(NUMBER, "#", printed) == re.sub(NUMBER, "#", expected)
-    # Grain counts can move a little with the version of NumPy or the machine.
-    assert_allclose(
-        [float(n) for n in re.findall(NUMBER, printed)],
-        [float(n) for n in re.findall(NUMBER, expected)],
-        rtol=0.05,
-        atol=0.011,
-    )
+    assert printed == expected
 
 
-@pytest.mark.parametrize("page", sorted(GUIDE.glob("*.md")), ids=lambda p: p.name)
+@pytest.mark.parametrize("page", PAGES)
 def test_links_between_files_lead_somewhere(page):
-    links = re.findall(r"\]\(([^)#\s]+)[^)]*\)", page.read_text(encoding="utf-8"))
+    text = (GUIDE / page).read_text(encoding="utf-8")
+    links = re.findall(r"\]\(([^)#\s]+)[^)]*\)", text)
     missing = [
         link
         for link in links
-        if not link.startswith("http") and not (page.parent / link).exists()
+        if not link.startswith("http") and not (GUIDE / link).exists()
     ]
 
     assert links

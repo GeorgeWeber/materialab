@@ -1309,17 +1309,49 @@ def test_choice_between_envelopes_at_equal_depth_favors_no_direction():
 
     # Two envelopes that reach a point at once, one from each side along an axis of
     # the grid. The one with the lower number of the mixing wins
-    dimensions = np.array([60, 50, 40])
-    strides = np.array([dimensions[1] * dimensions[2], dimensions[2], 1])
     rng = np.random.default_rng(0)
-    ids = np.column_stack([rng.integers(1, size - 1, 20000) for size in dimensions])
-    captured = ids @ strides
+    sizes = (60, 50, 40)
+    captured = np.column_stack([rng.integers(1, size, 20000) for size in sizes])
     for offset in ([1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, 0, 1], [1, 1, 1]):
-        ahead = captured + np.array(offset) @ strides
-        behind = captured - np.array(offset) @ strides
-        share = np.mean(_mix(ahead, captured) < _mix(behind, captured))
+        ahead = _mix(*(captured + offset).T, *captured.T)
+        behind = _mix(*(captured - offset).T, *captured.T)
         # Half, within four standard errors of 20000 draws
-        assert abs(share - 0.5) < 4 * 0.5 / np.sqrt(20000), offset
+        assert abs(np.mean(ahead < behind) - 0.5) < 4 * 0.5 / np.sqrt(20000), offset
+
+
+def test_mixing_is_the_same_for_the_same_places_and_takes_places_below_zero():
+    from materialite.models.solidification_model import _mix
+
+    first, same, other = _mix(
+        *np.array([[3, -2, 7, 4, -2, 7], [3, -2, 7, 4, -2, 7], [3, -2, 7, 4, -2, 8]]).T
+    )
+    assert first == same
+    assert first != other
+    assert first >= 0
+
+
+def test_point_joins_the_deepest_envelope_then_the_one_that_covers_it_most():
+    from materialite.models.solidification_model import _choose
+
+    best = np.full(4, -np.inf)
+    nearly = 1.0e-3
+    # Point 2 has three envelopes: the second is deepest by more than the tolerance.
+    # Point 0 has three that are equally deep within it: the one that covers the
+    # point most wins, whatever the mixed numbers say
+    captured = np.array([2, 2, 2, 0, 0, 0])
+    depth = np.array([1.0, 1.5, 1.0, 2.0, 2.0 + 4.0e-4, 2.0 - 4.0e-4])
+    cover = np.array([9.0, 0.1, 9.0, 0.5, 0.2, 0.9])
+    mixed = np.array([5, 9, 1, 1, 0, 7])
+    assert_array_equal(_choose(captured, depth, cover, mixed, nearly, best), [5, 1])
+    assert np.all(np.isneginf(best))
+    # Equally deep and covered alike: the lowest mixed number decides
+    cover = np.array([9.0, 0.1, 9.0, 0.9, 0.9 - 4.0e-4, 0.9])
+    assert_array_equal(_choose(captured, depth, cover, mixed, nearly, best), [4, 1])
+    # In whatever order the envelopes come
+    order = np.array([5, 3, 1, 4, 0, 2])
+    mixed, captured, depth, cover = (v[order] for v in (mixed, captured, depth, cover))
+    chosen = _choose(captured, depth, cover, mixed, nearly, best)
+    assert_array_equal(order[chosen], [4, 1])
 
 
 def test_choice_between_envelopes_does_not_hang_on_the_last_digit():
@@ -1426,4 +1458,147 @@ def test_grains_with_nucleation_and_luck_do_not_hang_on_the_last_digits():
     assert np.sum(grain > np.asarray(material.extract("grain")).max()) > 20
     assert_array_equal(found.extract("grain"), grain)
     assert_array_equal(found.extract("luck"), expected.extract("luck"))
+
+
+def crop(material, start, stop):
+    """The block of the Material from ``start`` up to ``stop``, with its origin."""
+    dimensions = np.asarray(material.dimensions)
+    ids = np.column_stack(np.unravel_index(np.arange(material.num_points), dimensions))
+    inside = np.all((ids >= start) & (ids < stop), axis=1)
+    block = Material(
+        dimensions=np.subtract(stop, start),
+        spacing=material.spacing,
+        origin=material.origin + np.multiply(start, material.spacing),
+    )
+    fields = {}
+    for label in ["grain", "orientation", "liquidus_time", "cooling_rate"]:
+        values = material.extract(label)
+        fields[label] = values[inside]
+    return block.create_fields(fields), inside
+
+
+@pytest.mark.parametrize("kind", ["2d", "pool"])
+def test_block_cut_out_of_the_material_gives_the_grains_of_the_whole(kind):
+    # As Hot Swap runs the model: on the melt with a layer of points around it. The
+    # choice between equal envelopes is made from places in the whole Material
+    material = random_grains(kind)
+    fields = {}
+    for label in ["liquidus_time", "cooling_rate"]:
+        last = np.nanmax(material.extract(label).components, axis=1)
+        fields[label] = Scalar(last[:, np.newaxis], "pe")
+    material = material.create_fields(fields).remove_field("melt_count")
+    melted = np.isfinite(material.extract("liquidus_time").components[:, 0])
+    dimensions = np.asarray(material.dimensions)
+    ids = np.column_stack(np.unravel_index(np.arange(material.num_points), dimensions))
+    start = np.maximum(ids[melted].min(axis=0) - 1, 0)
+    stop = np.minimum(ids[melted].max(axis=0) + 2, dimensions)
+    assert np.any(start > 0)
+    block, inside = crop(material, start, stop)
+    model = SolidificationModel(growth_law)
+    whole = np.asarray(run_quietly(model, material).extract("grain"))
+    part = np.asarray(run_quietly(model, block).extract("grain"))
+    assert_array_equal(part, whole[inside])
+
+
+def with_noisy_conditions(material, melted, liquidus_time, cooling_rate, size):
+    noise = np.random.default_rng(77).uniform(-1, 1, material.num_points)
+    liquidus_time = np.where(melted, liquidus_time * (1 + size * noise), np.nan)
+    cooling_rate = np.where(melted, cooling_rate, np.nan)
+    return material.create_fields(
+        {
+            "liquidus_time": Scalar(liquidus_time[:, np.newaxis], "pe"),
+            "cooling_rate": Scalar(cooling_rate[:, np.newaxis], "pe"),
+        }
+    )
+
+
+def mirrored_pool(size=0.0):
+    """
+    A melt pool over grains that are mirror images of each other across its middle:
+    every tip on one side has a twin on the other that is level with it.
+    """
+    dimensions = np.array([24, 25, 12])
+    spacing, speed, middle = 5.0e-6, 0.2, 12
+    material = Material(dimensions=dimensions, spacing=[spacing] * 3)
+    ids = np.column_stack(np.unravel_index(np.arange(material.num_points), dimensions))
+    x, y, z = (ids * spacing).T
+    radius = np.hypot(y - middle * spacing, (dimensions[2] - 1) * spacing - z)
+    melted = radius < 9 * spacing
+    liquidus_time = x / speed + (9 * spacing - radius) / (0.3 * speed)
+    side = np.abs(ids[:, 1] - middle)
+    cells = np.column_stack([ids[:, 0] // 4, (side + 2) // 4, ids[:, 2] // 4])
+    cell = np.unique(cells, axis=0, return_inverse=True)[1].ravel()
+    angles = np.random.default_rng(0).uniform(0, 2 * np.pi, (cell.max() + 1, 3))
+    rotations = np.asarray(Orientation.from_euler_angles(angles).rotation_matrix)[cell]
+    mirror = np.diag([1.0, -1.0, 1.0])
+    right = ids[:, 1] > middle
+    rotations[right] = mirror @ rotations[right] @ mirror
+    grain = np.unique(rotations.reshape(-1, 9), axis=0, return_inverse=True)[1]
+    material = material.create_fields(
+        {"grain": grain.ravel() + 1, "orientation": Orientation(rotations, "p")}
+    )
+    cooling_rate = 1.0e7 * speed
+    return with_noisy_conditions(material, melted, liquidus_time, cooling_rate, size)
+
+
+@pytest.mark.parametrize("size", [1.0e-14, 1.0e-10])
+def test_grains_that_lead_together_do_not_hang_on_the_last_digits(size):
+    # Two grains whose tips are level both lead: rounding does not pick one. And
+    # of two points that cool together, neither waits for the next time step
+    model = SolidificationModel(growth_law)
+    expected = np.asarray(run_quietly(model, mirrored_pool()).extract("grain"))
+    found = np.asarray(run_quietly(model, mirrored_pool(size)).extract("grain"))
+    assert_array_equal(found, expected)
+
+
+def diagonal_melt(size=0.0):
+    """
+    A sheet that cools along its diagonal, over crystals of which most have their
+    axes along the grid: two of their corners lead level.
+    """
+    dimensions = np.array([28, 1, 28])
+    spacing, speed = 5.0e-6, 0.05
+    material = Material(dimensions=dimensions, spacing=[spacing] * 3)
+    ids = np.column_stack(np.unravel_index(np.arange(material.num_points), dimensions))
+    melted = ids[:, 0] + ids[:, 2] >= 8
+    liquidus_time = (ids[:, 0] + ids[:, 2]) * spacing / np.sqrt(2) / speed
+    cell = np.unique((ids[:, 0] - ids[:, 2] + 28) // 4, return_inverse=True)[1].ravel()
+    turns = [
+        np.eye(3),
+        rotation("y", 90),
+        rotation("x", 90),
+        rotation("z", 90),
+        rotation("y", 20),
+        rotation("y", -25),
+    ]
+    chosen = np.random.default_rng(1).integers(0, len(turns), cell.max() + 1)
+    rotations = np.array(turns)[chosen][cell]
+    material = material.create_fields(
+        {"grain": cell + 1, "orientation": Orientation(rotations, "p")}
+    )
+    cooling_rate = 1.0e7 * speed
+    return with_noisy_conditions(material, melted, liquidus_time, cooling_rate, size)
+
+
+def test_level_corners_do_not_hang_on_the_last_digits():
+    model = SolidificationModel(growth_law)
+    expected = np.asarray(run_quietly(model, diagonal_melt()).extract("grain"))
+    found = np.asarray(run_quietly(model, diagonal_melt(1.0e-10)).extract("grain"))
+    assert_array_equal(found, expected)
+
+
+@pytest.mark.parametrize("size", [1.0e-12, 1.0e-10])
+def test_melt_without_a_gradient_does_not_hang_on_the_last_digits(size):
+    # All of the melt cools at once and grows from the grains around it
+    material = random_grains("3d")
+    melted = np.asarray(material.extract("melt_count")) > 0
+    fields = {
+        "liquidus_time": Scalar(np.where(melted, 1.0e-3, np.nan)[:, None], "pe"),
+        "cooling_rate": Scalar(np.where(melted, 1.0e5, np.nan)[:, None], "pe"),
+    }
+    material = material.create_fields(fields).remove_field("melt_count")
+    model = SolidificationModel(growth_law)
+    expected = np.asarray(run_quietly(model, material).extract("grain"))
+    found = np.asarray(run_quietly(model, disturb(material, size)).extract("grain"))
+    assert_array_equal(found, expected)
 

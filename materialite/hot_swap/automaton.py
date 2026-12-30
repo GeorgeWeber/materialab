@@ -173,7 +173,14 @@ class AutomatonSolidification(Rule):
         num_grains = len(rotations)
         # New grains are numbered on from the largest number
         given = np.where(grain >= 0, grain, num_grains - 1)
-        material = Material(dimensions=dimensions, spacing=[state.spacing] * 3)
+        # With where the block starts, so that envelopes that reach a point equally
+        # deep are told apart as in the whole Material
+        start = np.array([x[0], y[0], z[0]]) - RIM
+        material = Material(
+            dimensions=dimensions,
+            spacing=[state.spacing] * 3,
+            origin=start * state.spacing,
+        )
         material = material.create_fields(
             {
                 "grain": given,

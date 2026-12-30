@@ -38,6 +38,11 @@ from materialite.models.model import Model
 from materialite.tensor import Orientation
 
 # An absent point has no metal: powder, a layer that is not there yet, or a gap
+# Part of the grid spacing within which two distances count as equal
+_TIE = 1.0e-6
+# Difference in temperature from one point to the next, in K, below which the
+# liquid has no thermal gradient
+_NO_GRADIENT = 1.0e-6
 _SOLID, _LIQUID, _FRONT, _ABSENT = 0, 1, 2, 3
 # The tilt for which the model warns that the grid is too coarse for competition
 _TILT = np.deg2rad(20.0)
@@ -51,8 +56,6 @@ _OFFSETS = np.array(
     ]
 )
 # Nearest neighbors first, so a point at the edge of the melt takes after its nearest
-# Part of the grid spacing within which two distances count as equal
-_TIE = 1.0e-6
 _OFFSETS = _OFFSETS[np.argsort(np.sum(_OFFSETS**2, axis=1), kind="stable")]
 
 
@@ -207,7 +210,12 @@ class SolidificationModel(Model):
     not hang on the last digits of the conditions: with conditions changed by 1
     part in 10^12 or in 10^10, as by another machine or a GPU, every point got the
     same grain in the cases tried. That is measured, not proved: a point whose
-    envelopes differ by just that millionth can still go either way.
+    envelopes differ by just that millionth can still go either way. The number
+    is made from the places of the two points on the grid, counted from the origin
+    of the Material, so a block cut out of a Material with the melt and a layer of
+    points around it gives the grains of the whole, if its origin says where it
+    was. Liquid whose temperature differs by less than a millionth of a kelvin
+    from one point to the next counts as having no thermal gradient.
 
     If the Material has the field ``melt_count`` of ``SolidificationConditions``, the
     model warns of points that were melted without known conditions of freezing,
@@ -355,6 +363,7 @@ class SolidificationModel(Model):
             seeds=sites,
             seed_undercoolings=site_undercoolings,
             absent=absent,
+            origin=np.rint(material.origin / material.spacing).astype(int),
         )
         top = _get_top(self.tip_speed)
         if top is not None:
@@ -608,6 +617,7 @@ def grow_grains(
     seeds=(),
     seed_undercoolings=None,
     absent=None,
+    origin=(0, 0, 0),
 ):
     """
     Grow crystals into the melted points of a regular grid.
@@ -637,6 +647,11 @@ def grow_grains(
     absent : ndarray of bool, optional
         Whether each point has no metal, such as powder. No crystal grows from an
         absent point that did not melt. The default is that none is absent.
+    origin : array_like of int, default (0, 0, 0)
+        The place of the first point along each axis, counted in points, if the
+        points are a block cut out of a larger grid. Envelopes that reach a point
+        equally deep are told apart by a number made from the places of the two
+        points, so with the origin a block gives the choices of the whole grid.
 
     Returns
     -------
@@ -668,12 +683,18 @@ def grow_grains(
     capture_time = np.full(num_points, np.nan)
     capture_undercooling = np.full(num_points, np.nan)
     grid = _Grid(dimensions, spacing)
+    origin = np.asarray(origin, dtype=np.int64)
 
     def undercooling(points, time):
         return np.maximum(cooling_rate[points] * (time - liquidus_time[points]), 0.0)
 
     slopes = _get_liquidus_slope(grid, liquidus_time)
-
+    # Where all points cool at once, rounding leaves slopes that are not quite
+    # zero, and their directions are noise: such liquid has no gradient
+    slowness = np.linalg.norm(slopes, axis=1)
+    with np.errstate(invalid="ignore"):
+        flat = cooling_rate * slowness * smallest < _NO_GRADIENT
+    slopes[flat] = 0.0
     slowness = np.linalg.norm(slopes, axis=1)
     # Times that differ by less than this count as one time: that in which the
     # liquidus passes a millionth of the spacing. Else of two points that cool
@@ -685,10 +706,10 @@ def grow_grains(
     # Points with the same number have the same crystal orientation
     kinds = np.unique(rotations.reshape(num_points, 9), axis=0, return_inverse=True)[1]
     kinds = kinds.reshape(-1)
+    num_kinds = int(kinds.max()) + 1 if num_points else 0
     leading_time = np.full(num_points, -np.inf)
     # The deepest that a point is in the envelopes that reach it in a time step
     best = np.full(num_points, -np.inf)
-    leading_kind = np.full(num_points, -1)
 
     def get_tips(points, ranks=(0,), point_rotations=None):
         """
@@ -846,7 +867,7 @@ def grow_grains(
                 tied, level_tips, level_times = np.arange(len(front)), tips, tip_times
             else:
                 level_tips, level_times = all_tips[rank]
-                margin = 1.0e-9 * slowness[front] * sizes[front]
+                margin = np.maximum(1.0e-9 * slowness[front] * sizes[front], soon)
                 tied = np.nonzero(level_times >= tip_times - margin)[0]
                 level_tips, level_times = level_tips[tied], level_times[tied]
                 if len(tied) == 0:
@@ -922,44 +943,35 @@ def grow_grains(
         # opening. A point that a tip has entered is taken in any case
         beside, beside_times = np.concatenate(beside), np.concatenate(beside_times)
         beside_kinds = np.concatenate(beside_kinds)
+        # Every orientation whose tips are as far ahead as the furthest, but for
+        # the time that counts as none, leads: else rounding picks one of two
+        # grains that lead together, as on both sides of a track
         np.maximum.at(leading_time, beside, beside_times)
-        leads = beside_times == leading_time[beside]
-        leading_kind[beside[leads]] = beside_kinds[leads]
-        own_times = tip_times[place_in_front[captors]]
-        margin = 1.0e-9 * np.abs(leading_time[captured])
+        pairs = beside * num_kinds + beside_kinds
+        order = np.lexsort((beside_times, pairs))
+        last = np.ones(len(order), dtype=bool)
+        last[:-1] = pairs[order][1:] != pairs[order][:-1]
+        pairs, pair_times = pairs[order][last], beside_times[order][last]
+        # How far ahead the orientation of each envelope is next to the point
+        own = captured * num_kinds + kinds[crystal[captors]]
+        place = np.minimum(np.searchsorted(pairs, own), len(pairs) - 1)
+        own_times = np.where(pairs[place] == own, pair_times[place], -np.inf)
+        own_times = np.maximum(own_times, tip_times[place_in_front[captors]])
         held_back = (
             np.all(corners == 0, axis=1)
             & (slowness[captors] > 0)
-            & (leading_kind[captured] != kinds[crystal[captors]])
-            & (own_times < leading_time[captured] - margin)
+            & (own_times < leading_time[captured] - soon)
         )
-        leading_time[beside], leading_kind[beside] = -np.inf, -1
+        leading_time[beside] = -np.inf
         keep = ~held_back
         captors, captured, depth = captors[keep], captured[keep], depth[keep]
         local, corners, cover = local[keep], corners[keep], cover[keep]
         if len(captured) == 0:
             continue
-        # A point reached by several envelopes joins the one that reached it first:
-        # the one whose tip is furthest ahead, or the one it is deepest in. Those
-        # within a millionth of the spacing of the deepest count as equally deep,
-        # and of those the ones that cover the point by as much as the best of them
-        # count as equal, so that the choice does not hang on the last digit, which
-        # differs between machines. Depths are measured from the deepest and not
-        # rounded to steps, since a step has edges at which the last digit decides
-        # again. Between equals, a number made from the two points decides, which
-        # favors no direction of the grid
-        nearly = _TIE * smallest
-        for by_depth in (True, False):
-            measure = depth if by_depth else cover
-            np.maximum.at(best, captured, measure)
-            level = measure >= best[captured] - nearly
-            best[captured] = -np.inf
-            captors, captured, local = captors[level], captured[level], local[level]
-            corners, depth, cover = corners[level], depth[level], cover[level]
-        order = np.lexsort((captors, _mix(captors, captured), captured))
-        first = np.ones(len(order), dtype=bool)
-        first[1:] = captured[order][1:] != captured[order][:-1]
-        chosen = order[first]
+        mixed = _mix(
+            *(grid.get_ids(captors) + origin).T, *(grid.get_ids(captured) + origin).T
+        )
+        chosen = _choose(captured, depth, cover, mixed, _TIE * smallest, best)
         captors, captured, local = captors[chosen], captured[chosen], local[chosen]
 
         new_sizes, new_centers = _get_new_envelopes(
@@ -978,19 +990,48 @@ def grow_grains(
     return crystal, capture_time, capture_undercooling
 
 
-def _mix(captors, captured):
+def _choose(captured, depth, cover, mixed, nearly, best):
     """
-    A number for each pair of points that is as good as random, but always the same
-    for the same pair: to choose between envelopes that reach a point at once.
+    Of the envelopes that reach each point, the place of the one that it joins.
+
+    A point joins the envelope that reached it first: the one whose tip is furthest
+    ahead, or the one it is deepest in. Those within ``nearly`` of the deepest count
+    as equally deep, and of those the ones that cover the point by as much as the
+    best of them count as equal, so that the choice does not hang on the last digit,
+    which differs between machines. Depths are measured from the deepest and not
+    rounded to steps, since a step has edges at which the last digit decides again.
+    Between equals the smallest of ``mixed`` decides. ``best`` is an array of -inf
+    with a place for every point, and is left as it was.
     """
+    places = np.arange(len(captured))
+    for measure in (depth, cover):
+        np.maximum.at(best, captured[places], measure[places])
+        level = measure[places] >= best[captured[places]] - nearly
+        best[captured[places]] = -np.inf
+        places = places[level]
+    order = np.lexsort((places, mixed[places], captured[places]))
+    first = np.ones(len(order), dtype=bool)
+    first[1:] = captured[places][order][1:] != captured[places][order][:-1]
+    return places[order[first]]
+
+
+def _mix(*numbers):
+    """
+    A number for each row of whole numbers that is as good as random, but always
+    the same for the same row: to choose between envelopes that reach a point at
+    once. The rows are the places on the grid of the two points, along each axis,
+    so that a point has the same number in a block cut out of the Material.
+    """
+    mixed = np.zeros(len(numbers[0]), dtype=np.uint64)
     with np.errstate(over="ignore"):
-        mixed = captors.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)
-        mixed = mixed + captured.astype(np.uint64)
-        # The finishing steps of SplitMix64: every bit of the points reaches every
-        # bit of the number
-        mixed = (mixed ^ (mixed >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
-        mixed = (mixed ^ (mixed >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
-        mixed = mixed ^ (mixed >> np.uint64(31))
+        for number in numbers:
+            mixed = mixed + np.asarray(number).astype(np.int64).astype(np.uint64)
+            mixed = mixed * np.uint64(0x9E3779B97F4A7C15)
+            # The finishing steps of SplitMix64: every bit of the number reaches
+            # every bit of the result
+            mixed = (mixed ^ (mixed >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+            mixed = (mixed ^ (mixed >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+            mixed = mixed ^ (mixed >> np.uint64(31))
     # Few enough bits to be exact as a floating point number
     return (mixed >> np.uint64(11)).astype(np.int64)
 

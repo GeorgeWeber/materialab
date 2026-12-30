@@ -419,7 +419,10 @@ class SolidificationConditions(Model):
     every time. A point heats up once in a scan and then cools, so the step in which it
     freezes is searched for, which gives the same conditions sooner. A path with a scan
     that stands still or changes its height, or material that starts above the liquidus,
-    is followed time by time, as other sources are.
+    is followed time by time, as other sources are. Only where the liquidus lies exactly
+    at the highest temperature of a point can the two differ, and only if that peak is
+    so flat that rounding decides which time is hottest: seen at 1e-4 m/s with steps of
+    1 ns, and not at 1e-3 m/s.
 
     Examples
     --------

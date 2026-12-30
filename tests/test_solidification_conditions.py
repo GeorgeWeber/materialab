@@ -809,6 +809,37 @@ def test_search_for_the_freezing_finds_what_following_every_time_finds():
     assert sum(assert_same_conditions(*random_scans(seed)) for seed in range(25)) > 1000
 
 
+def test_search_in_many_blocks_finds_what_following_every_time_finds(monkeypatch):
+    monkeypatch.setattr(solidification_conditions, "_BLOCK", 700)
+    material, source = block(), scan_block("pause")
+    assert assert_same_conditions(material, source) > 3 * 700
+
+
+@pytest.mark.parametrize("shift", [-1.0e-9, 0.0, 1.0e-9])
+def test_point_that_just_reaches_the_liquidus_is_found(shift):
+    # Such a point is liquid at one time only, so the search must be at the right one
+    material = Material(dimensions=[12, 12, 8], spacing=[4.0e-6, 5.0e-6, 6.0e-6])
+    start, end = [-2.0e-5, 2.2e-5, 4.2e-5], [9.0e-5, 3.1e-5, 4.2e-5]
+    path = LaserPath.single_line_scan(start, end, velocity=0.4, power=60.0)
+    source = RosenthalTemperature(
+        path, 5.0e-7, CONDUCTIVITY, DIFFUSIVITY, ABSORPTIVITY, INITIAL
+    )
+    every = np.array([values for _, values in source.get_temperatures(material)])
+    highest = np.max(every, axis=0)
+    # Not those that are hottest at the end of the scan
+    inside = np.argmax(every, axis=0) < len(every) - 3
+    points = np.flatnonzero(inside & (highest > 700.0) & (highest < 5000.0))
+    assert len(points) > 100
+    for point in np.random.default_rng(1).choice(points, 40, replace=False):
+        liquidus = highest[point] + shift
+        expected = SolidificationConditions(EveryPoint(source), liquidus)(material)
+        found = SolidificationConditions(source, liquidus)(material)
+        assert expected.extract("melt_count")[point] == (shift <= 0)
+        for label in expected.get_fields():
+            a, b = (each.extract(label) for each in (expected, found))
+            assert_array_equal(getattr(a, "components", a), getattr(b, "components", b))
+
+
 @pytest.mark.parametrize("change", ["stands still", "goes down", "starts hot"])
 def test_scans_that_cannot_be_searched_are_followed(change):
     material, source = block(), scan_block("still liquid from the scan before")

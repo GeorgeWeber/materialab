@@ -326,6 +326,27 @@ def test_warns_when_a_lower_layer_has_too_little_metal_below_it():
     assert not [each for each in get_messages() if "z_range" in each]
 
 
+@pytest.mark.parametrize("module", MODULES, ids=["cpu", "gpu", "microstructure"])
+def test_warns_about_a_column_under_a_beam_that_is_not_round(module):
+    material = get_block([24, 14, 90])
+    laser = get_laser(module, material, [(2e-5, 1.5e-4, 5e-5, 285.0, 0.96)])
+
+    def get_messages(y_radius, share=0.6):
+        laser.beam_x_radius, laser.beam_y_radius = 40e-6, y_radius
+        model = get_model(module, share, z_range=89)
+        return catch(
+            lambda: model._initiate_temperature_simulation(material, laser, "T")
+        )
+
+    for radius in (22.5e-6, 71.2e-6):  # sqrt(40 * 22.5) = 30 and sqrt(40 * 71.2) = 53
+        said = [each for each in get_messages(radius) if "round Gaussian" in each]
+        assert len(said) == 1
+        assert f"radius of {30 if radius < 40e-6 else 53} um" in said[0]
+        assert get_messages(radius, share=0.0) == []
+    # Two radii that differ by rounding alone make a round beam
+    assert get_messages(40e-6 * (1 + 1e-12)) == []
+
+
 def test_refuses_a_column_that_makes_no_sense():
     material = get_block([12, 10, 60])
     for share in (-0.1, 1.1, np.nan):

@@ -101,7 +101,8 @@ class ConvolutionMicrostructureGPUModel(Model):
       Most of that is the time step, for the reason above: with 8 um voxels and steps
       of 0.7, 0.25 and 0.1 voxels a pool was 146, 143 and 142 um deep, and 140 um by the
       exact solution.
-    - With a column, a warning also says when the law for it does not hold.
+    - With a column, a warning also says when the law for it does not hold, or when the
+      beam is not round: the law was measured with round beams only.
 
     The solidification front moves by capture: a mushy voxel beside a solid one
     gathers a capture distance of ``a_dendrite * undercooling**b_dendrite`` [m/s]

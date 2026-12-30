@@ -66,6 +66,14 @@ class RosenthalTemperature:
     depth by the last digit, and its grains from GPU and CPU conditions differed at
     0 to 8% of the melted points in five cases.
 
+    The temperature of a point does not depend on which other points are worked out.
+    Before December 2026 it did, in the last digits and for scans slanted to the grid.
+    Cooling rates of such scans differ from those before by a relative 5e-13 at 0.2 m/s,
+    1.4e-11 at 1 m/s, 9e-11 at 5 m/s and 1e-9 at 20 m/s, at most, in the cases that were
+    compared. A model that settles ties between grains by the last digit can then give
+    points to another grain. ``SolidificationModel`` as it was at that time did so in 5
+    of 38 slanted cases, for 1 to 23 points and at most 1.4% of the melted ones.
+
     ``RosenthalSolidificationModel`` shortens distances along z by its
     ``z_scale_factor`` (0.6 unless set) and caps the temperature at the melt
     temperature. This source does neither, so the two give different melt pools from
@@ -149,7 +157,8 @@ class RosenthalTemperature:
         if temperature <= self.initial_temperature or length == 0 or start[2] != end[2]:
             return None
         speed = length / (path.end_times[scan] - path.start_times[scan])
-        # The rise at a distance R from the laser, of which x lies ahead of it, is
+        # The bound is that of George Weber's lab in RosenthalSolidificationModel. The
+        # rise at a distance R from the laser, of which x lies ahead of it, is
         # (temperature - initial) * farthest / R * exp(-speed * (x + R) / (2 a)), with
         # the diffusivity a. So R is at most farthest. The distance r from the line of
         # the scan has r^2 = (R + x) (R - x) <= 2 R u with u = x + R, which is at most

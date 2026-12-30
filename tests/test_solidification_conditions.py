@@ -738,3 +738,21 @@ def test_a_preheat_close_to_the_liquidus_keeps_every_point(initial):
         source.get_temperatures(material), source.get_temperatures(material, LIQUIDUS)
     ):
         assert_array_equal(full, found)
+
+
+def test_the_conditions_leave_out_the_points_that_stay_cold(monkeypatch):
+    # Without this the results are the same, and only the time tells
+    numbers = []
+    get_temperature = RosenthalTemperature._get_temperature
+
+    def count(self, points, *args):
+        numbers.append(points.shape[1])
+        return get_temperature(self, points, *args)
+
+    monkeypatch.setattr(RosenthalTemperature, "_get_temperature", count)
+    material, source = block(), scan_block("along x")
+    SolidificationConditions(source, LIQUIDUS)(material)
+    assert 0 < max(numbers) < material.num_points / 2
+    numbers.clear()
+    SolidificationConditions(EveryPoint(source), LIQUIDUS)(material)
+    assert min(numbers) == material.num_points

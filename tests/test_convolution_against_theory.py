@@ -179,13 +179,9 @@ def test_the_peak_under_a_small_beam(small_beam):
     assert small_beam.peak_over_theory() < 1.25
 
 
-@pytest.mark.xfail(
-    reason="When a time step spreads heat by less than about a grid point, the "
-    "smoothing spreads it too little. At half a point the wake is 14 % hotter "
-    "than the Rosenthal solution, and the error away from the beam is 18 %.",
-    strict=False,
-)
 def test_a_short_time_step_conducts_as_much_heat():
+    # One step spreads heat by half a grid point here. A Gaussian sampled at
+    # the grid points spreads it too little then, and was 18 % off
     track = Track(radius=20e-6, step_fraction=0.05)
     error = track.gaussian_error(track.distance > 3 * track.radius)
     assert rms(error) < 0.02

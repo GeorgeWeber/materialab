@@ -560,6 +560,10 @@ class Material:
                 num_regions = 10
             if rng is None and not periodic and "luck" in self.fields:
                 return self._create_voronoi_from_luck(num_regions, label)
+            if "known" in self.fields:
+                raise ValueError(
+                    "In a Part, grains have to follow from the luck of the points. Leave out rng and periodic."
+                )
             rng = rng or np.random.default_rng()
             num_regions = round(num_regions)
             voronoi_points = rng.random((num_regions, 3)) * self.sizes + self.origin
@@ -594,8 +598,15 @@ class Material:
         # A region is named after the luck of its seed, so it has the same ID in any crop.
         # It is -1 if there are no seeds
         ids = np.append((seed_luck * 2.0**53).astype(np.int64), -1)
-        regions = ids[seeds.query(points)[1]]
-        return self.create_fields({label: regions, "luck": reroll(luck, 0)})
+        distances, nearest_seeds = seeds.query(points)
+        fields = {label: ids[nearest_seeds], "luck": reroll(luck, 0)}
+        if "known" in self.fields:
+            # Seeds outside the box are at least as far away as its faces
+            low, high = points[0] - self.spacing / 2, points[-1] + self.spacing / 2
+            to_face = np.min(np.minimum(points - low, high - points), axis=1)
+            fields["known"] = self.extract("known") & (distances < to_face)
+            self.state["rates"].append(num_regions / self.num_points)
+        return self.create_fields(fields)
 
     def assign_random_orientations(
         self,
@@ -625,7 +636,9 @@ class Material:
         unique_regions = self.fields[region_label].unique()
         num_regions = len(unique_regions)
         if rng is None and "luck" in self.fields:
+            # In another part, a region with the same ID has another orientation
             luck = pd.util.hash_array(unique_regions) * 2.0**-64
+            luck = reroll(luck, self.state.get("seed", 0))
             z1, cos_x2, z3 = [reroll(luck, i) for i in (1, 2, 3)]
             angles = [2 * np.pi * z1, np.arccos(2 * cos_x2 - 1), 2 * np.pi * z3]
             orientations = Orientation.from_euler_angles(np.column_stack(angles))
@@ -1408,7 +1421,7 @@ class Material:
         x_range = (self.origin[0], np.inf) if x is None else x
         y_range = (self.origin[1], np.inf) if y is None else y
         z_range = (self.origin[2], np.inf) if z is None else z
-        tol = 1.0e-6 * self.spacing
+        tol = 1.0e-6 * np.abs(self.spacing)
         in_range = np.ones(len(fields), dtype=bool)
         for label, (low, high), t in zip("xyz", [x_range, y_range, z_range], tol):
             coordinate = fields[label].to_numpy()
@@ -1630,11 +1643,12 @@ class Material:
             Output file path.
         labels : list, optional
             Specific field labels to export. If None, exports all fields.
+            The coordinates x, y and z are exported only if they are listed.
         """
-        if labels is None:
-            fields = self.get_fields().sort_values(by=["z", "y", "x"])
-        else:
-            fields = self.get_fields()[labels].sort_values(by=["z", "y", "x"])
+        # Sort before choosing the fields, so that labels need not include x, y and z
+        fields = self.get_fields().sort_values(by=["z", "y", "x"])
+        if labels is not None:
+            fields = fields[labels]
 
         # Material points are at the centers of the cells
         # A single layer given by its sizes has no spacing and keeps a thickness of 1

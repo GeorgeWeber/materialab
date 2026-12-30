@@ -13,6 +13,7 @@
 from materialite.models.model import Model
 
 from .decoupled_crystal_elasticity import DecoupledCrystalElasticity
+from .front_morphology import FrontMorphology
 from .grain_coarsening_model import GrainCoarseningModel
 from .laser_path import LaserPath
 from .memory import forget

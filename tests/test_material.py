@@ -683,6 +683,26 @@ def test_export_to_vtk_puts_cells_at_the_points(tmp_path):
     assert_allclose(grid.cell_centers().points, points)
 
 
+def test_export_to_vtk_with_labels_that_leave_out_the_coordinates(tmp_path):
+    material = Material(dimensions=[2, 3, 4]).create_fields(
+        {"grain": np.arange(24), "other": np.arange(24) * 2.0}
+    )
+    material.export_to_vtk(output=tmp_path / "all.vtk")
+    material.export_to_vtk(output=tmp_path / "some.vtk", labels=["grain"])
+    everything = pv.read(tmp_path / "all.vtk")
+    chosen = pv.read(tmp_path / "some.vtk")
+
+    assert list(chosen.cell_data.keys()) == ["grain"]
+    assert chosen.dimensions == everything.dimensions
+    # the same order of points as when every field is exported
+    assert_array_equal(chosen.cell_data["grain"], everything.cell_data["grain"])
+    points = everything.cell_centers().points
+    expected = material.get_fields().set_index(["x", "y", "z"]).grain
+    assert_array_equal(
+        chosen.cell_data["grain"], expected.loc[list(map(tuple, points))]
+    )
+
+
 def test_export_to_vtk_single_layer_given_by_sizes(tmp_path):
     output_filename = tmp_path / "fields.vtk"
     material = Material(dimensions=[3, 4, 1], sizes=[2, 3, 0])
@@ -1097,6 +1117,26 @@ def test_crop_includes_the_ends_of_a_range_despite_rounding(
         expected_dimensions[axis] = expected_num_x
         assert_array_equal(cropped.dimensions, expected_dimensions)
         assert_allclose(cropped.origin[axis], expected_x_origin)
+
+
+def test_crop_includes_the_ends_of_a_range_with_negative_spacing():
+    # points at x = 0, -1, -2
+    material = Material(dimensions=[3, 1, 1], spacing=[-1, 1, 1])
+
+    # A range that ends on a point keeps it. The tolerance must widen the range
+    # whatever the sign of the spacing.
+    for coordinate in [0, -1, -2]:
+        cropped = material.crop(x=(coordinate, coordinate))
+        assert cropped.num_points == 1
+        assert_allclose(cropped.extract("x"), [coordinate])
+
+    # A crop to several points with a negative spacing is refused when the new
+    # Material is built (as in crop_by_id). It must not lose its ends silently.
+    try:
+        num_points = material.crop(x=(-2, 0)).num_points
+    except ValueError:
+        num_points = None
+    assert num_points in (None, 3)
 
 
 def test_material_is_unchanged_when_crop_has_no_input(material):

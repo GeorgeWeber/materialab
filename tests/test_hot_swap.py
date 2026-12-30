@@ -14,6 +14,7 @@ import importlib.util
 import numpy as np
 import pytest
 from cupy_stand_in import load_gpu_model
+from materialite.hot_swap import neighbors
 from materialite.hot_swap import (
     ConvolutionTemperature,
     DirectionalTemperature,
@@ -222,21 +223,43 @@ def test_convolution_source_ends_at_the_temperature_of_the_model():
 
 
 def test_potts_grains_grow_at_the_rate_of_the_model_constant():
-    # 160 tries per point. test_grain_growth_law.py finds an area per grain that
-    # grows by 0.5 to 0.65 per try in the same setting
-    tries, temperature = 160, 1400.0
+    # test_grain_growth_law.py finds an area per grain that grows by 0.5 to 0.65 per
+    # try in the same setting. One run scatters by about 0.04, so this takes four
+    tries, temperature = 40, 1400.0
     rule = PottsCoarsening(Q=2e5, K_0=1e-3, K_MC=0.3)
-    time = tries / rule.get_rate(temperature, SPACING)
+    source = recorded([0, tries / rule.get_rate(temperature, SPACING)], 1400.0, 1400.0)
     material = Material(dimensions=[150, 150, 1], spacing=[SPACING] * 3)
     material = material.create_fields({"grain": np.arange(material.num_points)})
-    source = recorded([0, time / 2, time], *[temperature] * 3)
-    area = []
-    for end in (2, 3):
-        source.times, source.temperatures = source.times[:end], [temperature] * end
-        new = HotSwap(source, LIQUIDUS, coarsening=rule)(material)
-        area.append(material.num_points / len(np.unique(new.extract("grain"))))
-        source = recorded([0, time / 2, time], *[temperature] * 3)
-    assert 0.5 < (area[1] - area[0]) / (tries / 2) < 0.65
+    rates = []
+    for seed in range(4):
+        first = HotSwap(source, LIQUIDUS, coarsening=rule, seed=2 * seed)(material)
+        second = HotSwap(source, LIQUIDUS, coarsening=rule, seed=2 * seed + 1)(first)
+        area = [
+            material.num_points / len(np.unique(new.extract("grain")))
+            for new in (first, second)
+        ]
+        rates.append((area[1] - area[0]) / tries)
+    assert 0.5 < np.mean(rates) < 0.65
+
+
+@pytest.mark.parametrize("few", [0, 10**9])
+def test_no_point_is_changed_twice_at_once(monkeypatch, few):
+    """Which of two writes to one place stays is not defined on a GPU."""
+    seen = []
+    take_turns = neighbors._take_turns
+
+    def watch(xp, grain, points, *more):
+        seen.append(len(points))
+        assert len(np.unique(points)) == len(points)
+        take_turns(xp, grain, points, *more)
+
+    monkeypatch.setattr(neighbors, "_take_turns", watch)
+    monkeypatch.setattr(neighbors, "_FEW", few)
+    rule = PottsCoarsening(Q=2e5, K_0=1e-3, K_MC=0.3)
+    source = recorded([0, 3 / rule.get_rate(1400.0, SPACING)], 1400.0, 1400.0)
+    HotSwap(source, LIQUIDUS, coarsening=rule)(grains([8, 8, 8], 60))
+    # Some points had a second turn, in a round of their own
+    assert len(seen) > 3 * 4
 
 
 def test_coarsening_follows_the_temperature_of_each_point():
@@ -447,8 +470,10 @@ needs_gpu = pytest.mark.skipif(
 
 
 @needs_gpu
+@pytest.mark.parametrize("few", [0, 10**9])
 @pytest.mark.parametrize("source", SOURCES)
-def test_gpu_gives_the_grains_of_the_cpu(source):
+def test_gpu_gives_the_grains_of_the_cpu(monkeypatch, source, few):
+    monkeypatch.setattr(neighbors, "_FEW", few)
     material = grains([24, 20, 12], 30)
 
     def run(device):
@@ -458,8 +483,10 @@ def test_gpu_gives_the_grains_of_the_cpu(source):
         )
         return simulate(material).extract("grain")
 
+    on_gpu = run("gpu")
+    np.testing.assert_array_equal(on_gpu, run("gpu"))
     # A power may differ in its last digit, which can tip a close call
-    assert np.mean(run("cpu") != run("gpu")) < 0.01
+    assert np.mean(run("cpu") != on_gpu) < 0.01
 
 
 @needs_gpu

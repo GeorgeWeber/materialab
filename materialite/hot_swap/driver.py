@@ -285,7 +285,7 @@ class HotSwap(Model):
         has_metal[inside] = xp.asarray(self.get_solid(material) > 0)
         capture_time = xp.full(len(last), np.nan)
         melted = xp.zeros(len(last), dtype=bool)
-        history = _History(last, capture_time, melted, 0)
+        history = _History(last, capture_time, melted, xp.zeros(0, dtype=int), 0)
 
         old_time, old = None, None
         for time, given in self.temperature.get_temperatures(material):
@@ -367,13 +367,11 @@ class HotSwap(Model):
         whole.before = xp.where(
             xp.isfinite(whole.before), whole.before, whole.temperature
         )
+        self._update_presence(state, history, whole.temperature)
         at_start = whole.before
         for _ in range(_MOST_PIECES):
             rest = Step(start, whole.end, at_start, whole.temperature)
-            liquid = xp.flatnonzero(state.grain == LIQUID)
-            rest.undercooled = liquid[
-                rest.temperature[liquid] < self.liquidus_temperature
-            ]
+            rest.undercooled = self._get_undercooled(history, rest.temperature)
             longest = min([p.longest_step(state, rest) for p in parts], default=np.inf)
             if longest >= rest.duration:
                 self._advance(state, history, rest)
@@ -390,27 +388,35 @@ class HotSwap(Model):
         )
 
     def _advance(self, state, history, step):
-        xp = state.xp
         self._melt(state, history, step.temperature)
-        liquid = xp.flatnonzero(state.grain == LIQUID)
-        step.undercooled = liquid[step.temperature[liquid] < self.liquidus_temperature]
+        step.undercooled = self._get_undercooled(history, step.temperature)
         if self.solidification is not None:
             self.solidification.advance(state, step)
             new = step.undercooled[state.grain[step.undercooled] >= 0]
             history.capture_time[new] = step.end
+            history.liquid = history.liquid[state.grain[history.liquid] == LIQUID]
         if self.coarsening is not None:
             self.coarsening.advance(state, step)
 
-    def _melt(self, state, history, temperature):
-        """Take the grain of what is hot or gone, and give it to what appears."""
+    def _get_undercooled(self, history, temperature):
+        liquid = history.liquid
+        return liquid[temperature[liquid] < self.liquidus_temperature]
+
+    def _update_presence(self, state, history, temperature):
+        """Take the grain of points that go away, and give it to those that appear."""
         xp, grain = state.xp, state.grain
         is_there = xp.isfinite(temperature)
         gone = xp.flatnonzero(~is_there & (grain != ABSENT))
         solid = gone[grain[gone] >= 0]
         history.last[solid] = grain[solid]
         grain[gone] = ABSENT
+        history.liquid = history.liquid[grain[history.liquid] == LIQUID]
         appearing = xp.flatnonzero(is_there & (grain == ABSENT))
         grain[appearing] = history.last[appearing]
+
+    def _melt(self, state, history, temperature):
+        """Take the grain of the points that are at or above the liquidus."""
+        xp, grain = state.xp, state.grain
         melting = xp.flatnonzero(
             (temperature >= self.liquidus_temperature) & (grain >= 0)
         )
@@ -425,21 +431,20 @@ class HotSwap(Model):
             history.capture_time[melting] = np.nan
             history.melted[melting] = True
             grain[melting] = LIQUID
+            history.liquid = xp.sort(xp.concatenate([history.liquid, melting]))
 
     def _jump(self, state, history, temperature):
         """The temperature changes and no time passes, also at the start."""
+        self._update_presence(state, history, temperature)
         self._melt(state, history, temperature)
-        xp, grain = state.xp, state.grain
-        frozen = xp.flatnonzero(
-            (grain == LIQUID) & (temperature < self.liquidus_temperature)
-        )
-        grain[frozen] = history.last[frozen]
+        frozen = self._get_undercooled(history, temperature)
+        state.grain[frozen] = history.last[frozen]
+        history.liquid = history.liquid[state.grain[history.liquid] == LIQUID]
         history.num_unknown += len(frozen)
 
     def _finish(self, material, state, history, inside, numbers, rotations):
         xp, grain = state.xp, state.grain
-        still_liquid = xp.flatnonzero(grain == LIQUID)
-        num_unknown = history.num_unknown + len(still_liquid)
+        num_unknown = history.num_unknown + len(history.liquid)
         if num_unknown:
             warnings.warn(
                 f"{num_unknown} points were still liquid when the temperatures ended "
@@ -449,10 +454,10 @@ class HotSwap(Model):
             )
         lost = xp.flatnonzero(grain < 0)
         grain[lost] = history.last[lost]
-        new = _to_host(grain[inside])
+        new = to_host(grain[inside])
         fields = {
             self.grain_label: numbers[new],
-            "capture_time": _to_host(history.capture_time[inside]),
+            "capture_time": to_host(history.capture_time[inside]),
         }
         belongs_to_grains = any(
             region == self.grain_label and self.orientation_label in table.columns
@@ -460,7 +465,7 @@ class HotSwap(Model):
         )
         if rotations is not None and not belongs_to_grains:
             fields[self.orientation_label] = Orientation(rotations[new], "p")
-        melted = _to_host(history.melted[inside])
+        melted = to_host(history.melted[inside])
         return forget(material, melted).create_fields(fields)
 
 
@@ -469,6 +474,8 @@ class _History:
     last: object
     capture_time: object
     melted: object
+    # The points that are liquid now, in order
+    liquid: object
     num_unknown: int
 
 
@@ -484,9 +491,10 @@ def _to_device(xp, values):
     if isinstance(values, Scalar):
         values = values.components
     if xp is np:
-        values = _to_host(values)
+        values = to_host(values)
     return xp.asarray(values, dtype=float)
 
 
-def _to_host(values):
+def to_host(values):
+    """A NumPy array of values that may be a CuPy array."""
     return values.get() if hasattr(values, "get") else np.asarray(values)

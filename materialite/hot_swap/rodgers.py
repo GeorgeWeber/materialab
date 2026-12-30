@@ -20,8 +20,8 @@ References
 """
 
 import numpy as np
-from materialite.hot_swap.driver import Rule
-from materialite.hot_swap.neighbors import pick, split_apart, try_neighbor
+from materialite.hot_swap.driver import Rule, to_host
+from materialite.hot_swap.neighbors import pick, try_neighbors
 
 
 class RodgersSolidification(Rule):
@@ -82,14 +82,21 @@ class RodgersSolidification(Rule):
         if not len(front):
             return np.inf
         farthest = self.points_per_step * state.spacing
+        # A GPU is slow at many small steps, so the search is done on the CPU
+        before = to_host(step.before[front])
+        change = to_host(step.temperature[front]) - before
+
+        def get_fastest(share):
+            """The highest speed at the front after a share of the step."""
+            undercooling = state.liquidus_temperature - (before + share * change)
+            return self._get_speed(np.maximum(undercooling, 0.0)).max()
+
+        fastest_now = get_fastest(0.0)
 
         def get_travel(duration):
             """Upper limit of the way that the front goes, as the metal cools."""
-            temperature = step.get_temperature(front, step.start + duration)
-            speed = self._get_speed(state, temperature)
-            return max(speed_now, float(speed.max())) * duration
+            return max(fastest_now, get_fastest(duration / step.duration)) * duration
 
-        speed_now = float(self._get_speed(state, step.before[front]).max())
         if get_travel(step.duration) <= farthest:
             return np.inf
         # The speed rises steeply with undercooling, so the speed at the end of the
@@ -109,8 +116,10 @@ class RodgersSolidification(Rule):
     def advance(self, state, step):
         xp, traveled = state.xp, self._traveled
         front, neighbors = self._get_front(state, step.undercooled)
-        distance = traveled[front]
-        distance += self._get_speed(state, step.temperature[front]) * step.duration
+        undercooling = state.liquidus_temperature - to_host(step.temperature[front])
+        # The law may be written for NumPy only
+        speed = xp.asarray(self._get_speed(undercooling))
+        distance = traveled[front] + speed * step.duration
         traveled[:] = 0  # of every point that is not at the front
         traveled[front] = distance
 
@@ -125,7 +134,7 @@ class RodgersSolidification(Rule):
         joins = xp.flatnonzero(choice >= 0)
         new = front[joins]
         state.grain[new] = neighbors[joins, choice[joins]]
-        self._smooth(state, new)
+        try_neighbors(state, new, self.smoothing)
 
     def _get_front(self, state, points):
         """The points with a solid neighbor, and the grains around them."""
@@ -133,15 +142,9 @@ class RodgersSolidification(Rule):
         at_front = state.xp.flatnonzero((neighbors >= 0).any(axis=1))
         return points[at_front], neighbors[at_front]
 
-    def _get_speed(self, state, temperature):
-        undercooling = state.xp.maximum(state.liquidus_temperature - temperature, 0.0)
-        if state.xp is np:
-            speed = np.asarray(self.tip_speed(undercooling), dtype=float)
-        else:
-            # The law may be written for NumPy only
-            speed = self.tip_speed(undercooling.get())
-            speed = state.xp.asarray(speed, dtype=float)
-        if not bool((speed >= 0).all()):
+    def _get_speed(self, undercooling):
+        speed = np.asarray(self.tip_speed(undercooling), dtype=float)
+        if not np.all(speed >= 0):
             raise ValueError("The tip speed must be a number of zero or above.")
         return speed
 
@@ -158,11 +161,6 @@ class RodgersSolidification(Rule):
         cosines = xp.abs(xp.einsum("pi,pnij->pnj", gradient, axes)).max(axis=2)
         # Without a direction of cooling, no grain is ahead
         return xp.where(has_gradient[:, None], cosines, 1.0)
-
-    def _smooth(self, state, new):
-        for points in split_apart(state, new):
-            for _ in range(self.smoothing):
-                try_neighbor(state, points, self._offsets)
 
 
 def _get_slope(xp, temperature, points, stride):

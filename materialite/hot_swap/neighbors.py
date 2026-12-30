@@ -11,32 +11,52 @@
 
 """Changes of a point to the grain of one of its neighbors."""
 
+import numpy as np
+from materialite.hot_swap.driver import to_host
 
-def split_apart(state, points):
-    """Split points into eight groups, in none of which two points are neighbors."""
-    x, y, z = state.get_places(points)
-    group = 4 * (x % 2) + 2 * (y % 2) + z % 2
-    return [points[group == number] for number in range(8)]
+# With fewer points than this, a GPU loses more time than it saves
+_FEW = 20_000
 
 
-def try_neighbor(state, points, offsets):
+def try_neighbors(state, points, chances=1):
     """
     Let points take the grain of a random solid neighbor if that adds no boundary.
 
-    The points must not be neighbors of each other.
+    Neighbors take turns, so each point sees what the ones before it did. The points
+    must differ.
     """
-    xp, grain = state.xp, state.grain
-    if not len(points):
+    if chances < 1 or not len(points):
         return
-    neighbors = grain[points[:, None] + offsets]
-    choice = pick(xp, neighbors >= 0, state.random(len(points)))
-    tries = xp.flatnonzero(choice >= 0)
-    points, neighbors = points[tries], neighbors[tries]
-    other = neighbors[xp.arange(len(tries)), choice[tries]]
-    num_like_other = (neighbors == other[:, None]).sum(axis=1)
-    num_like_own = (neighbors == grain[points][:, None]).sum(axis=1)
-    changes = xp.flatnonzero(num_like_other >= num_like_own)
-    grain[points[changes]] = other[changes]
+    xp, grain = state.xp, state.grain
+    offsets, _ = state.get_offsets()
+    around = points[:, None] + offsets
+    x, y, z = state.get_places(points)
+    # No two points of a group are neighbors
+    group = 4 * (x % 2) + 2 * (y % 2) + z % 2
+    if xp is np or len(points) >= _FEW:
+        _take_turns(xp, grain, points, around, group, chances, state.random)
+        return
+    # The same on the CPU, with a copy of the points and of all that they look at
+    places = xp.concatenate([around.reshape(-1), points])
+    places, where = np.unique(to_host(places), return_inverse=True)
+    near = to_host(grain[xp.asarray(places)])
+    around, own = np.split(where.reshape(-1), [around.size])
+    around = around.reshape(len(points), -1)
+    _take_turns(np, near, own, around, to_host(group), chances, state.rng.random)
+    grain[points] = xp.asarray(near[own])
+
+
+def _take_turns(xp, grain, points, around, group, chances, random):
+    for number in range(8):
+        members = xp.flatnonzero(group == number)
+        for _ in range(chances if len(members) else 0):
+            own, neighbors = points[members], grain[around[members]]
+            choice = pick(xp, neighbors >= 0, random(len(members)))
+            other = neighbors[xp.arange(len(members)), choice]
+            num_like_other = (neighbors == other[:, None]).sum(axis=1)
+            num_like_own = (neighbors == grain[own][:, None]).sum(axis=1)
+            changes = (choice >= 0) & (num_like_other >= num_like_own)
+            grain[own] = xp.where(changes, other, grain[own])
 
 
 def pick(xp, allowed, luck):

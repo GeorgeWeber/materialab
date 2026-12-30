@@ -13,7 +13,7 @@
 
 import numpy as np
 from materialite.hot_swap.driver import RIM, Rule
-from materialite.hot_swap.neighbors import split_apart, try_neighbor
+from materialite.hot_swap.neighbors import try_neighbors
 
 _GAS_CONSTANT = 8.314
 
@@ -52,9 +52,6 @@ class PottsCoarsening(Rule):
         self.K_0 = float(K_0)
         self.K_MC = float(K_MC)
 
-    def start(self, state):
-        self._offsets, _ = state.get_offsets()
-
     def get_rate(self, temperature, spacing):
         """Tries per second of a point."""
         activation = np.exp(-self.Q / (_GAS_CONSTANT * temperature))
@@ -76,8 +73,13 @@ class PottsCoarsening(Rule):
             chance = xp.exp(-self.Q / _GAS_CONSTANT * (1 / temperature - 1 / liquidus))
             # Turns that pass are left out here, which leaves few points to look at
             points = points[state.random(len(points)) < chance]
-            for group in split_apart(state, points):
-                try_neighbor(state, group, self._offsets)
+            # A point may be picked more than once. Its turns come one after the other
+            points = xp.sort(points)
+            while len(points):
+                is_repeat = xp.zeros(len(points), dtype=bool)
+                is_repeat[1:] = points[1:] == points[:-1]
+                try_neighbors(state, points[~is_repeat])
+                points = points[is_repeat]
 
     def _pick_points(self, state, number):
         points = 0

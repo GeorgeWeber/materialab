@@ -27,7 +27,8 @@ from materialite.shop_floor import bridge, checks, view
 from materialite.shop_floor.app import App
 from materialite.shop_floor.jobs import Runs, Worker
 from materialite.shop_floor.recipe import Recipe
-from materialite.shop_floor.worker import machine
+from materialite.shop_floor.registry import STEPS
+from materialite.shop_floor.worker import _count_times, machine
 
 try:
     import cupy
@@ -196,6 +197,16 @@ def test_run_keeps_results_and_unchanged_steps(worker, tmp_path):
     assert len(runs.list()) == 2 and list(tmp_path.iterdir()) == [tmp_path / "runs"]
 
 
+def test_texture_is_that_of_the_melted_metal(worker, tmp_path):
+    runs = Runs(tmp_path)
+    result, _ = calculate(worker, runs, recipe(FLAT, PLATE, ("hot_swap", {})))
+    block, plate, melted = result["steps"]
+    assert block["texture"] is None and plate["texture"]["grains"] == 60
+    assert melted["texture"]["of"] == "the metal that melted"
+    count = next(n["value"] for n in melted["numbers"] if n["label"].startswith("Grains"))  # fmt: skip
+    assert melted["texture"]["grains"] == count < 60
+
+
 HALF = {"low": [0.0, 0.0, 50.0]}
 MOVED = {"offset": [500.0, -300.0, 70.0]}
 
@@ -273,6 +284,25 @@ def test_calculating_process_ends_with_the_program(tmp_path):
     assert int(done.stdout.split()[-1]) > 0
 
 
+@pytest.mark.parametrize("heat", ["differences", "convolution", "rosenthal"])
+def test_laser_tells_how_far_it_is(heat):
+    """And the grains are those of a run that tells nothing."""
+    calls = recipe(FLAT, PLATE, ("hot_swap", {"heat": heat})).calls()
+    block = calls.run_section(1, calls.run_section(0)["material"])["material"]
+    settings, shares = {"heat": heat}, []
+
+    def watch(name, names):
+        if name == "temperature":
+            end = STEPS["hot_swap"].ends(settings, names)
+            _count_times(names[name], end, shares.append)
+
+    told = calls.run_section(2, block, watch)["material"]
+    assert len(shares) > 10 and shares == sorted(shares)
+    assert shares[0] == 0 and 0.95 < shares[-1] < 1 + 1e-9
+    quiet = calls.run_section(2, block)["material"]
+    assert np.array_equal(told.extract("grain"), quiet.extract("grain"))
+
+
 def test_gpu_can_be_switched_off(monkeypatch):
     monkeypatch.setenv("SHOP_FLOOR_NO_GPU", "1")
     found = machine()
@@ -337,6 +367,7 @@ def test_example_from_start_to_script(app):
     shown = app.state.shown
     assert shown["status"] == "done" and shown["changed"] == ""
     assert "<svg" in shown["chart"]
+    assert len(shown["texture"]["figures"]) == 3 and "whole block" in shown["texture"]["words"]
     assert app.state.field == "stress" and app.state.key["unit"] == "MPa"
     assert [s["status"] for s in app.state.steps] == ["done"] * 3
     app.show_script()

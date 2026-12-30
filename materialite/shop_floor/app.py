@@ -29,7 +29,7 @@ from .jobs import Runs, Worker
 from .recipe import Recipe, RecipeError, RecipeStep, check_type, readable
 from .registry import GROUPS, STEPS
 
-EMPTY_SHOWN = dict(name="", title="", when="", status="", words="", problem="", details="", cautions=[], numbers=[], chart="",
+EMPTY_SHOWN = dict(texture={"figures": []}, name="", title="", when="", status="", words="", problem="", details="", cautions=[], numbers=[], chart="",
                    legend=[], seconds="", steps=[], changed="")  # fmt: skip
 STATUS = {"done": "Finished", "failed": "Failed", "stopped": "Stopped", "crashed": "Ended without a word", "running": "Running"}  # fmt: skip
 ENDINGS = {"recipe": (".json",), "save": (".json",), "script": (".py",), "vti": (".vti",)}  # fmt: skip
@@ -629,6 +629,7 @@ class App:
             details=problem.get("details", ""), seconds=_duration(result["seconds"]),
             cautions=[_sentence(w) for s in result["steps"] for w in s["warnings"]],
             steps=[dict(value=n, title=f"{n + 1}. {s['title']}") for n, s in enumerate(result["steps"])],
+            texture=_texture_words(result["steps"]),
             numbers=[x | {"text": units.text(x["value"], x["unit"])} for s in result["steps"] for x in s["numbers"]],
         )  # fmt: skip
         if self.compared and self.compared[0] == name:
@@ -1014,3 +1015,18 @@ def _colour_ends(part):
     low, high = part["low"], part["high"]
     first, last = part.get("most", (low, high))
     return (first, last) if 0 < 1.5 * (last - first) < high - low else (low, high)
+
+
+def _texture_words(steps):
+    """The pole figures of the last step that has some, and what to make of them."""
+    found = [s["texture"] for s in steps if s.get("texture")]
+    if not found:
+        return {"figures": []}
+    last = found[-1]
+    words = f"Of {last['of']}, {units.plain(last['grains'])} grains. x to the right, y up, z towards you. Cubic crystals."
+    if last["chance"] is None:
+        return dict(last, words=words, verdict="")
+    chance = f"The same grains turned at random reach up to {last['chance']:.1f}"
+    more = last["highest"] > last["chance"]
+    verdict = f"{chance}, so {'the peaks are more than chance' if more else 'this can be chance: use more grains to see a texture'}."
+    return dict(last, words=words, verdict=verdict)

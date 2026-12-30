@@ -200,12 +200,13 @@ class SolidificationModel(Model):
     Envelopes often reach a point at depths that are equal but for rounding, and the
     last digit then settles which grain gets the point. Another machine, or another
     order of the same sums, can round differently, and what follows from one such
-    choice spreads. So single points are not the same everywhere: with a choice that
-    does not hang on rounding, 10 to 18% of the melted points of random grains went
-    to another grain. Averages hold: over 72 such runs, texture was unchanged, the
-    share of boundaries and the mean capture undercooling moved by about 1%, and the
-    number of grains at the top of a melt pool by 3%. Compare runs by such
-    averages, not point by point.
+    choice spreads, so single points need not be the same everywhere. How far runs
+    differ between machines has not been measured. In a trial with another rule for
+    such ties, which is not part of this model, 10 to 18% of the melted points of
+    random grains went to another grain. Averages held: over 72 such runs, texture
+    was unchanged, the share of boundaries and the mean capture undercooling moved
+    by about 1%, and the number of grains at the top of a melt pool by 3%. Compare
+    runs by such averages, not point by point.
 
     If the Material has the field ``melt_count`` of ``SolidificationConditions``, the
     model warns of points that were melted without known conditions of freezing,

@@ -463,7 +463,7 @@ class App:
         path = Path(typed) if Path(typed).is_absolute() else Path(browse["folder"]) / typed  # fmt: skip
         if not typed:
             browse["message"] = "Enter a name or choose a file."
-        elif files.is_elsewhere(str(path)):
+        elif files.is_elsewhere(typed) or files.is_elsewhere(str(path)):
             browse["message"] = ELSEWHERE
         elif path.is_dir():
             return self.browse_to(str(path))

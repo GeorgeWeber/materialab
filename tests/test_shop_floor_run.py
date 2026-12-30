@@ -585,7 +585,8 @@ def looked_at(monkeypatch, do):
 def test_file_dialog_does_not_contact_another_computer(app, monkeypatch):
     for purpose in ("recipe", "save"):
         app.choose_file(purpose)
-        for typed in (ELSEWHERE, f'"{ELSEWHERE}"', ELSEWHERE.replace("\\", "/")):
+        # The last form, and off Windows the first two, are not absolute: they must not be put behind the folder
+        for typed in (ELSEWHERE, f'"{ELSEWHERE}"', ELSEWHERE.replace("\\", "/"), r"\??\UNC" + ELSEWHERE[1:]):  # fmt: skip
             for do in (app.browse_to, app.browse_done):
                 app.state.browse = dict(app.state.browse, message="")
                 assert looked_at(monkeypatch, lambda: do(typed)) == []

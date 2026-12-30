@@ -62,6 +62,12 @@
       "opened": true,
       "note": "A survey of measurements by others. Its Table 5 has this alloy, aged, from 4 to 500 K."
     },
+    "fang2024": {
+      "citation": "Y. Fang, C. Yu, N. Kropotin, M. Seyring, K. Freiberg, M. Kolbe, S. Lippmann and P. K. Galenko, Crystals 14, 244 (2024)",
+      "doi": "10.3390/cryst14030244",
+      "opened": true,
+      "note": "Speed of the solidification front in levitated drops of the alloy, against undercooling. No value here comes from it. It is compared with dendrite_growth_speed in the note of that record. Fig. 2 was read to about 0.002 m/s and 0.1 K below 100 K, and 0.02 m/s above; about four overlapping points at 100 to 118 K were left out."
+    },
     "ansaridezfoli2021": {
       "citation": "A. R. Ansari Dezfoli, Y.-L. Lo and M. M. Raza, Materials 14, 5202 (2021)",
       "doi": "10.3390/ma14185202",
@@ -163,7 +169,7 @@
       "origin": "calculated",
       "source": "lian2019",
       "where": "Eq. 16 and Table 4",
-      "note": "A cubic that the authors fitted to the Lipton-Glicksman-Kurz model of a dendrite tip, with the alloy taken as Ni-Nb. Their Fig. B.24 plots the fit from about 2.4 to 33 K of undercooling, and the range here follows that.",
+      "note": "A cubic that the authors fitted to the Lipton-Glicksman-Kurz model of a dendrite tip, with the alloy taken as Ni-Nb. Their Fig. B.24 plots the fit from about 2.4 to 33 K of undercooling, and the range here follows that. Speeds measured on levitated drops (fang2024, 33 points read off Fig. 2) are lower. The law divided by the measured speed, as a geometric mean, is 2.6 at 13 to 30 K (single points 1.1 to 4.3). Beyond the range of the law it is 6.6 at 34 to 48 K, 9.6 at 54 to 71 K, 3.7 at 76 to 97 K and 2.2 at 170 to 263 K. The liquidus behind the measured undercoolings was not found in the text: if they were 5 K lower, the 2.6 would be 1.3, and if 5 K higher, 4.5. A drop solidifies into undercooled liquid, while in a melt pool the heat leaves through the solid, so the comparison does not settle how far the law is off there. The law was not refitted.",
       "sha256": "eeab8343b4a002f6cc24b401e9efeaa806ed22effb8658364169e7b7f2a51784"
     },
     "coarsening_activation_energy": {

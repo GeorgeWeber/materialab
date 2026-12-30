@@ -7,7 +7,12 @@ import numpy as np
 import pytest
 from materialite import Material
 from materialite.model_laws import TURN, check_model
+from materialite.models import solidification_model
 from materialite.models.solidification_model import (
+    _DE_BRUIJN,
+    _OFFSETS,
+    _OPPOSITE,
+    _PLACE_OF_BIT,
     SolidificationModel,
     _choose,
     _get_liquidus_slope,
@@ -19,6 +24,7 @@ from materialite.models.solidification_model import (
     grow_grains,
 )
 from materialite.tensor import Orientation, Scalar
+from numba import get_num_threads, set_num_threads
 from numpy.testing import assert_allclose, assert_array_equal
 
 # The tip speed law of the convolution models: v = A * undercooling ** B
@@ -1481,6 +1487,288 @@ def test_grains_with_nucleation_and_luck_do_not_hang_on_the_last_digits():
     assert np.sum(grain > material.extract("grain").max()) > 20
     assert_array_equal(found.extract("grain"), grain)
     assert_array_equal(found.extract("luck"), expected.extract("luck"))
+
+
+def test_grains_do_not_depend_on_the_number_of_threads():
+    # A front of 1200 points, which the threads share between them in blocks
+    ids = get_ids([40, 30, 8])
+    melted = ids[:, 2] >= 2
+    angles = np.random.default_rng(2).uniform(0, 2 * np.pi, (80, 3))
+    matrices = Orientation.from_euler_angles(angles).rotation_matrix
+    grain = np.unique(ids // 4, axis=0, return_inverse=True)[1].ravel() % 80
+    num_threads = get_num_threads()
+    results = []
+    for num in (1, num_threads):
+        set_num_threads(num)
+        try:
+            result = grow_grains(
+                dimensions=[40, 30, 8],
+                spacing=[5.0e-6] * 3,
+                melted=melted,
+                liquidus_time=ids[:, 2] * 5.0e-6 / 0.05,
+                cooling_rate=np.full(len(ids), 5.0e5),
+                rotations=np.asarray(matrices)[grain],
+                tip_speed=tip_speed,
+            )
+        finally:
+            set_num_threads(num_threads)
+        results.append(result)
+    assert np.all(results[0][0] >= 0)
+    for one, many in zip(*results):
+        assert_array_equal(many, one)
+
+
+def grow_tracks(kind, law=tip_speed):
+    """
+    The number of points of each grain that has any, and the undercoolings.
+
+    "melted again": four tracks side by side, and four across them that melt the upper
+    layers again. "cold seeds": liquid that is coldest far from the solid, where seeds
+    wait for the undercooling at which they start.
+    """
+    dimensions = [40, 30, 9]
+    ids = get_ids(dimensions)
+    x, y, z = ids.T
+    rng = np.random.default_rng(3)
+    is_lower = z < 5
+    start = np.where(is_lower, y // 8 * 4e-4, 2e-3 + x // 10 * 4e-4)
+    time = start + (np.where(is_lower, x, y) / 1.0 + z / 0.2) * 5.0e-6
+    noise = 1.0e-7 * rng.random(len(ids))
+    grain = np.unique(ids // 5, axis=0, return_inverse=True)[1].ravel()
+    melted, seeds = z >= 2, {}
+    if kind == "cold seeds":
+        time, melted = x / 2.5 * 5.0e-6, x < 38
+    cooling_rate = 5.0e5 * (1 + 0.2 * rng.random(len(ids)))
+    angles = rng.uniform(0, 2 * np.pi, (grain.max() + 13, 3))
+    matrices = np.asarray(Orientation.from_euler_angles(angles).rotation_matrix)
+    if kind == "cold seeds":
+        points = np.sort(rng.choice(np.flatnonzero(melted), 12, replace=False))
+        grain[points] = grain.max() + 1 + np.arange(12)
+        # The coldest wait the longest, while others grow
+        undercoolings = np.linspace(60.0, 5.0, 12)
+        seeds = {"seeds": points, "seed_undercoolings": undercoolings}
+    crystal, _, undercooling = grow_grains(
+        dimensions=dimensions,
+        spacing=[5.0e-6] * 3,
+        melted=melted,
+        liquidus_time=time + noise,
+        cooling_rate=cooling_rate,
+        rotations=matrices[grain],
+        tip_speed=law,
+        **seeds,
+    )
+    num_points = np.bincount(grain[crystal[melted]])
+    return num_points[num_points > 0], undercooling[melted]
+
+
+@pytest.mark.parametrize(
+    "kind, num_points, mean, largest",
+    [
+        (
+            "melted again",
+            [
+                119,
+                251,
+                59,
+                200,
+                383,
+                43,
+                337,
+                111,
+                307,
+                121,
+                230,
+                172,
+                154,
+                138,
+                96,
+                233,
+                246,
+                51,
+                303,
+                214,
+                69,
+                310,
+                335,
+                60,
+                149,
+                226,
+                80,
+                262,
+                86,
+                52,
+                242,
+                229,
+                161,
+                47,
+                493,
+                54,
+                198,
+                212,
+                111,
+                270,
+                41,
+                87,
+                210,
+                132,
+                80,
+                48,
+                321,
+                67,
+            ],
+            29.69256178391024,
+            117.62451301023891,
+        ),
+        (
+            "cold seeds",
+            [
+                144,
+                50,
+                61,
+                115,
+                120,
+                144,
+                66,
+                42,
+                121,
+                105,
+                69,
+                85,
+                3921,
+                1507,
+                1053,
+                686,
+                690,
+                233,
+                166,
+                350,
+                233,
+                276,
+                22,
+                1,
+            ],
+            86.85168222321182,
+            123.01563050028548,
+        ),
+    ],
+)
+def test_grains_of_tracks_are_those_stored(kind, num_points, mean, largest):
+    # The results of the loops before they were compiled, written as arrays
+    found, undercooling = grow_tracks(kind)
+    assert_array_equal(found, num_points)
+    assert_allclose(np.mean(undercooling), mean, rtol=1.0e-6)
+    assert_allclose(np.max(undercooling), largest, rtol=1.0e-6)
+
+
+@pytest.mark.parametrize("peak", [40.0, 70.0])
+@pytest.mark.parametrize("kind", ["melted again", "cold seeds"])
+@pytest.mark.parametrize(
+    "above", [lambda part: 0.0 * part, lambda part: part**-2.0], ids=["zero", "slower"]
+)
+def test_law_that_decreases_is_refused(kind, peak, above):
+    def law(undercooling):
+        undercooling = np.asarray(undercooling)
+        beyond = np.maximum(undercooling / peak, 1.0)
+        speed = tip_speed(np.minimum(undercooling, peak))
+        return np.where(undercooling > peak, speed * above(beyond), speed)
+
+    with pytest.raises(ValueError, match="must not decrease with undercooling"):
+        grow_tracks(kind, law)
+
+
+@pytest.mark.parametrize("kind", ["melted again", "cold seeds"])
+def test_law_that_holds_its_speed_but_for_rounding_is_taken(kind):
+    def law(undercooling):
+        speed = tip_speed(np.minimum(undercooling, 50.0))
+        return speed * (1 + 1.0e-12 * np.cos(1.0e3 * np.asarray(undercooling)))
+
+    _, undercooling = grow_tracks(kind, law)
+    assert np.max(undercooling) > 50.0
+
+
+@pytest.mark.parametrize("kind", ["melted again", "cold seeds"])
+def test_law_with_a_dip_is_refused(kind):
+    # It rises again above the dip, so a run goes through if nothing refuses it
+    def law(undercooling):
+        undercooling = np.asarray(undercooling)
+        is_dip = (undercooling > 70.0) & (undercooling < 77.0)
+        return tip_speed(undercooling) * np.where(is_dip, 0.5, 1.0)
+
+    with pytest.raises(ValueError, match="must not decrease with undercooling"):
+        grow_tracks(kind, law)
+
+
+@pytest.mark.parametrize("value, match", [(np.nan, "not a number"), (np.inf, "inf")])
+def test_law_without_a_speed_at_the_front_is_refused(value, match):
+    def law(undercooling):
+        return np.where(np.asarray(undercooling) > 70.0, value, tip_speed(undercooling))
+
+    with pytest.raises(ValueError, match=match):
+        solidification_model._LawSoFar().add_front(
+            np.array([60.0, 80.0]), law([60, 80])
+        )
+    if np.isnan(value):
+        with pytest.raises(ValueError, match=match):
+            grow_tracks("melted again", law)
+
+
+def test_pairs_of_a_law_are_compared_with_their_neighbors_in_any_order():
+    law = solidification_model._LawSoFar()
+    for undercooling, speed in [(50, 5.0), (90, 9.0), (70, 7.0), (70, 7.0), (60, 6.0)]:
+        law.add(undercooling, speed)
+    law.add(61, 6.0)
+    for undercooling, speed in [(65, 5.9), (65, 7.1), (95, 8.9), (40, 5.1)]:
+        with pytest.raises(ValueError, match="must not decrease"):
+            law.add(undercooling, speed)
+    # The last trial step may overshoot to where a law that rises has no end
+    law.add(500, np.inf)
+
+
+def test_law_that_is_zero_everywhere_is_refused():
+    with pytest.raises(ValueError, match="zero, or too low"):
+        grow_tracks("melted again", lambda undercooling: 0.0 * undercooling)
+
+
+def test_small_front_runs_on_few_threads_and_a_large_one_on_those_allowed():
+    def count(front):
+        return get_num_threads()
+
+    most = get_num_threads()
+    share_out = solidification_model._share_out
+    assert share_out(count, np.zeros(10)) == 1
+    assert share_out(count, np.zeros(600)) == min(2, most)
+    assert share_out(count, np.zeros(10**6)) == most
+    assert get_num_threads() == most
+    try:
+        set_num_threads(1)
+        assert share_out(count, np.zeros(10**6)) == 1
+    finally:
+        set_num_threads(most)
+
+    def fail(front):
+        raise RuntimeError
+
+    with pytest.raises(RuntimeError):
+        share_out(fail, np.zeros(10))
+    assert get_num_threads() == most
+
+
+def test_loops_are_compiled_without_a_place_for_the_cache(monkeypatch):
+    def refuse(cache=False, **options):
+        if cache:
+            raise RuntimeError("cannot cache function: no locator available")
+        return lambda function: function
+
+    monkeypatch.setattr(solidification_model, "njit", refuse)
+    assert solidification_model._compile()(len) is len
+
+
+def test_every_bit_of_the_liquid_neighbors_has_its_place():
+    # The loop over the front takes a bit apart by a product that wraps around
+    for place in range(32):
+        product = (1 << place) * int(_DE_BRUIJN) % 2**32
+        assert _PLACE_OF_BIT[product >> 27] == place
+    assert_array_equal(_OFFSETS[_OPPOSITE], -_OFFSETS)
 
 
 def test_origin_at_half_a_spacing_goes_up_for_every_block_of_a_grid():

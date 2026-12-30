@@ -23,6 +23,9 @@ import numpy as np
 from materialite.models.model import Model
 from materialite.tensor import Scalar, Vector
 
+# Points that are worked out at a time, few enough for their arrays to stay in cache
+_BLOCK = 2**14
+
 
 class RosenthalTemperature:
     """
@@ -124,20 +127,18 @@ class RosenthalTemperature:
         device_points = xp.asarray(points)
         tolerance = 1.0e-6 * np.min(material.spacing)
         for scan in range(path.n_scans):
-            start, end = path.start_times[scan], path.end_times[scan]
+            end = path.end_times[scan]
             is_last = scan == path.n_scans - 1
             height = path.start_positions[scan][2]
             off = np.where(
                 points[2] <= height + tolerance, self.initial_temperature, np.nan
             )
-            num_steps = int(np.ceil((end - start) / self.time_step - 1.0e-9))
-            times = start + np.arange(num_steps) * self.time_step
             near = None
             if liquidus_temperature is not None:
                 margin = 2 * np.max(material.spacing)
                 near = self._get_near(points, scan, liquidus_temperature, margin)
             scan_points = device_points if near is None else xp.asarray(points[:, near])
-            for time in [*times, end]:
+            for time in self._get_times(scan):
                 temperature = self._get_temperature(scan_points, scan, time, tolerance)
                 temperature = temperature.get() if self.use_gpu else temperature
                 if near is not None:
@@ -146,6 +147,96 @@ class RosenthalTemperature:
                 yield time, temperature
             if is_last or path.start_times[scan + 1] > end:
                 yield end, off
+
+    def _get_times(self, scan):
+        """The times of the temperatures of a scan. The last is that of its end."""
+        start, end = self.laser_path.start_times[scan], self.laser_path.end_times[scan]
+        num_steps = int(np.ceil((end - start) / self.time_step - 1.0e-9))
+        return np.append(start + np.arange(num_steps) * self.time_step, end)
+
+    def _rises_once(self, temperature):
+        """
+        Whether each scan can bring a point above a temperature once at most.
+
+        It does if it moves, at one height, over material that is colder than that.
+        """
+        path = self.laser_path
+        ways = path.end_positions - path.start_positions
+        return self.initial_temperature < temperature and bool(
+            np.all(np.any(ways != 0, axis=1) & (ways[:, 2] == 0))
+        )
+
+    def _get_temperature_at(self, points, scan, times, tolerance):
+        """The temperature of each point at a time of its own, as NumPy arrays."""
+        xp = _get_array_module(self.use_gpu)
+        temperature = self._get_temperature(xp.asarray(points), scan, times, tolerance)
+        return temperature.get() if self.use_gpu else temperature
+
+    def _find_liquid_steps(self, points, scan, times, liquidus, tolerance):
+        """
+        When points are liquid in a scan, from the temperature at a few times only.
+
+        Before a point is hottest it only gets hotter, and after that only colder. So
+        whether it melts shows at the two times around that moment, and the last time
+        at which it is liquid is found by halving the times after it.
+
+        Returns whether each point is liquid at the first of the times, and the last of
+        the times at which it is, or -1 for a point that does not melt.
+        """
+        path = self.laser_path
+
+        def is_liquid(rows, steps):
+            temperature = self._get_temperature_at(
+                points[:, rows], scan, times[steps], tolerance
+            )
+            return temperature >= liquidus
+
+        way = path.end_positions[scan] - path.start_positions[scan]
+        length = np.linalg.norm(way)
+        speed = length / (path.end_times[scan] - path.start_times[scan])
+        offset = points - path.start_positions[scan][:, np.newaxis]
+        along = (way / length) @ offset
+        aside2 = np.maximum(np.sum(offset**2, axis=0) - along**2, 0.0)
+        # With x the way ahead of the laser, r the distance from its line and R that
+        # from the laser, the rise is exp(-k u) / R, with u = x + R and k = speed / 2 a.
+        # As R = (u + r^2 / u) / 2, it is largest where k u^3 + u^2 + k r^2 u = r^2.
+        # Newton's method comes down to that u from any larger one, such as r and 1 / k
+        k = speed / (2 * self.diffusivity)
+        u = np.minimum(np.sqrt(aside2), 1 / k)
+        for _ in range(60):
+            excess = ((k * u + 1) * u + k * aside2) * u - aside2
+            slope = (3 * k * u + 2) * u + k * aside2
+            change = np.divide(excess, slope, out=np.zeros_like(u), where=slope > 0)
+            u -= change
+            if np.all(np.abs(change) <= 1.0e-12 * u):
+                break
+        ahead = (u - np.divide(aside2, u, out=np.zeros_like(u), where=u > 0)) / 2
+        hottest = (along - ahead) / speed / self.time_step
+
+        last_step = len(times) - 1
+        before = np.clip(np.floor(hottest), 0, max(last_step - 1, 0)).astype(int)
+        after = np.minimum(before + 1, last_step)
+        every = np.arange(len(along))
+        last = np.where(is_liquid(every, before), before, -1)
+        still = is_liquid(every, after)
+        last[still] = after[still]
+
+        # Those that are liquid after they were hottest, but not at the end
+        rows = np.flatnonzero(still)
+        at_end = is_liquid(rows, np.full(len(rows), last_step))
+        last[rows[at_end]] = last_step
+        rows = rows[~at_end]
+        low, high = last[rows], np.full(len(rows), last_step)
+        while np.any(high - low > 1):
+            middle = (low + high) // 2
+            liquid = is_liquid(rows, middle)
+            low, high = np.where(liquid, middle, low), np.where(liquid, high, middle)
+        last[rows] = low
+
+        at_start = np.zeros(len(along), dtype=bool)
+        rows = np.flatnonzero(last >= 0)
+        at_start[rows] = is_liquid(rows, np.zeros(len(rows), dtype=int))
+        return at_start, last
 
     def _get_near(self, points, scan, temperature, margin):
         """
@@ -183,14 +274,17 @@ class RosenthalTemperature:
         return near if len(near) < points.shape[1] / 2 else None
 
     def _get_temperature(self, points, scan, time, tolerance):
+        """Temperature of each point at one time, or at a time for each point."""
         xp = _get_array_module(self.use_gpu)
         path = self.laser_path
         start, end = path.start_positions[scan], path.end_positions[scan]
         duration = path.end_times[scan] - path.start_times[scan]
         part = (time - path.start_times[scan]) / duration
         speed = np.linalg.norm(end - start) / duration
-        position = start + part * (end - start)
-        x, y, z = (points[axis] - float(position[axis]) for axis in range(3))
+        position = [start[axis] + part * (end - start)[axis] for axis in range(3)]
+        # Arrays move to the GPU with the points, and numbers stay numbers
+        position = [xp.asarray(p) if np.ndim(p) else float(p) for p in position]
+        x, y, z = (points[axis] - position[axis] for axis in range(3))
         # Written out, because a matrix product rounds differently from place to place
         # in an array, and a point should not depend on which others are worked out
         way = (end - start) / np.linalg.norm(end - start)
@@ -309,6 +403,12 @@ class SolidificationConditions(Model):
     wide. Along a direction in which the Material has one point, or in which a point
     has no neighbor that is there, the gradient is taken as zero.
 
+    With ``RosenthalTemperature`` the temperatures are not worked out for every point at
+    every time. A point heats up once in a scan and then cools, so the step in which it
+    freezes is searched for, which gives the same conditions sooner. A path with a scan
+    that stands still or changes its height, or material that starts above the liquidus,
+    is followed time by time, as other sources are.
+
     Examples
     --------
     A single track with the liquidus temperature of In718, 1609 K. The thermal
@@ -337,17 +437,82 @@ class SolidificationConditions(Model):
         self.liquidus_temperature = liquidus_temperature
 
     def run(self, material):
+        record = _Record(material.num_points)
+        if type(self.source) is RosenthalTemperature and self.source._rises_once(
+            self.liquidus_temperature
+        ):
+            self._follow_scans(material, record)
+        else:
+            self._follow_times(material, record)
+        return material.create_fields(record.get_fields())
+
+    def _follow_scans(self, material, record):
+        """
+        The same as following the times one by one, for the source that is a formula.
+
+        Its temperature can be asked for at any time, so each point is only looked at
+        around the time at which it freezes.
+        """
+        source, liquidus = self.source, self.liquidus_temperature
+        path = source.laser_path
+        points = np.ascontiguousarray(material.extract(["x", "y", "z"]).astype(float).T)
+        tolerance = 1.0e-6 * np.min(material.spacing)
+        liquid = np.zeros(material.num_points, dtype=bool)
+        for scan in range(path.n_scans):
+            times = source._get_times(scan)
+
+            def follow(numbers):
+                at_start, last = source._find_liquid_steps(
+                    points[:, numbers], scan, times, liquidus, tolerance
+                )
+                freezes = (last >= 0) & (last < len(times) - 1)
+                freezing, before = numbers[freezes], last[freezes]
+                old_time, new_time = times[before], times[before + 1]
+
+                def get_old(numbers):
+                    return source._get_temperature_at(
+                        points[:, numbers], scan, old_time, tolerance
+                    )
+
+                def get_new(numbers):
+                    return source._get_temperature_at(
+                        points[:, numbers], scan, new_time, tolerance
+                    )
+
+                return (
+                    numbers[at_start],
+                    numbers[last >= 0],
+                    numbers[last == len(times) - 1],
+                    freezing,
+                    self._get_conditions(
+                        material, freezing, old_time, new_time, get_old, get_new
+                    ),
+                )
+
+            near = source._get_near(points, scan, liquidus, 0.0)
+            near = np.arange(material.num_points) if near is None else near
+            blocks = [near[i : i + _BLOCK] for i in range(0, len(near), _BLOCK)]
+            found = [follow(block) for block in blocks]
+
+            # A point that is liquid at the end of one scan stays so if the next starts
+            # at that time and finds it liquid. Else it froze in a jump
+            stays = np.zeros(material.num_points, dtype=bool)
+            if scan > 0 and path.start_times[scan] == path.end_times[scan - 1]:
+                for at_start, *_ in found:
+                    stays[at_start] = liquid[at_start]
+            record.freeze(np.flatnonzero(liquid & ~stays))
+            liquid[:] = False
+            for _, melts, at_end, freezing, conditions in found:
+                record.melt(melts[~stays[melts]])
+                record.write(freezing, record.freeze(freezing), *conditions)
+                liquid[at_end] = True
+        record.freeze(np.flatnonzero(liquid))
+
+    def _follow_times(self, material, record):
         num_points = material.num_points
         liquidus = self.liquidus_temperature
-        liquidus_time = np.full((num_points, 1), np.nan)
-        cooling_rate = np.full((num_points, 1), np.nan)
-        thermal_gradient = np.full((num_points, 3), np.nan)
-        front_speed = np.full(num_points, np.nan)
-        num_frozen = np.zeros(num_points, dtype=np.int64)
-        melt_count = np.zeros(num_points, dtype=np.int64)
         liquid = np.zeros(num_points, dtype=bool)
         old_time, old = None, None
-
         if type(self.source) is RosenthalTemperature:
             # The same conditions, without the points that never melt
             temperatures = self.source.get_temperatures(material, liquidus)
@@ -364,60 +529,107 @@ class SolidificationConditions(Model):
             if old_time is not None and new_time < old_time:
                 raise ValueError("The times of the source must not decrease.")
             is_liquid = new >= liquidus
-            melt_count[~liquid & is_liquid] += 1
-            freezing = np.nonzero(liquid & ~is_liquid)[0]
+            record.melt(np.flatnonzero(~liquid & is_liquid))
+            freezing = np.flatnonzero(liquid & ~is_liquid)
             liquid = is_liquid
 
             if len(freezing):
-                event = num_frozen[freezing]
-                if event.max() >= liquidus_time.shape[1]:
-                    more = np.full((num_points, 1), np.nan)
-                    liquidus_time = np.hstack([liquidus_time, more])
-                    cooling_rate = np.hstack([cooling_rate, more])
-                num_frozen[freezing] += 1
-                thermal_gradient[freezing] = np.nan
-                front_speed[freezing] = np.nan
+                event = record.freeze(freezing)
                 # In a jump, or where the point is no longer there, nothing is known
                 known = np.isfinite(new[freezing]) & (new_time > old_time)
                 freezing, event = freezing[known], event[known]
-
             if len(freezing):
-                duration = new_time - old_time
-                # Only at the points that freeze, which are few among all points
-                old_gradient = _get_gradient(material, old, freezing)
-                new_gradient = _get_gradient(material, new, freezing)
-                drop = old[freezing] - new[freezing]
-                # Part of the step that passed before the point reached the liquidus
-                part = (old[freezing] - liquidus) / drop
-                rate = drop / duration
-                gradient = old_gradient + part[:, np.newaxis] * (
-                    new_gradient - old_gradient
+                conditions = self._get_conditions(
+                    material,
+                    freezing,
+                    old_time,
+                    new_time,
+                    old.__getitem__,
+                    new.__getitem__,
                 )
-                liquidus_time[freezing, event] = old_time + part * duration
-                cooling_rate[freezing, event] = rate
-                thermal_gradient[freezing] = gradient
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    front_speed[freezing] = rate / np.linalg.norm(gradient, axis=1)
-
+                record.write(freezing, event, *conditions)
             old_time, old = new_time, new
 
         if old_time is None:
             raise ValueError("The source gave no temperatures.")
-        return material.create_fields(
-            {
-                "liquidus_time": Scalar(liquidus_time, "pe"),
-                "cooling_rate": Scalar(cooling_rate, "pe"),
-                "thermal_gradient": Vector(thermal_gradient, "p"),
-                "front_speed": front_speed,
-                "melt_count": melt_count,
-            }
-        )
+
+    def _get_conditions(self, material, points, old_time, new_time, get_old, get_new):
+        """
+        Time, cooling rate, gradient and front speed of points that freeze in a step.
+
+        ``get_old`` and ``get_new`` give the temperatures at the start and the end of
+        the step for the numbers of as many points.
+        """
+        duration = new_time - old_time
+        # Only at the points that freeze, which are few among all points
+        old_gradient = _get_gradient(material, get_old, points)
+        new_gradient = _get_gradient(material, get_new, points)
+        old, new = get_old(points), get_new(points)
+        drop = old - new
+        # Part of the step that passed before the point reached the liquidus
+        part = (old - self.liquidus_temperature) / drop
+        rate = drop / duration
+        gradient = old_gradient + part[:, np.newaxis] * (new_gradient - old_gradient)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            speed = rate / np.linalg.norm(gradient, axis=1)
+        return old_time + part * duration, rate, gradient, speed
+
+
+class _Record:
+    """What is known so far of the times that each point melted and froze."""
+
+    def __init__(self, num_points):
+        self.liquidus_time = np.full((num_points, 1), np.nan)
+        self.cooling_rate = np.full((num_points, 1), np.nan)
+        self.thermal_gradient = np.full((num_points, 3), np.nan)
+        self.front_speed = np.full(num_points, np.nan)
+        self.num_frozen = np.zeros(num_points, dtype=np.int64)
+        self.melt_count = np.zeros(num_points, dtype=np.int64)
+
+    def melt(self, points):
+        self.melt_count[points] += 1
+
+    def freeze(self, points):
+        """
+        Count a freezing of each point, and return which one it is of that point.
+
+        Its conditions are not known until they are written.
+        """
+        event = self.num_frozen[points]
+        if len(points) and event.max() >= self.liquidus_time.shape[1]:
+            more = np.full((len(self.num_frozen), 1), np.nan)
+            self.liquidus_time = np.hstack([self.liquidus_time, more])
+            self.cooling_rate = np.hstack([self.cooling_rate, more])
+        self.num_frozen[points] += 1
+        self.thermal_gradient[points] = np.nan
+        self.front_speed[points] = np.nan
+        return event
+
+    def write(self, points, event, time, rate, gradient, speed):
+        self.liquidus_time[points, event] = time
+        self.cooling_rate[points, event] = rate
+        self.thermal_gradient[points] = gradient
+        self.front_speed[points] = speed
+
+    def get_fields(self):
+        return {
+            "liquidus_time": Scalar(self.liquidus_time, "pe"),
+            "cooling_rate": Scalar(self.cooling_rate, "pe"),
+            "thermal_gradient": Vector(self.thermal_gradient, "p"),
+            "front_speed": self.front_speed,
+            "melt_count": self.melt_count,
+        }
 
 
 def _get_gradient(material, temperature, points):
-    """Gradient of the temperature at the given points, by number."""
+    """
+    Gradient of the temperature at the given points, by number.
+
+    ``temperature`` is that of every point, or a function that gives the temperatures
+    for the numbers of as many points.
+    """
+    get_temperature = temperature if callable(temperature) else temperature.__getitem__
     dimensions = np.asarray(material.dimensions).astype(int)
-    grid = temperature.reshape(dimensions)
     ids = np.unravel_index(points, dimensions)
     gradient = np.zeros((len(points), 3))
     for axis in range(3):
@@ -428,7 +640,8 @@ def _get_gradient(material, temperature, points):
             inside = (along >= 0) & (along < dimensions[axis])
             beside = list(ids)
             beside[axis] = np.where(inside, along, 0)
-            return np.where(inside, grid[tuple(beside)], np.nan)
+            numbers = np.ravel_multi_index(beside, dimensions)
+            return np.where(inside, get_temperature(numbers), np.nan)
 
         values = [get_values(step) for step in (-2, -1, 0, 1, 2)]
         gradient[:, axis] = _get_slope(*values, material.spacing[axis])

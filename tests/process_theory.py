@@ -39,9 +39,11 @@ def moving_gaussian_rise(
     source_width,
     time,
     num_points=2000,
+    source_depth=None,
 ):
     """As rosenthal_rise, for a source that has been on for `time` and whose heat
-    goes in as exp(-r^2 / (2 source_width^2)) around a point on the surface.
+    goes in as exp(-r^2 / (2 source_width^2)) around a point on the surface. With a
+    source_depth, that takes the place of source_width below the surface.
 
     Each bit of heat spreads as a Gaussian whose variance grows by
     2 * diffusivity * age, and the insulated surface doubles it. The integral over
@@ -55,12 +57,16 @@ def moving_gaussian_rise(
     rise = np.zeros(ahead.shape)
     for width, weight in zip(widths, weights):
         age = (width**2 - source_width**2) / (2 * diffusivity)
-        distance_squared = (ahead + velocity * age) ** 2 + across**2 + depth**2
+        distance_squared = (ahead + velocity * age) ** 2 + across**2
+        down = width
+        if source_depth is not None:
+            down = np.sqrt(source_depth**2 + width**2 - source_width**2)
         rise += (
             weight
             * (width / diffusivity)
-            * (2 * np.pi * width**2) ** -1.5
-            * np.exp(-distance_squared / (2 * width**2))
+            * (2 * np.pi) ** -1.5
+            / (width**2 * down)
+            * np.exp(-distance_squared / (2 * width**2) - depth**2 / (2 * down**2))
         )
     return 2 * power / heat_capacity * rise
 

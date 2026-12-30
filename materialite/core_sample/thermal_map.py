@@ -20,6 +20,7 @@ from scipy.ndimage import binary_dilation
 
 from materialite.core_sample.heat import HeatGrid, Patch
 from materialite.core_sample.scan import cut_line, get_solid
+from materialite.models.keyhole import check_column_share, get_column_depths
 from materialite.models.model import Model
 from materialite.tensor import Vector
 
@@ -84,6 +85,9 @@ class ThermalMap(Model):
     end_time : float, optional
         Time in s after the last scan in which the points are still watched. By default,
         the longest pause between two layers, or 1 s for a single layer.
+    column_share : float, default 0
+        Share of the heat that goes down a column under the laser, as a keyhole takes it
+        there. See the notes.
 
     Notes
     -----
@@ -117,13 +121,25 @@ class ThermalMap(Model):
     What is left out makes the numbers wrong in known ways. There is no latent heat, no
     melt flow and no evaporation: the melt gets far too hot, the front is too fast where
     it is fastest, and a deep keyhole pool is not described at all unless
-    ``beam_depth`` stands in for it. Powder does not conduct, and nothing radiates.
-    Metal of a layer is there as soon as its first scan starts. Conductivity and heat
-    capacity are the same at every temperature. Values from near the liquidus suit the
-    melt pool, but heat that builds up over the layers leaves through colder metal,
-    which in many alloys conducts half as well: then the real part gets hotter from
-    layer to layer than the map says. The map has not been compared with a measurement.
-    Use it to compare places in a part, more than for the value at one of them.
+    ``column_share`` or ``beam_depth`` stands in for it. Powder does not conduct, and
+    nothing radiates. Metal of a layer is there as soon as its first scan starts.
+    Conductivity and heat capacity are the same at every temperature. Values from near
+    the liquidus suit the melt pool, but heat that builds up over the layers leaves
+    through colder metal, which in many alloys conducts half as well: then the real part
+    gets hotter from layer to layer than the map says. Only the melt pools of single
+    tracks have been compared with measurements, not a part. Use the map to compare places
+    in a part, more than for the value at one of them.
+
+    **Keyholes.** ``column_share`` is the share of the absorbed heat that goes as deep as
+    the keyhole of the laser, which comes from the power and speed of each scan, the beam
+    radius and the liquidus temperature. See the notes of ``FiniteDifferenceTemperature``
+    in ``materialite.hot_swap`` for what it does, for the numbers that fit measured tracks
+    in In718 (a share of 0.6 with an absorptivity of 0.7) and for where these fail. Heat
+    of the column goes no further down than the first gap in the metal, and the rest of it
+    into the metal above. If the melt pool is deeper than ``layers_above`` layers, raise
+    that number, or the lowest points that it melts are missed. Without a column there is
+    a warning when there should be one. On those tracks the melt pools of the map are as
+    deep and as wide as the ones there, to within its points of 10 by 10 um.
 
     New heat is followed on fine grids around the laser, with the shape of the metal
     there. When it has become as wide as two points of the part, it goes onto their grid.
@@ -219,6 +235,7 @@ class ThermalMap(Model):
         plate_margin=5e-3,
         plate_thickness=10e-3,
         end_time=None,
+        column_share=0.0,
     ):
         beam_depth = beam_radius if beam_depth is None else beam_depth
         numbers = conductivity, heat_capacity, absorptivity, beam_radius, beam_depth
@@ -242,6 +259,7 @@ class ThermalMap(Model):
             )
         if end_time is not None and not 0 <= end_time < np.inf:
             raise ValueError("The end time must not be negative.")
+        check_column_share(column_share)
         self.laser_path = laser_path
         self.liquidus_temperature = liquidus_temperature
         self.conductivity = conductivity
@@ -255,6 +273,7 @@ class ThermalMap(Model):
         self.plate_margin = plate_margin
         self.plate_thickness = plate_thickness
         self.end_time = end_time
+        self.column_share = column_share
 
     # Width of the heat, in points of the part, with which it goes onto their grid
     _WIDTH = 2.0
@@ -278,6 +297,7 @@ class ThermalMap(Model):
         spacing = np.asarray(material.spacing, dtype=float)
         layers, scans = self._get_layers(material, solid)
         diffusivity = self.conductivity / self.heat_capacity
+        depths = self._get_column_depths(scans)
         source = np.array([self.beam_radius / 2, self.beam_depth / 2])
         width = max(self._WIDTH * spacing.max(), 1.2 * source.max())
         # The last heat of a stretch has this width, or more, when all of it goes onto the
@@ -285,7 +305,14 @@ class ThermalMap(Model):
         wait = (width**2 - source.min() ** 2) / (2 * diffusivity)
         stretch = wait / (self._STAY - 1)
         oldest = np.sqrt(source.max() ** 2 + 2 * diffusivity * self._STAY * stretch)
-        reach = self._REACH * oldest
+        reach = down = self._REACH * oldest
+        column = None
+        # Without a keyhole deeper than the rest everything is as without a column
+        if self.column_share > 0 and depths.max() > self.beam_depth:
+            scans = np.column_stack([scans, depths / 2])
+            deepest = np.hypot(oldest, depths.max() / 2)
+            down = self._REACH * deepest
+            column = self.column_share, down
         # From the last scan of each layer to the first of the next
         pauses = [scans[first, 0] - scans[first - 1, 1] for _, first, _ in layers[1:]]
         self._check_pauses(pauses, self._STAY * stretch)
@@ -296,11 +323,12 @@ class ThermalMap(Model):
         step = min(step, self._MOVE * source[0] / max(speed, 1e-300))
         # A multiple of both numbers of longer steps, and three of the longest at least
         count = max(self._STEPS * int(np.ceil(stretch / step / self._STEPS)), 12)
-        fine = tuple(source), self.absorptivity / self.heat_capacity, reach, parts
+        strength = self.absorptivity / self.heat_capacity
+        fine = tuple(source), strength, reach, parts, column
 
         grid = HeatGrid(
             solid, spacing, diffusivity, self.plate_margin, self.plate_thickness,
-            reach + 2 * spacing.max(),
+            down + 2 * spacing.max(),
         )  # fmt: skip
         ids = np.argwhere(solid)
         ids = ids[np.argsort(ids[:, 2], kind="stable")]
@@ -328,6 +356,20 @@ class ThermalMap(Model):
                     known[watched], (stretch, count), fine, limits, pool,
                 )  # fmt: skip
         return self._make_material(material, ids, known)
+
+    def _get_column_depths(self, scans):
+        """How deep the column of each scan goes, in m."""
+        return get_column_depths(
+            scans[:, 6] * self.absorptivity,
+            np.linalg.norm(scans[:, 4:6], axis=1),
+            self.column_share,
+            self.beam_depth,
+            self.beam_radius,
+            self.conductivity,
+            self.heat_capacity,
+            self.liquidus_temperature - self.initial_temperature,
+            stacklevel=3,
+        )
 
     def _scan_layer(self, grid, scans, stop, ids, known, times, fine, limits, pool):
         """Follow the heat from the first scan of a layer to that of the next."""

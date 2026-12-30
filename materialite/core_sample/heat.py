@@ -44,7 +44,8 @@ class Patch:
         The grid of the part, with the layer that is scanned at its top.
     scans : ndarray
         The pieces of the path that give off this heat, one row for each: start and end
-        time, x, y, velocity along x and y, and power.
+        time, x, y, velocity along x and y, and power. With a column, also the standard
+        deviation of the heat of the column in depth, in m.
     widths : tuple of float
         Standard deviation of the heat in the plane and in depth, in m.
     strength : float
@@ -54,9 +55,12 @@ class Patch:
     parts : ndarray of int
         Into how many points a point of the part is divided along each axis. Odd, so that
         one of them has the same middle.
+    column : tuple of float, optional
+        Share of the heat that goes down a column under the laser, and how far the patch
+        goes on below the top for it, in m.
     """
 
-    def __init__(self, grid, scans, widths, strength, reach, parts):
+    def __init__(self, grid, scans, widths, strength, reach, parts, column=None):
         self.scans, self.widths, self.strength = scans, widths, strength
         self.stop = scans[-1, 1]
         self.diffusivity = grid.diffusivity
@@ -64,7 +68,8 @@ class Patch:
         top = grid.centers[2][grid.top - 1] + spacing[2] / 2
         ends = scans[:, 2:4] + scans[:, 4:6] * (scans[:, 1] - scans[:, 0])[:, None]
         places = np.concatenate([scans[:, 2:4], ends])
-        low = [*(places.min(axis=0) - reach), top - reach]
+        down = reach if column is None else max(reach, column[1])
+        low = [*(places.min(axis=0) - reach), top - down]
         high = [*(places.max(axis=0) + reach), top]
         self.window = tuple(
             slice(*np.searchsorted(centers, [a, b]))
@@ -99,12 +104,22 @@ class Patch:
 
         # What each point gets of the heat that goes into its column
         metal = np.logical_and.accumulate(self.solid[:, :, ::-1], axis=2)[:, :, ::-1]
-        depth = (top - self.centers[2]) / widths[1]
-        share = metal * np.where(depth < 6, np.exp(-0.5 * depth**2), 0)
-        total = share.sum(axis=2, keepdims=True)
-        self._share = share / np.where(total > 0, total, 1) / np.prod(self.spacing)
-        self._share = self._share.astype(np.float32)
-        self._lowest = np.flatnonzero(share.any(axis=(0, 1)))[0]
+        below = top - self.centers[2]
+        shares = [_share_out(metal, below / widths[1])]
+        #: For each piece of the path, which of the shares it has
+        self._kinds = np.zeros(len(scans), dtype=np.int64)
+        if column is not None:
+            depths, self._kinds = np.unique(scans[:, 7], return_inverse=True)
+            near = shares.pop()
+            for depth in depths:
+                share = near
+                # A column that is no deeper than the rest is the same as no column
+                if depth > widths[1]:
+                    deep = _share_out(metal, below / depth)
+                    share = (1 - column[0]) * near + column[0] * deep
+                shares.append(share)
+        self._share = (np.array(shares) / np.prod(self.spacing)).astype(np.float32)
+        self._lowest = np.flatnonzero(np.any(shares, axis=(0, 1, 2)))[0]
         # Beside the patch there may be no metal either. The laser can be there, but no
         # more than about a point of the part away.
         self._size = np.ceil(4.5 * widths[0] / self.spacing[:2]).astype(int)
@@ -146,8 +161,9 @@ class Patch:
     def _get_spots(self, starts, step):
         """
         The heat of the laser in each step, as spots that stand still. The number of the
-        first spot of each step, and for each spot its heat, its lowest corner in the
-        layer with margins, and its weights along x and y.
+        first spot of each step, and for each spot which share of the heat each depth has
+        of it, its heat, its lowest corner in the layer with margins, and its weights
+        along x and y.
         """
         scans = self.scans
         begin = np.maximum(scans[:, 0], starts[:, None])
@@ -178,7 +194,7 @@ class Patch:
             corners.append(corner)
             weights.append(weight / weight.sum(axis=1, keepdims=True))
         # Half of the new heat goes in before the flow and half after it
-        return first, heat / 2, *corners, *weights
+        return first, self._kinds[rows], heat / 2, *corners, *weights
 
     def _find_middles(self, ids):
         """The points here in the middle of points of the part."""
@@ -297,6 +313,14 @@ class HeatGrid:
         if self._work.shape != (max(numbers), size):
             self._work = np.empty((max(numbers), size))
         _flow(self.rise, *self._factors[duration], *numbers, self._work)
+
+
+def _share_out(metal, depth):
+    """The part of the heat of its column that each point gets, by its depth in standard
+    deviations."""
+    share = metal * np.where(depth < 6, np.exp(-0.5 * depth**2), 0)
+    total = share.sum(axis=2, keepdims=True)
+    return share / np.where(total > 0, total, 1)
 
 
 def _stretch(spacing, length, even):
@@ -578,7 +602,8 @@ def _follow_patch(
     values, rise, solid, spacing, ids, factors, spots, mirror, share, lowest
 ):  # fmt: skip
     """The steps of ``Patch.follow``."""
-    columns = np.empty(solid.shape[:2], dtype=rise.dtype)
+    # One for each of the ways to share out the heat over the depth
+    columns = np.empty(share.shape[:3], dtype=rise.dtype)
     work = np.empty(_divide(rise.shape, 1)[2], dtype=rise.dtype)
     _sample_on_one_thread(values[0], rise, solid, spacing, ids)
     for step in range(len(values) - 1):
@@ -586,11 +611,13 @@ def _follow_patch(
         if last > first:
             columns[:] = 0
             for spot in range(first, last):
-                _add_spot(columns, mirror, spot, *spots[1:])
-            _add_heat(rise, columns, share, lowest)
+                _add_spot(columns[spots[1][spot]], mirror, spot, *spots[2:])
+            for kind in range(len(share)):
+                _add_heat(rise, columns[kind], share[kind], lowest)
         _flow_on_one_thread(rise, *factors, work)
         if last > first:
-            _add_heat(rise, columns, share, lowest)
+            for kind in range(len(share)):
+                _add_heat(rise, columns[kind], share[kind], lowest)
         _sample_on_one_thread(values[step + 1], rise, solid, spacing, ids)
 
 

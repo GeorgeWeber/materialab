@@ -50,7 +50,7 @@ class FlowModel:
         def creep(stress, state):
             mises = np.sqrt(1.5) * stress.dev.norm
             rate = (mises / 200.0) ** 5
-            return 1.5 * rate / (mises + 1e-12) * stress.dev, {}
+            return 1.5 * rate / mises * stress.dev, {}
 
         constitutive_model = FlowModel(stiffness, flow_rule=creep)
     """
@@ -127,6 +127,10 @@ class FlowModel:
             (strains - old_plastic_strains) @ stiffness, axis=1
         )
         active = np.arange(num_points)
+        # How far to move each state variable towards its new value, and by how
+        # much it was off the last time
+        relaxation = {k: np.ones(num_points) for k in state}
+        state_errors = {k: np.zeros_like(v) for k, v in state.items()}
 
         with np.errstate(over="ignore", invalid="ignore"):
             for iteration in range(1, MAX_ITERATIONS + 1):
@@ -187,7 +191,12 @@ class FlowModel:
 
                 # Newton step
                 jacobian = np.eye(6) + time_increment * stiffness @ d_flow[kept]
-                change = -np.linalg.solve(jacobian, residual[kept][:, :, None])[:, :, 0]
+                try:
+                    change = -np.linalg.solve(jacobian, residual[kept][:, :, None])
+                except np.linalg.LinAlgError:
+                    self._logger.info("Singular matrix in material loop")
+                    return None, None, False
+                change = change[:, :, 0]
                 new_stress = stress[kept] + change
                 stresses[points] = new_stress
                 jacobians[points] = jacobian
@@ -198,8 +207,9 @@ class FlowModel:
                 )
 
                 size = np.linalg.norm(change, axis=1)
-                converged = (size <= TOLERANCE * np.linalg.norm(new_stress, axis=1)) | (
-                    size / self._ref_modulus < 1.0e-12
+                converged = np.isfinite(size) & (
+                    (size <= TOLERANCE * np.linalg.norm(new_stress, axis=1))
+                    | (size / self._ref_modulus < 1.0e-12)
                 )
                 # The state follows the new stress
                 for k in state:
@@ -207,11 +217,27 @@ class FlowModel:
                         rates[k][kept]
                         + np.einsum("pj...,pj->p...", d_rates[k][kept], change)
                     )
-                    moved = np.abs(new - x[k][kept])
-                    small = moved <= TOLERANCE * np.abs(new) + 1.0e-12
+                    error = new - x[k][kept]
+                    small = np.abs(error) <= TOLERANCE * np.abs(new) + 1.0e-12
                     converged &= small.all(axis=tuple(range(1, small.ndim)))
-                    state[k][points] = new
+                    # A state that acts strongly on itself overshoots back and
+                    # forth, so go only part of the way (Aitken's method, as in
+                    # Irons and Tuck 1969)
+                    if iteration > 1:
+                        relaxation[k][points] = self._relaxation(
+                            relaxation[k][points], state_errors[k][points], error
+                        )
+                    state_errors[k][points] = error
+                    weight = relaxation[k][points].reshape(
+                        -1, *[1] * (error.ndim - 1)
+                    )
+                    state[k][points] = x[k][kept] + weight * error
 
+                # A converged point takes the whole step
+                for k in state:
+                    state[k][points[converged]] = x[k][kept][converged] + (
+                        state_errors[k][points[converged]]
+                    )
                 active = np.concatenate([active[overshot], points[~converged]])
                 if not len(active):
                     break
@@ -232,6 +258,19 @@ class FlowModel:
             iteration,
         )
 
+    @staticmethod
+    def _relaxation(previous, old_errors, errors):
+        entries = tuple(range(1, errors.ndim))
+        change = errors - old_errors
+        size = (change * change).sum(axis=entries)
+        estimate = -previous * np.divide(
+            (old_errors * change).sum(axis=entries),
+            size,
+            out=-np.ones_like(size),
+            where=size > 0.0,
+        )
+        return np.clip(estimate, 0.1, 1.0)
+
     def _evaluate(self, stresses, state):
         """The flow rule, from arrays to arrays."""
         # Flow directions such as dev(stress) / norm(dev(stress)) do not exist
@@ -246,13 +285,24 @@ class FlowModel:
             stresses[no_shear] += difference * np.array(
                 [2.0, -1.0, -1.0, 1.0, 1.0, 1.0]
             )
-        flow, rates = self.flow_rule(
+        result = self.flow_rule(
             Order2SymmetricTensor(stresses, "p"),
             {
                 k: type(self.initial_state[k])(v, "p" + self.initial_state[k].dims_str)
                 for k, v in state.items()
             },
         )
+        if not (
+            isinstance(result, tuple)
+            and len(result) == 2
+            and isinstance(result[0], Order2SymmetricTensor)
+            and isinstance(result[1], dict)
+        ):
+            raise ValueError(
+                "the flow rule must return (plastic_strain_rate, state_rates): an "
+                "Order2SymmetricTensor and a dict with a rate for each state"
+            )
+        flow, rates = result
         if rates.keys() != state.keys():
             raise ValueError(
                 f"the flow rule returned rates for {list(rates)}, "
@@ -262,9 +312,15 @@ class FlowModel:
         for k, v in state.items():
             rate = getattr(rates[k], "components", rates[k])
             # one rate for each point serves every entry of a state such as "s"
-            if np.ndim(rate) == 1 and v.ndim == 2:
+            if np.shape(rate) == (len(v),) and v.ndim == 2:
                 rate = np.asarray(rate)[:, None]
-            arrays[k] = np.broadcast_to(rate, v.shape)
+            try:
+                arrays[k] = np.broadcast_to(rate, v.shape)
+            except ValueError:
+                raise ValueError(
+                    f"the rate of {k!r} has shape {np.shape(rate)}, which does not "
+                    f"fit that state's {v.shape} (points first)"
+                ) from None
         return np.broadcast_to(flow.components, stresses.shape), arrays
 
     def update_state_variables(self):

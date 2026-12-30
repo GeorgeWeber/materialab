@@ -58,7 +58,7 @@ def load_schedule():
 def creep(stress, state):
     mises = np.sqrt(1.5) * stress.dev.norm
     rate = (mises / 200.0) ** 5
-    return 1.5 * rate / (mises + 1e-12) * stress.dev, {}
+    return 1.5 * rate / mises * stress.dev, {}
 
 
 def shear(value):
@@ -144,7 +144,7 @@ def test_state_is_taken_at_the_end_of_the_step(isotropic_stiffness):
     def hardening_creep(stress, state):
         mises = np.sqrt(1.5) * stress.dev.norm
         rate = (mises / state["resistance"]) ** 5
-        flow = 1.5 * rate / (mises + 1e-12) * stress.dev
+        flow = 1.5 * rate / mises * stress.dev
         return flow, {"resistance": 5000.0 * rate}
 
     constitutive_model = FlowModel(
@@ -172,6 +172,34 @@ def test_state_is_taken_at_the_end_of_the_step(isotropic_stiffness):
         constitutive_model.state_variables["resistance"].components,
         resistance(expected),
         rtol=1e-4,
+    )
+
+
+def test_state_that_acts_strongly_on_itself(isotropic_stiffness):
+    strain, time_increment = 0.0022, 0.001
+
+    def softening_creep(stress, state):
+        mises = np.sqrt(1.5) * stress.dev.norm
+        rate = (mises / state["strength"]) ** 10
+        flow = 1.5 * rate / mises * stress.dev
+        return flow, {"strength": -500.0 * (state["strength"] - 50.0) * rate}
+
+    constitutive_model = FlowModel(
+        isotropic_stiffness, softening_creep, state={"strength": 400.0}
+    )
+
+    stress, _, converged = one_point(constitutive_model, shear(strain), time_increment)
+    constitutive_model.update_state_variables()
+
+    assert converged
+    # The answer satisfies both equations of the backward Euler step
+    tau = stress.stress_voigt[0, 5]
+    strength = constitutive_model.state_variables["strength"].components[0]
+    rate = (np.sqrt(3) * tau / strength) ** 10
+    flow = np.sqrt(3) / 2 * rate
+    assert_allclose(tau, 2 * SHEAR_MODULUS * (strain - time_increment * flow), rtol=1e-3)
+    assert_allclose(
+        strength, 400.0 - 500.0 * time_increment * (strength - 50.0) * rate, rtol=1e-3
     )
 
 
@@ -210,7 +238,7 @@ def test_tensor_state_and_multiphase(material, isotropic_stiffness, load_schedul
         effective = stress.dev - state["backstress"]
         mises = np.sqrt(1.5) * effective.norm
         rate = (mises / 200.0) ** 10
-        flow = 1.5 * rate / (mises + 1e-12) * effective
+        flow = 1.5 * rate / mises * effective
         return flow, {"backstress": 2000.0 * flow - 100.0 * rate * state["backstress"]}
 
     constitutive_model = FlowModel(
@@ -238,6 +266,26 @@ def test_tensor_state_and_multiphase(material, isotropic_stiffness, load_schedul
     assert np.all(backstress.norm.components[~elastic] > 0)
     assert np.all(backstress.norm.components[elastic] == 0)
     assert_allclose(backstress.trace.components, 0, atol=1e-8)
+
+
+@pytest.mark.parametrize(
+    "result, message",
+    [
+        (lambda stress: stress, "must return"),
+        (lambda stress: (stress.dev.norm, {}), "must return"),
+        (lambda stress: (0.0 * stress, {"wear": Scalar(np.ones(3), "s")}), "shape"),
+        (lambda stress: (np.nan * stress, {"wear": 0.0}), "NaN"),
+    ],
+)
+def test_wrong_flow_rule(isotropic_stiffness, result, message):
+    constitutive_model = FlowModel(
+        isotropic_stiffness,
+        lambda stress, state: result(stress),
+        state={"wear": 0.0},
+    )
+
+    with pytest.raises(ValueError, match=message):
+        one_point(constitutive_model, shear(0.001), 0.001)
 
 
 def test_every_state_needs_a_rate(isotropic_stiffness):

@@ -36,6 +36,12 @@ def slab(spacing=SPACING):
     return Material(dimensions=num_points, spacing=[spacing] * 3)
 
 
+def source_along(path, time_step, **options):
+    return RosenthalTemperature(
+        path, time_step, CONDUCTIVITY, DIFFUSIVITY, ABSORPTIVITY, INITIAL, **options
+    )
+
+
 def rosenthal(time_step, spacing=SPACING, **options):
     surface = (slab(spacing).dimensions[2] - 1) * spacing
     path = LaserPath.single_line_scan(
@@ -44,9 +50,7 @@ def rosenthal(time_step, spacing=SPACING, **options):
         velocity=SPEED,
         power=POWER,
     )
-    return RosenthalTemperature(
-        path, time_step, CONDUCTIVITY, DIFFUSIVITY, ABSORPTIVITY, INITIAL, **options
-    )
+    return source_along(path, time_step, **options)
 
 
 def exact_conditions(points, surface=SURFACE):
@@ -157,6 +161,12 @@ def cooling_bar(rate=1.0e4, gradient=2.0e5, num_times=41):
     return material.create_fields({"temperature": Scalar(temperatures, "pt")}), times
 
 
+def solidify(material, times, temperatures):
+    """The conditions from a temperature for each point and time, with 1600 K."""
+    material = material.create_fields({"temperature": Scalar(temperatures, "pt")})
+    return SolidificationConditions(FieldTemperature(times), 1600.0)(material)
+
+
 def test_uniform_cooling_of_a_field():
     material, times = cooling_bar()
     result = SolidificationConditions(FieldTemperature(times), 1590.0)(material)
@@ -185,8 +195,7 @@ def test_each_remelting_is_its_own_event():
     liquid = np.array([300, 1700, 1700, 1700, 1700, 1700, 1700, 1700, 1700.0])
     temperatures = np.tile(never, (27, 1))
     temperatures[0], temperatures[1], temperatures[2] = twice, once, liquid
-    material = material.create_fields({"temperature": Scalar(temperatures, "pt")})
-    result = SolidificationConditions(FieldTemperature(times), 1600.0)(material)
+    result = solidify(material, times, temperatures)
 
     assert_array_equal(result.extract("melt_count")[:4], [2, 1, 1, 0])
     time = result.extract("liquidus_time").components
@@ -212,8 +221,7 @@ def test_spacing_may_differ_along_each_axis():
     times = np.linspace(0.0, 4.0e-3, 9)
     start = 1650.0 + material.extract(["x", "y", "z"]) @ slope
     temperatures = start[:, np.newaxis] - 2.0e4 * times[np.newaxis, :]
-    material = material.create_fields({"temperature": Scalar(temperatures, "pt")})
-    result = SolidificationConditions(FieldTemperature(times), 1600.0)(material)
+    result = solidify(material, times, temperatures)
     frozen = ~np.isnan(result.extract("front_speed"))
     assert frozen.sum() > 50
     gradient = result.extract("thermal_gradient").components[frozen]
@@ -231,8 +239,7 @@ def test_gradient_is_the_one_at_the_time_of_freezing():
     times = np.linspace(0.0, 1.0e-2, 6)
     slope = 1.0e5 + 4.0e7 * times
     temperatures = 1700.0 - 2.0e4 * times[np.newaxis, :] + np.outer(x, slope)
-    material = material.create_fields({"temperature": Scalar(temperatures, "pt")})
-    result = SolidificationConditions(FieldTemperature(times), 1600.0)(material)
+    result = solidify(material, times, temperatures)
     time = result.extract("liquidus_time").components[:, 0]
     assert_allclose(time, (100.0 + 1.0e5 * x) / (2.0e4 - 4.0e7 * x), rtol=1e-9)
     assert_allclose(
@@ -249,8 +256,7 @@ def test_gradient_and_speed_are_those_of_the_last_freezing():
     hot, cold = 1700.0 + 1.0e6 * x, 1500.0 + 1.0e6 * x
     cold_again = 1400.0 - 3.0e6 * x
     temperatures = np.column_stack([hot, cold, hot, hot, cold_again])
-    material = material.create_fields({"temperature": Scalar(temperatures, "pt")})
-    result = SolidificationConditions(FieldTemperature(times), 1600.0)(material)
+    result = solidify(material, times, temperatures)
     assert_array_equal(result.extract("melt_count"), 2)
     part = (100.0 + 1.0e6 * x) / (300.0 + 4.0e6 * x)
     assert_allclose(result.extract("liquidus_time").components[:, 1], 3 + part)
@@ -270,8 +276,7 @@ def test_a_jump_in_temperature_is_not_a_solidification():
     twice = np.array([1700, 1650, 300, 1700, 1500, 300.0])
     temperatures = np.tile(np.full(6, 300.0), (27, 1))
     temperatures[0], temperatures[1], temperatures[2] = jumps, cools, twice
-    material = material.create_fields({"temperature": Scalar(temperatures, "pt")})
-    result = SolidificationConditions(FieldTemperature(times), 1600.0)(material)
+    result = solidify(material, times, temperatures)
     time = result.extract("liquidus_time").components
     assert_array_equal(result.extract("melt_count")[:3], [1, 1, 2])
     assert np.all(np.isnan(time[0]))
@@ -291,10 +296,7 @@ def ending_track(time_step, extra_height=0):
         velocity=SPEED,
         power=POWER / 4,  # a pool short enough to freeze behind the laser
     )
-    source = RosenthalTemperature(
-        path, time_step, CONDUCTIVITY, DIFFUSIVITY, ABSORPTIVITY, INITIAL
-    )
-    return SolidificationConditions(source, LIQUIDUS)(material)
+    return SolidificationConditions(source_along(path, time_step), LIQUIDUS)(material)
 
 
 def test_end_of_a_scan_is_not_a_solidification():
@@ -337,9 +339,7 @@ def two_scans(split, delay, second_y=TRACK_Y, time_step=2.0e-6):
             },
         ]
     )
-    return RosenthalTemperature(
-        path, time_step, CONDUCTIVITY, DIFFUSIVITY, ABSORPTIVITY, INITIAL
-    )
+    return source_along(path, time_step)
 
 
 def test_scan_that_goes_on_at_once_keeps_the_melt_pool():
@@ -381,8 +381,7 @@ def test_jump_clears_the_gradient_of_an_earlier_freezing():
     slope = 2.0e5 * np.asarray(material.extract("x"))
     temperatures = over_time[np.newaxis, :] + slope[:, np.newaxis]
     temperatures[:, -1] = 300.0
-    material = material.create_fields({"temperature": Scalar(temperatures, "pt")})
-    result = SolidificationConditions(FieldTemperature(times), 1600.0)(material)
+    result = solidify(material, times, temperatures)
 
     liquidus_time = result.extract("liquidus_time").components
     assert np.all(np.isfinite(liquidus_time[:, 0]))
@@ -441,10 +440,7 @@ def test_scan_direction_does_not_matter():
         velocity=SPEED,
         power=POWER,
     )
-    source = RosenthalTemperature(
-        path, 1.0e-6, CONDUCTIVITY, DIFFUSIVITY, ABSORPTIVITY, INITIAL
-    )
-    along_y = SolidificationConditions(source, LIQUIDUS)(material)
+    along_y = SolidificationConditions(source_along(path, 1.0e-6), LIQUIDUS)(material)
 
     def on_grid(result, name):
         return np.asarray(result.extract(name)).reshape(*result.dimensions)
@@ -643,3 +639,116 @@ def test_gpu_without_cupy_says_what_is_missing(monkeypatch):
     with pytest.raises(ImportError, match="needs CuPy"):
         next(source.get_temperatures(slab()))
 
+
+class EveryPoint:
+    """A source with the temperature of every point, also of those that stay cold."""
+
+    def __init__(self, source):
+        self.source = source
+
+    def get_temperatures(self, material):
+        return self.source.get_temperatures(material)
+
+
+END = 3.0e-4
+# The start and the end of each scan along x and y, and the wait after it
+SCANS = {
+    "along x": [([-1.0e-4, 1.0e-4], [9.0e-4, 1.0e-4], 0.0)],
+    "slanted": [([-1.0e-4, 0.0], [7.0e-4, 4.0e-4], 0.0)],
+    "starts and ends inside": [([1.0e-4, 1.0e-4], [2.0e-4, 1.2e-4], 0.0)],
+    "still liquid from the scan before": [
+        ([-1.0e-4, 0.8e-4], [END, 0.8e-4], 0.0),
+        ([END, 1.2e-4], [-1.0e-4, 1.2e-4], 0.0),
+        ([-1.0e-4, 1.2e-4], [9.0e-4, 1.2e-4], 0.0),
+    ],
+    "pause": [
+        ([-1.0e-4, 0.8e-4], [9.0e-4, 0.8e-4], 2.0e-4),
+        ([-1.0e-4, 1.6e-4], [9.0e-4, 1.6e-4], 0.0),
+    ],
+}
+
+
+BLOCK = (40, 60, 24)
+
+
+def block():
+    return Material(dimensions=BLOCK, spacing=[5.0e-6, 6.0e-6, 4.0e-6])
+
+
+def scan_block(scans, initial=INITIAL, use_gpu=False):
+    surface, time, segments = 20 * 4.0e-6, 0.0, []
+    for start, end, wait in SCANS[scans]:
+        stop = time + np.hypot(end[0] - start[0], end[1] - start[1]) / SPEED
+        segments.append(([*start, surface], [*end, surface], time, stop, 60.0))
+        time = stop + wait
+    path = LaserPath(*(np.array(each) for each in zip(*segments)))
+    return RosenthalTemperature(
+        path, 8.0e-6, CONDUCTIVITY, DIFFUSIVITY, ABSORPTIVITY, initial, use_gpu
+    )
+
+
+@pytest.mark.parametrize("initial", [INITIAL, 1200.0])
+@pytest.mark.parametrize("scans", SCANS)
+def test_points_that_cannot_melt_are_left_out_and_no_others(scans, initial):
+    material, source = block(), scan_block(scans, initial)
+    every, some = (
+        list(source.get_temperatures(material, *liquidus))
+        for liquidus in ((), (LIQUIDUS,))
+    )
+    assert len(every) == len(some)
+    num_left_out = 0
+    for (time, full), (same_time, found) in zip(every, some):
+        assert time == same_time
+        assert_array_equal(np.isnan(found), np.isnan(full))
+        is_same = (found == full) | np.isnan(full)
+        assert np.all(found[~is_same] == initial)
+        num_left_out += np.sum(~is_same)
+        # A point that is liquid, and those that a gradient there reads
+        hot = np.argwhere(full.reshape(BLOCK) >= LIQUIDUS)
+        for axis in range(3):
+            for step in range(-2, 3):
+                beside = hot + step * np.eye(3, dtype=int)[axis]
+                inside = np.all((beside >= 0) & (beside < BLOCK), axis=1)
+                assert is_same.reshape(BLOCK)[tuple(beside[inside].T)].all()
+    assert initial > INITIAL or num_left_out > 0
+
+
+@pytest.mark.parametrize("use_gpu", [False, True])
+@pytest.mark.parametrize("scans", SCANS)
+def test_conditions_are_the_same_without_the_points_that_stay_cold(scans, use_gpu):
+    if use_gpu:
+        need_gpu()
+    material, source = block(), scan_block(scans, use_gpu=use_gpu)
+    expected = SolidificationConditions(EveryPoint(source), LIQUIDUS)(material)
+    found = SolidificationConditions(source, LIQUIDUS)(material)
+    assert 0 < np.sum(expected.extract("melt_count") > 0) < material.num_points
+    for label in expected.get_fields():
+        a, b = (each.extract(label) for each in (expected, found))
+        assert_array_equal(getattr(a, "components", a), getattr(b, "components", b))
+
+
+@pytest.mark.parametrize("initial", [LIQUIDUS - 1.0, LIQUIDUS, LIQUIDUS + 50.0])
+def test_a_preheat_close_to_the_liquidus_keeps_every_point(initial):
+    material, source = block(), scan_block("along x", initial)
+    for (_, full), (_, found) in zip(
+        source.get_temperatures(material), source.get_temperatures(material, LIQUIDUS)
+    ):
+        assert_array_equal(full, found)
+
+
+def test_the_conditions_leave_out_the_points_that_stay_cold(monkeypatch):
+    # Without this the results are the same, and only the time tells
+    numbers = []
+    get_temperature = RosenthalTemperature._get_temperature
+
+    def count(self, points, *args):
+        numbers.append(points.shape[1])
+        return get_temperature(self, points, *args)
+
+    monkeypatch.setattr(RosenthalTemperature, "_get_temperature", count)
+    material, source = block(), scan_block("along x")
+    SolidificationConditions(source, LIQUIDUS)(material)
+    assert 0 < max(numbers) < material.num_points / 2
+    numbers.clear()
+    SolidificationConditions(EveryPoint(source), LIQUIDUS)(material)
+    assert min(numbers) == material.num_points

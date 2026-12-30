@@ -74,7 +74,7 @@ import re
 import urllib.error
 import urllib.request
 import warnings
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 import numpy as np
@@ -553,7 +553,7 @@ def load_sheet(name_or_path):
         if not isinstance(entry, dict):
             raise ValueError(f"{name} of {material} must be a record with entries.")
         entry = {k: tuple(v) if isinstance(v, list) else v for k, v in entry.items()}
-        unknown = set(entry) - set(_ENTRIES)
+        unknown = set(entry) - _ENTRIES
         if unknown:
             raise ValueError(
                 f"{name} of {material} has unknown entries: {sorted(unknown)}."
@@ -752,26 +752,9 @@ _MOST_READS = 5
 # Dicts, lists and tuples of a model with more entries are not looked into
 _LONGEST = 50
 
-# What a record in a file may have
-_ENTRIES = (
-    "units",
-    "origin",
-    "value",
-    "temperatures",
-    "values",
-    "coefficients",
-    "argument",
-    "argument_units",
-    "valid",
-    "uncertainty",
-    "relative_uncertainty",
-    "source",
-    "where",
-    "applies_to",
-    "outside",
-    "note",
-    "sha256",
-)
+# What a record in a file may have. The rest comes from the sheet and its sources
+_ENTRIES = {field.name for field in fields(Record)}
+_ENTRIES -= {"name", "material", "citation", "opened"}
 _TEXTS = ("units", "argument", "argument_units", "note")
 
 

@@ -349,6 +349,8 @@ def test_report_marks_a_source_that_was_not_opened(tmp_path):
         ({"valid": [5.0, 1.0]}, "valid as"),
         ({"outside": "ignore"}, "must be one of"),
         ({"colour": "red"}, "unknown entries"),
+        ({"citation": "Me"}, "unknown entries"),
+        ({"opened": True}, "unknown entries"),
         (
             {"value": None, "temperatures": [1.0, 2.0], "values": [1.0]},
             "as many temperatures",

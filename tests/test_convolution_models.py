@@ -23,6 +23,11 @@ import pandas as pd
 import pytest
 from cupy_stand_in import load_gpu_model
 from materialite.models import convolution_model
+from materialite.models.convolution_checks import (
+    get_scan_speed,
+    warn_if_time_step_is_long,
+    warn_if_z_range_is_shallow,
+)
 
 from materialite import Material
 
@@ -127,6 +132,15 @@ def warnings_about(words, function, *arguments):
     return [str(w.message) for w in caught if words in str(w.message)]
 
 
+def check_z_range(model, material, laser):
+    diffusivity = model.thermal_diffusivity
+    warn_if_z_range_is_shallow(material, laser, model.z_range, diffusivity)
+
+
+def check_time_step(model, laser):
+    warn_if_time_step_is_long(laser, model.thermal_diffusivity)
+
+
 def z_range_warnings(model, material, laser):
     start = model._initiate_temperature_simulation
     return warnings_about("z_range", start, material, laser, "temperature")
@@ -218,7 +232,7 @@ def test_z_range_warning_reads_a_path_given_as_pandas_series(
     imported = wide_laser(material, 30, path)
     model.z_range = 5
     with pytest.warns(UserWarning, match="z_range=5.*about 139 um"):
-        model._warn_if_z_range_is_shallow(material, imported)
+        check_z_range(model, material, imported)
 
 
 @on_the_gpu
@@ -229,7 +243,7 @@ def test_z_range_warning_reads_a_path_held_on_the_gpu(
     imported = wide_laser(material, 30, path)
     model.z_range = 5
     with pytest.warns(UserWarning, match="z_range=5.*about 139 um"):
-        model._warn_if_z_range_is_shallow(material, imported)
+        check_z_range(model, material, imported)
 
 
 # The length of the time step
@@ -248,7 +262,7 @@ def test_a_time_step_that_is_long_for_the_beam_warns(
         z_start=30,
     )
     laser.create_build_path(material)
-    messages = warnings_about("time step", model._warn_if_time_step_is_long, laser)
+    messages = warnings_about("time step", check_time_step, model, laser)
     assert len(messages) == warns
     if warns:
         # The time step it names, 4.5 us * (2.9 / 3)**2 rounded down, does not warn
@@ -261,14 +275,15 @@ def test_a_path_with_the_beam_off_has_no_time_step_to_warn_about(
     laser = LaserBeam(material, beam_x_radius=5e-6, beam_y_radius=5e-6, z_start=30)
     steps, zeros = np.arange(4), np.zeros(4)
     laser.import_beam_path(steps * 5e-6, zeros, zeros, steps * 4.5e-6, *[zeros] * 3)
-    assert not warnings_about("", model._warn_if_time_step_is_long, laser)
+    assert not warnings_about("", check_time_step, model, laser)
 
 
 def test_starting_a_run_warns_of_a_long_time_step(model, material, LaserBeam):
     # The LaserBeam as it comes: 10 um radius, and 10.4 um of spread in a step
     laser = LaserBeam(material, z_start=30)
     laser.create_build_path(material)
-    with pytest.warns(UserWarning, match="more than a third of the beam radius"):
+    message = "Heat spreads 10.4 um .* more than a third of the beam radius"
+    with pytest.warns(UserWarning, match=message):
         model._initiate_temperature_simulation(material, laser, "temperature")
 
 
@@ -287,7 +302,7 @@ def test_the_time_step_warning_goes_by_nine_steps_in_ten(
     laser.import_beam_path(
         np.arange(41) * 1e-6, zeros, zeros, time, np.full(41, 100.0), zeros, zeros
     )
-    caught = warnings_about("", model._warn_if_time_step_is_long, laser)
+    caught = warnings_about("", check_time_step, model, laser)
     assert len(caught) == warns
 
 
@@ -299,10 +314,10 @@ def test_the_step_of_the_path_the_warning_names_does_not_warn(
     laser = LaserBeam(material, z_start=30, **radii)
     laser.create_build_path(material)
     with pytest.warns(UserWarning, match="laser_step_voxel_fraction of 0.8[34] or"):
-        model._warn_if_time_step_is_long(laser)
+        check_time_step(model, laser)
     laser = LaserBeam(material, z_start=30, laser_step_voxel_fraction=0.83, **radii)
     laser.create_build_path(material)
-    assert not warnings_about("", model._warn_if_time_step_is_long, laser)
+    assert not warnings_about("", check_time_step, model, laser)
 
 
 def test_the_fraction_the_warning_names_uses_the_speed_of_an_imported_path(
@@ -318,7 +333,7 @@ def test_the_fraction_the_warning_names_uses_the_speed_of_an_imported_path(
     laser.import_beam_path(
         steps * 2.25e-6, zeros, zeros, steps * 4.5e-6, power, zeros, zeros
     )
-    messages = warnings_about("time step", model._warn_if_time_step_is_long, laser)
+    messages = warnings_about("time step", check_time_step, model, laser)
     assert len(messages) == 1
     assert "laser_step_voxel_fraction of 0.4 or less" in messages[0]
 
@@ -327,7 +342,33 @@ def test_a_very_small_beam_is_not_told_to_use_no_time_step(model, material, Lase
     laser = LaserBeam(material, beam_x_radius=0.1e-6, beam_y_radius=0.1e-6, z_start=30)
     laser.create_build_path(material)
     with pytest.warns(UserWarning, match="time step of 4.62e-05 us or less"):
-        model._warn_if_time_step_is_long(laser)
+        check_time_step(model, laser)
+
+
+def test_the_warnings_point_at_the_model_that_gives_them(module, model, material):
+    # Not at the file of the checks, from which Python would show the warnings of a
+    # second model as repeats of the first
+    laser = module.LaserBeam(material, z_start=30, beam_x_radius=50e-6)
+    laser.create_build_path(material)
+    model.z_range = 5
+    with pytest.warns(UserWarning) as caught:
+        model._initiate_temperature_simulation(material, laser, "temperature")
+    assert len(caught) == 2
+    assert {warning.filename for warning in caught} == {module.__file__}
+
+
+# Where the path is held
+
+
+def test_cpu_model_says_that_it_cannot_use_a_path_on_the_gpu(material):
+    # A stand-in, so that this runs without CuPy
+    on_the_gpu = type("ndarray", (np.ndarray,), {"__module__": "cupy"})
+    laser = convolution_model.LaserBeam(material, z_start=30)
+    laser.create_build_path(material)
+    laser.beam_power = laser.beam_power.view(on_the_gpu)
+    model = convolution_model.ConvolutionModel()
+    with pytest.raises(TypeError, match="held on the GPU.*NumPy arrays"):
+        model._initiate_temperature_simulation(material, laser, "temperature")
 
 
 # The voxels
@@ -426,13 +467,13 @@ def test_a_path_step_that_makes_no_sense_raises(material, LaserBeam, fraction):
         LaserBeam(material, laser_step_voxel_fraction=fraction)
 
 
-def test_scan_speed_is_taken_where_the_beam_is_on(module, material, LaserBeam):
+def test_scan_speed_is_taken_where_the_beam_is_on(material, LaserBeam):
     laser = LaserBeam(material, z_start=30)
     steps, ones, zeros = np.arange(9), np.ones(9), np.zeros(9)
 
     def speed(x, power):
         laser.import_beam_path(x, zeros, zeros, steps * 1e-6, power, zeros, zeros)
-        return module._scan_speed(laser)
+        return get_scan_speed(laser)
 
     # 2 m/s with the beam on; the fast moves with the beam off do not count,
     # though there are more of them

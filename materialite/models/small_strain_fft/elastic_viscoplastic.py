@@ -128,7 +128,7 @@ class ElasticViscoplastic:
                     slip_resistances[not_converged],
                     plastic_strains[not_converged],
                     slip_increments[not_converged],
-                    jacobians_inv[not_converged],
+                    jacobians[not_converged],
                 ) = self._run_iteration(
                     stiffnesses,
                     slip_resistances[not_converged],
@@ -143,14 +143,14 @@ class ElasticViscoplastic:
                 )
             else:
                 if iteration > 1:
-                    del stress_diff, plastic_strains, slip_increments, jacobians_inv
+                    del stress_diff, plastic_strains, slip_increments, jacobians
                 (
                     stresses,
                     stress_diff,
                     slip_resistances,
                     plastic_strains,
                     slip_increments,
-                    jacobians_inv,
+                    jacobians,
                 ) = self._run_iteration(
                     stiffnesses,
                     slip_resistances,
@@ -176,7 +176,21 @@ class ElasticViscoplastic:
                 self._logger.info("Too many iterations in material loop")
                 return None, None, converged
 
-        d_sigma_d_epsilon = jacobians_inv @ stiffnesses
+        # The state kept is exactly what the reported slip gives
+        slip_resistances = self.hardening_function(
+            self.hardening_properties,
+            old_accumulated_slip,
+            old_slip_resistances,
+            slip_increments / time_increment,
+            time_increment,
+        )
+        d_sigma_d_epsilon = Order4SymmetricTensor(
+            np.linalg.solve(
+                jacobians.components,
+                np.broadcast_to(stiffnesses.components, jacobians.shape + (6, 6)),
+            ),
+            "p",
+        )
         self._logger.debug(f"material iterations: {iteration}")
 
         self.state_variables["_plastic_strains"] = plastic_strains
@@ -223,28 +237,49 @@ class ElasticViscoplastic:
         plastic_slip_rates = prefactor * resolved_shear_stresses
 
         # Plastic strain rate
-        plastic_strains = (
-            old_plastic_strains
-            + (plastic_slip_rates * schmid_tensors).sum("s") * time_increment
+        plastic_strains = old_plastic_strains + Order2SymmetricTensor(
+            plastic_slip_rates.components @ schmid_tensors.components * time_increment,
+            "p",
         )
 
         # Derivative for N-R Jacobian
-        jacobians_inv = (
+        derivatives = self.rate_exponent * prefactor
+        jacobians = (
             Order4SymmetricTensor.identity()
             + time_increment
             * stiffnesses
-            @ (self.rate_exponent * prefactor * schmid_outer_schmid).sum("s")
-        ).inv
+            @ Order4SymmetricTensor(
+                (
+                    derivatives.components
+                    @ schmid_outer_schmid.components.reshape(-1, 36)
+                ).reshape(-1, 6, 6),
+                "p",
+            )
+        )
 
         # Stress update
-        stresses = prev_stresses - jacobians_inv @ (
-            stresses - stiffnesses @ (strains - plastic_strains)
+        residuals = stresses - stiffnesses @ (strains - plastic_strains)
+        stresses = prev_stresses - Order2SymmetricTensor(
+            np.linalg.solve(jacobians.components, residuals.components[:, :, None])[
+                :, :, 0
+            ],
+            "p",
         )
+
+        # Harden with the slip rates expected at the new stress, not the old one
+        stress_changes = (stresses - prev_stresses) * schmid_tensors
+        expected_slip_rates = (
+            plastic_slip_rates.components
+            + derivatives.components * stress_changes.components
+        )
+        expected_slip_rates[
+            expected_slip_rates * plastic_slip_rates.components < 0.0
+        ] = 0.0
         slip_resistances = self.hardening_function(
             self.hardening_properties,
             old_accumulated_slip,
             old_slip_resistances,
-            plastic_slip_rates,
+            Scalar(expected_slip_rates, "ps"),
             time_increment,
         )
         stress_diff = (stresses - prev_stresses).norm
@@ -256,7 +291,7 @@ class ElasticViscoplastic:
             slip_resistances,
             plastic_strains,
             slip_increments,
-            jacobians_inv,
+            jacobians,
         )
 
     def update_state_variables(self):

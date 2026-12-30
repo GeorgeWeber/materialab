@@ -16,6 +16,7 @@ import warnings
 import numba as nb
 import numpy as np
 from materialite.hot_swap.driver import get_array_module
+from materialite.models.beam_shape import check_column_of_shape, get_beam_radius
 from materialite.models.keyhole import check_column_share, get_column_depths
 from scipy.special import ndtr
 
@@ -39,9 +40,9 @@ class FiniteDifferenceTemperature:
     time_step : float
         Longest time between two temperatures that are given, in s. The heat equation
         is solved with shorter steps if it needs them.
-    beam_radius : float
+    beam_radius : float, optional
         In m. The heat goes in as exp(-2 * (distance / beam_radius)**2), as in the
-        convolution models.
+        convolution models. Needed without a ``beam_shape``.
     beam_depth : float, optional
         As the radius, but for the depth below the surface. By default the same as the
         radius, as in the convolution models. With 0 the heat goes in at the surface,
@@ -73,6 +74,10 @@ class FiniteDifferenceTemperature:
     column_share : float, default 0
         Share of the heat that goes down a column under the laser, as a keyhole takes it
         there. See the notes.
+    beam_shape : BeamShape, optional
+        A beam that is not a round Gaussian, such as a flat top, a ring or a measured one,
+        in place of the ``beam_radius``. See ``materialite.models.BeamShape``. Its
+        ``radius`` is then the default of the ``beam_depth``.
 
     Notes
     -----
@@ -151,6 +156,30 @@ class FiniteDifferenceTemperature:
     The beam moves by at most half its radius in one step of the solver, which keeps the
     peak to within about 1 % where a fast beam meets a slow conductor.
 
+    **Other beam shapes.** With a ``beam_shape`` each point gets the heat that falls on
+    its own area, so none is lost between points. The law for keyholes was measured with
+    round Gaussian beams. For another shape it takes the ``radius`` of the shape, and there
+    is a warning if a ``column_share`` relies on it.
+
+    Against the exact solutions for moving beams, 80 um wide and 40 um deep at 1 m/s: the
+    error of the peak, and the largest error at any point as a part of the peak.
+
+    ================================  ===========  ===========  ===========
+    Radius in points                  3            5            8
+    ================================  ===========  ===========  ===========
+    Round Gaussian                    1.6, 2.3 %   0.5, 0.8 %   0.2, 0.3 %
+    Flat top                          1.9, 1.9 %   0.7, 0.8 %   0.3, 0.4 %
+    Ring, inner radius 0.6 of outer   3.5, 4.0 %   1.3, 1.6 %   0.4, 0.6 %
+    Ring, inner radius 0.8 of outer   3.3, 5.2 %   1.0, 3.0 %   0.2, 1.7 %
+    Ring, inner radius 0.9 of outer   1.2, 9.0 %   0.1, 5.6 %   0.3, 3.0 %
+    Ellipse 2:1, wide side across     3.5, 3.5 %   0.7, 1.4 %   0.3, 0.6 %
+    Ellipse 3:1, turned by 30 deg     3.7, 4.8 %   0.9, 1.7 %   0.5, 0.7 %
+    ================================  ===========  ===========  ===========
+
+    The radius is the outer one of a ring and the wide one of an ellipse. What counts is how
+    many points there are across the finest part of the beam: the walls of the thinnest ring
+    are less than one point wide in all three columns.
+
     Examples
     --------
     One track. The solidus and liquidus temperatures are round numbers, as are the
@@ -182,7 +211,7 @@ class FiniteDifferenceTemperature:
         self,
         laser_path,
         time_step,
-        beam_radius,
+        beam_radius=None,
         beam_depth=None,
         conductivity=10.0,
         volumetric_specific_heat=2.0e6,
@@ -195,7 +224,9 @@ class FiniteDifferenceTemperature:
         margin=None,
         device="cpu",
         column_share=0.0,
+        beam_shape=None,
     ):
+        beam_radius = get_beam_radius(beam_radius, beam_shape)
         for name, value in {
             "time_step": time_step,
             "beam_radius": beam_radius,
@@ -230,6 +261,7 @@ class FiniteDifferenceTemperature:
             raise ValueError(
                 "A column_share needs a liquidus temperature above the initial one."
             )
+        check_column_of_shape(column_share, beam_shape)
         if np.any(np.diff(laser_path.start_positions[:, 2]) < 0):
             raise ValueError("The laser must not move down from one scan to the next.")
         if np.any(laser_path.start_positions[:, 2] != laser_path.end_positions[:, 2]):
@@ -249,6 +281,7 @@ class FiniteDifferenceTemperature:
         self.margin = margin
         self.device = device
         self.column_share = column_share
+        self.beam_shape = beam_shape
 
     def get_temperatures(self, material):
         """Give each time and the temperature of every point at that time, in turn."""
@@ -280,7 +313,9 @@ class FiniteDifferenceTemperature:
             way = path.end_positions[scan] - path.start_positions[scan]
             length = np.linalg.norm(way)
             if length > 0:
-                longest = min(longest, 0.5 * self.beam_radius * (end - start) / length)
+                shape = self.beam_shape
+                move = 0.5 * self.beam_radius if shape is None else shape.detail
+                longest = min(longest, move * (end - start) / length)
         for before, after in zip(times[:-1], times[1:]):
             parts = np.linspace(
                 before,
@@ -345,7 +380,10 @@ class FiniteDifferenceTemperature:
             duration = path.end_times[-1] - path.start_times[0] + self.cooling_time
             diffusivity = self.conductivity / self.volumetric_specific_heat
             # Heat that comes back from this far is exp(-9) of what went there
-            spread = 3 * np.sqrt(diffusivity * duration) + self.beam_radius
+            size = self.beam_radius
+            if self.beam_shape is not None:
+                size = max(size, self.beam_shape.extent)
+            spread = 3 * np.sqrt(diffusivity * duration) + size
             ends = np.concatenate([path.start_positions, path.end_positions])
             for axis, x in enumerate(positions):
                 margins[axis, 0] = max(x[0] - ends[:, axis].min(), 0) + spread
@@ -532,8 +570,9 @@ class _Body:
         """Each point gets the heat that falls into the volume around it."""
         source = self.source
         radii = [source.beam_radius, source.beam_radius, depth]
+        shape = source.beam_shape
         places, shares = [], []
-        for axis in range(3):
+        for axis in range(3) if shape is None else [2]:
             edges = self._edges[axis]
             if axis == 2:
                 center, above = edges[-1], 2.0
@@ -550,8 +589,26 @@ class _Body:
             place = slice(near[0], near[-1] + 1)
             places.append(place)
             shares.append(self._along(axis, inside[place] / self.widths[axis][place]))
+        if shape is not None:
+            self._add_shape(shape, energy, position, places[0], shares[0])
+            return
         x, y, z = shares
         self.heat[tuple(places)] += (energy * x) * y * z
+
+    def _add_shape(self, shape, energy, position, layers, z):
+        """The heat of a beam with a shape, with what each layer gets of it."""
+        places, edges = [], []
+        for axis in range(2):
+            away = self._edges[axis] - position[axis]
+            low = max(np.searchsorted(away, -shape.extent, side="right") - 1, 0)
+            high = np.searchsorted(away, shape.extent)
+            if len(away[low : high + 1]) < 2:
+                return  # The laser is outside of the body
+            places.append(slice(low, min(high, len(away) - 1)))
+            edges.append(away[low : high + 1])
+        shares = energy * shape.get_shares(*edges)
+        shares /= np.diff(edges[0])[:, None] * np.diff(edges[1])
+        self.heat[(*places, layers)] += self.xp.asarray(shares)[:, :, None] * z
 
 
 @nb.njit(cache=True)

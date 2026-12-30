@@ -20,6 +20,7 @@ from scipy.ndimage import binary_dilation
 
 from materialite.core_sample.heat import HeatGrid, Patch
 from materialite.core_sample.scan import cut_line, get_solid
+from materialite.models.beam_shape import check_column_of_shape, get_beam_radius
 from materialite.models.keyhole import check_column_share, get_column_depths
 from materialite.models.model import Model
 from materialite.tensor import Vector
@@ -66,9 +67,9 @@ class ThermalMap(Model):
         Per volume, in J/(m^3 K): the specific heat times the density.
     absorptivity : float
         Fraction of the laser power that heats the material.
-    beam_radius : float
+    beam_radius : float, optional
         Distance from the axis of the beam in m at which its intensity is 1/e^2 of that
-        in the middle.
+        in the middle. Needed without a ``beam_shape``.
     beam_depth : float, optional
         The same for the heat below the surface: how deep it goes in. By default, the
         beam radius.
@@ -88,6 +89,10 @@ class ThermalMap(Model):
     column_share : float, default 0
         Share of the heat that goes down a column under the laser, as a keyhole takes it
         there. See the notes.
+    beam_shape : BeamShape, optional
+        A beam that is not a round Gaussian, such as a flat top, a ring or a measured one,
+        in place of the ``beam_radius``. See ``materialite.models.BeamShape``. Its
+        ``radius`` is then the default of the ``beam_depth``.
 
     Notes
     -----
@@ -191,6 +196,15 @@ class ThermalMap(Model):
     at most. In parts with overhangs up to 8 % of the points have a preheat within 100 K
     of the liquidus (half of them for AlSi10Mg).
 
+    **Other beam shapes.** A ``beam_shape`` goes onto the same fine grids as the round
+    beam. These get finer for a thin ring or a narrow ellipse, and slower with it: a track
+    of a ring with walls of a fifth of its radius takes tens of times as long as one of a
+    flat top. Against the exact solutions for one track with beams of 80 um radius, 60 um
+    deep, on a block with points of 50 by 50 by 40 um, the temperature at which points
+    freeze is within 1 K and the gradient within 0.5 % for a flat top, rings and ellipses.
+    The law for keyholes was measured with round Gaussian beams. For another shape it takes
+    the ``radius`` of the shape, and there is a warning if a ``column_share`` relies on it.
+
     Not tested: heat that goes in much less deep than wide, such as a beam radius of 80 um
     with a depth of 20 um, and different spacings along x and y.
 
@@ -231,7 +245,7 @@ class ThermalMap(Model):
         conductivity,
         heat_capacity,
         absorptivity,
-        beam_radius,
+        beam_radius=None,
         beam_depth=None,
         initial_temperature=300.0,
         reheat_temperature=1000.0,
@@ -240,7 +254,9 @@ class ThermalMap(Model):
         plate_thickness=10e-3,
         end_time=None,
         column_share=0.0,
+        beam_shape=None,
     ):
+        beam_radius = get_beam_radius(beam_radius, beam_shape)
         beam_depth = beam_radius if beam_depth is None else beam_depth
         numbers = conductivity, heat_capacity, absorptivity, beam_radius, beam_depth
         if not all(0 < number < np.inf for number in numbers):
@@ -264,6 +280,7 @@ class ThermalMap(Model):
         if end_time is not None and not 0 <= end_time < np.inf:
             raise ValueError("The end time must not be negative.")
         check_column_share(column_share)
+        check_column_of_shape(column_share, beam_shape)
         self.laser_path = laser_path
         self.liquidus_temperature = liquidus_temperature
         self.conductivity = conductivity
@@ -278,6 +295,7 @@ class ThermalMap(Model):
         self.plate_thickness = plate_thickness
         self.end_time = end_time
         self.column_share = column_share
+        self.beam_shape = beam_shape
 
     # Width of the heat, in points of the part, with which it goes onto their grid
     _WIDTH = 2.0
@@ -302,14 +320,20 @@ class ThermalMap(Model):
         layers, scans = self._get_layers(material, solid)
         diffusivity = self.conductivity / self.heat_capacity
         depths = self._get_column_depths(scans)
+        shape = self.beam_shape
         source = np.array([self.beam_radius / 2, self.beam_depth / 2])
+        widest, extent = source.max(), 0.0
+        if shape is not None:
+            source[0] = shape.detail
+            widest, extent = max(shape.width, source[1]), shape.extent
         width = max(self._WIDTH * spacing.max(), 1.2 * source.max())
         # The last heat of a stretch has this width, or more, when all of it goes onto the
         # grid of the part
         wait = (width**2 - source.min() ** 2) / (2 * diffusivity)
         stretch = wait / (self._STAY - 1)
-        oldest = np.sqrt(source.max() ** 2 + 2 * diffusivity * self._STAY * stretch)
-        reach = down = self._REACH * oldest
+        oldest = np.sqrt(widest**2 + 2 * diffusivity * self._STAY * stretch)
+        down = self._REACH * oldest
+        reach = max(down, extent)
         column = None
         # Without a keyhole deeper than the rest everything is as without a column
         if self.column_share > 0 and depths.max() > self.beam_depth:
@@ -328,11 +352,11 @@ class ThermalMap(Model):
         # A multiple of both numbers of longer steps, and three of the longest at least
         count = max(self._STEPS * int(np.ceil(stretch / step / self._STEPS)), 12)
         strength = self.absorptivity / self.heat_capacity
-        fine = tuple(source), strength, reach, parts, column
+        fine = tuple(source), strength, reach, parts, column, shape
 
         grid = HeatGrid(
             solid, spacing, diffusivity, self.plate_margin, self.plate_thickness,
-            down + 2 * spacing.max(),
+            max(reach, down) + 2 * spacing.max(),
         )  # fmt: skip
         ids = np.argwhere(solid)
         ids = ids[np.argsort(ids[:, 2], kind="stable")]

@@ -909,7 +909,7 @@ def grow_grains(
         # the two points decides, which favors no direction of the grid
         entries = xp.arange(len(captured))
         nearly = 1.0e-9 * smallest
-        mixed = (captors * 2654435761 + captured * 40503) % 1000003
+        mixed = _mix(captors, captured)
         order = _sort_by(
             xp,
             entries,
@@ -975,6 +975,23 @@ def _for_arrays(tip_speed, xp):
     except Exception:
         pass
     return lambda undercooling: xp.asarray(tip_speed(undercooling.get()))
+
+
+def _mix(captors, captured):
+    """
+    A number for each pair of points that is as good as random, but always the same
+    for the same pair: to choose between envelopes that reach a point at once.
+    """
+    with np.errstate(over="ignore"):
+        mixed = captors.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)
+        mixed = mixed + captured.astype(np.uint64)
+        # The finishing steps of SplitMix64: every bit of the points reaches every
+        # bit of the number
+        mixed = (mixed ^ (mixed >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        mixed = (mixed ^ (mixed >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        mixed = mixed ^ (mixed >> np.uint64(31))
+    # Few enough bits to be exact as a floating point number
+    return (mixed >> np.uint64(11)).astype(np.int64)
 
 
 def _sort_by(xp, *keys):

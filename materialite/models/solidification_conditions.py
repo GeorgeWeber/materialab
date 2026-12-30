@@ -95,17 +95,22 @@ class RosenthalTemperature:
         self.initial_temperature = initial_temperature
         self.use_gpu = use_gpu
 
-    def get_temperatures(self, material):
+    def get_temperatures(self, material, liquidus_temperature=None):
         """
         Give each time and the temperature of every point at that time, in turn.
 
         A time at which the temperature jumps is given twice, with the temperature
         before and after: the end of a scan, with the laser on and off, or with the
         end of the one scan and the start of the next if that starts at the same time.
+
+        With a ``liquidus_temperature``, only the points that a scan can bring to it
+        are worked out, with those up to two spacings away, which the gradient at a
+        point that freezes needs. The others get the initial temperature. This saves
+        most of the time where the melt pool is small beside the Material.
         """
         path = self.laser_path
         xp = _get_array_module(self.use_gpu)
-        points = material.extract(["x", "y", "z"]).astype(float)
+        points = np.ascontiguousarray(material.extract(["x", "y", "z"]).astype(float).T)
         device_points = xp.asarray(points)
         tolerance = 1.0e-6 * np.min(material.spacing)
         for scan in range(path.n_scans):
@@ -113,17 +118,58 @@ class RosenthalTemperature:
             is_last = scan == path.n_scans - 1
             height = path.start_positions[scan][2]
             off = np.where(
-                points[:, 2] <= height + tolerance, self.initial_temperature, np.nan
+                points[2] <= height + tolerance, self.initial_temperature, np.nan
             )
             num_steps = int(np.ceil((end - start) / self.time_step - 1.0e-9))
             times = start + np.arange(num_steps) * self.time_step
+            near = None
+            if liquidus_temperature is not None:
+                margin = 2 * np.max(material.spacing)
+                near = self._get_near(points, scan, liquidus_temperature, margin)
+            scan_points = device_points if near is None else xp.asarray(points[:, near])
             for time in [*times, end]:
-                temperature = self._get_temperature(
-                    device_points, scan, time, tolerance
-                )
-                yield time, temperature.get() if self.use_gpu else temperature
+                temperature = self._get_temperature(scan_points, scan, time, tolerance)
+                temperature = temperature.get() if self.use_gpu else temperature
+                if near is not None:
+                    of_near, temperature = temperature, off.copy()
+                    temperature[near] = of_near
+                yield time, temperature
             if is_last or path.start_times[scan + 1] > end:
                 yield end, off
+
+    def _get_near(self, points, scan, temperature, margin):
+        """
+        Points that a scan can bring to a temperature, and those within a margin.
+
+        None if that is most of the points, or if it cannot be told.
+        """
+        path = self.laser_path
+        start, end = path.start_positions[scan], path.end_positions[scan]
+        length = np.linalg.norm(end - start)
+        if temperature <= self.initial_temperature or length == 0 or start[2] != end[2]:
+            return None
+        speed = length / (path.end_times[scan] - path.start_times[scan])
+        # The rise at a distance R from the laser, of which x lies ahead of it, is
+        # (temperature - initial) * farthest / R * exp(-speed * (x + R) / (2 a)), with
+        # the diffusivity a. So R is at most farthest. The distance r from the line of
+        # the scan has r^2 = (R + x) (R - x) <= 2 R u with u = x + R, which is at most
+        # 2 farthest u exp(-speed * u / (2 a)). That is largest at u = 2 a / speed
+        farthest = (
+            self.absorptivity
+            * path.powers[scan]
+            / (2 * np.pi * self.conductivity)
+            / (temperature - self.initial_temperature)
+        )
+        widest = np.sqrt(
+            min(farthest**2, 4 * self.diffusivity * farthest / (np.e * speed))
+        )
+        farthest, widest = (1.000001 * (way + margin) for way in (farthest, widest))
+        offset = points - start[:, np.newaxis]
+        along = ((end - start) / length) @ offset
+        near = (along >= -farthest) & (along <= length + farthest)
+        near &= np.sum(offset**2, axis=0) - along**2 <= widest**2
+        near = np.flatnonzero(near)
+        return near if len(near) < points.shape[1] / 2 else None
 
     def _get_temperature(self, points, scan, time, tolerance):
         xp = _get_array_module(self.use_gpu)
@@ -132,17 +178,29 @@ class RosenthalTemperature:
         duration = path.end_times[scan] - path.start_times[scan]
         part = (time - path.start_times[scan]) / duration
         speed = np.linalg.norm(end - start) / duration
-        offset = points - xp.asarray(start + part * (end - start))
-        ahead = offset @ xp.asarray((end - start) / np.linalg.norm(end - start))
-        distance = xp.maximum(xp.linalg.norm(offset, axis=1), 1.0e-12)
-        rise = (
-            self.absorptivity
-            * path.powers[scan]
-            / (2 * np.pi * self.conductivity * distance)
-            * xp.exp(-speed * (ahead + distance) / (2 * self.diffusivity))
-        )
-        temperature = self.initial_temperature + rise
-        temperature[offset[:, 2] > tolerance] = np.nan
+        position = start + part * (end - start)
+        x, y, z = (points[axis] - float(position[axis]) for axis in range(3))
+        # Written out, because a matrix product rounds differently from place to place
+        # in an array, and a point should not depend on which others are worked out
+        way = (end - start) / np.linalg.norm(end - start)
+        way_x, way_y, way_z = (float(each) for each in way)
+        ahead = x * way_x
+        ahead += y * way_y
+        ahead += z * way_z
+        is_above = z > tolerance
+        x *= x
+        x += y * y
+        x += z * z
+        distance = xp.maximum(xp.sqrt(x, out=x), 1.0e-12, out=x)
+        # The exponent, and then the temperature, in the array of the way ahead
+        ahead += distance
+        ahead *= -speed
+        ahead /= 2 * self.diffusivity
+        temperature = xp.exp(ahead, out=ahead)
+        distance *= 2 * np.pi * self.conductivity
+        temperature *= self.absorptivity * path.powers[scan] / distance
+        temperature += self.initial_temperature
+        temperature[is_above] = np.nan
         return temperature
 
 
@@ -277,7 +335,12 @@ class SolidificationConditions(Model):
         liquid = np.zeros(num_points, dtype=bool)
         old_time, old = None, None
 
-        for new_time, new in self.source.get_temperatures(material):
+        if type(self.source) is RosenthalTemperature:
+            # The same conditions, without the points that never melt
+            temperatures = self.source.get_temperatures(material, liquidus)
+        else:
+            temperatures = self.source.get_temperatures(material)
+        for new_time, new in temperatures:
             new = np.asarray(new, dtype=float)
             if new.shape != (num_points,):
                 raise ValueError(

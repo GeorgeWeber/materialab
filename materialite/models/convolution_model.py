@@ -17,13 +17,15 @@ import warnings
 import matplotlib.pyplot as plt
 import numba
 import numpy as np
-import scipy
 from tqdm import trange
 
 from materialite import Material
 from materialite.models import Model
 from materialite.models.convolution_grid import extend_sideways
-from materialite.models.discrete_gaussian import discrete_gaussian_weights
+from materialite.models.discrete_gaussian import (
+    discrete_gaussian_weights,
+    smooth_window,
+)
 from materialite.models.memory import forget
 
 
@@ -115,6 +117,8 @@ class ConvolutionModel(Model):
         self.adjust_xy_extra_voxels = adjust_xy_extra_voxels
         self.z_range = int(z_range)
         self.progress_bar = progress_bar
+        # The memory that _conduct writes to, the same at every step
+        self._conducted = np.empty(0)
 
     def run(self, material, laser, temperature_label):
         laser = laser._with_time_steps(material)
@@ -180,6 +184,7 @@ class ConvolutionModel(Model):
         )
         self._phase = Field(self.domain, phase_temp)
         self._has_melted = False
+        self._conducted = np.empty(0)  # not that of an earlier run or of a copy
 
         self.dx = material.spacing[0]
         self.origin = material.origin
@@ -275,7 +280,12 @@ class ConvolutionModel(Model):
         return None
 
     def _conduct(self, temperature):
-        """The temperature after conducting heat for the time step self.dt."""
+        """The temperature after conducting heat for the time step self.dt.
+
+        The result is always in the same array, which the next call writes to. Copy it
+        to keep it, and never pass it back in: _conduct(_conduct(temperature)) would
+        read its input while writing over it, and give a wrong result with no error.
+        """
         # The discrete Gaussian has the right variance at any time step, where a
         # sampled Gaussian spreads too little under about one voxel
         variance = (
@@ -284,37 +294,28 @@ class ConvolutionModel(Model):
         weights = discrete_gaussian_weights(variance)
         # The sides are held at the initial temperature; the top and the bottom
         # of the window reflect heat
-        for axis, mode in enumerate(["constant", "constant", "reflect"]):
-            temperature = scipy.ndimage.correlate1d(
-                temperature,
-                weights,
-                axis=axis,
-                mode=mode,
-                cval=self.initial_temperature,
-            )
-        return temperature
+        if self._conducted.shape != temperature.shape:
+            self._conducted = np.empty(temperature.shape)
+        return smooth_window(
+            temperature, weights, self.initial_temperature, out=self._conducted
+        )
+
+    def _get_beam_heating(self, laser):
+        """The rise in temperature that the beam gives in the time step self.dt."""
+        if not laser.get_power() > 0.0001:
+            return 0.0
+        heating = laser.heat_input(
+            self._x.sub_set, self._y.sub_set, self._z.sub_set, self.voxel_volume
+        )
+        heating *= self.dt / self.volumetric_specific_heat * self.power_absorptivity
+        return heating
 
     def _take_temperature_time_step(self, laser):
 
         if self.dt != 0:
-            if laser.get_power() > 0.0001:
-                dtemp_beam = (
-                    self.dt
-                    / self.volumetric_specific_heat
-                    * self.power_absorptivity
-                    * laser.heat_input(
-                        self._x.sub_set,
-                        self._y.sub_set,
-                        self._z.sub_set,
-                        self.voxel_volume,
-                    )
-                )
-            else:
-                dtemp_beam = 0.0
-
-            dtemp_diffusion = self._conduct(self._temperature.sub_set)
-
-            self._temperature.sub_set[:, :, :] = dtemp_beam + dtemp_diffusion
+            temperature = self._conduct(self._temperature.sub_set)
+            temperature += self._get_beam_heating(laser)
+            self._temperature.sub_set[:, :, :] = temperature
 
         self._phase.sub_set[:, :, :] = self._update_phase_field(
             self._temperature.sub_set[:, :, :], self.melt_temperature
@@ -325,27 +326,12 @@ class ConvolutionModel(Model):
     def _take_enthalpy_time_step(self, laser):
 
         if self.dt != 0:
-            if laser.get_power() > 0.0001:
-                dtemp_beam = (
-                    self.dt
-                    / self.volumetric_specific_heat
-                    * self.power_absorptivity
-                    * laser.heat_input(
-                        self._x.sub_set,
-                        self._y.sub_set,
-                        self._z.sub_set,
-                        self.voxel_volume,
-                    )
-                )
-            else:
-                dtemp_beam = 0.0
+            dtemp = self._conduct(self._temperature.sub_set)
+            dtemp -= self._temperature.sub_set
+            dtemp += self._get_beam_heating(laser)
+            dtemp *= self.volumetric_specific_heat
 
-            dtemp_diffusion = self._conduct(self._temperature.sub_set)
-            dtemp_diffusion = dtemp_diffusion - self._temperature.sub_set
-
-            dtemp = dtemp_beam + dtemp_diffusion
-
-            self._enthalpy.sub_set[:, :, :] += dtemp * self.volumetric_specific_heat
+            self._enthalpy.sub_set[:, :, :] += dtemp
             self._temperature.sub_set[:, :, :] = np.interp(
                 self._enthalpy.sub_set[:, :, :], self.enth_interp, self.temp_interp
             )
@@ -1044,12 +1030,14 @@ class LaserBeam:
         # spacing the laser was built with is only right for that grid.
         if voxel_volume is None:
             voxel_volume = self.dx**3
-        q_beam = self.goldak_prefactor * self._gaussian_beam(x, y, z)
+        # Changed in place, which on a fine grid is faster than new arrays
+        q_beam = self._gaussian_beam(x, y, z)
+        q_beam *= self.goldak_prefactor
         normalization_coeff = np.sum(q_beam * voxel_volume)
         if normalization_coeff == 0:
-            q_beam = 0
-        else:
-            q_beam = q_beam * self.beam_power[self.time_step] / normalization_coeff
+            return 0
+        q_beam *= self.beam_power[self.time_step]
+        q_beam /= normalization_coeff
         return q_beam
 
     def plot_1d_beam_shape(self, direction="x"):

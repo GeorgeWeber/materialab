@@ -91,7 +91,8 @@ def test_gradient_needs_three_points_each_way(model):
         model._get_temperature_and_gradient(np.array([0]))
 
 
-def test_status_follows_the_temperature(model):
+def _start(model):
+    """Bring the model to where it can update the points that freeze."""
     material = Material([12, 10, 8], spacing=[5e-6] * 3)
     material = material.create_fields(
         {"temperature": np.full(960, 300.0), "spin": np.arange(1, 961)}
@@ -101,6 +102,10 @@ def test_status_follows_the_temperature(model):
     model._initiate_temperature_simulation(material, laser, "temperature")
     model._initiate_microstructure_simulation(material, "spin")
     model._update_z_domain(laser)
+
+
+def test_status_follows_the_temperature(model):
+    _start(model)
     # No growth here, so only the temperature decides
     model._determine_solidifying_sites = lambda sites, *args: (
         np.ones(len(sites), dtype=int),
@@ -121,3 +126,42 @@ def test_status_follows_the_temperature(model):
     # Liquid from the melting point up; liquid that cooled is mushy; mushy stays mushy
     assert result[0, 0, :5].tolist() == [2, 2, 2, 1, 1]
     assert result.sum() == 8
+
+
+def test_a_window_below_the_top_gets_its_own_slopes_and_status(model):
+    # The window has four of the eight planes and does not start at the lowest one
+    model.z_range = 4
+    _start(model)
+    lowest = model.domain.z_sub_adjustment[0]
+    assert lowest > 0
+    slopes = (1.0e6, -2.0e6, 3.0e6)
+    x, y, z = np.indices((12, 10, 8)) * 5e-6
+    model._temperature.super_set[:] = cupy.asarray(
+        1700.0 + slopes[0] * x + slopes[1] * y + slopes[2] * z
+    )
+    model._solidification.super_set[:] = 3
+    model._solidification.sub_set[4:6, 5, 1:3] = 1  # The only mushy points
+    given = {}
+
+    def freeze_all(sites, *args):
+        given["sites"], given["slopes"] = sites, args[7:10]
+        number = len(sites)
+        return (
+            np.ones(number, dtype=int),
+            np.zeros(number),
+            np.zeros(number, dtype=int),
+            np.zeros(number, dtype=bool),
+        )
+
+    model._determine_solidifying_sites = freeze_all
+    model._update_liquid_and_mushy_sites()
+    status = cupy.asnumpy(model._solidification.super_set)
+    model._clear_gpu_fields()
+
+    assert len(given["sites"]) == 4
+    for found, slope in zip(given["slopes"], slopes):
+        np.testing.assert_allclose(found, slope, rtol=1e-6)
+    # They froze where they are in the whole domain, and nothing else changed
+    expected = np.full((12, 10, 8), 3)
+    expected[4:6, 5, lowest + 1 : lowest + 3] = 0
+    assert np.array_equal(status, expected)

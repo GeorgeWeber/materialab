@@ -149,6 +149,9 @@ class Step:
     """
     A piece of time in which the temperature of each point changes linearly.
 
+    The arrays are only good during a call. The driver may change them afterwards, for
+    example where a point appears, so a rule that keeps one must keep a copy.
+
     Attributes
     ----------
     start, end : float

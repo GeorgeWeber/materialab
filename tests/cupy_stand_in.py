@@ -29,10 +29,12 @@ def load_gpu_model(name):
     try:
         import cupy
 
-        if cupy.is_available():
-            return importlib.import_module(f"materialite.models.{name}")
+        has_gpu = cupy.is_available()
     except Exception:
-        pass
+        has_gpu = False
+    # Outside the try: with a GPU, a model that can't be imported is an error
+    if has_gpu:
+        return importlib.import_module(f"materialite.models.{name}")
 
     cupy = ModuleType("cupy")
     cupy.__getattr__ = lambda attribute: getattr(np, attribute)

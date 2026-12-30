@@ -105,6 +105,10 @@ class SolidificationModel(Model):
         active, which are normally distributed.
     seed : int, optional
         Seed of the random numbers of nucleation, for a Material without ``luck``.
+    use_gpu : bool, default False
+        Whether to grow the grains on the GPU, with CuPy. The result is the same as
+        without. It pays for large melts only: each time step costs about as much as
+        one on the CPU for a front of some ten thousand points.
 
     Notes
     -----
@@ -279,6 +283,7 @@ class SolidificationModel(Model):
         nucleation_undercooling=None,
         nucleation_spread=0.0,
         seed=None,
+        use_gpu=False,
     ):
         # Written so that NaN is refused too
         if not (0 <= site_density < np.inf and 0 <= nucleation_spread < np.inf):
@@ -301,6 +306,7 @@ class SolidificationModel(Model):
         self.nucleation_undercooling = nucleation_undercooling
         self.nucleation_spread = nucleation_spread
         self.seed = seed
+        self.use_gpu = use_gpu
 
     def run(self, material):
         labels = [self.grain_label, self.orientation_label]
@@ -334,6 +340,7 @@ class SolidificationModel(Model):
             seeds=sites,
             seed_undercoolings=site_undercoolings,
             absent=absent,
+            use_gpu=self.use_gpu,
         )
         top = _get_top(self.tip_speed)
         if top is not None:
@@ -675,10 +682,6 @@ def grow_grains(
     capture_undercooling = xp.full(num_points, np.nan)
     leading_time = xp.full(num_points, -np.inf)
     leading_kind = xp.full(num_points, -1)
-    # For the choice between envelopes that reach the same point
-    best_depth = xp.full(num_points, -np.inf)
-    best_cover = xp.full(num_points, -np.inf)
-    first_entry = xp.full(num_points, np.iinfo(np.int64).max, dtype=np.int64)
     offsets_of_neighbors = xp.asarray(_OFFSETS)
     tip_speed = _for_arrays(tip_speed, xp)
     trial_speed = _for_arrays(_for_trial_steps(tip_speed_as_given), xp)
@@ -878,9 +881,12 @@ def grow_grains(
         # take a point of it by the side of an envelope while a grain whose tips are
         # further ahead lies next to that point: the grain that leads fills the
         # opening. A point that a tip has entered is taken in any case
-        xp.maximum.at(leading_time, beside, beside_times)
-        leads = beside_times == leading_time[beside]
-        leading_kind[beside[leads]] = beside_kinds[leads]
+        order = _sort_by(xp, beside_kinds, beside_times, beside)
+        last = xp.ones(len(order), dtype=bool)
+        last[:-1] = beside[order][1:] != beside[order][:-1]
+        leaders = order[last]
+        leading_time[beside[leaders]] = beside_times[leaders]
+        leading_kind[beside[leaders]] = beside_kinds[leaders]
         own_times = tip_liquidus_time(captors)
         margin = 1.0e-9 * xp.abs(leading_time[captured])
         held_back = (
@@ -898,21 +904,24 @@ def grow_grains(
         # A point reached by several envelopes joins the one that reached it first:
         # the one whose tip is furthest ahead, then the one it is deepest in, then the
         # one of the point with the lowest number
-        xp.maximum.at(best_depth, captured, depth)
-        chosen = depth == best_depth[captured]
-        xp.maximum.at(best_cover, captured[chosen], cover[chosen])
-        chosen &= cover == best_cover[captured]
-        xp.minimum.at(first_entry, captured[chosen], captors[chosen])
-        chosen &= captors == first_entry[captured]
-        first_entry[captured] = np.iinfo(np.int64).max
-        # An envelope can reach a point with a corner and with a side at once
+        # Depths that differ by less than rounding does count as equal, so that
+        # the choice is the same on any machine. Between equals, a number made from
+        # the two points decides, which favors no direction of the grid
         entries = xp.arange(len(captured))
-        xp.minimum.at(first_entry, captured[chosen], entries[chosen])
-        chosen &= entries == first_entry[captured]
-        best_depth[captured], best_cover[captured] = -np.inf, -np.inf
-        first_entry[captured] = np.iinfo(np.int64).max
-        chosen = xp.nonzero(chosen)[0]
-        chosen = chosen[xp.argsort(captured[chosen])]
+        nearly = 1.0e-9 * smallest
+        mixed = (captors * 2654435761 + captured * 40503) % 1000003
+        order = _sort_by(
+            xp,
+            entries,
+            captors,
+            mixed,
+            -xp.rint(cover / nearly),
+            -xp.rint(depth / nearly),
+            captured,
+        )
+        first = xp.ones(len(order), dtype=bool)
+        first[1:] = captured[order][1:] != captured[order][:-1]
+        chosen = order[first]
         captors, captured, local = captors[chosen], captured[chosen], local[chosen]
 
         new_sizes, new_centers = _get_new_envelopes(
@@ -966,6 +975,14 @@ def _for_arrays(tip_speed, xp):
     except Exception:
         pass
     return lambda undercooling: xp.asarray(tip_speed(undercooling.get()))
+
+
+def _sort_by(xp, *keys):
+    """
+    The order that sorts by the last key, then by the one before it, and so on, as
+    ``numpy.lexsort``. The keys are compared as floating point numbers.
+    """
+    return xp.lexsort(xp.stack([xp.asarray(key, dtype=float) for key in keys]))
 
 
 def _get_axis_of_rank(sizes, rank, xp):

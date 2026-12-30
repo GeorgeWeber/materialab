@@ -74,10 +74,10 @@ class ConvolutionGPUModel(Model):
     The last digits of a temperature are not the same on every machine or in every
     version. A result that turns on them can change with them: the phase of a point that
     is exactly at the melting temperature, or the grain of a point in a grain model that
-    settles ties by the last digit. With the ``SolidificationModel``, up to about a
-    fifth of the melted points of a run went to another grain, while grain counts and
-    the mean undercooling hardly moved. Compare such runs by averages, not point by
-    point.
+    settles ties by the last digit. The ``SolidificationModel`` has a rule for ties, so
+    that changes of 1 part in 10^13 moved no point in the cases tried. Larger ones can
+    still move points in runs with several tracks, as its notes say. Compare such runs
+    by averages, not point by point.
     """
 
     def __init__(

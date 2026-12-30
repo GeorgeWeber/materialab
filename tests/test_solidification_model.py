@@ -1484,6 +1484,28 @@ def test_grains_with_nucleation_and_luck_do_not_hang_on_the_last_digits():
     assert_array_equal(found.extract("luck"), expected.extract("luck"))
 
 
+def test_origin_at_half_a_spacing_goes_up_for_every_block_of_a_grid():
+    # A block cut out higher up has its origin at a half but for rounding
+    from materialite.models.solidification_model import _get_origin
+
+    for spacing in (1.0e-6, 2.5e-6, 5.0e-6):
+        for start in (0.5, -3.5, 0.25, 0.0):
+            first = Material(
+                dimensions=[2, 2, 2],
+                spacing=[spacing] * 3,
+                origin=[start * spacing] * 3,
+            )
+            for layers in range(60):
+                block = Material(
+                    dimensions=[2, 2, 2],
+                    spacing=first.spacing,
+                    origin=first.origin + np.multiply([0, layers, 3 * layers], spacing),
+                )
+                moved = _get_origin(block) - _get_origin(first)
+                assert_array_equal(moved, [0, layers, 3 * layers])
+    assert_array_equal(_get_origin(first), [0, 0, 0])
+
+
 def crop(material, start, stop):
     """The block of the Material from ``start`` up to ``stop``, with its origin."""
     dimensions = np.asarray(material.dimensions)

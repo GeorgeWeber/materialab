@@ -13,5 +13,4 @@
 from .orientation import OrientationMap
 from .registration import Registration
 from .smooth import Smooth
-from .solid_strain import SolidStrain
 from .terms import Image

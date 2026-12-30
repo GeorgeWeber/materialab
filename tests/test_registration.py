@@ -4,7 +4,6 @@ from materialite import (
     Material,
     Order2SymmetricTensor,
     Registration,
-    SolidStrain,
     Vector,
 )
 from materialite.models.registration import Image, Smooth
@@ -254,60 +253,6 @@ def test_small_scans_need_no_hidden_blocks():
     )
 
     assert_allclose(registered_material.state["shift"], [1.0, 0.0, 0.0], atol=0.3)
-
-
-def test_pore_stretch_is_taken_out_of_the_strain():
-    """Pores that stretch 3 times in volume and twice in shape as much as the motion."""
-    n, radius, alpha, beta = 96, 3.5, 3.0, 2.0
-    rng = np.random.default_rng(0)
-    grid = np.stack(np.meshgrid(*2 * [np.arange(8, n - 8, 16)], indexing="ij"), -1)
-    centers = grid.reshape(-1, 2) + rng.uniform(-3, 3, (grid[..., 0].size, 2))
-    cos, sin = np.cos(0.05), np.sin(0.05)
-    turn = np.array([[cos, -sin], [sin, cos]])
-    strain = np.diag([0.04, -0.01])
-    motion = turn @ (np.eye(2) + strain)
-    volume = np.trace(strain) / 2 * np.eye(2)
-    pore_motion = turn @ (np.eye(2) + alpha * volume + beta * (strain - volume))
-
-    axis = (np.arange(4 * n) + 0.5) / 4
-    fine = np.stack(np.meshgrid(axis, axis, indexing="ij"), -1).reshape(-1, 2)
-
-    def scan(centers, shape):
-        inside = np.zeros(len(fine), dtype=bool)
-        for center in centers:
-            arm = (fine - center) @ np.linalg.inv(shape).T
-            inside |= (arm**2).sum(1) <= radius**2
-        gray = inside.reshape(n, 4, n, 4).mean((1, 3))
-        return Material(dimensions=[n, n, 1]).create_fields({"gray": gray.ravel()})
-
-    reference_material = scan(centers, np.eye(2))
-    deformed_material = scan(centers @ motion.T, pore_motion)
-    points = reference_material.fields[["x", "y"]].to_numpy() + 0.5
-    displacement = np.zeros((n * n, 3))
-    displacement[:, :2] = points @ (motion - np.eye(2)).T
-    full = np.zeros((3, 3))
-    full[:2, :2] = strain
-    reference_material = reference_material.create_fields(
-        {
-            "displacement": Vector(displacement),
-            "strain": Order2SymmetricTensor.from_cartesian(
-                np.tile(full, (n * n, 1, 1))
-            ),
-        }
-    )
-
-    material = reference_material.run(SolidStrain(deformed_material, "gray"))
-
-    assert_allclose(material.state["pore_stretch"], (alpha, beta), rtol=0.1)
-    porosity = reference_material.extract("gray").reshape(n, n)[12:-12, 12:-12].mean()
-    mean = mean_strain(material, label="solid_strain")[:2, :2]
-    volume_part = np.trace(mean) / 2 * np.eye(2)
-    share = porosity / (1 - porosity)
-    # the porosity is local, so its average gives the strain only roughly
-    assert_allclose(volume_part, volume * (1 - share * (alpha - 1)), rtol=0.08)
-    assert_allclose(
-        mean - volume_part, (strain - volume) * (1 - share * (beta - 1)), rtol=0.08
-    )
 
 
 def test_prior_judges_volume_in_the_axes_of_the_material():

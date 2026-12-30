@@ -19,6 +19,7 @@ Run the Python code of the guide, and draw its pictures again::
 
 import contextlib
 import io
+import os
 import re
 from pathlib import Path
 
@@ -56,5 +57,6 @@ def run_page(page, save_pictures=False):
 
 if __name__ == "__main__":
     plt.switch_backend("Agg")
+    os.chdir(GUIDE.parents[1])  # the pages name files from there
     for page in sorted(GUIDE.glob("*.md")):
         print(run_page(page.name, save_pictures=True)[0])

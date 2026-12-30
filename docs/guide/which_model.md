@@ -17,7 +17,8 @@ flowchart LR
 
 **Hot Swap** runs temperature, grains and coarsening together, in place of the middle of
 this chain. **Core Sample** gives the freezing conditions for a whole part, where the
-others work on a small block.
+others work on a small block. It can also learn what the grains are like all over the part,
+from a few small boxes in which they are simulated.
 
 ## Start from your question
 
@@ -32,7 +33,8 @@ others work on a small block.
 | How deep the melt pool is when the laser makes a keyhole | [Deep End](deep_end.md), an option of `FiniteDifferenceTemperature`, `ThermalMap` and the convolution models |
 | Which places in a part freeze differently | Core Sample: `ThermalMap` |
 | Where a part may have columnar or equiaxed grains, and how fine the dendrites are | Core Sample's grain estimates: `GrainEstimates` |
-| Width, shape and texture of the grains all over a part | Core Sample: `simulate_heat`, `measure_grains` and `GrainMaps` |
+| Width, shape and texture of the grains all over a part | Core Sample's [grain boxes and maps](grain_maps.md): `simulate_heat`, `measure_grains` and `GrainMaps` |
+| What a flat-top, ring-shaped or measured beam changes | [`BeamShape`](#beam-shapes) with `FiniteDifferenceTemperature` or `ThermalMap` |
 | Where the front may not be dendritic | `FrontMorphology` |
 | How a grain structure coarsens in the solid, without a laser | `GrainCoarseningModel` |
 | How fast dendrites grow in my alloy | `growth_law` in `materialite.alloy` |
@@ -99,7 +101,7 @@ after each track or use Hot Swap. Keep the same grid spacing in runs that you wa
 compare, because the boundaries depend on it. A warning tells you when the grid is coarser
 than the distance by which one grain leads another, which is usual in laser melting.
 
-`sharing_distance` is an optional length in metres, and it is off by default. A grain whose
+`sharing_distance` is an optional length in meters, and it is off by default. A grain whose
 tips trail its neighbor's by no more than this length still counts as level with it, so
 well-aligned grains take over more slowly. It is a calibration parameter with no recommended
 value. Fit it to measured grain maps of your alloy and process, at the grid spacing you will
@@ -138,9 +140,10 @@ it was liquid (`melt_count`, which counts the first melting too).
 Use it to find the places in a part that differ, such as a thin wall and a solid block.
 [This example](core_sample.md) compares the two.
 
-*What to know.* It makes no grains, and it has no latent heat and no melt flow. For a keyhole,
-turn on [Deep End](#deep-end). It works best for comparing places within a part. Blocks and
-walls are the easiest case. For metal that hangs over loose powder, use a finer spacing.
+*What to know.* `ThermalMap` makes no grains, and it has no latent heat and no melt flow. For
+a keyhole, turn on [Deep End](#deep-end). It works best for comparing places within a part.
+Blocks and walls are the easiest case. For metal that hangs over loose powder, use a finer
+spacing.
 `help(ThermalMap)` says how it was checked against a finer simulation.
 
 #### Grain estimates
@@ -158,12 +161,28 @@ That needs calibration for your alloy and process, so you have to give it, and
 formulas for slow growth. Use them to compare places in a part, or calibrate them with a
 spacing that you measured. `help(GrainEstimates)` has the formulas and their sources.
 
+#### Grain boxes and maps
+
+`from materialite.core_sample import pick_spots, simulate_heat, measure_grains, GrainMaps`
+
+`simulate_heat` follows the heat in small boxes at a few spots of the part, and
+`measure_grains` grows the grains in them with `SolidificationModel`. `GrainMaps` learns from
+these boxes how wide, how long and how textured the grains are at every other point.
+[This example](grain_maps.md) goes through the steps.
+
+*What to know.* The width of the grains depends mostly on the site density, the number of
+places where new grains can start. It has to be calibrated: `GrainMaps.find_site_density`
+finds the one that fits a grain width that you measured. The maps are for conditions like
+those in the boxes, and the field `is_like_boxes` marks where that is so. Growing the grains
+in several boxes takes minutes to an hour.
+
 ### Deep End
 
-`column_share=...` in `FiniteDifferenceTemperature` and in `ThermalMap`
+`column_share=...` in `FiniteDifferenceTemperature`, in `ThermalMap` and in the convolution
+models
 
 Sends part of the heat of the laser down a column, as a keyhole does. It is off unless you
-set it, and both sources warn when the laser would make a keyhole. [This
+set it. The first two warn when the laser would make a keyhole and it is off. [This
 example](deep_end.md) compares it with a measured track.
 
 *What to know.* It needs two numbers that you fit to measured melt pools: the absorptivity and

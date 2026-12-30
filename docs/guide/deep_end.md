@@ -4,9 +4,10 @@ A strong, narrow or slow laser boils a hole into the metal, the keyhole, and its
 arrives far below the surface. Deep End is an option that sends part of the heat down a
 column under the laser, so that the melt pool gets deep as well.
 
-It is the setting `column_share` of `FiniteDifferenceTemperature` (Hot Swap) and of
-`ThermalMap` (Core Sample). It is off unless you set it. This page runs one track with and
-without it, next to a measurement. It needs no GPU and takes well under a minute.
+It is the setting `column_share` of `FiniteDifferenceTemperature` (Hot Swap), of
+`ThermalMap` (Core Sample) and of the convolution models. It is off unless you set it. This
+page runs one track with and without it, next to a measurement. It needs no GPU and takes well
+under a minute.
 
 If you have not installed the package yet, start with
 [Getting started](getting_started.md).
@@ -129,9 +130,8 @@ that warning because it leaves the column off on purpose.
 `help(FiniteDifferenceTemperature)` says how the option was checked against measured tracks,
 and `help(materialite.models.keyhole)` has the law for the depth and where it was measured.
 
-The convolution models have `column_share` too, and so has Hot Swap's
-`ConvolutionTemperature`. They do not warn about a keyhole while it is off. With it on they
-need a deep window, and a warning names a `z_range` that is enough.
-`RosenthalTemperature` does not have this option.
+The convolution models, and Hot Swap's `ConvolutionTemperature`, do not warn about a keyhole
+while the column is off. With it on they need a deep window, and a warning names a `z_range`
+that is enough. `RosenthalTemperature` does not have this option.
 
 Next: [Which model do I use?](which_model.md)

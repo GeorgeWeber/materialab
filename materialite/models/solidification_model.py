@@ -909,6 +909,7 @@ def grow_grains(
             trial_speed=trial_speed,
             step_fraction=step_fraction,
             soon=soon,
+            sharing_distance=float(sharing_distance),
         )
 
     # What the loops over the front need to know of the points

@@ -250,7 +250,7 @@ extern "C" __global__ void capture(
     const double* level_time, const signed char* corner, double* next_liquidus,
     double* capture_time, double* capture_undercooling, long long* fresh,
     int* num_fresh, Grid g, double time, double soon, double reach, double nearly,
-    double tie)
+    double tie, double sharing)
 {
     AT(list)
     next_liquidus[at] = 1.0 / 0.0;
@@ -280,6 +280,7 @@ extern "C" __global__ void capture(
             m = mix(m, id[1] + g.oy);
             m = mix(m, id[2] + g.oz);
             const long long mixed_here = (long long)(m >> 11);
+            const int first = num;
             // A tip that has entered this point
             for (int a = 0; a < 3; a++) {
                 if (target[3 * n + a] != code) continue;
@@ -290,17 +291,18 @@ extern "C" __global__ void capture(
             }
             // The side of the envelope covers this point. In a thermal gradient,
             // the envelope whose tip is furthest ahead wins
-            bool by_side = false;
             if (inside > 0) {
                 depth[num] = slow > 0 ? (tip_time[n] - tl[c]) / slow : inside;
                 cover[num] = inside;
                 entered[num] = 0;
                 captor[num] = n; mixed[num] = mixed_here; num++;
-                by_side = slow != 0;
             }
             // A grain that trails does not take a point by the side of an envelope
-            // while a grain whose tips are further ahead lies next to that point
-            if (by_side) {
+            // while a grain whose tips are further ahead lies next to that point.
+            // A corner of an envelope of no size counts as its side
+            bool by_side = false;
+            for (int r = first; r < num; r++) by_side |= entered[r] == 0;
+            if (by_side && slow != 0) {
                 double own = tip_time[n], leading = tip_time[n];
                 const long long kind = kinds[crystal[n]];
                 for (int i2 = -1; i2 <= 1; i2++)
@@ -317,20 +319,33 @@ extern "C" __global__ void capture(
                         if (kinds[crystal[other]] == kind) own = tip_time[other];
                     }
                 }
-                if (own < leading - soon) num--;
+                // One that trails by no more than the sharing distance is not
+                // held back: the time in which the liquidus moves on by it
+                if (own < leading - larger(soon, sharing * slow)) {
+                    int kept = first;
+                    for (int r = first; r < num; r++) {
+                        if (entered[r] == 0) continue;
+                        depth[kept] = depth[r]; cover[kept] = cover[r];
+                        entered[kept] = entered[r]; captor[kept] = captor[r];
+                        mixed[kept] = mixed[r]; kept++;
+                    }
+                    num = kept;
+                }
             }
         }
     )
     if (num == 0) return;
     // The deepest, of those the best covered, and of those the smallest number
+    // With a sharing distance, envelopes within it of the deepest are equally deep
+    const double margin = larger(nearly, sharing);
     double best = -1.0 / 0.0;
     for (int r = 0; r < num; r++) best = larger(best, depth[r]);
     double best_cover = -1.0 / 0.0;
     for (int r = 0; r < num; r++)
-        if (depth[r] >= best - nearly) best_cover = larger(best_cover, cover[r]);
+        if (depth[r] >= best - margin) best_cover = larger(best_cover, cover[r]);
     int chosen = -1;
     for (int r = 0; r < num; r++) {
-        if (!(depth[r] >= best - nearly) || !(cover[r] >= best_cover - nearly))
+        if (!(depth[r] >= best - margin) || !(cover[r] >= best_cover - nearly))
             continue;
         if (chosen < 0 || mixed[r] < mixed[chosen]) chosen = r;
     }
@@ -461,6 +476,7 @@ def grow_front(
     trial_speed,
     step_fraction,
     soon,
+    sharing_distance=0.0,
 ):
     """
     The time steps of ``grow_grains`` on a GPU, from what it has set up.
@@ -498,6 +514,7 @@ def grow_front(
             trial_speed,
             step_fraction,
             soon,
+            sharing_distance,
         )
     except cp.cuda.memory.OutOfMemoryError as error:
         needed = num_points * _BYTES_PER_POINT + num_melted * _BYTES_PER_MELTED
@@ -508,8 +525,6 @@ def grow_front(
             f"which {num_melted} melted, and {free / 2**30:.1f} GiB are free. Use "
             "a smaller Material, free memory on the GPU, or leave use_gpu off."
         ) from error
-    finally:
-        cp.get_default_memory_pool().free_all_blocks()
 
 
 def _grow_front(
@@ -534,6 +549,7 @@ def _grow_front(
     trial_speed,
     step_fraction,
     soon,
+    sharing_distance=0.0,
 ):
     kernels = _get_kernels(cp)
     num_points = len(state)
@@ -605,7 +621,7 @@ def _grow_front(
     step = stride = np.inf
     next_liquidus = np.inf
     num_started = num_steps = sum_of_fronts = 0
-    highest = cpu._HighestSpeed()
+    law_so_far = cpu._LawSoFar()
     while True:
         # As the loop of grow_grains, step by step
         end = int(np.searchsorted(start_times, time + soon, side="right"))
@@ -686,7 +702,7 @@ def _grow_front(
                 waiting_largest = kernels["largest"](waiting_rates, waiting_times, time)
                 largest = max(largest, float(waiting_largest))
             speed = np.max(trial_speed(np.array([largest])))
-            highest.check(largest, speed)
+            law_so_far.add(largest, speed)
             return speed
 
         any_waiting = True
@@ -710,19 +726,17 @@ def _grow_front(
                 step = min(step, max(next_start - time, 0.0) + 0.5 * step)
             if num_growing == 0 and next_liquidus > time:
                 step = min(step, next_liquidus - time)
+            # The growth law on the CPU, for the envelopes that grow, so that it
+            # gives the numbers of the CPU code
+            rows = cp.asnumpy(grows[:num_front]) != 0
+            rates = cp.asnumpy(growing_rates)[rows]
+            times = cp.asnumpy(corner_times)[rows]
+            speed_before = tip_speed(np.maximum(rates * (time - times), 0.0))
+            undercoolings = np.maximum(rates * (time + step - times), 0.0)
+            speed_after = tip_speed(undercoolings)
+            speed = 0.5 * (speed_before + speed_after)
+            law_so_far.add_front(undercoolings, speed_after)
             if num_growing:
-                # The growth law on the CPU, for the envelopes that grow, so that
-                # it gives the numbers of the CPU code
-                rows = cp.asnumpy(grows[:num_front]) != 0
-                rates = cp.asnumpy(growing_rates)[rows]
-                times = cp.asnumpy(corner_times)[rows]
-                speed_before = tip_speed(np.maximum(rates * (time - times), 0.0))
-                undercoolings = np.maximum(rates * (time + step - times), 0.0)
-                speed_after = tip_speed(undercoolings)
-                speed = 0.5 * (speed_before + speed_after)
-                highest.check(
-                    undercoolings[np.argmax(speed_after)], np.max(speed_after)
-                )
                 growth = np.zeros(num_front)
                 growth[rows] = speed * step
                 run("grow", count, front, count, grows, cp.asarray(growth), sizes)
@@ -793,6 +807,7 @@ def _grow_front(
             np.float64(reach),
             np.float64(cpu._TIE * smallest),
             np.float64(cpu._TIE),
+            np.float64(sharing_distance),
         )
         next_liquidus = float(cp.min(film_liquidus[: int(count)]))
         front = join(front)

@@ -11,16 +11,28 @@
 
 import builtins
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
 from materialite.hot_swap import AutomatonSolidification, HotSwap
 from materialite.models import solidification_gpu
-from materialite.models.solidification_model import SolidificationModel, grow_grains
+from materialite.models.solidification_model import (
+    SolidificationModel,
+    _LawSoFar,
+    grow_grains,
+)
 from numpy.testing import assert_array_equal
 from scipy.spatial.transform import Rotation
+import test_solidification_model
 from test_hot_swap import LIQUIDUS, SOURCES, grains, needs_gpu
-from test_solidification_model import melted_bar, rotation, tip_speed, with_luck
+from test_solidification_model import (
+    grow_tracks,
+    melted_bar,
+    rotation,
+    tip_speed,
+    with_luck,
+)
 
 SPACING = 5e-6
 
@@ -123,6 +135,27 @@ def two_tracks():
     return case
 
 
+def nearly_level(size=3e-7, seed=0):
+    """The pool with crystals a hair away from having two or three corners level."""
+    case = pool()
+    level = [rotation("y", 45), rotation("x", 45), rotation("z", 45), np.eye(3)]
+    turns = np.random.default_rng(seed).normal(size=(200, 3))
+    hair = Rotation.from_rotvec(size * turns).as_matrix()
+    rotations = hair @ np.array(level)[np.arange(200) % 4]
+    return {**case, "rotations": in_cells(get_ids(case["dimensions"]), rotations)}
+
+
+def stored(name):
+    """A case that was found by trying many, with its numbers as they were."""
+    with np.load(Path(__file__).parent / "solidification_gpu_cases.npz") as file:
+        fields = {
+            key[len(name) + 1 :]: file[key] for key in file if key.startswith(name)
+        }
+    rotations = fields.pop("rotations")[fields.pop("grain")]
+    fields["step_fraction"] = float(fields["step_fraction"])
+    return {**fields, "rotations": rotations, "tip_speed": tip_speed}
+
+
 CASES = {
     "pool": pool,
     "pool of other grains": lambda: pool(seed=1),
@@ -134,6 +167,11 @@ CASES = {
     "two tracks": two_tracks,
     "block of a larger grid": lambda: {**pool(), "origin": (5, -3, 70000)},
     "long steps": lambda: {**pool(), "step_fraction": 0.5},
+    "nearly level corners": nearly_level,
+    "sharing": lambda: {**pool(), "sharing_distance": 2e-6},
+    "sharing at 45 degrees": lambda: {**diagonal(), "sharing_distance": 1e-6},
+    "sharing with seeds": lambda: {**with_seeds(pool()), "sharing_distance": 4e-6},
+    "sharing over all": lambda: {**pool(seed=1), "sharing_distance": 1.0},
 }
 
 
@@ -156,6 +194,33 @@ def test_gpu_gives_every_number_of_the_cpu(case):
     # Enough happens for the comparison to mean something
     assert len(np.unique(on_cpu[0][melted])) > 3
     assert np.mean(on_cpu[0][melted] >= 0) > 0.9
+    for cpu, device in zip(on_cpu, on_device):
+        assert_array_equal(device, cpu)
+
+
+@needs_gpu
+def test_corner_of_an_envelope_of_no_size_is_held_back_as_on_the_cpu():
+    # A melt whose liquidus slope is far below the median one, so that a point that
+    # has just started, whose envelope has no size, reaches a neighbor by a corner
+    case = stored("zero_corner")
+
+    on_cpu = grow_grains(**case)
+    on_device = on_gpu(lambda: grow_grains(**case, use_gpu=True))
+
+    for cpu, device in zip(on_cpu, on_device):
+        assert_array_equal(device, cpu)
+
+
+@needs_gpu
+def test_sums_of_products_are_rounded_as_on_the_cpu():
+    # Of 400 cases with crystals near a symmetric orientation, the one whose grains
+    # change if the device fuses a product with a sum
+    case = stored("rounding")
+
+    on_cpu = grow_grains(**case)
+    on_device = on_gpu(lambda: grow_grains(**case, use_gpu=True))
+
+    assert len(np.unique(on_cpu[0][case["melted"]])) > 3
     for cpu, device in zip(on_cpu, on_device):
         assert_array_equal(device, cpu)
 
@@ -196,17 +261,68 @@ def test_hot_swap_takes_a_model_on_the_gpu():
 
 
 @needs_gpu
-def test_law_that_decreases_is_refused_with_the_words_of_the_cpu():
-    def law(undercooling):
-        undercooling = np.asarray(undercooling)
-        return np.where(undercooling > 3.0, 0.0, tip_speed(undercooling))
+def test_sharing_distance_is_not_left_out_on_the_gpu():
+    case = pool()
+    plain = on_gpu(lambda: grow_grains(**case, use_gpu=True))
+    shared = on_gpu(lambda: grow_grains(**case, use_gpu=True, sharing_distance=2e-6))
+    assert np.mean(shared[0] != plain[0]) > 0.01
 
+
+def refusal(case, use_gpu):
+    with pytest.raises(ValueError) as refused:
+        grow_grains(**case, use_gpu=use_gpu)
+    return str(refused.value)
+
+
+def decreasing(undercooling):
+    undercooling = np.asarray(undercooling)
+    return np.where(undercooling > 3.0, 0.0, tip_speed(undercooling))
+
+
+def not_a_number(undercooling):
+    undercooling = np.asarray(undercooling)
+    return np.where(undercooling > 3.0, np.nan, tip_speed(undercooling))
+
+
+@needs_gpu
+@pytest.mark.parametrize(
+    "law, words",
+    [(decreasing, "must not decrease"), (not_a_number, "not a number")],
+)
+def test_law_that_the_cpu_refuses_is_refused_with_the_same_words(law, words):
     case = {**pool(), "tip_speed": law}
-    with pytest.raises(ValueError, match="must not decrease") as on_cpu:
-        grow_grains(**case)
-    with pytest.raises(ValueError, match="must not decrease") as on_device:
-        grow_grains(**case, use_gpu=True)
-    assert str(on_device.value) == str(on_cpu.value)
+    on_cpu = refusal(case, use_gpu=False)
+    assert words in on_cpu
+    assert refusal(case, use_gpu=True) == on_cpu
+
+
+def with_dip(undercooling):
+    # It rises again above the dip, so a run goes through if nothing refuses it
+    undercooling = np.asarray(undercooling)
+    is_dip = (undercooling > 20.0) & (undercooling < 25.0)
+    return tip_speed(undercooling) * np.where(is_dip, 0.5, 1.0)
+
+
+@pytest.mark.parametrize("use_gpu", [False, pytest.param(True, marks=needs_gpu)])
+def test_dip_that_only_the_envelopes_of_the_front_meet_is_refused(
+    monkeypatch, use_gpu
+):
+    # Seeds that wait are colder than any envelope here, so the search for the time
+    # step asks the law above the dip only. The envelopes of the front are in it
+    grow = test_solidification_model.grow_grains
+    monkeypatch.setattr(
+        test_solidification_model,
+        "grow_grains",
+        lambda *arguments, **options: grow(*arguments, **options, use_gpu=use_gpu),
+    )
+    with pytest.raises(ValueError, match="must not decrease with undercooling"):
+        grow_tracks("cold seeds", with_dip)
+
+    # Without the look at the front, the law would pass
+    monkeypatch.setattr(_LawSoFar, "add_front", lambda *arguments: None)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        grow_tracks("cold seeds", with_dip)
 
 
 @needs_gpu

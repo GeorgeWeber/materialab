@@ -20,7 +20,7 @@ from .laser_path import LaserPath
 from .memory import forget
 from .rosenthal_solidification_model import RosenthalSolidificationModel
 from .taylor_model import TaylorModel
-from .registration import Registration
+from .registration import Registration, SolidStrain
 from .crop import Crop
 from .solidification_conditions import (
     FieldTemperature,

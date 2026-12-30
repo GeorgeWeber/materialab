@@ -264,11 +264,27 @@ class SmallStrainFFT(Model):
                 old_equilibrium_error = np.max([equilibrium_error, global_tolerance])
 
                 # Solve A * x = b for fluctuation strains
+                # A loose linear solve is made good by the iterations that follow, so
+                # solve no tighter than what is left of the equilibrium error needs.
+                # None may follow in the first time step or with a global tolerance
+                # looser than the default, and a linear tolerance tighter than the
+                # default asks for accuracy: then it is used as given
+                solve_tolerance = linear_solver_tolerance
+                if (
+                    time_step_id > 0
+                    and global_tolerance <= 1.0e-3
+                    and linear_solver_tolerance >= 1.0e-5
+                ):
+                    solve_tolerance = np.clip(
+                        0.1 * global_tolerance / old_equilibrium_error,
+                        linear_solver_tolerance,
+                        max(linear_solver_tolerance, 1.0e-3),
+                    )
                 fluctuation_strain = self._get_fluctuation_strain(
                     tangent,
                     ndof,
                     b,
-                    linear_solver_tolerance,
+                    solve_tolerance,
                     self._get_rounding_error(stress, stiffness, strain),
                 )
                 # Perfect plasticity can leave almost no stiffness against some strain
@@ -281,6 +297,8 @@ class SmallStrainFFT(Model):
                     break
                 strain += fluctuation_strain
                 old_fluctuation_strain += fluctuation_strain
+                # Start the constitutive model near the stress this strain leads to
+                guess_stress += tangent @ fluctuation_strain
 
                 stress, tangent, constit_iters = (
                     self._calculate_stress_and_tangent(

@@ -14,9 +14,11 @@
 import json
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -303,6 +305,20 @@ def test_laser_tells_how_far_it_is(heat):
     assert np.array_equal(told.extract("grain"), quiet.extract("grain"))
 
 
+def test_run_goes_on_when_the_end_is_not_known(monkeypatch, tmp_path):
+    from materialite.shop_floor.worker import Calculator
+
+    def unknown(settings, names):
+        raise AttributeError("changed")
+
+    told = []
+    monkeypatch.setitem(STEPS, "hot_swap", replace(STEPS["hot_swap"], ends=unknown))
+    folder = Runs(tmp_path).new(recipe(FLAT, PLATE, ("hot_swap", {})))
+    Calculator(lambda *said: told.append(said)).run(recipe(FLAT, PLATE, ("hot_swap", {})).to_dict(), folder)
+    result = json.loads((folder / "result.json").read_text(encoding="utf-8"))
+    assert result["status"] == "done" and not [t for t in told if t[0] == "progress"]
+
+
 def test_gpu_can_be_switched_off(monkeypatch):
     monkeypatch.setenv("SHOP_FLOOR_NO_GPU", "1")
     found = machine()
@@ -356,11 +372,14 @@ def test_page_loads_nothing_from_elsewhere(app):
     assert "http://" not in app.page.html and "https://" not in app.page.html
 
 
-def test_example_from_start_to_script(app):
+def test_example_from_start_to_script(app, monkeypatch, tmp_path):
+    # Runs of other tests are not in the list, and a block of this size is in no other test: nothing is kept
+    monkeypatch.setattr(app, "runs", Runs(tmp_path / "runs"))
+    app.refresh_runs()
     app.use_template("pull")
     app.set_value(app.recipe.steps[0].id, "size", "8", 0)
     app.set_value(app.recipe.steps[0].id, "size", "8", 1)
-    app.set_value(app.recipe.steps[0].id, "size", "8", 2)
+    app.set_value(app.recipe.steps[0].id, "size", "9", 2)
     pull = app.recipe.steps[-1]
     app.set_value(pull.id, "points", "3")
     press_run(app)
@@ -472,21 +491,34 @@ def test_program_makes_a_key_and_refuses_a_weak_one(monkeypatch, tmp_path):
     assert len(keys) == 2
 
 
-def test_other_sites_get_no_answer():
+def test_other_sites_get_no_answer(monkeypatch, tmp_path):
+    """The program itself puts the filter in place, when trame has made its server and before that starts."""
     import asyncio
     from types import SimpleNamespace
 
     from aiohttp import test_utils, web
 
-    from materialite.shop_floor.__main__ import _answer_only_here
+    from materialite.shop_floor import __main__ as program
+
+    class Quiet:
+        ready, busy, leave = False, None, lambda self: None
+
+    web_app, here = web.Application(), SimpleNamespace(port=0)
+
+    def start(self, **k):
+        self.controller.on_server_bind(SimpleNamespace(app=web_app))
+
+    monkeypatch.setattr("materialite.shop_floor.app.Worker", Quiet)
+    monkeypatch.setattr("trame_server.core.Server.start", start)
+    monkeypatch.setattr("trame_server.core.Server.port", property(lambda self: here.port))  # fmt: skip
+    monkeypatch.delenv("SHOP_FLOOR_KEY", raising=False)
+    program.main(["--no-browser", "--folder", str(tmp_path / "runs")])
 
     async def ask():
         async def hello(request):
             return web.Response(text="hello")
 
-        web_app, here = web.Application(), SimpleNamespace(port=0)
         web_app.router.add_get("/", hello)
-        _answer_only_here(web_app, here)
         async with test_utils.TestClient(test_utils.TestServer(web_app)) as client:
             here.port = client.port
             mine = f"127.0.0.1:{client.port}"
@@ -502,9 +534,76 @@ def test_runs_are_only_looked_for_in_their_folder(tmp_path):
     (tmp_path / "runs" / "one").mkdir(parents=True)
     (tmp_path / "other").mkdir()
     assert runs.path("one").is_dir()
-    for name in ("../other", "..", ".", "", str(tmp_path / "other"), "gone"):
+    wrong = ["../other", "..", ".", "", " ", "...", ".. ", "one.", "one ", "one/", "gone", str(tmp_path / "other")]  # fmt: skip
+    for name in wrong:
         with pytest.raises(FileNotFoundError):
-            runs.path(name)
+            runs.delete(name)
+    assert runs.path("one").is_dir() and (tmp_path / "other").is_dir()
+
+
+def test_links_in_the_folder_of_the_runs_are_left_alone(tmp_path):
+    """Deleting one must not delete what it leads to."""
+    runs, target = Runs(tmp_path / "runs"), tmp_path / "target"
+    folder = runs.new(recipe(SMALL))
+    (folder / "result.json").write_text('{"status": "done", "seconds": 1, "started": 1, "steps": []}')  # fmt: skip
+    shutil.copytree(folder, target)
+    link = runs.folder / "link"
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+    assert (link / "result.json").is_file()
+    assert [r["name"] for r in runs.list()] == [folder.name]
+    with pytest.raises(FileNotFoundError):
+        runs.delete("link")
+    assert (target / "result.json").is_file() and (target / "recipe.json").is_file()
+
+
+ELSEWHERE = r"\\host.invalid\share\x.dream3d"
+
+
+def looked_at(monkeypatch, do):
+    """The paths on another computer that something looks at while `do` runs."""
+    seen = []
+    with monkeypatch.context() as watched:
+        for where, names in ((os, ("stat", "lstat", "listdir", "scandir", "open")), (os.path, ("isfile", "isdir", "exists")), (Path, ("is_file", "is_dir", "exists", "stat", "iterdir"))):  # fmt: skip
+            for name in names:
+
+                def look(path=".", *more, _real=getattr(where, name), **k):
+                    if "host.invalid" in str(path):
+                        seen.append(str(path))
+                        raise FileNotFoundError(str(path))
+                    return _real(path, *more, **k)
+
+                watched.setattr(where, name, look)
+        do()
+    return seen
+
+
+def test_file_dialog_does_not_contact_another_computer(app, monkeypatch):
+    for purpose in ("recipe", "save"):
+        app.choose_file(purpose)
+        # The last form, and off Windows the first two, are not absolute: they must not be put behind the folder
+        for typed in (ELSEWHERE, f'"{ELSEWHERE}"', ELSEWHERE.replace("\\", "/"), r"\??\UNC" + ELSEWHERE[1:]):  # fmt: skip
+            for do in (app.browse_to, app.browse_done):
+                app.state.browse = dict(app.state.browse, message="")
+                assert looked_at(monkeypatch, lambda: do(typed)) == []
+                assert "another computer" in app.state.browse["message"]
+    app.state.dialog = ""
+
+
+def test_run_looks_only_at_files_that_were_checked(monkeypatch, tmp_path):
+    from materialite.shop_floor.worker import _key
+
+    file = tmp_path / "x.dream3d"
+    file.write_text("one")
+    data = recipe(("dream3d", {"file": str(file), "geometry": ELSEWHERE})).to_dict()
+    keys = []
+    assert looked_at(monkeypatch, lambda: keys.append(_key(data, 0))) == []
+    file.write_text("two and more")
+    assert _key(data, 0) != keys[0]
 
 
 def test_a_voxel_without_a_number_leaves_a_hole_in_the_picture():

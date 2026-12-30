@@ -253,7 +253,10 @@ class Calculator:
 
         def watch(name, names):
             if name == "temperature":
-                end = s.step.ends(s.settings, names)
+                try:
+                    end = s.step.ends(s.settings, names)
+                except Exception:  # a model has changed: the run goes on and only the time is shown
+                    end = None
                 if end is not None:
                     _count_times(names[name], end, listener.progress)
 
@@ -306,8 +309,12 @@ def _in_our_words(step, text):
 
 def _key(data, n):
     """Steps that start alike give the same material. A changed file on disk makes a difference too."""
+    from .registry import STEPS
+
     steps = data["steps"][: n + 1]
-    files = [v for s in steps for v in s["settings"].values() if isinstance(v, str) and os.path.isfile(v)]  # fmt: skip
+    # Only files that were checked when the recipe was opened: another text could be a path to another computer
+    given = [v for s in steps for k, v in s["settings"].items() if STEPS[s["step"]].setting(k).kind == "file"]  # fmt: skip
+    files = [f for f in given if f and os.path.isfile(f)]
     stamps = [(f, os.stat(f).st_mtime_ns, os.stat(f).st_size) for f in files]
     return json.dumps([steps, stamps], sort_keys=True)
 

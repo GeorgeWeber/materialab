@@ -11,6 +11,7 @@
 
 """Hot Swap as a step: heat, solidification and coarsening are chosen one by one."""
 
+import copy
 import math
 
 from ..registry import Field, Need, Number, Setting, Step, register
@@ -215,7 +216,10 @@ def _end(settings, names):
         return None
     if settings["heat"] == "convolution":
         # The path gets its waits when it runs, and the model leaves out the last two points
-        return float(names["laser"]._with_time_steps(names["material"]).time[-3])
+        laser = copy.copy(names["laser"])
+        if laser.dt_step is None:
+            laser.adjust_beam_pathing_to_domain(names["material"], math.inf)
+        return float(laser.time[-3])
     path, source = names["path"], names["temperature"]
     return float(path.end_times[-1]) + getattr(source, "cooling_time", 0.0)
 

@@ -386,14 +386,14 @@ def test_every_value_of_the_in718_sheet_is_pinned():
         "solidus_temperature": (1533.0, "K"),
         "heat_of_fusion": (210000.0, "J/kg"),
         "density": (8190.0, "kg/m3"),
-        "specific_heat": (435.0, "J/(kg K)"),
         "liquid_specific_heat": (720.0, "J/(kg K)"),
         "liquid_thermal_conductivity": (29.6, "W/(m K)"),
         "coarsening_activation_energy": (285000.0, "J/mol"),
         "coarsening_K_0": (0.2994, "m2/s"),
         "coarsening_K_MC": (0.27695, "-"),
     }
-    assert set(in718) == set(constants) | {"dendrite_growth_speed"}
+    curves = {"thermal_conductivity", "specific_heat"}
+    assert set(in718) == set(constants) | curves | {"dendrite_growth_speed"}
     for name, (value, units) in constants.items():
         record = in718.record(name)
         assert (record.value, record.units) == (value, units), name
@@ -411,7 +411,6 @@ def test_every_value_of_the_in718_sheet_is_pinned():
         "solidus_temperature": 5.0,
         "heat_of_fusion": 20000.0,
         "density": 80.0,
-        "specific_heat": 10.0,
         "liquid_specific_heat": 8.0,
         "liquid_thermal_conductivity": None,
         "coarsening_activation_energy": None,
@@ -427,11 +426,13 @@ def test_every_value_of_the_in718_sheet_is_pinned():
         "coarsening_K_0",
         "coarsening_K_MC",
     }
-    assert set(origins.values()) == {"assumed", "recommended"}
+    assert {n for n, o in origins.items() if o == "measured"} == curves
+    assert set(origins.values()) == {"assumed", "recommended", "measured"}
     sources = {name: in718.record(name).source for name in in718}
     assert sources["coarsening_activation_energy"] == "wei2019"
     assert sources["coarsening_K_0"] is None and sources["coarsening_K_MC"] is None
     assert sources["dendrite_growth_speed"] == "lian2019"
+    assert {sources.pop(name) for name in curves} == {"agazhanov2019"}
     assert {
         s for n, s in sources.items() if not n.startswith(("coarsening", "dendrite"))
     } == {"valencia2008"}
@@ -700,11 +701,11 @@ def copy_in718(tmp_path, change):
 @pytest.mark.parametrize(
     "change",
     [
-        lambda c: c["properties"]["specific_heat"].update(value=4350.0),
+        lambda c: c["properties"]["density"].update(value=81900.0),
         lambda c: c["properties"]["coarsening_K_MC"].update(units="m2/s"),
-        lambda c: c["properties"]["specific_heat"].update(where="Table 5"),
-        lambda c: c["properties"]["specific_heat"].update(source="lian2019"),
-        lambda c: c["properties"]["specific_heat"].update(origin="measured"),
+        lambda c: c["properties"]["density"].update(where="Table 5"),
+        lambda c: c["properties"]["density"].update(source="lian2019"),
+        lambda c: c["properties"]["density"].update(origin="measured"),
         lambda c: c["properties"]["dendrite_growth_speed"].update(valid=[0.0, 330.0]),
         lambda c: c["sources"]["valencia2008"].update(
             doi="10.31399/asm.hb.v15.a0005241"
@@ -723,20 +724,18 @@ def test_changed_record_no_longer_matches_its_fingerprint(tmp_path, change):
 
 def test_notes_can_change_without_a_new_fingerprint(tmp_path):
     def change(contents):
-        contents["properties"]["specific_heat"].update(
-            note="Better words.", uncertainty=5.0
-        )
+        contents["properties"]["density"].update(note="Better words.", uncertainty=5.0)
         contents["sources"]["valencia2008"]["note"] = "Checked by eye."
 
-    assert load_sheet(copy_in718(tmp_path, change))["specific_heat"] == 435.0
+    assert load_sheet(copy_in718(tmp_path, change))["density"] == 8190.0
 
 
 def test_stamp_renews_fingerprints_after_a_change_that_is_meant(tmp_path):
     path = copy_in718(
-        tmp_path, lambda c: c["properties"]["specific_heat"].update(value=425.0)
+        tmp_path, lambda c: c["properties"]["density"].update(value=8170.0)
     )
-    assert stamp_sheet(path) == ["specific_heat"]
-    assert load_sheet(path)["specific_heat"] == 425.0
+    assert stamp_sheet(path) == ["density"]
+    assert load_sheet(path)["density"] == 8170.0
     assert stamp_sheet(path) == []
     assert heat_sheet.main(["stamp", str(path)]) == "Fingerprints renewed: none"
     # The file that is written is the one that comes with the package, to the letter
@@ -907,3 +906,38 @@ def test_every_record_of_a_shipped_sheet_has_a_fingerprint(name, tmp_path, monke
     monkeypatch.setattr(properties, "_DATA", tmp_path)
     with pytest.raises(ValueError, match=f"{first} of .* has no fingerprint"):
         load_sheet(name)
+
+
+def test_in718_curves_are_the_measured_ones_and_end_where_the_measurements_do():
+    in718 = load_sheet("IN718")
+    temperatures = (298, 400, 500, 600, 700, 800, 1100, 1200, 1300, 1400)
+    curves = {
+        "thermal_conductivity": (
+            (9.94, 11.59, 13.24, 14.91, 16.61, 18.34, 22.72, 23.61, 24.47, 25.32),
+            (298.0, 1375.0),
+            0.1,
+        ),
+        "specific_heat": (
+            (425, 447, 468, 489, 510, 531, 635, 635, 635, 634),
+            (298.0, 1361.0),
+            0.03,
+        ),
+    }
+    for name, (values, valid, uncertainty) in curves.items():
+        record = in718.record(name)
+        assert (record.temperatures, record.values) == (temperatures, values)
+        assert (record.valid, record.relative_uncertainty) == (valid, uncertainty)
+        assert (record.origin, record.source) == ("measured", "agazhanov2019")
+        # Just below the solidus the value at the end of the range is held
+        with pytest.warns(UserWarning, match="outside 298 to"):
+            assert in718.at(name, 1500.0) == in718.at(name, valid[1])
+    # The diffusivity that the same paper measured, from its Table 2, in m2/s
+    for temperature, diffusivity in [
+        (298.0, 2.87e-6),
+        (800.0, 4.32e-6),
+        (1300.0, 4.98e-6),
+    ]:
+        density = in718.at("thermal_conductivity", temperature) / (
+            diffusivity * in718.at("specific_heat", temperature)
+        )
+        assert 7600.0 < density < 8200.0

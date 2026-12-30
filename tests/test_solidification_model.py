@@ -8,6 +8,10 @@ import pytest
 from materialite import Material
 from materialite.model_laws import TURN, check_model
 from materialite.models.solidification_model import (
+    _DE_BRUIJN,
+    _OFFSETS,
+    _OPPOSITE,
+    _PLACE_OF_BIT,
     SolidificationModel,
     _choose,
     _get_liquidus_slope,
@@ -19,6 +23,7 @@ from materialite.models.solidification_model import (
     grow_grains,
 )
 from materialite.tensor import Orientation, Scalar
+from numba import get_num_threads, set_num_threads
 from numpy.testing import assert_allclose, assert_array_equal
 
 # The tip speed law of the convolution models: v = A * undercooling ** B
@@ -1481,6 +1486,43 @@ def test_grains_with_nucleation_and_luck_do_not_hang_on_the_last_digits():
     assert np.sum(grain > material.extract("grain").max()) > 20
     assert_array_equal(found.extract("grain"), grain)
     assert_array_equal(found.extract("luck"), expected.extract("luck"))
+
+
+def test_grains_do_not_depend_on_the_number_of_threads():
+    # A front of 1200 points, which the threads share between them in blocks
+    ids = get_ids([40, 30, 8])
+    melted = ids[:, 2] >= 2
+    angles = np.random.default_rng(2).uniform(0, 2 * np.pi, (80, 3))
+    matrices = Orientation.from_euler_angles(angles).rotation_matrix
+    grain = np.unique(ids // 4, axis=0, return_inverse=True)[1].ravel() % 80
+    num_threads = get_num_threads()
+    results = []
+    for num in (1, num_threads):
+        set_num_threads(num)
+        try:
+            result = grow_grains(
+                dimensions=[40, 30, 8],
+                spacing=[5.0e-6] * 3,
+                melted=melted,
+                liquidus_time=ids[:, 2] * 5.0e-6 / 0.05,
+                cooling_rate=np.full(len(ids), 5.0e5),
+                rotations=np.asarray(matrices)[grain],
+                tip_speed=tip_speed,
+            )
+        finally:
+            set_num_threads(num_threads)
+        results.append(result)
+    assert np.all(results[0][0] >= 0)
+    for one, many in zip(*results):
+        assert_array_equal(many, one)
+
+
+def test_every_bit_of_the_liquid_neighbors_has_its_place():
+    # The loop over the front takes a bit apart by a product that wraps around
+    for place in range(32):
+        product = (1 << place) * int(_DE_BRUIJN) % 2**32
+        assert _PLACE_OF_BIT[product >> 27] == place
+    assert_array_equal(_OFFSETS[_OPPOSITE], -_OFFSETS)
 
 
 def test_origin_at_half_a_spacing_goes_up_for_every_block_of_a_grid():

@@ -1,0 +1,308 @@
+# Copyright 2026 Brodan Richter
+#
+# Licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+import numpy as np
+import pytest
+from materialite.hot_swap import (
+    FiniteDifferenceTemperature,
+    HotSwap,
+    PottsCoarsening,
+    RodgersSolidification,
+)
+from materialite.models import LaserPath
+from process_theory import moving_gaussian_rise
+from scipy.optimize import brentq
+from scipy.special import erf, erfc
+from test_hot_swap import LIQUIDUS, SPACING, grains, needs_gpu, tip_speed
+
+from materialite import Material
+
+CONDUCTIVITY, HEAT_CAPACITY = 10.0, 2.0e6
+LATENT_HEAT = {
+    "heat_of_fusion": 1.5e9,
+    "solidus_temperature": 1533.0,
+    "liquidus_temperature": LIQUIDUS,
+}
+
+
+def line(start, end, power=40.0, start_time=0.0):
+    return LaserPath.single_line_scan(
+        start=start, end=end, velocity=0.5, power=power, start_time=start_time
+    )
+
+
+def get_all(source, material):
+    times, temperatures = zip(*source.get_temperatures(material))
+    return np.array(times), np.array(temperatures)
+
+
+def watch_body(monkeypatch, source):
+    """The body that the source makes, once it has made it."""
+    bodies = []
+    make_body = source._make_body
+
+    def make_and_keep(material):
+        bodies.append(make_body(material))
+        return bodies[-1]
+
+    monkeypatch.setattr(source, "_make_body", make_and_keep)
+    return bodies
+
+
+@pytest.mark.parametrize("start_x", [0.0, -1e-4])
+def test_temperature_is_that_of_the_exact_moving_beam(start_x):
+    """Also if the laser comes from outside of the Material, where the gaps are wide."""
+    spacing, radius, end_x = 7.5e-6, 30e-6, 2.5e-4
+    material = Material(dimensions=[46, 27, 14], spacing=[spacing] * 3)
+    x, y, z = (material.extract(axis) for axis in "xyz")
+    middle, top = 13 * spacing, 13 * spacing
+    path = line([start_x, middle, top], [end_x, middle, top])
+    source = FiniteDifferenceTemperature(
+        path,
+        1e-5,
+        radius,
+        conductivity=CONDUCTIVITY,
+        volumetric_specific_heat=HEAT_CAPACITY,
+    )
+    times, temperatures = get_all(source, material)
+    exact = moving_gaussian_rise(
+        x - end_x,
+        y - middle,
+        top - z,
+        power=0.5 * 40.0,
+        velocity=0.5,
+        diffusivity=CONDUCTIVITY / HEAT_CAPACITY,
+        heat_capacity=HEAT_CAPACITY,
+        source_width=radius / 2,
+        time=times[-1],
+    )
+    rise = temperatures[-1] - 300.0
+    assert times[-1] == pytest.approx((end_x - start_x) / 0.5)
+    assert rise.max() == pytest.approx(exact.max(), rel=0.01)
+    np.testing.assert_allclose(rise, exact, rtol=0.01, atol=15.0)
+    # The metal is the same on both sides of the track
+    grid = rise.reshape(46, 27, 14)
+    np.testing.assert_allclose(grid, grid[:, ::-1], rtol=1e-9)
+
+
+def test_a_fast_beam_does_not_skip_metal():
+    """In a slow conductor, the heat alone would let the beam jump by three radii."""
+    spacing, radius, end_x, conductivity = 7.5e-6, 30e-6, 3e-4, 1.0
+    material = Material(dimensions=[50, 21, 8], spacing=[spacing] * 3)
+    x, y, z = (material.extract(axis) for axis in "xyz")
+    middle, top = 10 * spacing, 7 * spacing
+    path = LaserPath.single_line_scan(
+        start=[0, middle, top], end=[end_x, middle, top], velocity=5.0, power=40.0
+    )
+    source = FiniteDifferenceTemperature(path, 1.0, radius, conductivity=conductivity)
+    times, temperatures = get_all(source, material)
+    exact = moving_gaussian_rise(
+        x - end_x,
+        y - middle,
+        top - z,
+        power=0.5 * 40.0,
+        velocity=5.0,
+        diffusivity=conductivity / HEAT_CAPACITY,
+        heat_capacity=HEAT_CAPACITY,
+        source_width=radius / 2,
+        time=times[-1],
+    )
+    rise = temperatures[-1] - 300.0
+    np.testing.assert_allclose(rise, exact, atol=0.02 * exact.max())
+
+
+@pytest.mark.parametrize("thin", ["y", "z"])
+def test_metal_one_point_thick_gets_as_hot_as_thicker_metal(thin):
+    """The beam is much wider and deeper than the metal, and no heat gets out."""
+
+    def get_last(number):
+        dimensions = [20, number, 3] if thin == "y" else [20, 3, number]
+        material = Material(dimensions=dimensions, spacing=[SPACING] * 3)
+        y, top = SPACING * (dimensions[1] // 2), SPACING * (dimensions[2] - 1)
+        source = FiniteDifferenceTemperature(
+            line([2e-5, y, top], [8e-5, y, top]), 1e-5, 50e-6, margin=0.0
+        )
+        rise = get_all(source, material)[1][-1] - 300.0
+        return rise.reshape(dimensions).mean(axis=(1, 2))
+
+    thin_metal = get_last(1)
+    assert thin_metal.max() > 1000.0
+    np.testing.assert_allclose(thin_metal, get_last(3), rtol=0.1)
+
+
+def test_a_second_layer_does_not_change_the_heat_of_the_first():
+    material = Material(dimensions=[20, 10, 2], spacing=[SPACING] * 3)
+    path = line([5e-5, 2e-5, 0], [6e-5, 2e-5, 0])
+    body = FiniteDifferenceTemperature(path, 1.0, 25e-6, margin=0.0)._make_body(
+        material
+    )
+    body.add_layers_up_to(0.0)
+    body.take_step(1e-6, np.array([5e-5, 2e-5, 0]), 40.0)
+    heat, first = body.get_total_heat(), body.get_temperature()[::2]
+    assert first.max() > 350.0
+    body.add_layers_up_to(SPACING)
+    assert body.get_total_heat() == pytest.approx(heat, rel=1e-9)
+    np.testing.assert_allclose(body.get_temperature()[::2], first)
+    np.testing.assert_allclose(body.get_temperature()[1::2], 300.0)
+
+
+def test_all_the_heat_of_the_laser_is_in_the_metal(monkeypatch):
+    """Over two scans, a pause, a new layer, melting and freezing."""
+    material = Material(dimensions=[30, 20, 12], spacing=[SPACING] * 3)
+    path = LaserPath.from_list(
+        [
+            line([2e-5, 5e-5, 3e-5], [1.2e-4, 5e-5, 3e-5]),
+            line([1.2e-4, 6e-5, 5.5e-5], [2e-5, 6e-5, 5.5e-5], 60.0, start_time=3e-4),
+        ]
+    )
+    source = FiniteDifferenceTemperature(
+        path, 1.3e-5, 25e-6, cooling_time=3e-4, **LATENT_HEAT
+    )
+    bodies = watch_body(monkeypatch, source)
+    heat, times, num_absent = [], [], []
+    for time, temperature in source.get_temperatures(material):
+        heat.append(bodies[0].get_total_heat())
+        times.append(time)
+        num_absent.append(np.isnan(temperature).sum())
+    on_time = (
+        np.minimum(times, 2e-4) * 40 + np.clip(np.array(times) - 3e-4, 0, 2e-4) * 60
+    )
+    np.testing.assert_allclose(heat, 0.5 * on_time, rtol=1e-6, atol=1e-12)
+    # The start and the end of each scan are among the times
+    for time in (0.0, 2e-4, 3e-4, 5e-4, 8e-4):
+        assert np.min(np.abs(np.array(times) - time)) < 1e-15
+    assert np.all(np.diff(times) > 0) and np.max(np.diff(times)) < 1.3e-5 * (1 + 1e-9)
+    # Five layers appear with the second scan
+    before = np.array(times) < 3e-4 + 1e-15
+    assert set(np.array(num_absent)[before]) == {30 * 20 * 5}
+    assert set(np.array(num_absent)[~before]) == {0}
+
+
+def test_freezing_front_follows_the_exact_solution():
+    """Neumann's solution: warm liquid beside cold solid, with latent heat."""
+    melting, cold, warm, heat_of_fusion = 1600.0, 300.0, 1800.0, 2.0e9
+    number, spacing, time = 200, 1e-5, 2e-3
+    material = Material(dimensions=[number, 1, 1], spacing=[spacing] * 3)
+    source = FiniteDifferenceTemperature(
+        line([0, 0, 0], [1, 0, 0], power=0.0),
+        time_step=1.0,
+        beam_radius=1e-5,
+        conductivity=CONDUCTIVITY,
+        volumetric_specific_heat=HEAT_CAPACITY,
+        heat_of_fusion=heat_of_fusion,
+        solidus_temperature=melting - 0.5,
+        liquidus_temperature=melting + 0.5,
+        margin=0.0,
+    )
+    body = source._make_body(material)
+    body.add_layers_up_to(0.0)
+    x = (np.arange(number) - (number - 1) / 2) * spacing
+    body.heat[:, 0, 0] = np.where(x < 0, body._get_heat(cold), body._get_heat(warm))
+    num_steps = int(np.ceil(time / body.longest_step))
+    for _ in range(num_steps):
+        body.take_step(time / num_steps)
+    temperature = body.get_temperature()
+
+    def get_factors(front):
+        return (melting - cold) / (1 + erf(front)), (warm - melting) / erfc(front)
+
+    def imbalance(front):
+        in_solid, in_liquid = get_factors(front)
+        flow = (in_solid - in_liquid) * np.exp(-(front**2)) / np.sqrt(np.pi)
+        return HEAT_CAPACITY * flow - heat_of_fusion * front
+
+    front = brentq(imbalance, -3, 3)
+    in_solid, in_liquid = get_factors(front)
+    spread = 2 * np.sqrt(CONDUCTIVITY / HEAT_CAPACITY * time)
+    exact = np.where(
+        x < front * spread,
+        cold + in_solid * (1 + erf(x / spread)),
+        warm - in_liquid * erfc(x / spread),
+    )
+    assert abs(np.interp(melting, temperature, x) - front * spread) < spacing
+    # Without the latent heat, the front would be nine points further
+    np.testing.assert_allclose(temperature, exact, atol=10.0)
+
+
+def test_a_wider_margin_changes_nothing_and_none_keeps_the_heat_in():
+    material = Material(dimensions=[16, 12, 8], spacing=[SPACING] * 3)
+    path = line([1e-5, 3e-5, 3.5e-5], [6e-5, 3e-5, 3.5e-5])
+
+    def get_last(margin):
+        source = FiniteDifferenceTemperature(
+            path, 1e-5, 25e-6, cooling_time=2e-4, margin=margin
+        )
+        return get_all(source, material)[1][-1]
+
+    default = get_last(None)
+    np.testing.assert_allclose(get_last(5e-3), default, rtol=2e-4)
+    assert get_last(0.0).min() > 2 * default.max()
+
+
+def test_metal_freezes_again_in_hot_swap(recwarn):
+    material = grains([24, 20, 12], 30)
+    path = line([3e-5, 5e-5, 5.5e-5], [9e-5, 5e-5, 5.5e-5], power=25.0)
+    source = FiniteDifferenceTemperature(
+        path, 4e-6, 25e-6, cooling_time=4e-4, **LATENT_HEAT
+    )
+    rules = RodgersSolidification(tip_speed), PottsCoarsening(285e3, 0.2994, 0.27695)
+    new = HotSwap(source, LIQUIDUS, *rules)(material)
+    froze = np.isfinite(new.extract("capture_time"))
+    assert 300 < froze.sum() < material.num_points / 2
+    assert not [w for w in recwarn if "before they melted" in str(w.message)]
+    with pytest.raises(ValueError, match="1609.0 K"):
+        HotSwap(source, 1700.0, *rules)
+
+
+def test_refuses_what_makes_no_sense():
+    path = line([0, 0, 0], [1e-4, 0, 0])
+    with pytest.raises(ValueError, match="beam_radius must be a number above zero"):
+        FiniteDifferenceTemperature(path, 1e-5, 0.0)
+    with pytest.raises(ValueError, match="cooling_time must be a number of zero"):
+        FiniteDifferenceTemperature(path, 1e-5, 1e-5, cooling_time=-1.0)
+    with pytest.raises(ValueError, match="needs a solidus temperature"):
+        FiniteDifferenceTemperature(path, 1e-5, 1e-5, heat_of_fusion=1e9)
+    down = LaserPath.from_list(
+        [line([0, 0, 1e-5], [1e-4, 0, 1e-5]), line([0, 0, 0], [1e-4, 0, 0], 40.0, 1.0)]
+    )
+    with pytest.raises(ValueError, match="must not move down"):
+        FiniteDifferenceTemperature(down, 1e-5, 1e-5)
+    with pytest.raises(ValueError, match="stay at one height"):
+        FiniteDifferenceTemperature(line([0, 0, 0], [1e-4, 0, 1e-5]), 1e-5, 1e-5)
+    below = FiniteDifferenceTemperature(
+        line([0, 0, -1e-3], [1e-4, 0, -1e-3]), 1e-5, 1e-5, margin=0.0
+    )
+    with pytest.raises(ValueError, match="below the Material"):
+        next(below.get_temperatures(Material(dimensions=[4, 4, 4], spacing=[1e-5] * 3)))
+
+
+@needs_gpu
+def test_gpu_gives_the_temperature_of_the_cpu():
+    material = Material(dimensions=[24, 20, 12], spacing=[SPACING] * 3)
+    path = LaserPath.from_list(
+        [
+            line([2e-5, 5e-5, 3e-5], [9e-5, 5e-5, 3e-5]),
+            line([9e-5, 6e-5, 5.5e-5], [2e-5, 6e-5, 5.5e-5], start_time=2e-4),
+        ]
+    )
+
+    def get_source(device):
+        return FiniteDifferenceTemperature(
+            path, 1e-5, 25e-6, cooling_time=1e-4, device=device, **LATENT_HEAT
+        )
+
+    pairs = zip(
+        get_source("cpu").get_temperatures(material),
+        get_source("gpu").get_temperatures(material),
+    )
+    for (time, on_cpu), (time_on_gpu, on_gpu) in pairs:
+        assert time == time_on_gpu
+        np.testing.assert_allclose(on_gpu.get(), on_cpu, rtol=1e-9)

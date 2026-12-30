@@ -41,9 +41,10 @@ Choices that change the result:
   at 2e6 K/m, going from ``drag=0`` to 24/35 raises the undercooling at 0.05 m/s from 29.3 to
   32.9 K, moves the end of the law from 0.193 to 0.263 m/s, and lowers the speed at 30 K from
   0.057 to 0.035 m/s.
-- The trapping speed of Nb in Ni-5Nb is the highest of three values in [3]_, 0.62 m/s. With the
-  others, 0.32 and 0.23 m/s, the law at 2e6 K/m ends at 0.182 and 0.149 m/s in place of
-  0.263 m/s. See ``ALLOYS``.
+- The trapping speed of Nb in Ni-5Nb is the highest of three values in [3]_: 0.62 m/s, from
+  simulated cells in three dimensions. With the others, 0.32 m/s from cells in two dimensions and
+  0.23 m/s from a planar front, the law at 2e6 K/m ends at 0.182 and 0.149 m/s in place of
+  0.263 m/s.
 
 What the model leaves out:
 
@@ -327,8 +328,7 @@ def tip_kinetics(
         Whether partition coefficients and slopes depend on the speed of the interface.
     drag : float, default 24/35
         Solute drag coefficient, from 0 for no solute drag to 24/35 for full drag [1]_. The
-        choice matters at high speeds. For Ni-5Nb at 2e6 K/m, 0 and 24/35 give undercoolings of
-        29.3 and 32.9 K at 0.05 m/s.
+        choice matters at high speeds: see the numbers at the top of this module.
 
     Returns
     -------
@@ -665,9 +665,8 @@ def growth_law(
     num_speeds : int, default 400
         Number of speeds, spaced evenly in the logarithm.
     **options
-        ``free``, ``trapping``, and ``drag`` of ``tip_kinetics``. The solute drag matters: for
-        Ni-5Nb at 2e6 K/m, drags of 0 and the default 24/35 give 0.057 and 0.035 m/s at 30 K,
-        and laws that end at 0.193 and 0.263 m/s. ``free=True`` is not validated.
+        ``free``, ``trapping``, and ``drag`` of ``tip_kinetics``. The solute drag matters: see
+        the numbers at the top of this module. ``free=True`` is not validated.
 
     Returns
     -------
@@ -830,8 +829,8 @@ def _tip_radius(V, G, alloy, interface, free):
 _NI_NB = DiluteAlloy.from_liquidus(
     "Ni-5Nb",
     # Table 1 of [3], and Table 4 of [4]. The trapping speed was fitted in [3] to simulations
-    # of cells in three dimensions and is also used in [4]. It is the highest of three: [3] also
-    # has 0.32 m/s from cells in two dimensions and 0.23 m/s from a planar front
+    # of cells in three dimensions and is also used in [4]. See the top of this module for
+    # the two lower values in [3]
     [Solute("Nb", 5.0, k=0.48, slope=-10.5, diffusivity=3.0e-9, trapping_speed=0.62)],
     liquidus=1609.0,  # of Inconel 718, Table 2 of [4]. For Ni-5Nb, [3] has 1637 K
     gibbs_thomson=3.65e-7,  # Table 1 of [3], and Table 4 of [4]
@@ -864,7 +863,6 @@ _NI_MO_AL = DiluteAlloy(
 
 #: Two alloys with data from the references at the top of this module: "Ni-5Nb", a stand-in for
 #: Inconel 718, and "Ni-22.2Mo-2.8Al". The undercooling of the first doesn't depend on its liquidus.
-#: Its trapping speed of 0.62 m/s is the highest of three values in [3]: 0.62 m/s from simulated
-#: cells in three dimensions, 0.32 m/s in two, and 0.23 m/s for a planar front. At 2e6 K/m, its
-#: law ends at 0.263, 0.182, and 0.149 m/s with them.
+#: Its trapping speed is the highest of three values in [3], and the end of its law depends on the
+#: choice: see the numbers at the top of this module.
 ALLOYS = {alloy.name: alloy for alloy in (_NI_NB, _NI_MO_AL)}

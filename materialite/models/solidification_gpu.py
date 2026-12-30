@@ -299,7 +299,8 @@ extern "C" __global__ void capture(
             }
             // A grain that trails does not take a point by the side of an envelope
             // while a grain whose tips are further ahead lies next to that point.
-            // A corner of an envelope of no size counts as its side
+            // A corner without a sign, on an axis perpendicular to the liquidus
+            // slope, counts as the side of the envelope
             bool by_side = false;
             for (int r = first; r < num; r++) by_side |= entered[r] == 0;
             if (by_side && slow != 0) {

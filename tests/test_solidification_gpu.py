@@ -199,9 +199,9 @@ def test_gpu_gives_every_number_of_the_cpu(case):
 
 
 @needs_gpu
-def test_corner_of_an_envelope_of_no_size_is_held_back_as_on_the_cpu():
-    # A melt whose liquidus slope is far below the median one, so that a point that
-    # has just started, whose envelope has no size, reaches a neighbor by a corner
+def test_corner_without_a_sign_is_held_back_as_on_the_cpu():
+    # A corner on a crystal axis that is perpendicular to the liquidus slope has
+    # no sign, and counts as the side of its envelope, which can be held back
     case = stored("zero_corner")
 
     on_cpu = grow_grains(**case)

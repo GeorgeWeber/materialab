@@ -54,9 +54,15 @@ class RosenthalTemperature:
         Fraction of the laser power that heats the material.
     initial_temperature : float, default 300.0
         Temperature far from the laser, in K.
+    use_gpu : bool, default False
+        Whether to calculate the temperatures on a GPU, which needs CuPy. They are
+        given as NumPy arrays either way.
 
     Notes
     -----
+    On a GPU the temperatures differ from those of the CPU in the last digits, by
+    less than 1 part in 10^12, since its exponential rounds differently.
+
     ``RosenthalSolidificationModel`` shortens distances along z by its
     ``z_scale_factor`` (0.6 unless set) and caps the temperature at the melt
     temperature. This source does neither, so the two give different melt pools from
@@ -76,6 +82,7 @@ class RosenthalTemperature:
         diffusivity=5.0e-6,
         absorptivity=0.5,
         initial_temperature=300.0,
+        use_gpu=False,
     ):
         self.laser_path = laser_path
         self.time_step = time_step
@@ -83,6 +90,7 @@ class RosenthalTemperature:
         self.diffusivity = diffusivity
         self.absorptivity = absorptivity
         self.initial_temperature = initial_temperature
+        self.use_gpu = use_gpu
 
     def get_temperatures(self, material):
         """
@@ -93,7 +101,9 @@ class RosenthalTemperature:
         end of the one scan and the start of the next if that starts at the same time.
         """
         path = self.laser_path
+        xp = _get_array_module(self.use_gpu)
         points = material.extract(["x", "y", "z"]).astype(float)
+        device_points = xp.asarray(points)
         tolerance = 1.0e-6 * np.min(material.spacing)
         for scan in range(path.n_scans):
             start, end = path.start_times[scan], path.end_times[scan]
@@ -105,29 +115,42 @@ class RosenthalTemperature:
             num_steps = int(np.ceil((end - start) / self.time_step - 1.0e-9))
             times = start + np.arange(num_steps) * self.time_step
             for time in [*times, end]:
-                yield time, self._get_temperature(points, scan, time, tolerance)
+                temperature = self._get_temperature(
+                    device_points, scan, time, tolerance
+                )
+                yield time, temperature.get() if self.use_gpu else temperature
             if is_last or path.start_times[scan + 1] > end:
                 yield end, off
 
     def _get_temperature(self, points, scan, time, tolerance):
+        xp = _get_array_module(self.use_gpu)
         path = self.laser_path
         start, end = path.start_positions[scan], path.end_positions[scan]
         duration = path.end_times[scan] - path.start_times[scan]
         part = (time - path.start_times[scan]) / duration
         speed = np.linalg.norm(end - start) / duration
-        offset = points - (start + part * (end - start))
-        ahead = offset @ ((end - start) / np.linalg.norm(end - start))
-        # A point exactly under the laser would be infinitely hot
-        distance = np.maximum(np.linalg.norm(offset, axis=1), 1.0e-12)
+        offset = points - xp.asarray(start + part * (end - start))
+        ahead = offset @ xp.asarray((end - start) / np.linalg.norm(end - start))
+        distance = xp.maximum(xp.linalg.norm(offset, axis=1), 1.0e-12)
         rise = (
             self.absorptivity
             * path.powers[scan]
             / (2 * np.pi * self.conductivity * distance)
-            * np.exp(-speed * (ahead + distance) / (2 * self.diffusivity))
+            * xp.exp(-speed * (ahead + distance) / (2 * self.diffusivity))
         )
         temperature = self.initial_temperature + rise
         temperature[offset[:, 2] > tolerance] = np.nan
         return temperature
+
+
+def _get_array_module(use_gpu):
+    if not use_gpu:
+        return np
+    try:
+        import cupy
+    except ImportError as error:
+        raise ImportError("use_gpu=True needs CuPy and a GPU.") from error
+    return cupy
 
 
 class FieldTemperature:
@@ -247,7 +270,7 @@ class SolidificationConditions(Model):
         num_frozen = np.zeros(num_points, dtype=np.int64)
         melt_count = np.zeros(num_points, dtype=np.int64)
         liquid = np.zeros(num_points, dtype=bool)
-        old_time, old, old_gradient = None, None, None
+        old_time, old = None, None
 
         for new_time, new in self.source.get_temperatures(material):
             new = np.asarray(new, dtype=float)
@@ -257,7 +280,6 @@ class SolidificationConditions(Model):
                 )
             if old_time is not None and new_time < old_time:
                 raise ValueError("The times of the source must not decrease.")
-            new_gradient = None
             is_liquid = new >= liquidus
             melt_count[~liquid & is_liquid] += 1
             freezing = np.nonzero(liquid & ~is_liquid)[0]
@@ -278,15 +300,15 @@ class SolidificationConditions(Model):
 
             if len(freezing):
                 duration = new_time - old_time
-                if old_gradient is None:
-                    old_gradient = _get_gradient(material, old)
-                new_gradient = _get_gradient(material, new)
+                # Only at the points that freeze, which are few among all points
+                old_gradient = _get_gradient(material, old, freezing)
+                new_gradient = _get_gradient(material, new, freezing)
                 drop = old[freezing] - new[freezing]
                 # Part of the step that passed before the point reached the liquidus
                 part = (old[freezing] - liquidus) / drop
                 rate = drop / duration
-                gradient = old_gradient[freezing] + part[:, np.newaxis] * (
-                    new_gradient[freezing] - old_gradient[freezing]
+                gradient = old_gradient + part[:, np.newaxis] * (
+                    new_gradient - old_gradient
                 )
                 liquidus_time[freezing, event] = old_time + part * duration
                 cooling_rate[freezing, event] = rate
@@ -294,7 +316,7 @@ class SolidificationConditions(Model):
                 with np.errstate(divide="ignore", invalid="ignore"):
                     front_speed[freezing] = rate / np.linalg.norm(gradient, axis=1)
 
-            old_time, old, old_gradient = new_time, new, new_gradient
+            old_time, old = new_time, new
 
         if old_time is None:
             raise ValueError("The source gave no temperatures.")
@@ -309,26 +331,33 @@ class SolidificationConditions(Model):
         )
 
 
-def _get_gradient(material, temperature):
+def _get_gradient(material, temperature, points):
+    """Gradient of the temperature at the given points, by number."""
     dimensions = np.asarray(material.dimensions).astype(int)
     grid = temperature.reshape(dimensions)
-    gradient = np.zeros((*dimensions, 3))
+    ids = np.unravel_index(points, dimensions)
+    gradient = np.zeros((len(points), 3))
     for axis in range(3):
-        values = np.moveaxis(grid, axis, 0)
-        slope = _get_slope(values, material.spacing[axis])
-        gradient[..., axis] = np.moveaxis(slope, 0, axis)
-    return gradient.reshape(-1, 3)
+
+        def get_values(step):
+            # NaN past the ends, as for a point that is not there
+            along = ids[axis] + step
+            inside = (along >= 0) & (along < dimensions[axis])
+            beside = list(ids)
+            beside[axis] = np.where(inside, along, 0)
+            return np.where(inside, grid[tuple(beside)], np.nan)
+
+        values = [get_values(step) for step in (-2, -1, 0, 1, 2)]
+        gradient[:, axis] = _get_slope(*values, material.spacing[axis])
+    return gradient
 
 
-def _get_slope(values, spacing):
+def _get_slope(before2, before, here, after, after2, spacing):
     """
-    Slope along the first axis. Central where both neighbors are there, and one-sided
-    where one is missing: at the ends, and next to NaN.
+    Slope from a value, the two before it and the two after it. Central where both
+    neighbors are there, and one-sided where one is missing: at the ends, and next to
+    NaN.
     """
-    missing = np.full((2, *values.shape[1:]), np.nan)
-    padded = np.concatenate([missing, values, missing])
-    here, after, after2 = padded[2:-2], padded[3:-1], padded[4:]
-    before, before2 = padded[1:-3], padded[:-4]
     has_after, has_after2 = np.isfinite(after), np.isfinite(after2)
     has_before, has_before2 = np.isfinite(before), np.isfinite(before2)
     with np.errstate(invalid="ignore"):

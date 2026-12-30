@@ -1050,7 +1050,7 @@ class LaserBeam:
             plt.show()
 
         elif direction == "y":
-            y = np.linspace(-self.beam_x_radius * 3, self.beam_y_radius * 3, 200)
+            y = np.linspace(-self.beam_y_radius * 3, self.beam_y_radius * 3, 200)
             p = np.exp(-2 * ((y - 0) ** 2) / self.beam_y_radius**2)
             plt.plot(y * 1e6, p)
             plt.xlabel("Y-Position (µm)")

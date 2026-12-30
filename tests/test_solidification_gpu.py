@@ -196,6 +196,20 @@ def test_hot_swap_takes_a_model_on_the_gpu():
 
 
 @needs_gpu
+def test_law_that_decreases_is_refused_with_the_words_of_the_cpu():
+    def law(undercooling):
+        undercooling = np.asarray(undercooling)
+        return np.where(undercooling > 3.0, 0.0, tip_speed(undercooling))
+
+    case = {**pool(), "tip_speed": law}
+    with pytest.raises(ValueError, match="must not decrease") as on_cpu:
+        grow_grains(**case)
+    with pytest.raises(ValueError, match="must not decrease") as on_device:
+        grow_grains(**case, use_gpu=True)
+    assert str(on_device.value) == str(on_cpu.value)
+
+
+@needs_gpu
 def test_small_front_gets_the_hint_that_the_cpu_is_faster():
     with pytest.warns(UserWarning, match="the CPU is likely faster"):
         grow_grains(**pool(), use_gpu=True)

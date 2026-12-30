@@ -605,6 +605,7 @@ def _grow_front(
     step = stride = np.inf
     next_liquidus = np.inf
     num_started = num_steps = sum_of_fronts = 0
+    highest = cpu._HighestSpeed()
     while True:
         # As the loop of grow_grains, step by step
         end = int(np.searchsorted(start_times, time + soon, side="right"))
@@ -684,7 +685,9 @@ def _grow_front(
             if last:
                 waiting_largest = kernels["largest"](waiting_rates, waiting_times, time)
                 largest = max(largest, float(waiting_largest))
-            return np.max(trial_speed(np.array([largest])))
+            speed = np.max(trial_speed(np.array([largest])))
+            highest.check(largest, speed)
+            return speed
 
         any_waiting = True
         if num_growing == 0:
@@ -708,15 +711,21 @@ def _grow_front(
             if num_growing == 0 and next_liquidus > time:
                 step = min(step, next_liquidus - time)
             if num_growing:
-                # The growth law on the CPU, so that it gives the numbers of the
-                # CPU code. Rows of envelopes that do not grow are left out below
-                rates, times = cp.asnumpy(growing_rates), cp.asnumpy(corner_times)
-                speed = 0.5 * (
-                    tip_speed(np.maximum(rates * (time - times), 0.0))
-                    + tip_speed(np.maximum(rates * (time + step - times), 0.0))
+                # The growth law on the CPU, for the envelopes that grow, so that
+                # it gives the numbers of the CPU code
+                rows = cp.asnumpy(grows[:num_front]) != 0
+                rates = cp.asnumpy(growing_rates)[rows]
+                times = cp.asnumpy(corner_times)[rows]
+                speed_before = tip_speed(np.maximum(rates * (time - times), 0.0))
+                undercoolings = np.maximum(rates * (time + step - times), 0.0)
+                speed_after = tip_speed(undercoolings)
+                speed = 0.5 * (speed_before + speed_after)
+                highest.check(
+                    undercoolings[np.argmax(speed_after)], np.max(speed_after)
                 )
-                growth = cp.asarray(speed * step)
-                run("grow", count, front, count, grows, growth, sizes)
+                growth = np.zeros(num_front)
+                growth[rows] = speed * step
+                run("grow", count, front, count, grows, cp.asarray(growth), sizes)
             time = time + step
 
         token += 1

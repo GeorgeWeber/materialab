@@ -33,7 +33,9 @@ class Rule:
 
     Write ``advance``. A rule that needs short steps also writes ``longest_step``. A
     rule may keep what it likes between steps, on any grid of its own: the driver only
-    looks at ``state.grain``.
+    looks at ``state.grain``. Of the arrays of a ``Step`` it must keep copies, such as
+    ``step.temperature.copy()``, and not the arrays themselves: the driver writes the
+    temperatures of later steps over them, without an error.
     """
 
     needs_orientations = False

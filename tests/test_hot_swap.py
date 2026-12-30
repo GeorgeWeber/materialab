@@ -577,6 +577,32 @@ def test_a_point_that_appears_has_its_temperature_in_every_piece_of_the_step():
             np.testing.assert_allclose(temperature[:3], expected, rtol=1e-12)
 
 
+@pytest.mark.parametrize("longest", [np.inf, 0.3])
+def test_a_rule_must_copy_the_temperatures_that_it_keeps(longest):
+    class Keep(Rule):
+        def start(self, state):
+            self.copies, self.arrays, self.expected = [], [], []
+
+        def longest_step(self, state, step):
+            return longest
+
+        def advance(self, state, step):
+            self.copies.append(step.temperature.copy())
+            self.arrays.append(step.temperature)
+            self.expected.append(1000.0 + 100.0 * step.end)
+
+    keep = Keep()
+    source = recorded([0, 1, 2, 3, 4], *(1000.0 + 100.0 * k for k in range(5)))
+    HotSwap(source, LIQUIDUS, coarsening=keep)(grains([3, 3, 3], 2))
+    assert len(keep.expected) == (4 if longest == np.inf else 16)
+    for copy, expected in zip(keep.copies, keep.expected):
+        np.testing.assert_allclose(copy[np.isfinite(copy)], expected, rtol=1e-12)
+    # The driver goes on writing in few arrays, so those of early steps have changed
+    assert len({id(array) for array in keep.arrays}) <= 4
+    first = keep.arrays[0]
+    assert not np.any(np.isclose(first[np.isfinite(first)], keep.expected[0]))
+
+
 @pytest.mark.parametrize("share", [0.0, 0.05, 1.0])
 def test_compiled_looks_at_every_point_find_what_numpy_finds(share):
     rng = np.random.default_rng(0)

@@ -12,6 +12,8 @@
 """The cellular automaton of ``SolidificationModel`` as a rule of Hot Swap."""
 
 import copy
+import re
+import warnings
 
 import numpy as np
 from materialite.hot_swap.driver import LIQUID, RIM, Rule, to_host
@@ -45,7 +47,7 @@ class AutomatonSolidification(Rule):
     - A growth can end later than the time at which it is run, so a ``capture_time`` can
       be later than the last time of the source.
     - The model runs on the CPU, also with ``device="gpu"``. The melt is then copied
-      each time that it runs.
+      each time that it runs. Of its warnings, only the first of each kind is shown.
     - Where a powder point, with a ``solid`` of 0, gets hot, it stays powder. No part of
       Hot Swap melts it. ``SolidificationConditions`` does, and sets ``solid`` to 1.
     - Boundaries depend on the grid, and nucleation has limits of its own: see
@@ -85,6 +87,7 @@ class AutomatonSolidification(Rule):
         self._liquidus_time = xp.full(len(state.grain), np.nan)
         self._cooling_rate = xp.full(len(state.grain), np.nan)
         self._has_new = False
+        self._warned = set()
 
     def advance(self, state, step):
         xp, liquidus = state.xp, state.liquidus_temperature
@@ -160,7 +163,15 @@ class AutomatonSolidification(Rule):
         model.grain_label, model.orientation_label = "grain", "orientation"
         if model.site_density > 0:
             model.seed = int(state.rng.integers(2**32))
-        new = model(material)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            new = model(material)
+        # Each run of the model may say the same with other numbers. Once is enough
+        for warning in caught:
+            kind = re.sub(r"\d[\d.e+-]*", "", str(warning.message))
+            if kind not in self._warned:
+                self._warned.add(kind)
+                warnings.warn(warning.message, warning.category, stacklevel=2)
 
         grown = np.asarray(new.extract("grain"))
         capture_time = np.asarray(new.extract("capture_time"))

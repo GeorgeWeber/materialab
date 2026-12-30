@@ -208,8 +208,8 @@ class SolidificationModel(Model):
     decides, which favors no direction of the grid. Times within that in which the
     liquidus passes a millionth of the spacing count as one time. So the grains do
     not hang on the last digits of the conditions: with conditions changed by 1
-    part in 10^12 or in 10^10, as by another machine or a GPU, every point got the
-    same grain in the cases tried. That is measured, not proved: a point whose
+    part in 10^12 or in 10^10, as by another machine or a GPU, every point got
+    the same grain in the cases tried with one track or one front. That is measured, not proved: a point whose
     envelopes differ by just that millionth can still go either way. The number
     is made from the places of the two points on the grid, counted from the origin
     of the Material, so a block cut out of a Material with the melt and a layer of
@@ -218,15 +218,18 @@ class SolidificationModel(Model):
     from one point to the next counts as having no thermal gradient.
 
     The limits that are known. The margins are a millionth of the spacing and of
-    the time in which the liquidus crosses a point, so they cover changes of 1
-    part in 10^10 only while the times are no more than some thousand times that
-    crossing time: in a test with three tracks 0.03 s apart, at 0.5 m/s on a 5 um
-    grid, such changes moved 2 to 5 % of the melted points, and none with the
-    tracks 0.2 ms apart. Times counted from long before the melt lose the digits
-    that tell neighbors apart: all times later by 1000 s moved 2 % of those
-    points, and none later by 10 s. With nucleation, a block has other sites than the
-    whole Material. An origin that is not a whole number of spacings is rounded
-    to the nearest, a half upward.
+    the time in which the liquidus crosses a point, and the noise of another
+    machine is relative to the time itself, so it counts for more the later the
+    times are. Changes of up to 1 part in 10^13 moved no point in any case tried.
+    From about 1 part in 10^12, runs with several tracks can change: with three
+    tracks at 0.5 m/s on a 5 um grid, changes of 1 part in 10^12 moved up to 5 %
+    of the melted points with the tracks 0.03 s apart, and changes of 1 part in
+    10^10 moved up to 6 % with them 0.2 ms apart, and none in other cases of the
+    same kind. Times counted from long before the melt lose the digits that tell
+    neighbors apart: all times later by 1000 s moved 2 % of the points of one such
+    case, and none later by 10 s. With nucleation, a block has other sites than
+    the whole Material. An origin that is not a whole number of spacings is
+    rounded to the nearest, a half upward.
 
     If the Material has the field ``melt_count`` of ``SolidificationConditions``, the
     model warns of points that were melted without known conditions of freezing,

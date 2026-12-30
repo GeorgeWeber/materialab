@@ -370,12 +370,14 @@ def _do_flips_from_luck(
     support = np.zeros(len(spin_field), dtype=np.int64)
     energy = 0
     for point in range(len(spin_field)):
-        num_neighbors = _find_neighbors(point, dimensions, offsets, neighbors)
+        num_neighbors, num_outside = _find_neighbors(
+            point, dimensions, offsets, neighbors
+        )
         for neighbor in neighbors[:num_neighbors]:
             is_same = spin_field[neighbor] == spin_field[point]
             support[point] += 1 if is_same else -1
             energy += not is_same
-        support[point] -= is_box * (len(offsets) - num_neighbors)
+        support[point] -= is_box * num_outside
     max_support = 1500 * kbTs  # above it, the chance exp(-0.5 * support / kbTs) is 0
 
     successful_flip_attempts = 0
@@ -404,7 +406,10 @@ def _do_flips_from_luck(
 
             now, point, roll = heappop(turns)
             has_turn[point] = False
-            num_neighbors = _find_neighbors(point, dimensions, offsets, neighbors)
+            num_neighbors, num_outside = _find_neighbors(
+                point, dimensions, offsets, neighbors
+            )
+            num_outside *= is_box
             neighbors[num_neighbors] = point
             changed_points = neighbors[num_neighbors : num_neighbors + 1]
             probability_check = reroll(luck[point], roll + 1)
@@ -412,7 +417,6 @@ def _do_flips_from_luck(
                 continue
 
             spin, choice = spin_field[point], reroll(luck[point], roll + 2)
-            num_outside = is_box * (len(offsets) - num_neighbors)
             if max_spin is not None:
                 test_spin = int(choice * max_spin)
             elif num_outside > 0:
@@ -476,11 +480,12 @@ def _get_offsets(neighborhood_distance):
 
 @jit(nopython=True)
 def _find_neighbors(point, dimensions, offsets, neighbors):
-    # Fill in the neighbors in order of their number, and return how many there are
+    # Fill in the neighbors in order of their number. Return how many there are, and how
+    # many are outside the material
     num_x, num_y, num_z = dimensions
     point_x, point_yz = divmod(point, num_y * num_z)
     point_y, point_z = divmod(point_yz, num_z)
-    num_neighbors = 0
+    num_neighbors, num_outside = 0, 0
     for n in range(len(offsets)):
         x = point_x + offsets[n, 0]
         y = point_y + offsets[n, 1]
@@ -488,4 +493,6 @@ def _find_neighbors(point, dimensions, offsets, neighbors):
         if 0 <= x < num_x and 0 <= y < num_y and 0 <= z < num_z:
             neighbors[num_neighbors] = (x * num_y + y) * num_z + z
             num_neighbors += 1
-    return num_neighbors
+        else:
+            num_outside += 1
+    return num_neighbors, num_outside

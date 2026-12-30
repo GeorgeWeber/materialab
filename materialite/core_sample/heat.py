@@ -26,7 +26,7 @@ rises above the initial temperature.
 """
 
 import numpy as np
-from numba import njit, prange
+from numba import get_num_threads, njit, prange
 from scipy.ndimage import distance_transform_edt
 
 
@@ -94,6 +94,7 @@ class Patch:
         self.rise = np.zeros(solid.shape, dtype=np.float32)
         # The bottom of the base plate, if the patch gets that far
         self.is_held = self.corner[2] == 0
+        self._faces = _find_faces(self.solid, np.float32)
         self._factors = {}
 
         # What each point gets of the heat that goes into its column
@@ -114,63 +115,79 @@ class Patch:
 
     def spread(self, start, duration):
         """Let the heat flow for a short time from a start, with the laser on its way."""
-        part, added = self._get_added(start, start + duration)
-        # Half of the new heat before the flow and half after it
-        self.rise[part] += added
-        if duration not in self._factors:
+        self.follow(start, duration, 1, np.zeros((0, 3), dtype=np.int64))
+
+    def follow(self, start, duration, number, ids):
+        """
+        Let the heat flow for a time in a number of equal steps, with the laser on its
+        way.
+
+        Returns what ``sample`` gives for the points before the first step and after each
+        one: the times are the first axis. It runs on one thread, and lets others run.
+        """
+        step = duration / number
+        if step not in self._factors:
             widths = [np.full(n, d) for n, d in zip(self.rise.shape, self.spacing)]
-            self._factors[duration] = _factorize_all(
-                self.solid,
-                widths,
-                self.diffusivity * duration,
-                self.is_held,
-                np.float32,
+            self._factors[step] = _factorize_all(
+                self._faces, widths, self.diffusivity * step, self.is_held, 1
             )
-        _flow_all(self.rise, self._factors[duration])
-        self.rise[part] += added
+        spots = self._get_spots(start + np.arange(number) * duration / number, step)
+        values = np.empty((number + 1, len(ids), 4))
+        _follow_patch(
+            values, self.rise, self.solid, self.spacing, self._find_middles(ids),
+            self._factors[step], spots, self._mirror, self._share, self._lowest,
+        )  # fmt: skip
+        return values
 
-    def _get_added(self, start, stop):
-        """Half of the rise from the laser between two times, and where it is."""
+    def finish(self):
+        """Let go of what is only needed as long as heat flows."""
+        self._factors, self._faces = {}, None
+
+    def _get_spots(self, starts, step):
+        """
+        The heat of the laser in each step, as spots that stand still. The number of the
+        first spot of each step, and for each spot its heat, its lowest corner in the
+        layer with margins, and its weights along x and y.
+        """
         scans = self.scans
-        begin, end = np.maximum(scans[:, 0], start), np.minimum(scans[:, 1], stop)
-        columns = np.zeros(self.solid.shape[:2], dtype=np.float32)
-        for n in np.flatnonzero(end > begin):
-            # Moved by less than half a width, the laser is as good as in the middle
-            length = np.linalg.norm(scans[n, 4:6]) * (end[n] - begin[n])
-            count = int(np.ceil(length / (0.5 * self.widths[0]) + 1e-9))
-            count = max(count, 1)
-            heat = scans[n, 6] * (end[n] - begin[n]) * self.strength / count
-            for part in (np.arange(count) + 0.5) / count:
-                time = begin[n] + part * (end[n] - begin[n])
-                place = scans[n, 2:4] + scans[n, 4:6] * (time - scans[n, 0])
-                self._add_spot(columns, place, heat / 2)
-        x, y = [np.flatnonzero(columns.any(axis=axis)) for axis in (1, 0)]
-        if not len(x):
-            return np.s_[:0], 0.0
-        part = np.s_[x[0] : x[-1] + 1, y[0] : y[-1] + 1, self._lowest :]
-        return part, columns[part[:2]][:, :, None] * self._share[part]
-
-    def _add_spot(self, columns, place, heat):
-        parts, weights = [], []
+        begin = np.maximum(scans[:, 0], starts[:, None])
+        end = np.minimum(scans[:, 1], (starts + step)[:, None])
+        steps, rows = np.nonzero(end > begin)
+        begin, duration = begin[steps, rows], (end - begin)[steps, rows]
+        # Moved by less than half a width, the laser is as good as in the middle
+        length = np.linalg.norm(scans[rows, 4:6], axis=1) * duration
+        count = np.ceil(length / (0.5 * self.widths[0]) + 1e-9).astype(int)
+        count = np.maximum(count, 1)
+        heat = scans[rows, 6] * duration * self.strength / count
+        first = np.searchsorted(np.repeat(steps, count), np.arange(len(starts) + 1))
+        # From here on one row for each spot
+        number = np.arange(count.sum()) - np.repeat(np.cumsum(count) - count, count)
+        begin, duration, rows, heat, count = [
+            np.repeat(values, count) for values in (begin, duration, rows, heat, count)
+        ]
+        time = begin + (number + 0.5) / count * duration
+        places = scans[rows, 2:4] + scans[rows, 4:6] * (time - scans[rows, 0])[:, None]
+        corners, weights = [], []
         for axis in range(2):
-            d, margin = self.spacing[axis], self._margin[axis]
-            first = self.centers[axis][0] - margin * d
-            middle = int(np.rint((place[axis] - first) / d))
+            d, place = self.spacing[axis], places[:, axis]
+            low = self.centers[axis][0] - self._margin[axis] * d
             size = self._size[axis]
-            part = slice(max(middle - size, 0), middle + size + 1)
-            number = self._mirror.shape[1 + axis]
-            centers = first + np.arange(number)[part] * d
-            weight = np.exp(-0.5 * ((centers - place[axis]) / self.widths[0]) ** 2)
-            parts.append(part)
-            weights.append(weight / weight.sum())
-        x, y = self._mirror[(slice(None), *parts)]
-        np.add.at(columns, (x, y), heat * np.outer(*weights))
+            corner = np.rint((place - low) / d).astype(int) - size
+            centers = low + (corner[:, None] + np.arange(2 * size + 1)) * d
+            weight = np.exp(-0.5 * ((centers - place[:, None]) / self.widths[0]) ** 2)
+            corners.append(corner)
+            weights.append(weight / weight.sum(axis=1, keepdims=True))
+        # Half of the new heat goes in before the flow and half after it
+        return first, heat / 2, *corners, *weights
+
+    def _find_middles(self, ids):
+        """The points here in the middle of points of the part."""
+        return (ids - self.corner) * self.parts + self.parts // 2
 
     def sample(self, ids):
         """Rise and its gradient in the middle of points of the part that are in the
         window: four numbers for each."""
-        ids = (ids - self.corner) * self.parts + self.parts // 2
-        return _sample(self.rise, self.solid, self.spacing, ids)
+        return _sample(self.rise, self.solid, self.spacing, self._find_middles(ids))
 
     def give_to(self, grid):
         """
@@ -238,42 +255,48 @@ class HeatGrid:
         self.solid[:, :, : len(z)] = True
         a, b, c = self.offset
         self.solid[a : a + nx, b : b + ny, c:] = solid
-        self.rise = np.zeros(self.shape)
+        #: Rise of the temperature, up to the highest layer that is there
+        self.rise = np.zeros((*self.shape[:2], c))
         self.volumes = np.einsum("i,j,k->ijk", *self.widths)
         #: Centers of the points, from the lowest corner of the part
         self.centers = [np.cumsum(w) - w / 2 for w in self.widths]
         for centers, widths, number in zip(self.centers, self.widths, self.offset):
             centers -= np.sum(widths[:number])
-        self.top = c
-        self._factors = {}
+        self.add_layers(0)
 
     def add_layers(self, number):
         """Have metal in the lowest ``number`` layers of the part."""
-        self.top = self.offset[2] + number
-        self._factors = {}
+        rise, self.top = self.rise, self.offset[2] + number
+        self.rise = np.zeros((*self.shape[:2], self.top))
+        self.rise[:, :, : rise.shape[2]] = rise
+        self._present = np.ascontiguousarray(self.solid[:, :, : self.top])
+        self._faces = _find_faces(self._present, float)
+        self._factors, self._work = {}, np.empty((0, 0))
 
     @property
     def heat(self):
         """Heat in the metal over its heat capacity per volume, in K m^3."""
-        present = self.solid[:, :, : self.top]
-        return np.sum((self.rise * self.volumes)[:, :, : self.top][present])
+        return np.sum((self.rise * self.volumes[:, :, : self.top])[self._present])
 
     def sample(self, ids):
         """Rise and its gradient at points of the part: four numbers for each."""
-        solid = self.solid[:, :, : self.top]
-        return _sample(self.rise, solid, self.spacing, ids)
+        return _sample(self.rise, self._present, self.spacing, ids)
 
     def spread(self, duration):
         """Let the heat flow for a time."""
-        solid = self.solid[:, :, : self.top]
-        rise = self.rise[:, :, : self.top]
         if duration not in self._factors:
-            if len(self._factors) > 2:
-                self._factors = {}
+            # Into the memory of the oldest: new memory takes longer than the factors
+            old = None
+            if len(self._factors) > 1:
+                old = self._factors.pop(next(iter(self._factors)))
             self._factors[duration] = _factorize_all(
-                solid, self.widths, self.diffusivity * duration, True
-            )
-        _flow_all(rise, self._factors[duration])
+                self._faces, self.widths, self.diffusivity * duration, True,
+                get_num_threads(), old,
+            )  # fmt: skip
+        *numbers, size = _divide(self.rise.shape, get_num_threads())
+        if self._work.shape != (max(numbers), size):
+            self._work = np.empty((max(numbers), size))
+        _flow(self.rise, *self._factors[duration], *numbers, self._work)
 
 
 def _stretch(spacing, length, even):
@@ -305,23 +328,40 @@ def _find_mirror_images(metal):
     return np.where(metal[tuple(images)], images, nearest)
 
 
-def _factorize_all(solid, widths, amount, is_held, kind=float):
+def _find_faces(solid, kind):
+    """For each axis, with that axis first: where there is metal, and whether heat passes
+    the face below each point (1 or 0)."""
+    faces = []
+    for order in _ORDERS:
+        metal = np.ascontiguousarray(np.transpose(solid, order))
+        is_open = np.zeros((len(metal) + 1, *metal.shape[1:]), dtype=kind)
+        is_open[1:-1] = metal[1:] & metal[:-1]
+        faces.append((metal, is_open))
+    return faces
+
+
+# The axes of the grid with that of the flow first
+_ORDERS = [(0, 1, 2), (1, 0, 2), (2, 0, 1)]
+
+
+def _factorize_all(faces, widths, amount, is_held, threads, old=None):
     """The factors of a time step, half of it along x and y before z and half after, so
-    that the order of the axes evens out within the step."""
-    return [
+    that the order of the axes evens out within the step. They take the place of old ones,
+    if there are any."""
+    return tuple(
         _factorize(
-            solid, axis, widths[axis], part * amount, is_held and axis == 2, kind
-        )
+            *faces[axis],
+            widths[axis],
+            part * amount,
+            is_held and axis == 2,
+            threads,
+            old and old[axis][-2:],
+        )  # fmt: skip
         for axis, part in enumerate((0.5, 0.5, 1.0))
-    ]
+    )
 
 
-def _flow_all(rise, factors):
-    for axis in (0, 1, 2, 1, 0):
-        _flow(rise, axis, *factors[axis])
-
-
-def _factorize(solid, axis, widths, amount, is_held, kind):
+def _factorize(metal, is_open, widths, amount, is_held, threads, old):
     """
     Everything about one time step along an axis that does not depend on the
     temperatures. For the face below each point: the flow for a difference of 1 K, and
@@ -329,121 +369,189 @@ def _factorize(solid, axis, widths, amount, is_held, kind):
     flow for 1 K. For each point, with the axis first: whether heat passes the face below
     it, and the two numbers of the elimination in ``_flow``.
     """
-    n = solid.shape[axis]
+    n, kind = len(metal), is_open.dtype.type
     widths = widths[:n]
     # The bottom of the base plate is held at a rise of zero
     base = amount * 2 / widths[0] if is_held else 0.0
     flow, beside = np.zeros((2, n + 1))
     flow[1:-1] = amount * 2 / (widths[1:] + widths[:-1])
     beside[1:-1] = np.minimum(widths[1:], widths[:-1]) / 12 - flow[1:-1] / 2
-    metal = np.ascontiguousarray(np.transpose(solid, _ORDERS[axis]))
-    is_open = np.zeros((n + 1, *metal.shape[1:]), dtype=kind)
-    is_open[1:-1] = metal[1:] & metal[:-1]
-    upper, pivot = _eliminate(metal, is_open, widths, beside, base)
-    return (
-        flow.astype(kind),
-        beside.astype(kind),
-        kind(base),
-        is_open,
-        upper.astype(kind),
-        pivot.astype(kind),
-    )
-
-
-# The axes of the grid with that of the flow first
-_ORDERS = [(0, 1, 2), (1, 0, 2), (2, 0, 1)]
+    upper, pivot = old or np.empty((2, *metal.shape), dtype=kind)
+    rest = metal, is_open, widths, beside, base, upper, pivot
+    if threads > 1:
+        _eliminate_side_by_side(*rest, threads)
+    else:
+        _eliminate(*rest, 0, metal.shape[1])
+    return flow.astype(kind), beside.astype(kind), kind(base), is_open, upper, pivot
 
 
 @njit(cache=True, parallel=True)
-def _eliminate(metal, is_open, widths, beside, base):
-    n, rows, columns = metal.shape
-    upper = np.zeros(metal.shape)
-    pivot = np.zeros(metal.shape)
-    for j in prange(rows):
-        for k in range(columns):
-            before = 0.0  # what the point below hands on
-            for i in range(n):
-                if not metal[i, j, k]:
-                    before = 0.0
-                    continue
-                low = beside[i] * is_open[i, j, k]
-                high = beside[i + 1] * is_open[i + 1, j, k]
-                middle = widths[i] - low - high - low * before
-                if i == 0:
-                    middle += base / 2
-                pivot[i, j, k] = 1 / middle
-                before = high / middle
-                upper[i, j, k] = before
-    return upper, pivot
+def _eliminate_side_by_side(
+    metal, is_open, widths, beside, base, upper, pivot, threads
+):  # fmt: skip
+    rows = metal.shape[1]
+    for n in prange(threads):
+        first, last = n * rows // threads, (n + 1) * rows // threads
+        _eliminate(metal, is_open, widths, beside, base, upper, pivot, first, last)
 
 
-@njit(cache=True, parallel=True)
-def _flow(rise, axis, flow, beside, base, is_open, upper, pivot):
-    """One time step along an axis: the change of each point solves a chain of
-    equations from one end of the metal to the other."""
-    n, rows, columns = pivot.shape
-    # Chains side by side in memory go through the processor together
-    size = max(512 // columns, 1)
-    for block in prange((rows + size - 1) // size):
-        first, last = block * size, min((block + 1) * size, rows)
-        here = np.empty((n, (last - first) * columns), dtype=rise.dtype)
-        _copy(here, rise, axis, first, last, True)
-        a, b = first * columns, last * columns
-        shape = n, rows * columns
-        _flow_block(
-            here, flow, beside, base, is_open.reshape((n + 1, shape[1])),
-            upper.reshape(shape), pivot.reshape(shape), a, b,
-        )  # fmt: skip
-        _copy(here, rise, axis, first, last, False)
+@njit(cache=True, nogil=True)
+def _eliminate(metal, is_open, widths, beside, base, upper, pivot, first, last):
+    """For some of the rows."""
+    n, _, columns = metal.shape
+    before = np.zeros((last - first, columns))  # what the point below hands on
+    for i in range(n):
+        held = base / 2 if i == 0 else 0.0
+        for j in range(first, last):
+            _eliminate_row(
+                metal[i, j], is_open[i, j], is_open[i + 1, j], widths[i], beside[i],
+                beside[i + 1], held, before[j - first], upper[i, j], pivot[i, j],
+            )  # fmt: skip
 
 
 @njit(cache=True)
-def _copy(here, rise, axis, first, last, is_there):
-    """Copy rows of the grid to a block with the axis of the flow first, or back."""
-    n = len(here)
-    columns = here.shape[1] // (last - first)
-    for j in range(first, last):
-        a = (j - first) * columns
-        if axis == 2:
+def _eliminate_row(
+    metal, is_open, is_open_above, width, beside, beside_above, held, before, upper,
+    pivot,
+):  # fmt: skip
+    for k in range(len(metal)):
+        low = beside * is_open[k]
+        high = beside_above * is_open_above[k]
+        middle = width - low - high - low * before[k] + held
+        # Zero where there is no metal
+        inverse = metal[k] / middle
+        pivot[k] = inverse
+        before[k] = metal[k] * (high / middle)
+        upper[k] = before[k]
+
+
+@njit(cache=True, parallel=True)
+def _flow(rise, x, y, z, number_x, number_y, work):
+    """One time step: along x, y, z, y and x. Along each axis the change of each point
+    solves a chain of equations from one end of the metal to the other. x, y and z
+    are the factors for each. The numbers of blocks are those of ``_divide``, and work is
+    memory with a row for each block."""
+    for n in prange(number_x):
+        _flow_along_x(rise, x, n, number_x, work[n])
+    for n in prange(number_y):
+        _flow_in_planes(rise, y, z, n, number_y, work[n])
+    for n in prange(number_x):
+        _flow_along_x(rise, x, n, number_x, work[n])
+
+
+@njit(cache=True, nogil=True)
+def _flow_on_one_thread(rise, x, y, z, work):
+    number_x, number_y, _ = _divide(rise.shape, 1)
+    for n in range(number_x):
+        _flow_along_x(rise, x, n, number_x, work)
+    for n in range(number_y):
+        _flow_in_planes(rise, y, z, n, number_y, work)
+    for n in range(number_x):
+        _flow_along_x(rise, x, n, number_x, work)
+
+
+@njit(cache=True, nogil=True)
+def _divide(shape, threads):
+    """
+    Into how many blocks to divide the rows along y for the flow along x, and those along
+    x for the flow in planes. Chains side by side in memory go through the processor
+    together, about 500 of them in a block. There are as many blocks for each thread.
+
+    The last number is how much memory a block needs to work in. It is asked for once and
+    not in each step, because threads that ask for memory wait for each other.
+    """
+    nx, ny, nz = shape
+    numbers = []
+    for rows in (ny, nx):
+        number = max(rows * nz // 512, 1)
+        numbers.append(min((number + threads - 1) // threads * threads, rows))
+    rows, planes = ny // numbers[0] + 1, nx // numbers[1] + 1
+    along_x = (nx + 3) * rows * nz
+    in_planes = 2 * planes * ny * nz + (max(ny, nz) + 3) * planes * max(ny, nz)
+    return numbers[0], numbers[1], max(along_x, in_planes)
+
+
+@njit(cache=True, nogil=True)
+def _flow_along_x(rise, factors, block, number, work):
+    rows, columns = rise.shape[1:]
+    a = block * rows // number * columns
+    b = (block + 1) * rows // number * columns
+    # The chains are side by side as they are
+    _flow_block(rise.reshape((len(rise), rows * columns)), a, factors, a, b, work)
+
+
+@njit(cache=True, nogil=True)
+def _flow_in_planes(rise, factors_y, factors_z, block, number, work):
+    """Along y, z and y in some of the planes across x."""
+    nx, ny, nz = rise.shape
+    first, last = block * nx // number, (block + 1) * nx // number
+    planes = last - first
+    size = planes * ny * nz
+    along_y = work[:size].reshape((ny, planes * nz))
+    along_z = work[size : 2 * size].reshape((nz, planes * ny))
+    work = work[2 * size :]
+    for i in range(planes):
+        for j in range(ny):
+            for k in range(nz):
+                along_y[j, i * nz + k] = rise[first + i, j, k]
+    _flow_block(along_y, 0, factors_y, first * nz, last * nz, work)
+    _turn(along_z, along_y, planes)
+    _flow_block(along_z, 0, factors_z, first * ny, last * ny, work)
+    _turn(along_y, along_z, planes)
+    _flow_block(along_y, 0, factors_y, first * nz, last * nz, work)
+    for i in range(planes):
+        for j in range(ny):
+            for k in range(nz):
+                rise[first + i, j, k] = along_y[j, i * nz + k]
+
+
+@njit(cache=True)
+def _turn(new, old, planes):
+    """Swap the two axes in each plane."""
+    rows, columns = len(new), len(old)
+    for i in range(planes):
+        for j in range(rows):
             for k in range(columns):
-                for i in range(n):
-                    if is_there:
-                        here[i, a + k] = rise[j, k, i]
-                    else:
-                        rise[j, k, i] = here[i, a + k]
-        else:
-            for i in range(n):
-                row = rise[i, j] if axis == 0 else rise[j, i]
-                for k in range(columns):
-                    if is_there:
-                        here[i, a + k] = row[k]
-                    else:
-                        row[k] = here[i, a + k]
+                new[j, i * columns + k] = old[k, i * rows + j]
 
 
-@njit(cache=True)
-def _flow_block(here, flow, beside, base, is_open, upper, pivot, a, b):
-    n, columns = here.shape
+@njit(cache=True, nogil=True)
+def _flow_block(here, start, factors, a, b, work):
+    """Solve the chains a to b of the grid, which begin at a column of ``here``."""
+    flow, beside, base = factors[:3]
+    n, columns = len(here), b - a
+    number = factors[4][0].size
+    is_open = factors[3].reshape((n + 1, number))
+    upper, pivot = factors[4].reshape((n, number)), factors[5].reshape((n, number))
+    stop = start + columns
     # Numbers far below this are lost against it. Without that they get so small far from
     # the heat that the processor takes many times longer for them.
     tiny = here.dtype.type(1e-15)
-    change = np.zeros((n + 1, columns), dtype=here.dtype)
-    inward = np.zeros(columns, dtype=here.dtype)
-    outward = np.zeros(columns, dtype=here.dtype)
+    change = work[: (n + 1) * columns].reshape((n + 1, columns))
+    inward = work[(n + 1) * columns : (n + 2) * columns]
+    outward = work[(n + 2) * columns : (n + 3) * columns]
+    change[0] = 0
+    inward[:] = 0
     if base > 0:
-        inward[:] = -base * here[0]
+        inward[:] = -base * here[0, start:stop]
     for i in range(n):
-        above = here[min(i + 1, n - 1)]
-        _get_flow(outward, here[i], above, is_open[i + 1][a:b], flow[i + 1])
+        above = here[min(i + 1, n - 1), start:stop]
+        _get_flow(outward, here[i, start:stop], above, is_open[i + 1, a:b], flow[i + 1])
         _go_up(
-            change[i + 1], change[i], inward, outward, is_open[i][a:b], beside[i],
-            pivot[i][a:b], tiny,
+            change[i + 1], change[i], inward, outward, is_open[i, a:b], beside[i],
+            pivot[i, a:b], tiny,
         )  # fmt: skip
         inward, outward = outward, inward
+    _add(here[n - 1, start:stop], change[n])
     for i in range(n - 2, -1, -1):
-        _go_down(change[i + 1], change[i + 2], upper[i][a:b], tiny)
-    for i in range(n):
-        here[i] += change[i + 1]
+        _go_down(change[i + 1], change[i + 2], upper[i, a:b], tiny)
+        _add(here[i, start:stop], change[i + 1])
+
+
+@njit(cache=True)
+def _add(here, change):
+    for k in range(len(here)):
+        here[k] += change[k]
 
 
 @njit(cache=True)
@@ -465,25 +573,83 @@ def _go_down(new, after, factor, tiny):
         new[k] = (new[k] - factor[k] * after[k] + tiny) - tiny
 
 
+@njit(cache=True, nogil=True)
+def _follow_patch(
+    values, rise, solid, spacing, ids, factors, spots, mirror, share, lowest
+):  # fmt: skip
+    """The steps of ``Patch.follow``."""
+    columns = np.empty(solid.shape[:2], dtype=rise.dtype)
+    work = np.empty(_divide(rise.shape, 1)[2], dtype=rise.dtype)
+    for n in range(len(ids)):
+        _sample_point(
+            values[0, n], rise, solid, spacing, ids[n, 0], ids[n, 1], ids[n, 2]
+        )
+    for step in range(len(values) - 1):
+        first, last = spots[0][step], spots[0][step + 1]
+        if last > first:
+            columns[:] = 0
+            for spot in range(first, last):
+                _add_spot(columns, mirror, spot, *spots[1:])
+            _add_heat(rise, columns, share, lowest)
+        _flow_on_one_thread(rise, *factors, work)
+        if last > first:
+            _add_heat(rise, columns, share, lowest)
+        for n in range(len(ids)):
+            _sample_point(
+                values[step + 1, n],
+                rise,
+                solid,
+                spacing,
+                ids[n, 0],
+                ids[n, 1],
+                ids[n, 2],
+            )
+
+
+@njit(cache=True)
+def _add_spot(columns, mirror, spot, heat, x, y, along_x, along_y):
+    """Give the heat of a spot to the columns of metal. What is beside the metal goes to
+    its mirror image."""
+    for i in range(along_x.shape[1]):
+        for j in range(along_y.shape[1]):
+            a = mirror[0, x[spot] + i, y[spot] + j]
+            b = mirror[1, x[spot] + i, y[spot] + j]
+            columns[a, b] += heat[spot] * (along_x[spot, i] * along_y[spot, j])
+
+
+@njit(cache=True)
+def _add_heat(rise, columns, share, lowest):
+    for i in range(rise.shape[0]):
+        for j in range(rise.shape[1]):
+            if columns[i, j] != 0:
+                for k in range(lowest, rise.shape[2]):
+                    rise[i, j, k] += columns[i, j] * share[i, j, k]
+
+
 @njit(cache=True, parallel=True)
 def _sample(rise, solid, spacing, ids):
-    """Rise and its gradient at points, by differences of fourth order. Beyond the metal
-    the temperature goes on as in a mirror."""
+    """Rise and its gradient at points: four numbers for each."""
     values = np.empty((len(ids), 4))
     for n in prange(len(ids)):
-        i, j, k = ids[n]
-        values[n, 0] = rise[i, j, k]
-        for axis in range(3):
-            slope = 0.0
-            for side in (-1, 1):
-                first = _move(solid, i, j, k, axis, side)
-                if first == (i, j, k):
-                    second = _move(solid, i, j, k, axis, -side)
-                else:
-                    second = _move(solid, *first, axis, side)
-                slope += side * (8 * rise[first] - rise[second])
-            values[n, 1 + axis] = slope / (12 * spacing[axis])
+        _sample_point(values[n], rise, solid, spacing, ids[n, 0], ids[n, 1], ids[n, 2])
     return values
+
+
+@njit(cache=True)
+def _sample_point(values, rise, solid, spacing, i, j, k):
+    """Rise and its gradient at a point, by differences of fourth order. Beyond the metal
+    the temperature goes on as in a mirror."""
+    values[0] = rise[i, j, k]
+    for axis in range(3):
+        slope = 0.0
+        for side in (-1, 1):
+            first = _move(solid, i, j, k, axis, side)
+            if first == (i, j, k):
+                second = _move(solid, i, j, k, axis, -side)
+            else:
+                second = _move(solid, *first, axis, side)
+            slope += side * (8 * rise[first] - rise[second])
+        values[1 + axis] = slope / (12 * spacing[axis])
 
 
 @njit(cache=True)

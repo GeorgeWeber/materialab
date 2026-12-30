@@ -960,8 +960,9 @@ def grow_grains(
                 if np.isfinite(stride)
                 else _first_step(fastest, time, smallest * step_fraction)
             )
-            while fastest(time + step) * step > step_fraction * smallest:
-                step = step / 2
+            step = _shorten_step(
+                fastest, time, step, smallest * step_fraction, law_so_far
+            )
             # The next step is found from this one, and not from one cut short
             # below: a short step is the difference of two times that are nearly
             # equal, so its last digits are noise, which the steps after it would
@@ -1032,6 +1033,16 @@ class _LawSoFar:
                 )
         self._undercoolings.insert(place, undercooling)
         self._speeds.insert(place, speed)
+
+    def refuse(self, speed):
+        """Refuse a speed for which no time step is short enough."""
+        pairs = zip(self._undercoolings, self._speeds)
+        undercooling = min(each for each, its_speed in pairs if its_speed >= speed)
+        value = "infinite" if np.isinf(speed) else f"{speed:.4g} m/s"
+        raise ValueError(
+            f"The tip speed is {value} at {undercooling:.4g} K, which the front reaches, "
+            "and no time step is short enough for that."
+        )
 
     def add_front(self, undercoolings, speeds):
         """The fastest envelope of the front, and the one with the most undercooling."""
@@ -1673,6 +1684,19 @@ def _first_step(fastest, time, distance):
                 "was tried. It must be above zero at some undercooling, and must not "
                 "decrease above it."
             )
+    return step
+
+
+def _shorten_step(fastest, time, step, distance, law_so_far):
+    # Halved until no envelope grows further than the distance. A trial step may ask for
+    # an infinite speed that the front never reaches, but if no step is short enough, the
+    # front is there, and the time would stand still
+    speed = fastest(time + step)
+    while speed * step > distance:
+        step = step / 2
+        if time + step == time:
+            law_so_far.refuse(speed)
+        speed = fastest(time + step)
     return step
 
 

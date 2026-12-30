@@ -15,12 +15,11 @@ from scipy.ndimage import (
     binary_dilation,
     binary_erosion,
     center_of_mass,
+    distance_transform_edt,
     gaussian_filter,
     label,
     map_coordinates,
 )
-from scipy.spatial import cKDTree
-from scipy.special import gamma
 
 from materialite.models.model import Model
 from materialite.tensor import Order2SymmetricTensor
@@ -52,7 +51,8 @@ class SolidStrain(Model):
     -----
     Run after Registration, on its result. Adds a solid strain field and writes
     ``state["pore_stretch"] = (alpha, beta)``. This is mean-field homogenization with the
-    pores' strain concentration measured instead of assumed.
+    pores' strain concentration measured instead of assumed. It is meant for porosity up
+    to a few tens of percent.
 
     Examples
     --------
@@ -88,18 +88,21 @@ class SolidStrain(Model):
             point_positions(shape) + (displacement - offset) / material.spacing[axes[0]]
         )
 
-        centers, radii, share = _pores(first)
+        pores, centers, share = _pores(first)
         alpha, beta = _pore_stretch(
-            first, second, mapped.reshape(shape + (d,)), centers, radii
+            first, second, mapped.reshape(shape + (d,)), pores, centers
         )
 
-        porosity = np.clip(gaussian_filter(share, self.porosity_length), 0.0, 0.9)
+        porosity = np.clip(gaussian_filter(share, self.porosity_length), 0.0, 0.5)
         porosity = porosity.ravel()[:, None, None]
         block = np.ix_(range(material.num_points), axes, axes)
         strain = material.extract(strain_label).cartesian[block]
         volume = np.trace(strain, axis1=1, axis2=2)[:, None, None] / d * np.eye(d)
-        solid = volume / (1 - porosity + porosity * alpha)
-        solid += (strain - volume) / (1 - porosity + porosity * beta)
+        # strain = (1 - porosity) solid strain + porosity pore strain, where the pore
+        # strain is alpha, or beta, times the strain around the pore
+        solid = volume * np.maximum(1 - porosity * alpha, 0.1)
+        solid += (strain - volume) * np.maximum(1 - porosity * beta, 0.1)
+        solid /= 1 - porosity
 
         result = np.zeros((material.num_points, 3, 3))
         result[block] = solid
@@ -111,26 +114,24 @@ class SolidStrain(Model):
 
 
 def _pores(image):
-    """Centers and radii of the pores, and the share of pore at every point."""
+    """The pores, numbered from 1, their centers, and the share of pore at every point."""
     bright = gaussian_filter(image, 1.0) > 0.5
     mask = bright if bright.mean() <= 0.5 else ~bright
     labels = label(mask)[0]
-    sizes = np.bincount(labels.ravel())
-    keep = np.flatnonzero(sizes >= 5)
-    keep = keep[keep > 0]
-    if not len(keep):
+    big = np.bincount(labels.ravel()) >= 5
+    big[0] = False
+    if not big.any():
         raise ValueError("No pores were found.")
-    d = image.ndim
-    centers = np.array(center_of_mass(mask, labels, keep)) + 0.5
-    radii = (sizes[keep] * gamma(d / 2 + 1)) ** (1 / d) / np.sqrt(np.pi)
+    pores = label(big[labels])[0]
+    centers = center_of_mass(mask, pores, np.arange(1, pores.max() + 1))
     # partly filled points count in part, from the gray levels of the two phases
     core = binary_erosion(mask)
     low = image[~binary_dilation(mask, iterations=3)].mean()
     high = image[core if core.any() else mask].mean()
-    return centers, radii, (image - low) / (high - low)
+    return pores, np.array(centers) + 0.5, (image - low) / (high - low)
 
 
-def _pore_stretch(first, second, mapped, centers, radii, margin=2.5):
+def _pore_stretch(first, second, mapped, pores, centers, margin=2.5):
     """Fit how much more pores stretch than their surroundings, in volume and in shape.
 
     Around each pore the scans are compared under the local motion of the smooth fit, with
@@ -139,11 +140,16 @@ def _pore_stretch(first, second, mapped, centers, radii, margin=2.5):
     shape, d = first.shape, first.ndim
     reference = first.ravel()
     slopes = np.gradient(gaussian_filter(second, 0.7))  # smooth, to keep noise out
+    outlines = gaussian_filter(second, 1.0)
+    bright = first[pores > 0].mean() > 0.5
 
-    points = point_positions(shape)
-    distance, pore = cKDTree(centers).query(points)
-    near = distance < radii[pore] + margin
-    points, pore, reference = points[near], pore[near], reference[near]
+    # the points of each pore and of its rim, whatever its shape
+    distance, nearest = distance_transform_edt(pores == 0, return_indices=True)
+    near = distance.ravel() <= margin
+    pore = pores[tuple(nearest)].ravel()[near] - 1
+    points, reference = point_positions(shape)[near], reference[near]
+    inside = pores.ravel()[near] > 0
+    areas = np.bincount(pore, inside, len(centers))
     count = len(centers)
 
     components = np.moveaxis(mapped, -1, 0)
@@ -175,9 +181,10 @@ def _pore_stretch(first, second, mapped, centers, radii, margin=2.5):
         residual -= reference
         jacobian = np.stack([sample(s, positions) for s in slopes], 1)
         jacobian_extra = np.einsum("ni,nik->nk", jacobian, basis)
-        if iteration >= 2:  # drop pores that closed, merged or appeared
+        if iteration >= 2:  # drop pores that closed, merged or gained a neighbor
             misfit = np.sqrt(total(residual**2) / np.maximum(np.bincount(pore), 1))
-            used = misfit < 2.0 * np.median(misfit)
+            differs = ((sample(outlines, positions) > 0.5) == bright) != inside
+            used = (misfit < 2.0 * np.median(misfit)) & (total(differs) < 0.3 * areas)
         weight = used[pore].astype(float)
 
         # each pore's shift is eliminated, leaving two equations for all pores

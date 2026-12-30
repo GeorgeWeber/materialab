@@ -300,9 +300,9 @@ def test_pore_stretch_is_taken_out_of_the_strain():
     porosity = reference_material.extract("gray").reshape(n, n)[12:-12, 12:-12].mean()
     mean = mean_strain(material, label="solid_strain")[:2, :2]
     volume_part = np.trace(mean) / 2 * np.eye(2)
-    assert_allclose(volume_part, volume / (1 + porosity * (alpha - 1)), rtol=0.03)
+    share = porosity / (1 - porosity)
+    # the porosity is local, so its average gives the strain only roughly
+    assert_allclose(volume_part, volume * (1 - share * (alpha - 1)), rtol=0.08)
     assert_allclose(
-        mean - volume_part,
-        (strain - volume) / (1 + porosity * (beta - 1)),
-        rtol=0.03,
+        mean - volume_part, (strain - volume) * (1 - share * (beta - 1)), rtol=0.08
     )

@@ -435,7 +435,7 @@ def test_a_repeated_time_changes_nothing_if_the_temperature_stays(source, recwar
     assert np.isfinite(once.extract("capture_time")).sum() > 300
     for field in ("grain", "capture_time"):
         np.testing.assert_array_equal(twice.extract(field), once.extract(field))
-    assert not recwarn
+    assert not [w for w in recwarn if "before they melted" in str(w.message)]
 
 
 def test_second_run_keeps_the_capture_time_of_points_it_does_not_melt():

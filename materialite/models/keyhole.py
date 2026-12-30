@@ -113,7 +113,15 @@ def check_column_share(share):
         raise ValueError("column_share is a fraction, so it must be from 0 to 1.")
 
 
-def get_column_depths(powers, speeds, share, beam_depth, *properties, stacklevel=2):
+def get_column_depths(
+    powers,
+    speeds,
+    share,
+    beam_depth,
+    *properties,
+    stacklevel=2,
+    depth_name="beam_depth",
+):
     """
     How deep the column of heat of each scan goes, in m: to the depth of the law, but at
     least as deep as the rest of the heat. There is a warning if a scan makes no full
@@ -123,7 +131,7 @@ def get_column_depths(powers, speeds, share, beam_depth, *properties, stacklevel
     warning if a scan makes a keyhole that is deeper.
 
     powers are those that the metal absorbs, and properties are the last four parameters
-    of ``get_keyhole_number``.
+    of ``get_keyhole_number``. depth_name is what the user knows beam_depth as.
     """
     powers, speeds = np.asarray(powers, dtype=float), np.asarray(speeds, dtype=float)
     moves = speeds > 0
@@ -133,7 +141,8 @@ def get_column_depths(powers, speeds, share, beam_depth, *properties, stacklevel
         if np.any(~moves & (powers > 0)):
             raise ValueError(
                 "The depth of the column is known only for a laser that moves, and in at "
-                "least one scan it stands still. Use column_share=0 and a beam_depth."
+                "least one scan it stands still. Use column_share=0 "
+                f"and set {depth_name}."
             )
         numbers = get_keyhole_number(powers, speeds, *properties)
         _check_range(numbers[powers > 0], stacklevel)
@@ -150,7 +159,7 @@ def get_column_depths(powers, speeds, share, beam_depth, *properties, stacklevel
             f"keyholes start at about {_KEYHOLE:g}), but the heat goes in only "
             f"{beam_depth * 1e6:.0f} um deep. The melt pool will be too shallow: do not "
             "trust its depth. Set column_share to send a part of the heat down the "
-            "keyhole. If beam_depth is meant to stand in for the keyhole, a depth of "
+            f"keyhole. If {depth_name} is meant to stand in for the keyhole, a depth of "
             f"{depths[is_deep].max() * 1e6:.0f} um or more ends this warning.",
             stacklevel=stacklevel + 1,
         )

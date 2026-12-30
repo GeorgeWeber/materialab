@@ -15,6 +15,8 @@ import warnings
 
 import numpy as np
 
+from materialite.models.keyhole import get_column_depths
+
 
 def check_voxels_are_cubic(material):
     """Refuse a Material whose voxels aren't cubic to rounding."""
@@ -35,23 +37,100 @@ def check_path_is_on_the_cpu(laser):
         )
 
 
-def warn_if_z_range_is_shallow(material, laser, z_range, thermal_diffusivity):
-    """Warn if heat reaches the bottom of the thermal window, which reflects it."""
+def get_columns_of_path(model, laser):
+    """How deep the column of heat goes at each point of the path [m].
+
+    Each scan has one depth, from its usual speed and power. The power that the metal
+    absorbs and its other properties are those of the model.
+    """
+    if model.column_share > 0 and model.melt_temperature <= model.initial_temperature:
+        raise ValueError(
+            "A column_share needs a melt_temperature above the initial temperature."
+        )
+    x, y, time, power, scan, layer = (
+        _on_cpu(values)
+        for values in (
+            laser.x_pos, laser.y_pos, laser.time,
+            laser.beam_power, laser.scan_number, laser.layer_number,
+        )
+    )  # fmt: skip
+    starts = np.flatnonzero((np.diff(scan) != 0) | (np.diff(layer) != 0)) + 1
+    scans = np.split(np.arange(len(x)), starts)
+    speeds, powers = np.zeros(len(scans)), np.zeros(len(scans))
+    for n, points in enumerate(scans):
+        points = points[power[points] > 0]
+        if len(points) == 0:
+            continue
+        powers[n] = np.median(power[points])
+        distance = np.hypot(np.diff(x[points]), np.diff(y[points]))
+        duration = np.diff(time[points])
+        known = duration > 0
+        if np.any(known):
+            speeds[n] = np.median(distance[known] / duration[known])
+        else:
+            speeds[n] = get_scan_speed(laser)
+    depths = get_column_depths(
+        powers * model.power_absorptivity,
+        speeds,
+        model.column_share,
+        laser.beam_z_radius,
+        np.sqrt(laser.beam_x_radius * laser.beam_y_radius),
+        model.thermal_diffusivity * model.volumetric_specific_heat,
+        model.volumetric_specific_heat,
+        model.melt_temperature - model.initial_temperature,
+        depth_name="beam_z_radius",
+    )
+    return np.repeat(depths, [len(points) for points in scans])
+
+
+def get_column(model, laser):
+    """The share of the heat in the column and its depth now, or None without one."""
+    depth = model._column_depths[laser.time_step]
+    # A column that is no deeper than the beam is the same as no column
+    if model.column_share == 0 or depth <= laser.beam_z_radius:
+        return None
+    return model.column_share, depth
+
+
+def warn_if_z_range_is_shallow(
+    material, laser, z_range, thermal_diffusivity, column_depth=0.0
+):
+    """Warn if heat reaches the bottom of the thermal window, which reflects it.
+
+    column_depth is that of the deepest column of heat, or 0 without one.
+    """
     dx = material.spacing[0]
     # The window is the z_range voxels below the current layer, cut off at the
     # top and at the bottom of the material. Use the highest layer in the path.
     top_layer = int(np.round((np.max(laser.z_pos) - material.origin[2]) / dx))
-    if z_range >= top_layer:
+    if z_range >= top_layer and column_depth == 0:
         return  # the window reaches the bottom of the material
 
     # A layer above the material leaves that much less of the window inside it
     voxels_above = max(top_layer - material.dimensions[2], 0)
-    window_depth = max(z_range - voxels_above, 0) * dx
+    window_depth = max(min(z_range, top_layer) - voxels_above, 0) * dx
     beam_diameter = 2 * max(laser.beam_x_radius, laser.beam_y_radius)
     transit_time = beam_diameter / get_scan_speed(laser)
-    required_depth = 2 * np.sqrt(4 * thermal_diffusivity * transit_time)
+    # The heat of a column is as wide in depth as heat that has spread from the surface
+    # for a time of column_depth**2 / (8 * thermal_diffusivity)
+    required_depth = 2 * np.sqrt(
+        4 * thermal_diffusivity * transit_time + column_depth**2 / 2
+    )
 
-    if window_depth < required_depth:
+    if window_depth < required_depth and column_depth > 0:
+        needed = int(np.ceil(required_depth / dx)) + voxels_above
+        advice = f"Use z_range >= {needed}"
+        if needed > top_layer:
+            advice += f" and a Material with {needed} voxels below the layer"
+        warnings.warn(
+            f"The thermal window is {window_depth * 1e6:.0f} um deep, but the column of "
+            f"heat goes {column_depth * 1e6:.0f} um deep and spreads. The window keeps "
+            "all of its heat, so the melt pool will run hot. "
+            f"{advice}.",
+            UserWarning,
+            stacklevel=2,  # the model, so that each model shows its own
+        )
+    elif window_depth < required_depth:
         suggested = int(np.ceil(required_depth / dx)) + voxels_above
         suggested = min(suggested, top_layer)
         warnings.warn(

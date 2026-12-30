@@ -61,7 +61,10 @@ class RosenthalTemperature:
     Notes
     -----
     On a GPU the temperatures differ from those of the CPU in the last digits, by
-    less than 1 part in 10^12, since its exponential rounds differently.
+    less than 1 part in 10^12, since its exponential rounds differently. That can
+    change grains downstream: ``SolidificationModel`` settles envelopes at equal
+    depth by the last digit, and its grains from GPU and CPU conditions differed at
+    0 to 8% of the melted points in five cases.
 
     ``RosenthalSolidificationModel`` shortens distances along z by its
     ``z_scale_factor`` (0.6 unless set) and caps the temperature at the melt
@@ -150,6 +153,8 @@ def _get_array_module(use_gpu):
         import cupy
     except ImportError as error:
         raise ImportError("use_gpu=True needs CuPy and a GPU.") from error
+    if not cupy.is_available():
+        raise RuntimeError("use_gpu=True needs CuPy and a GPU. No GPU was found.")
     return cupy
 
 

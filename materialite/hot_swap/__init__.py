@@ -1,0 +1,22 @@
+# Copyright 2026 Brodan Richter
+#
+# Licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+"""
+Hot Swap: simulate laser melting from parts that can be exchanged one by one.
+
+Pick a temperature, a solidification rule and a coarsening rule, in any combination.
+See ``HotSwap``.
+"""
+
+from .driver import HotSwap, Rule, State, Step
+from .potts import PottsCoarsening
+from .rodgers import RodgersSolidification
+from .temperature import ConvolutionTemperature, DirectionalTemperature

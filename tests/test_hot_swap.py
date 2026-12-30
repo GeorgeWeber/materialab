@@ -1,0 +1,671 @@
+# Copyright 2026 Brodan Richter
+#
+# Licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+import numpy as np
+import pytest
+from cupy_stand_in import load_gpu_model
+from materialite.hot_swap import neighbors, rodgers
+from materialite.hot_swap import (
+    ConvolutionTemperature,
+    DirectionalTemperature,
+    HotSwap,
+    Rule,
+    PottsCoarsening,
+    RodgersSolidification,
+)
+from materialite.hot_swap.driver import LIQUID
+from materialite.models import FieldTemperature, LaserPath, RosenthalTemperature
+from materialite.models.convolution_model import ConvolutionModel, LaserBeam
+
+from materialite import Material, Orientation, Scalar
+
+try:
+    import cupy
+
+    has_gpu = cupy.is_available()
+except Exception:  # CuPy is not there, or finds no driver
+    has_gpu = False
+
+LIQUIDUS = 1609.0
+SPACING = 5e-6
+PROPERTIES = {
+    "thermal_diffusivity": 5e-6,
+    "melt_temperature": LIQUIDUS,
+    "volumetric_specific_heat": 2e6,
+    "power_absorptivity": 0.5,
+}
+LATENT_HEAT = {
+    "vapor_temperature": 3200.0,
+    "heat_of_fusion": 1.2e9,
+    "heat_of_vapor": 4.0e10,
+    "melt_range": 70.0,
+    "vapor_range": 10.0,
+}
+
+
+def tip_speed(undercooling):
+    return 1.09e-10 * undercooling**5.23
+
+
+def grains(dimensions, number, spacing=SPACING):
+    material = Material(dimensions=dimensions, spacing=[spacing] * 3)
+    material = material.create_voronoi(
+        num_regions=number, label="grain", rng=np.random.default_rng(1)
+    )
+    return material.assign_random_orientations(
+        region_label="grain", rng=np.random.default_rng(2)
+    )
+
+
+def rosenthal():
+    path = LaserPath.single_line_scan(
+        start=[0, 5e-5, 5.5e-5], end=[9e-4, 5e-5, 5.5e-5], velocity=0.5, power=40
+    )
+    return RosenthalTemperature(path, time_step=4e-6)
+
+
+def laser_and_wait(material, beam_class=LaserBeam, margin=0):
+    """One line, up to a margin in points, and then a wait with the laser off."""
+    laser = beam_class(
+        material,
+        laser_velocity=0.5,
+        beam_x_radius=25e-6,
+        beam_y_radius=25e-6,
+        beam_z_radius=25e-6,
+        z_start=material.dimensions[2],
+    )
+    line = np.arange(margin, material.dimensions[0] - margin, 0.9) * SPACING
+    x = np.append(line, np.full(40, line[-1]))
+    power = np.append(np.full(len(line), 40.0), np.zeros(40))
+    time = np.cumsum(np.append(np.full(len(line), 9e-6), np.full(40, 2e-5)))
+    one = np.ones(len(x))
+    top = material.dimensions[2] * SPACING
+    laser.import_beam_path(x, 5e-5 * one, top * one, time, power, 0 * one, 0 * one)
+    return laser
+
+
+def convolution(enthalpy_props=None):
+    more = {} if enthalpy_props is None else {"enthalpy_props": enthalpy_props}
+    model = ConvolutionModel(
+        z_range=12, thermophysical_props=PROPERTIES, progress_bar=False, **more
+    )
+    return ConvolutionTemperature(model, laser_and_wait(grains([24, 20, 12], 30)))
+
+
+def recorded(times, *temperatures):
+    """A source that gives these temperatures, one number or array for each time."""
+    return Recorded(times, temperatures)
+
+
+class Recorded:
+    def __init__(self, times, temperatures):
+        self.times, self.temperatures = times, temperatures
+
+    def get_temperatures(self, material):
+        for time, temperature in zip(self.times, self.temperatures):
+            yield time, np.broadcast_to(temperature, material.num_points)
+
+
+SOURCES = {
+    "rosenthal": rosenthal,
+    "directional": lambda: DirectionalTemperature(2e6, 0.1, LIQUIDUS),
+    "convolution": convolution,
+    "convolution with latent heat": lambda: convolution(LATENT_HEAT),
+}
+COARSENING = {
+    "none": lambda: None,
+    # Much faster than in a real alloy, so that it shows in this short time
+    "potts": lambda: PottsCoarsening(Q=285e3, K_0=900.0, K_MC=0.27695),
+}
+
+
+@pytest.mark.parametrize("coarsening", COARSENING)
+@pytest.mark.parametrize("source", SOURCES)
+def test_any_combination_runs(source, coarsening, recwarn):
+    material = grains([24, 20, 12], 30)
+    simulate = HotSwap(
+        SOURCES[source](),
+        LIQUIDUS,
+        RodgersSolidification(tip_speed),
+        COARSENING[coarsening](),
+    )
+    new = simulate(material)
+
+    assert not [w for w in recwarn if "still liquid" in str(w.message)]
+    before, after = material.extract("grain"), new.extract("grain")
+    melted = np.isfinite(new.extract("capture_time"))
+    assert 300 < melted.sum() < material.num_points
+    assert np.mean(before[melted] != after[melted]) > 0.1
+    # Only coarsening touches the metal that stayed solid
+    assert np.any(before[~melted] != after[~melted]) == (coarsening == "potts")
+    assert set(np.unique(after)) <= set(np.unique(before))
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_melting_needs_a_solidification_part(source):
+    simulate = HotSwap(SOURCES[source](), LIQUIDUS, coarsening=COARSENING["potts"]())
+    with pytest.raises(ValueError, match="no solidification part"):
+        simulate(grains([24, 20, 12], 30))
+
+
+def test_nothing_changes_without_parts_and_melting():
+    material = grains([8, 8, 8], 10)
+    new = HotSwap(recorded([0, 1], 300.0, 1500.0), LIQUIDUS)(material)
+    np.testing.assert_array_equal(new.extract("grain"), material.extract("grain"))
+    assert np.all(np.isnan(new.extract("capture_time")))
+
+
+def test_same_seed_gives_the_same_grains_and_another_seed_does_not():
+    material = grains([16, 16, 16], 30)
+
+    def run(seed):
+        source = DirectionalTemperature(2e6, 0.1, LIQUIDUS)
+        rule = RodgersSolidification(tip_speed)
+        return HotSwap(source, LIQUIDUS, rule, seed=seed)(material).extract("grain")
+
+    np.testing.assert_array_equal(run(3), run(3))
+    assert np.mean(run(3) != run(4)) > 0.05
+
+
+@pytest.mark.parametrize("points_per_step", [0.5, 0.1])
+@pytest.mark.parametrize("spacing", [5e-6, 2.5e-6])
+def test_front_follows_the_isotherm_at_the_undercooling_of_the_growth_law(
+    spacing, points_per_step
+):
+    gradient, speed = 1e6, 0.1
+    material = Material(dimensions=[8, 8, 70], spacing=[spacing] * 3)
+    material = material.create_uniform_field("grain", 1)
+    material = material.create_uniform_field("orientation", Orientation.identity())
+    source = DirectionalTemperature(
+        gradient, speed, LIQUIDUS, end_time=100 * spacing / speed, steps_per_point=10
+    )
+    rule = RodgersSolidification(tip_speed, points_per_step=points_per_step)
+    new = HotSwap(source, LIQUIDUS, rule)(material)
+
+    height = np.arange(40, 60)
+    time = new.extract("capture_time").reshape(8, 8, 70)[:, :, height].mean((0, 1))
+    undercooling = gradient * (2.5 * spacing + speed * time - height * spacing)
+    expected = (speed / 1.09e-10) ** (1 / 5.23)
+    # A point is captured whole, so the front is only known to one point
+    assert abs(undercooling.mean() - expected) < gradient * spacing
+
+
+def test_well_aligned_grain_overgrows_a_tilted_one():
+    material = Material(dimensions=[24, 6, 60], spacing=[SPACING] * 3)
+    grain = np.where(material.extract("x_id") < 12, 1, 2)
+    tilted = Orientation.from_euler_angles([[0, 0, 0], [0, np.pi / 4, 0]])
+    material = material.create_fields({"grain": grain})
+    material = material.create_regional_fields(
+        "grain", {"grain": [1, 2], "orientation": tilted}
+    )
+    source = DirectionalTemperature(2e6, 0.1, LIQUIDUS)
+    new = HotSwap(source, LIQUIDUS, RodgersSolidification(tip_speed))(material)
+
+    share = np.mean(new.extract("grain").reshape(24, 6, 60) == 1, axis=(0, 1))
+    assert share[0] == 0.5
+    assert share[-1] > 0.6
+
+
+def one_point_per_second(undercooling):
+    """The distance in points that a tip travels is then the time in s."""
+    return np.full_like(undercooling, SPACING)
+
+
+def freeze_around_a_corner(distance):
+    """Which points of a cube freeze in one step around its one solid corner."""
+    material = Material(dimensions=[2, 2, 2], spacing=[SPACING] * 3)
+    material = material.create_uniform_field("orientation", Orientation.identity())
+    material = material.create_fields({"grain": np.arange(8)})
+    # The same temperature everywhere at the end, so a tip has the same reach all around
+    source = recorded([0, distance], np.append(1500.0, np.full(7, 1700.0)), 1500.0)
+    rule = RodgersSolidification(
+        one_point_per_second, smoothing=0, points_per_step=np.inf
+    )
+    new = HotSwap(source, LIQUIDUS, rule)(material)
+    return np.isfinite(new.extract("capture_time")).reshape(2, 2, 2)
+
+
+@pytest.mark.filterwarnings("ignore:.*still liquid")
+@pytest.mark.parametrize(
+    "distance, farthest",
+    [(0.99, 0), (1.01, 1), (1.40, 1), (1.42, 2), (1.72, 2), (1.74, 3)],
+)
+def test_a_neighbor_reaches_a_point_only_over_the_distance_between_them(
+    distance, farthest
+):
+    """1 to a face neighbor, the root of 2 to an edge and of 3 to a corner neighbor."""
+    number_of_steps = np.indices((2, 2, 2)).sum(axis=0)
+    expected = (number_of_steps > 0) & (number_of_steps <= farthest)
+    np.testing.assert_array_equal(freeze_around_a_corner(distance), expected)
+
+
+@pytest.mark.filterwarnings("ignore:.*still liquid")
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_reach_shrinks_with_the_angle_of_the_crystal_to_the_gradient(axis):
+    # The columns are the directions of the crystal axes in the Material
+    axes = Orientation.from_euler_angles([0.3, 0.6, 0.9]).rotation_matrix
+    direction = np.eye(3)[axis]
+    crystals = [axes, axes.T]
+    cosines = [max(abs(column @ direction) for column in R.T) for R in crystals]
+    if axis != 2:  # This rotation and its inverse are alike about z
+        assert abs(cosines[0] - cosines[1]) > 0.05
+
+    dimensions = np.where(direction, 2, 1)
+    material = Material(dimensions=dimensions, spacing=[SPACING] * 3)
+    for crystal, cosine in zip(crystals, cosines):
+        solid = material.create_uniform_field(
+            "orientation", Orientation.from_rotation_matrix(crystal)
+        )
+        solid = solid.create_uniform_field("grain", 1)
+        for reach in (0.99, 1.01):
+            source = recorded([0, reach / cosine], [1500.0, 1700.0], [1500.0, 1600.0])
+            rule = RodgersSolidification(one_point_per_second, points_per_step=np.inf)
+            new = HotSwap(source, LIQUIDUS, rule)(solid)
+            froze = np.isfinite(new.extract("capture_time"))
+            np.testing.assert_array_equal(froze, [False, reach > 1])
+
+
+def test_distance_starts_again_after_the_solid_neighbor_melted():
+    material = Material(dimensions=[1, 1, 3], spacing=[SPACING] * 3)
+    material = material.create_uniform_field("orientation", Orientation.identity())
+    material = material.create_uniform_field("grain", 1)
+    # The middle point melts after the top one has 0.6 of the way behind it
+    source = recorded(
+        [0, 0.6, 1.2, 2.3, 2.9, 3.5],
+        [1500.0, 1500.0, 1700.0],
+        [1500.0, 1500.0, 1600.0],
+        [1500.0, 1700.0, 1600.0],
+        *[1500.0] * 3,
+    )
+    rule = RodgersSolidification(one_point_per_second, points_per_step=np.inf)
+    new = HotSwap(source, LIQUIDUS, rule)(material)
+    np.testing.assert_allclose(new.extract("capture_time"), [np.nan, 2.3, 3.5])
+
+
+def test_slope_is_exact_for_a_parabola_and_from_what_is_there_at_an_edge():
+    x = np.arange(8.0)
+    x[[0, 6]] = np.nan  # Of the points 1 to 5, and 7 alone
+    slope = rodgers._get_slope(
+        np, np.pad(x**2, 2, constant_values=np.nan), np.arange(2, 10), 1
+    )
+    np.testing.assert_allclose(slope[1:6], 2 * x[1:6])
+    assert slope[7] == 0
+    pair = np.array([np.nan, np.nan, 3.0, 7.0, np.nan, np.nan])
+    np.testing.assert_allclose(rodgers._get_slope(np, pair, np.array([2, 3]), 1), 4)
+
+
+@pytest.mark.parametrize("speed", [np.inf, np.nan, -1.0])
+def test_growth_law_must_give_a_speed(speed):
+    source = DirectionalTemperature(2e6, 0.1, LIQUIDUS)
+    rule = RodgersSolidification(lambda undercooling: np.full_like(undercooling, speed))
+    with pytest.raises(ValueError, match="finite number of zero or above"):
+        HotSwap(source, LIQUIDUS, rule)(grains([6, 6, 12], 8))
+
+
+def test_convolution_source_ends_at_the_temperature_of_the_model():
+    material = grains([24, 20, 12], 30)
+    for enthalpy_props in (None, LATENT_HEAT):
+        source = convolution(enthalpy_props)
+        *_, (_, last) = source.get_temperatures(material)
+        model = source.model
+        model.auto_assign_fields = True
+        model.save_history = False
+        model.time_steps = len(source.laser.x_pos) - 2
+        expected = model.run(material, laser_and_wait(material), "temperature")
+        np.testing.assert_allclose(last, expected.extract("temperature"), rtol=1e-12)
+
+
+def test_potts_grains_grow_at_the_rate_of_the_model_constant():
+    # test_grain_growth_law.py finds an area per grain that grows by 0.5 to 0.65 per
+    # try in the same setting. One run scatters by about 0.04, so this takes four
+    tries, temperature = 40, 1400.0
+    rule = PottsCoarsening(Q=2e5, K_0=1e-3, K_MC=0.3)
+    source = recorded([0, tries / rule.get_rate(temperature, SPACING)], 1400.0, 1400.0)
+    material = Material(dimensions=[150, 150, 1], spacing=[SPACING] * 3)
+    material = material.create_fields({"grain": np.arange(material.num_points)})
+    rates = []
+    for seed in range(4):
+        first = HotSwap(source, LIQUIDUS, coarsening=rule, seed=2 * seed)(material)
+        second = HotSwap(source, LIQUIDUS, coarsening=rule, seed=2 * seed + 1)(first)
+        area = [
+            material.num_points / len(np.unique(new.extract("grain")))
+            for new in (first, second)
+        ]
+        rates.append((area[1] - area[0]) / tries)
+    assert 0.5 < np.mean(rates) < 0.65
+
+
+def test_each_pick_is_one_turn_and_no_point_has_two_at_once(monkeypatch):
+    """Which of two writes to one place stays is not defined on a GPU."""
+    picked, turns = [], []
+    take_turns = neighbors._take_turns
+
+    class Watched(PottsCoarsening):
+        def _pick_points(self, state, number):
+            picked.append(super()._pick_points(state, number))
+            return picked[-1]
+
+    def watch(xp, grain, points, *more):
+        turns.append(points)
+        assert len(np.unique(points)) == len(points)
+        take_turns(xp, grain, points, *more)
+
+    monkeypatch.setattr(neighbors, "_take_turns", watch)
+    # So close to the liquidus no point lets its turn pass
+    temperature = LIQUIDUS - 1e-9
+    rule = Watched(Q=2e5, K_0=1e-3, K_MC=0.3)
+    source = recorded(
+        [0, 3 / rule.get_rate(LIQUIDUS, SPACING)], temperature, temperature
+    )
+    HotSwap(source, LIQUIDUS, coarsening=rule)(grains([8, 8, 8], 60))
+    assert len(turns) > len(picked)
+    np.testing.assert_array_equal(
+        np.sort(np.concatenate(turns)), np.sort(np.concatenate(picked))
+    )
+
+
+@pytest.mark.parametrize("dimensions", [[2, 1, 1], [1, 2, 1], [1, 1, 2]])
+def test_neighbors_take_turns(dimensions):
+    """Two points that change at the same time only swap their grains."""
+
+    class ChangeAll(Rule):
+        def advance(self, state, step):
+            neighbors.try_neighbors(state, np.flatnonzero(state.grain >= 0))
+
+    material = Material(dimensions=dimensions, spacing=[SPACING] * 3)
+    material = material.create_fields({"grain": [1, 2]})
+    source = recorded([0, 1], 300.0, 300.0)
+    new = HotSwap(source, LIQUIDUS, coarsening=ChangeAll())(material)
+    assert len(np.unique(new.extract("grain"))) == 1
+
+
+def test_coarsening_follows_the_temperature_of_each_point():
+    material = Material(dimensions=[40, 40, 10], spacing=[SPACING] * 3)
+    material = material.create_fields({"grain": np.arange(material.num_points)})
+    is_hot = material.extract("x_id") < 20
+    temperature = np.where(is_hot, 1500.0, 1000.0)
+    rule = PottsCoarsening(Q=285e3, K_0=0.2994, K_MC=0.27695)
+    time = 5 / rule.get_rate(1500.0, SPACING)
+    source = recorded([0, time], temperature, temperature)
+    new = HotSwap(source, LIQUIDUS, coarsening=rule)(material).extract("grain")
+    changed = new != material.extract("grain")
+    assert changed[is_hot].mean() > 0.7
+    assert changed[~is_hot].mean() < 0.01
+
+
+def test_liquid_at_a_jump_or_at_the_end_gets_its_old_grain_back():
+    material = grains([8, 8, 8], 10)
+    hot = np.where(material.extract("z_id") > 3, 1700.0, 1500.0)
+    rule = RodgersSolidification(tip_speed)
+    for source, message in (
+        (
+            recorded([0, 1e-5, 1e-5, 2e-5], 300.0, hot, 300.0, 300.0),
+            "256 points fell from the liquidus",
+        ),
+        (recorded([0, 1e-5], 300.0, hot), "256 points were still liquid"),
+    ):
+        with pytest.warns(UserWarning, match=message) as caught:
+            new = HotSwap(source, LIQUIDUS, rule)(material)
+        assert len(caught) == 1
+        np.testing.assert_array_equal(new.extract("grain"), material.extract("grain"))
+        assert np.all(np.isnan(new.extract("capture_time")))
+
+
+@pytest.mark.parametrize("source", ["rosenthal", "directional", "convolution"])
+def test_a_repeated_time_changes_nothing_if_the_temperature_stays(source, recwarn):
+    material = grains([24, 20, 12], 30)
+    times, temperatures = zip(*SOURCES[source]().get_temperatures(material))
+    rule = RodgersSolidification(tip_speed)
+
+    def run(copies):
+        history = recorded(
+            np.repeat(times, copies), *np.repeat(temperatures, copies, axis=0)
+        )
+        return HotSwap(history, LIQUIDUS, rule)(material)
+
+    once, twice = run(1), run(2)
+    assert np.isfinite(once.extract("capture_time")).sum() > 300
+    for field in ("grain", "capture_time"):
+        np.testing.assert_array_equal(twice.extract(field), once.extract(field))
+    assert not [w for w in recwarn if "before they melted" in str(w.message)]
+
+
+def test_second_run_keeps_the_capture_time_of_points_it_does_not_melt():
+    material = grains([8, 8, 12], 10)
+    height = material.extract("z_id")
+
+    def melt_above(lowest):
+        hot = np.where(height >= lowest, 1700.0, 1500.0)
+        source = recorded([0, 1e-3, 1e-2], hot, 1560.0, 1500.0)
+        return HotSwap(source, LIQUIDUS, RodgersSolidification(tip_speed))
+
+    first = melt_above(4)(material)
+    second = melt_above(8)(first)
+    old, new = first.extract("capture_time"), second.extract("capture_time")
+    np.testing.assert_array_equal(new[height < 8], old[height < 8])
+    assert np.isnan(new[height < 4]).all() and np.isfinite(new[height >= 4]).all()
+    assert np.any(new[height >= 8] != old[height >= 8])
+
+
+@pytest.mark.parametrize("how", ["solid", "temperature"])
+def test_no_grain_grows_from_points_that_are_not_there(how):
+    material = Material(dimensions=[8, 8, 20], spacing=[SPACING] * 3)
+    height = material.extract("z_id")
+    # Grain 3 is on top of the melt, in powder or in a layer to come
+    grain = np.select([height < 4, height < 14], [1, 2], 3)
+    material = material.create_fields({"grain": grain})
+    material = material.assign_random_orientations(region_label="grain")
+    hot = np.where((height >= 4) & (height < 14), 1700.0, 1500.0)
+    cold = np.where(hot > LIQUIDUS, 1560.0, 1500.0)
+    is_there = height < 14
+    if how == "solid":
+        material = material.create_fields({"solid": is_there.astype(float)})
+    else:
+        hot, cold = (np.where(is_there, T, np.nan) for T in (hot, cold))
+    source = recorded([0, 1e-4, 2e-3], hot, cold, cold)
+    new = HotSwap(source, LIQUIDUS, RodgersSolidification(tip_speed))(material)
+    np.testing.assert_array_equal(new.extract("grain"), np.where(is_there, 1, 3))
+
+
+def test_layer_that_arrives_brings_its_grains():
+    material = grains([6, 6, 6], 8)
+    lower = np.where(material.extract("z_id") < 3, 400.0, np.nan)
+    source = recorded([0, 1, 2], lower, 400.0, 400.0)
+    rule = PottsCoarsening(Q=285e3, K_0=0.0, K_MC=0.3)
+    new = HotSwap(source, LIQUIDUS, coarsening=rule)(material)
+    np.testing.assert_array_equal(new.extract("grain"), material.extract("grain"))
+
+
+@pytest.mark.parametrize("by_grain", [True, False])
+def test_orientations_stay_with_their_grains(by_grain):
+    material = grains([16, 16, 16], 20)
+    if not by_grain:
+        orientation = material.extract("orientation")
+        plain = Material(dimensions=[16] * 3, spacing=[SPACING] * 3)
+        material = plain.create_fields(
+            {"grain": material.extract("grain"), "orientation": orientation}
+        )
+    source = DirectionalTemperature(2e6, 0.1, LIQUIDUS)
+    rule = RodgersSolidification(tip_speed)
+    new = HotSwap(source, LIQUIDUS, rule, COARSENING["potts"]())(material)
+
+    old_grain, grain = material.extract("grain"), new.extract("grain")
+    assert np.any(old_grain != grain)
+    first = {g: np.flatnonzero(old_grain == g)[0] for g in np.unique(old_grain)}
+    expected = material.extract("orientation").rotation_matrix[
+        [first[g] for g in grain]
+    ]
+    np.testing.assert_allclose(
+        new.extract("orientation").rotation_matrix, expected, atol=1e-12
+    )
+
+
+def test_refuses_what_does_not_fit():
+    source, rule = DirectionalTemperature(1e6, 0.1, 1700.0), RodgersSolidification
+    with pytest.raises(ValueError, match="1700.0 K"):
+        HotSwap(source, LIQUIDUS)
+    with pytest.raises(TypeError, match="get_temperatures"):
+        HotSwap(300.0, LIQUIDUS)
+    with pytest.raises(TypeError, match="Rule or None"):
+        HotSwap(source, 1700.0, solidification=tip_speed)
+    material = grains([6, 6, 6], 8)
+    no_orientation = Material(dimensions=[6] * 3, spacing=[SPACING] * 3)
+    no_orientation = no_orientation.create_fields({"grain": material.extract("grain")})
+    with pytest.raises(AttributeError, match="crystal orientations"):
+        HotSwap(source, 1700.0, rule(tip_speed))(no_orientation)
+    mixed = no_orientation.create_fields(
+        {"orientation": Orientation.random(216, rng=np.random.default_rng(0))}
+    )
+    with pytest.raises(ValueError, match="one orientation each"):
+        HotSwap(source, 1700.0, rule(tip_speed))(mixed)
+    with pytest.raises(ValueError, match="must not decrease"):
+        HotSwap(recorded([1, 0], 300.0, 300.0), LIQUIDUS)(material)
+
+
+def test_a_part_of_your_own_gets_short_steps_and_the_liquid():
+    class FreezeAll(Rule):
+        def start(self, state):
+            self.durations = []
+
+        def longest_step(self, state, step):
+            return 0.3
+
+        def advance(self, state, step):
+            self.durations.append(step.duration)
+            assert bool((state.grain[step.undercooled] == LIQUID).all())
+            state.grain[step.undercooled] = 0
+
+    part = FreezeAll()
+    source = recorded([0, 1, 2], 1700.0, 1500.0, 1500.0)
+    new = HotSwap(source, LIQUIDUS, part)(grains([6, 6, 6], 8))
+    np.testing.assert_allclose(part.durations, [0.3, 0.3, 0.3, 0.1] * 2)
+    # 1609 K is passed after 0.455 s, in the second of the short steps
+    np.testing.assert_allclose(new.extract("capture_time"), 0.6)
+
+
+def test_recorded_history_gives_the_same_grains_as_the_live_source():
+    material = grains([24, 20, 12], 30)
+    times, temperatures = zip(*rosenthal().get_temperatures(material))
+    history = Scalar(np.array(temperatures).T, "pt")
+    rule = RodgersSolidification(tip_speed)
+    live = HotSwap(rosenthal(), LIQUIDUS, rule)(material)
+    again = HotSwap(FieldTemperature(times, "history"), LIQUIDUS, rule)(
+        material.create_fields({"history": history})
+    )
+    np.testing.assert_array_equal(live.extract("grain"), again.extract("grain"))
+
+
+def test_same_grain_statistics_as_the_convolution_microstructure_model():
+    """
+    Both follow the rule of Rodgers et al., in separate code and with other random
+    numbers. At the same time steps the number of grains and the amount of boundary in
+    the melted metal agree. Over 48 seeds in a somewhat larger box there were 193.7 and
+    194.9 connected pieces of grain, with a standard error of the difference of 3.
+
+    The laser stays two beam radii inside the box. Nearer to a side, the other model
+    adds metal outside of the box, and grains grow in from there.
+    """
+    micro = load_gpu_model("convolution_microstructure_model")
+    heat = load_gpu_model("convolution_gpu_model")
+    dimensions, num_grains, runs = [36, 22, 12], 250, 10
+    found = []
+    for seed in range(runs):
+        rng = np.random.default_rng(seed)
+        material = Material(dimensions=dimensions, spacing=[SPACING] * 3)
+        material = material.create_voronoi(
+            num_regions=num_grains, label="grain", rng=rng
+        )
+        numbers = np.unique(material.extract("grain"), return_inverse=True)[1] + 1
+        orientations = Orientation.random(num_grains + 1, rng=rng)
+        material = material.create_fields(
+            {
+                "grain": numbers,
+                "orientation": orientations[numbers],
+                "temperature": np.full(material.num_points, 300.0),
+            }
+        )
+        laser = laser_and_wait(material, micro.LaserBeam, margin=10)
+        old = micro.ConvolutionMicrostructureGPUModel(
+            save_history=False,
+            time_steps=len(laser.x_pos) - 2,
+            z_range=12,
+            max_spin=num_grains,
+            seed=seed,
+            orientations=orientations,
+            thermophysical_props=PROPERTIES,
+        ).run(material, laser, "temperature", "grain")
+        source = ConvolutionTemperature(
+            heat.ConvolutionGPUModel(z_range=12, thermophysical_props=PROPERTIES),
+            laser_and_wait(material, heat.LaserBeam, margin=10),
+        )
+        new = HotSwap(
+            source,
+            LIQUIDUS,
+            RodgersSolidification(tip_speed, points_per_step=np.inf),
+            PottsCoarsening(Q=285e3, K_0=0.2994, K_MC=0.27695),
+            seed=seed,
+        )(material)
+        melted = np.isfinite(new.extract("capture_time")).reshape(dimensions)
+        row = []
+        for result in (old, new):
+            grain = np.asarray(result.extract("grain")).reshape(dimensions)
+            both = melted[1:] & melted[:-1]
+            row.append(
+                [
+                    len(np.unique(grain[melted])),
+                    np.mean((grain[1:] != grain[:-1])[both]),
+                ]
+            )
+        found.append(row)
+    old, new = np.mean(found, axis=0)
+    np.testing.assert_allclose(new, old, rtol=0.05)
+
+
+needs_gpu = pytest.mark.skipif(not has_gpu, reason="needs CuPy and a GPU")
+
+
+@needs_gpu
+@pytest.mark.parametrize("few", [0, 10**9])
+@pytest.mark.parametrize("source", SOURCES)
+def test_gpu_gives_the_grains_of_the_cpu(monkeypatch, source, few):
+    monkeypatch.setattr(neighbors, "_FEW", few)
+    material = grains([24, 20, 12], 30)
+
+    def run(device):
+        rule = RodgersSolidification(tip_speed)
+        simulate = HotSwap(
+            SOURCES[source](), LIQUIDUS, rule, COARSENING["potts"](), device=device
+        )
+        return simulate(material).extract("grain")
+
+    on_gpu = run("gpu")
+    np.testing.assert_array_equal(on_gpu, run("gpu"))
+    # A power may differ in its last digit, which can tip a close call
+    assert np.mean(run("cpu") != on_gpu) < 0.01
+
+
+@needs_gpu
+def test_convolution_on_the_gpu_gives_the_temperature_of_the_cpu():
+    from materialite.models.convolution_gpu_model import ConvolutionGPUModel
+    from materialite.models.convolution_gpu_model import LaserBeam as GPULaserBeam
+
+    material = grains([24, 20, 12], 30)
+    model = ConvolutionGPUModel(z_range=12, thermophysical_props=PROPERTIES)
+    source = ConvolutionTemperature(model, laser_and_wait(material, GPULaserBeam))
+    pairs = zip(
+        source.get_temperatures(material), convolution().get_temperatures(material)
+    )
+    for (time, on_gpu), (expected_time, on_cpu) in pairs:
+        assert time == pytest.approx(expected_time)
+        np.testing.assert_allclose(on_gpu.get(), on_cpu, rtol=1e-6)
+    rule = RodgersSolidification(tip_speed)
+    new = HotSwap(source, LIQUIDUS, rule, device="gpu")(material)
+    assert np.isfinite(new.extract("capture_time")).sum() > 300

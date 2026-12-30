@@ -1,0 +1,88 @@
+# Copyright 2026 Brodan Richter
+#
+# Licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+"""Grain coarsening with the Potts model, at the temperature of each moment."""
+
+import numpy as np
+from materialite.hot_swap.driver import RIM, Rule
+from materialite.hot_swap.neighbors import try_neighbors
+
+_GAS_CONSTANT = 8.314
+
+
+class PottsCoarsening(Rule):
+    """
+    Let boundaries in the solid move by random changes that do not add boundary.
+
+    Each solid point tries to take the grain of a random neighbor, at a rate of
+
+        K_0 / (spacing**2 * K_MC) * exp(-Q / (R * T))
+
+    tries per second [1]_. The rate follows the temperature of the point through time.
+
+    Parameters
+    ----------
+    Q : float
+        Activation energy of grain growth in J/mol.
+    K_0 : float
+        Prefactor of grain growth in m^2/s, for a grain size that grows as
+        size**2 = size_0**2 + K_0 * exp(-Q / (R * T)) * time.
+    K_MC : float
+        The same constant for the Potts model itself, in grid spacings squared per try
+        of each point.
+
+    References
+    ----------
+    .. [1] T. M. Rodgers et al., Additive Manufacturing 41, 101953, 2021, Eq. 16.
+    """
+
+    # At most this share of the points tries at once, so that tries follow each other
+    _SHARE = 0.25
+
+    def __init__(self, Q, K_0, K_MC):
+        self.Q = float(Q)
+        self.K_0 = float(K_0)
+        self.K_MC = float(K_MC)
+
+    def get_rate(self, temperature, spacing):
+        """Tries per second of a point."""
+        activation = np.exp(-self.Q / (_GAS_CONSTANT * temperature))
+        return self.K_0 / (spacing**2 * self.K_MC) * activation
+
+    def advance(self, state, step):
+        xp, liquidus = state.xp, state.liquidus_temperature
+        num_points = int(np.prod(state.dimensions))
+        # Points are picked at the highest rate there is, at the liquidus, and colder
+        # ones then let most of their turns pass
+        most = self.get_rate(liquidus, state.spacing) * step.duration * num_points
+        num_picks = int(state.rng.poisson(most))
+        while num_picks > 0:
+            number = min(num_picks, max(int(self._SHARE * num_points), 1))
+            num_picks -= number
+            points = self._pick_points(state, number)
+            points = points[state.grain[points] >= 0]
+            temperature = step.temperature[points]
+            chance = xp.exp(-self.Q / _GAS_CONSTANT * (1 / temperature - 1 / liquidus))
+            # Turns that pass are left out here, which leaves few points to look at
+            points = points[state.random(len(points)) < chance]
+            # A point may be picked more than once. Its turns come one after the other
+            points = xp.sort(points)
+            while len(points):
+                is_repeat = xp.zeros(len(points), dtype=bool)
+                is_repeat[1:] = points[1:] == points[:-1]
+                try_neighbors(state, points[~is_repeat])
+                points = points[is_repeat]
+
+    def _pick_points(self, state, number):
+        points = 0
+        for size, stride in zip(state.dimensions, state.strides):
+            points = points + (state.rng.integers(size, size=number) + RIM) * stride
+        return state.xp.asarray(points)

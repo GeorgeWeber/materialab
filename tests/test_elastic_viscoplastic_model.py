@@ -299,7 +299,7 @@ def test_singular_matrix_is_only_absorbed_when_the_step_is_too_large(
     strain = Order2SymmetricTensor([0, 0, 1.0e-3, 0, 0, 0]).repeat(num_points)
     small_stress = Order2SymmetricTensor([0, 0, 1.0e2, 0, 0, 0]).repeat(num_points)
     large_stress = Order2SymmetricTensor([0, 0, 1.0e4, 0, 0, 0]).repeat(num_points)
-    mocker.patch("materialite.tensor.inv", side_effect=np.linalg.LinAlgError)
+    mocker.patch("numpy.linalg.solve", side_effect=np.linalg.LinAlgError)
 
     result = constitutive_model.calculate_stress_and_tangent(
         strain, large_stress, 1.0e-3
@@ -317,6 +317,6 @@ def test_singular_matrix_at_every_step_size_ends_with_an_error(
         end_time=4.0e-3,
         constitutive_model=rate_insensitive_model(slip_resistance=0.0),
     )
-    mocker.patch("materialite.tensor.inv", side_effect=np.linalg.LinAlgError)
+    mocker.patch("numpy.linalg.solve", side_effect=np.linalg.LinAlgError)
     with pytest.raises(ValueError, match="min time increment reached"):
         model(material_no_defect)

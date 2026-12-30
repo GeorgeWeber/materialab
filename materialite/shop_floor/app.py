@@ -24,7 +24,7 @@ from pathlib import Path
 
 from trame.app import get_server
 
-from . import bridge, charts, checks, templates, units, view
+from . import bridge, charts, checks, files, templates, units, view
 from .jobs import Runs, Worker
 from .recipe import Recipe, RecipeError, RecipeStep, check_type, readable
 from .registry import GROUPS, STEPS
@@ -32,6 +32,7 @@ from .registry import GROUPS, STEPS
 EMPTY_SHOWN = dict(texture={"figures": []}, name="", title="", when="", status="", words="", problem="", details="", cautions=[], numbers=[], chart="",
                    legend=[], seconds="", steps=[], changed="")  # fmt: skip
 STATUS = {"done": "Finished", "failed": "Failed", "stopped": "Stopped", "crashed": "Ended without a word", "running": "Running"}  # fmt: skip
+ELSEWHERE = "Folders on another computer are not opened. Give the folder a drive letter first."
 ENDINGS = {"recipe": (".json",), "save": (".json",), "script": (".py",), "vti": (".vti",)}  # fmt: skip
 GROUP_WORDS = {
     "Make": "Make a material",
@@ -409,12 +410,16 @@ class App:
         name = self.state.shown["title"] if purpose == "vti" else self.recipe.name
         name = "".join(c for c in name if c not in '\\/:*?"<>|').strip() + ending if ending else ""  # fmt: skip
         self.state.browse = dict(self.state.browse, purpose=purpose, title=title, name=name, message="", action="Save" if ending else "Open")  # fmt: skip
-        self.browse_to(str(folder))
+        # A home folder on another computer is not opened: begin with the drives
+        self.browse_to("" if files.is_elsewhere(str(folder)) else str(folder))
         self.state.dialog = "browse"
 
     def browse_to(self, folder):
         browse, entries = dict(self.state.browse, message=""), []
         path = Path(folder.strip().strip('"'))
+        if files.is_elsewhere(str(path)):
+            self.state.browse = browse | {"message": ELSEWHERE}
+            return
         if folder and path.is_file():  # the whole path of a file, typed or pasted
             if browse["action"] == "Open":
                 return self.browse_done(folder)
@@ -458,6 +463,8 @@ class App:
         path = Path(typed) if Path(typed).is_absolute() else Path(browse["folder"]) / typed  # fmt: skip
         if not typed:
             browse["message"] = "Enter a name or choose a file."
+        elif files.is_elsewhere(str(path)):
+            browse["message"] = ELSEWHERE
         elif path.is_dir():
             return self.browse_to(str(path))
         elif browse["action"] == "Save":

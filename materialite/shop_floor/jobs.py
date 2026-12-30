@@ -19,6 +19,7 @@ import json
 import multiprocessing
 import re
 import shutil
+import stat
 import time
 from pathlib import Path
 
@@ -98,6 +99,13 @@ def close(folder, status, text):
     write_json(folder / RESULT, result)
 
 
+def _is_link(path):
+    """Whether this leads to another place: a symbolic link, or a junction of Windows."""
+    # `Path.is_junction` needs Python 3.12. Other marks of this kind are harmless, such as those of OneDrive.
+    junction = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    return path.is_symlink() or getattr(path.lstat(), "st_reparse_tag", 0) == junction
+
+
 def _end_of_log(folder):
     try:
         return (folder / "log.txt").read_text(encoding="utf-8", errors="replace")[-4000:]  # fmt: skip
@@ -136,19 +144,22 @@ class Runs:
         if not self.folder.is_dir():
             return out
         for path in sorted(self.folder.iterdir(), reverse=True):
+            if _is_link(path):
+                continue
             if (path / RESULT).is_file() and (path / "recipe.json").is_file():
                 try:
-                    r = self.result(path.name)
+                    r = json.loads((path / RESULT).read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     continue
                 out.append(dict(name=path.name, status=r["status"], seconds=r["seconds"], started=r["started"], steps=len(r["steps"])))  # fmt: skip
         return out
 
     def path(self, name):
-        path = self.folder / name
-        if name in ("", ".", "..") or Path(name).name != name or not path.is_dir():
-            raise FileNotFoundError(name)
-        return path
+        """Only a folder that is listed under exactly this name: Windows takes "run." and "run " for "run"."""
+        for path in self.folder.iterdir():
+            if path.name == name and not _is_link(path) and path.is_dir():
+                return path
+        raise FileNotFoundError(name)
 
     def result(self, name):
         return json.loads((self.path(name) / RESULT).read_text(encoding="utf-8"))

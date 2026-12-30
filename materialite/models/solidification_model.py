@@ -144,6 +144,11 @@ class SolidificationModel(Model):
         active, which are normally distributed.
     seed : int, optional
         Seed of the random numbers of nucleation, for a Material without ``luck``.
+    sharing_distance : float, default 0
+        Distance in m by which the tips of a grain may trail those of its neighbor
+        and still count as level with them. With the default, the grain that leads
+        takes every point that both can reach. This is a parameter to calibrate, and
+        there is no recommended value: see the notes.
 
     Notes
     -----
@@ -220,6 +225,29 @@ class SolidificationModel(Model):
     wide as the melt is high, in place of 2.4 in one a third as wide. The model warns
     when the spacing is above twice the distance for 20 degrees, where boundaries
     are those of the first case.
+
+    With a ``sharing_distance``, a grain that trails by no more than that length
+    counts as level with the one that leads, and a point that both reach goes to the
+    one whose envelope covers it most. So better aligned grains take over more slowly.
+    What to know when using it:
+
+    - It is a parameter to calibrate, such as with measured grain maps of the alloy
+      and the process, and no value is recommended. One possible physical reading,
+      not an established one, is the spacing of the dendrite cells, since a grain
+      boundary moves by whole cells.
+    - It is one length for the whole melt. It does not follow the speed of the front
+      or the thermal gradient, though the distance by which a grain trails does.
+    - It acts where grains grow apart, on who fills the opening. For tilts of 0 and
+      30 degrees at 2e6 K/m and 0.05 m/s, where the second trails by 0.63
+      micrometres, the leader widens by 15.3, 15.9 and 15.5 degrees at spacings of
+      2, 1 and 0.5 micrometres without it, and by 8.1, 9.5 and 9.4 with 1.1 times
+      the 0.63. The boundary of grains that grow toward each other moved by less
+      than a degree in the cases tried, with spacings down to a quarter of the
+      distance by which one trails.
+    - Well above the distance by which grains trail, the boundary depends on the
+      grid again: with 1.5 times the 0.63 micrometres, the same three spacings give
+      -0.1, 5.4 and 8.8 degrees. So calibrate it at the spacing that is to be used.
+    - Without a thermal gradient no grain is ahead, and it changes nothing.
 
     Where two tracks overlap, the liquidus time jumps, and points next to the jump
     can still be captured late: their capture undercooling has a tail, up to
@@ -364,6 +392,7 @@ class SolidificationModel(Model):
         nucleation_undercooling=None,
         nucleation_spread=0.0,
         seed=None,
+        sharing_distance=0.0,
     ):
         # Written so that NaN is refused too
         if not (0 <= site_density < np.inf and 0 <= nucleation_spread < np.inf):
@@ -378,6 +407,7 @@ class SolidificationModel(Model):
             0 <= nucleation_undercooling < np.inf
         ):
             raise ValueError("nucleation_undercooling must be a number of 0 or more.")
+        _check_sharing_distance(sharing_distance)
         self.tip_speed = tip_speed
         self.step_fraction = step_fraction
         self.grain_label = grain_label
@@ -386,6 +416,7 @@ class SolidificationModel(Model):
         self.nucleation_undercooling = nucleation_undercooling
         self.nucleation_spread = nucleation_spread
         self.seed = seed
+        self.sharing_distance = sharing_distance
 
     def run(self, material):
         labels = [self.grain_label, self.orientation_label]
@@ -420,6 +451,7 @@ class SolidificationModel(Model):
             seed_undercoolings=site_undercoolings,
             absent=absent,
             origin=_get_origin(material),
+            sharing_distance=self.sharing_distance,
         )
         top = _get_top(self.tip_speed)
         if top is not None:
@@ -600,6 +632,14 @@ class SolidificationModel(Model):
             )
 
 
+def _check_sharing_distance(distance):
+    # Written so that NaN is refused too
+    if not 0 <= distance < np.inf:
+        raise ValueError(
+            f"sharing_distance must be a length in m of 0 or more, not {distance}."
+        )
+
+
 def _warn_every_run(message):
     """
     Warn, also if the same warning was given before.
@@ -674,6 +714,7 @@ def grow_grains(
     seed_undercoolings=None,
     absent=None,
     origin=(0, 0, 0),
+    sharing_distance=0.0,
 ):
     """
     Grow crystals into the melted points of a regular grid.
@@ -710,6 +751,9 @@ def grow_grains(
         points are a block cut out of a larger grid. Envelopes that reach a point
         equally deep are told apart by a number made from the places of the two
         points, so with the origin a block gives the choices of the whole grid.
+    sharing_distance : float, default 0
+        Distance in m by which the tips of an envelope may trail those of another and
+        still count as level with them.
 
     Returns
     -------
@@ -719,6 +763,7 @@ def grow_grains(
     capture_time, capture_undercooling : ndarray
         Time and undercooling at which each melted point became solid.
     """
+    _check_sharing_distance(sharing_distance)
     dimensions = np.asarray(dimensions).astype(int)
     spacing = np.asarray(spacing, dtype=float)
     num_points = int(np.prod(dimensions))
@@ -827,6 +872,7 @@ def grow_grains(
         centers=centers,
         sizes=sizes,
         tip_time=tip_time,
+        sharing_distance=float(sharing_distance),
     )
     reached = _Reached.make(0)
 
@@ -1025,6 +1071,8 @@ class _Points(NamedTuple):
     centers: np.ndarray
     sizes: np.ndarray
     tip_time: np.ndarray
+    # How far the tips of a grain may trail and still count as level, in m
+    sharing_distance: float
 
 
 class _Reached(NamedTuple):
@@ -1318,10 +1366,13 @@ def _is_held_back(captor, captured, soon, points):
 
     Where two grains grow apart, liquid opens between them. A grain does not take a
     point of it by the side of an envelope while a grain whose tips are further ahead
-    lies next to that point: the grain that leads fills the opening.
+    lies next to that point: the grain that leads fills the opening. One that trails
+    by no more than the sharing distance is not held back.
     """
     ids, dimensions, jumps = points.ids, points.dimensions, points.jumps
     state = points.state
+    # The time in which the liquidus moves on by the sharing distance
+    shared = points.sharing_distance * points.slowness[captor]
     kinds, crystal, tip_time = points.kinds, points.crystal, points.tip_time
     # Every orientation whose tips are as far ahead as the furthest, but for the time
     # that counts as none, leads: else rounding picks one of two grains that lead
@@ -1337,7 +1388,7 @@ def _is_held_back(captor, captured, soon, points):
             leading = max(leading, tip_time[neighbor])
             if kinds[crystal[neighbor]] == kinds[crystal[captor]]:
                 own = tip_time[neighbor]
-    return own < leading - soon
+    return own < leading - max(soon, shared)
 
 
 @_compile()
@@ -1402,7 +1453,9 @@ def _capture(num, time, reach, nearly, origin, best, points, reached):
             places[3 + i, row] = ids[captured[row], i] + origin[i]
     mixed = _mix(places[0], places[1], places[2], places[3], places[4], places[5])
     depth, cover = reached.depth[:num], reached.cover[:num]
-    chosen = _choose(captured, depth, cover, mixed, nearly, best)
+    chosen = _choose(
+        captured, depth, cover, mixed, nearly, best, points.sharing_distance
+    )
     captors, captured = reached.captors[chosen], captured[chosen]
     # The points in crystal axes, seen from the centers of the envelopes, and the tips
     # that entered them, which they take over
@@ -1455,7 +1508,7 @@ def _get_origin(material):
 
 
 @_compile()
-def _choose(captured, depth, cover, mixed, nearly, best):
+def _choose(captured, depth, cover, mixed, nearly, best, sharing_distance=0.0):
     """
     Of the envelopes that reach each point, the place of the one that it joins.
 
@@ -1466,16 +1519,18 @@ def _choose(captured, depth, cover, mixed, nearly, best):
     which differs between machines. Depths are measured from the deepest and not
     rounded to steps, since a step has edges at which the last digit decides again.
     Between equals the smallest of ``mixed`` decides. ``best`` is an array of -inf
-    with a place for every point, and is left as it was.
+    with a place for every point, and is left as it was. With a ``sharing_distance``
+    above ``nearly``, envelopes within that of the deepest count as equally deep. How
+    much they cover the point is still compared to within ``nearly``.
     """
     places = np.arange(len(captured))
-    for measure in (depth, cover):
+    for measure, margin in ((depth, max(nearly, sharing_distance)), (cover, nearly)):
         for place in places:
             point = captured[place]
             best[point] = max(best[point], measure[place])
         level = np.empty(len(places), dtype=np.bool_)
         for i, place in enumerate(places):
-            level[i] = measure[place] >= best[captured[place]] - nearly
+            level[i] = measure[place] >= best[captured[place]] - margin
         best[captured[places]] = -np.inf
         places = places[level]
     # Point by point, and for each the smallest number, or the first of two alike

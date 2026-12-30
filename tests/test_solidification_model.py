@@ -1955,3 +1955,131 @@ def test_melt_without_a_gradient_does_not_hang_on_the_last_digits(size, nucleati
     if nucleating:
         assert np.sum(expected > material.extract("grain").max()) > 20
     assert_array_equal(found, expected)
+
+
+def widen_beside_a_tilted_grain(sharing_distance, spacing, tilt=30):
+    """
+    Lean in degrees of the boundary of an aligned grain and one that leans away.
+
+    At 2e6 K/m and a tilt of 30 degrees the second trails by 0.63 micrometres.
+    """
+    width, height = 100.0e-6, 150.0e-6
+    dimensions = [int(round(width / spacing)), 2, int(round(height / spacing))]
+    num_points = int(np.prod(dimensions))
+    x, _, z = get_positions(dimensions, spacing).T
+    column = (x > 0.5 * width - 0.5 * spacing).astype(int)
+    crystal, _, _ = grow_grains(
+        dimensions,
+        [spacing] * 3,
+        melted=z > 0.5 * spacing,
+        liquidus_time=z / PULL_SPEED,
+        cooling_rate=np.full(num_points, 2.0e6 * PULL_SPEED),
+        rotations=np.array([np.eye(3), rotation("y", tilt)])[column],
+        tip_speed=tip_speed,
+        sharing_distance=sharing_distance,
+    )
+    grain = column[crystal].reshape(dimensions)
+    width_of_left = (grain == 0).sum(axis=0).mean(axis=0) * spacing
+    z = np.arange(dimensions[2]) * spacing
+    steady = (z > 0.2 * height) & (z < 0.95 * height)
+    steady &= width_of_left < width - 2 * spacing
+    slope = np.polyfit(z[steady], width_of_left[steady], 1)[0]
+    return np.rad2deg(np.arctan(slope))
+
+
+def get_trailing_distance(tilt, gradient=2.0e6):
+    needed = undercooling_for(PULL_SPEED / np.cos(np.deg2rad(tilt)))
+    return (needed - undercooling_for(PULL_SPEED)) / gradient
+
+
+def test_grain_that_trails_by_less_than_the_distance_keeps_part_of_the_opening():
+    distance = get_trailing_distance(30)
+    leans = [
+        widen_beside_a_tilted_grain(part * distance, 2.0e-6) for part in (0, 0.5, 1.1)
+    ]
+    # The leader fills less of the opening the larger the distance is
+    assert leans[0] > leans[1] > leans[2] > 0.0
+    assert leans[0] - leans[2] > 4.0
+    # Where two grains grow toward each other there is no opening to share
+    lean = widen_beside_a_tilted_grain(1.1 * distance, 2.0e-6, tilt=-30)
+    assert_allclose(lean, 0.0, atol=0.5)
+
+
+def test_sharing_distance_is_a_length_and_not_a_number_of_points():
+    distance = 1.1 * get_trailing_distance(30)
+    coarse = widen_beside_a_tilted_grain(distance, 2.0e-6)
+    fine = widen_beside_a_tilted_grain(distance, 1.0e-6)
+    assert_allclose(fine, coarse, atol=2.0)
+    # The same number of points on the finer grid is half the distance, and does less
+    assert widen_beside_a_tilted_grain(0.5 * distance, 1.0e-6) > fine + 2.5
+
+
+def test_point_joins_the_envelope_that_covers_it_most_within_the_sharing_distance():
+    best = np.full(1, -np.inf)
+    captured = np.zeros(3, dtype=int)
+    depth, cover = np.array([2.0, 1.8, 1.0]), np.array([0.1, 0.5, 0.9])
+    mixed = np.arange(3)
+    for distance, expected in [(0.0, 0), (0.1, 0), (0.3, 1), (1.5, 2)]:
+        chosen = _choose(captured, depth, cover, mixed, 1.0e-6, best, distance)
+        assert_array_equal(chosen, [expected])
+
+
+@pytest.mark.parametrize("kind", ["2d", "3d", "pool"])
+def test_sharing_distance_of_zero_changes_nothing_and_a_larger_one_moves_boundaries(
+    kind,
+):
+    material = random_grains(kind)
+    plain = run_quietly(SolidificationModel(tip_speed), material)
+    # A distance below that which counts as none anyway is as good as zero
+    for distance in (0, 1.0e-12):
+        model = SolidificationModel(tip_speed, sharing_distance=distance)
+        found = run_quietly(model, material)
+        for label in ("grain", "capture_time", "capture_undercooling"):
+            assert_array_equal(found.extract(label), plain.extract(label))
+    model = SolidificationModel(tip_speed, sharing_distance=5.0e-7)
+    moved = get_grains(model, material) != plain.extract("grain")
+    assert np.mean(moved[material.extract("melt_count") > 0]) > 0.02
+
+
+@pytest.mark.parametrize("kind", ["2d", "3d", "pool"])
+def test_grains_that_share_do_not_hang_on_the_last_digits(kind):
+    material = random_grains(kind)
+    model = SolidificationModel(tip_speed, sharing_distance=5.0e-7)
+    expected = get_grains(model, material)
+    assert_array_equal(get_grains(model, disturb(material, 1.0e-10)), expected)
+
+
+def test_sharing_distance_changes_nothing_without_a_thermal_gradient():
+    # All the liquid cools at once, so no grain is ahead of another
+    dimensions = [12, 12, 12]
+    material = random_grains("3d")
+    rotations = np.asarray(material.extract("orientation").rotation_matrix)
+    num_points = int(np.prod(dimensions))
+    results = [
+        grow_grains(
+            dimensions,
+            [5.0e-6] * 3,
+            melted=get_ids(dimensions)[:, 2] >= 4,
+            liquidus_time=np.zeros(num_points),
+            cooling_rate=np.full(num_points, 1.0e6),
+            rotations=rotations[:num_points],
+            tip_speed=tip_speed,
+            sharing_distance=distance,
+        )
+        for distance in (0.0, 1.0e-6)
+    ]
+    for shared, plain in zip(results[1], results[0]):
+        assert_array_equal(shared, plain)
+
+
+def test_model_with_a_sharing_distance_obeys_the_laws_of_a_model():
+    material, _ = melted_bar(num_z=20, num_melted=10, tilts=(0, 10))
+    model = SolidificationModel(tip_speed, sharing_distance=1.0e-6)
+    # For "grid" and "time" see the test without a sharing distance
+    check_model(model, material, skip=["grid", "time"]).assert_ok()
+
+
+@pytest.mark.parametrize("distance", [-1.0e-7, np.nan, np.inf])
+def test_sharing_distance_that_is_not_a_length_is_refused(distance):
+    with pytest.raises(ValueError, match="sharing_distance must be a length"):
+        SolidificationModel(tip_speed, sharing_distance=distance)

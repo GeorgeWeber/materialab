@@ -38,6 +38,11 @@ def make_part(dimensions, spacing=SPACING):
     return Material(dimensions=dimensions, spacing=spacing, origin=spacing / 2)
 
 
+def make_solid(solid):
+    """A part from an array."""
+    return make_part(solid.shape).create_fields({"solid": solid.astype(int).ravel()})
+
+
 def make_map(path, **changes):
     settings = dict(
         liquidus_temperature=LIQUIDUS,
@@ -385,9 +390,7 @@ def test_heat_builds_up_from_layer_to_layer(monkeypatch):
 def test_thin_wall_and_overhang_run_hotter_than_a_block():
     """Same tracks in each layer, over a block, on a wall, and over powder."""
     block = make_part([14, 14, 4])
-    wall = Material([14, 14, 4], SPACING_ORIGIN, SPACING).create_uniform_field(
-        "solid", 0
-    )
+    wall = block.create_uniform_field("solid", 0)
     wall = wall.insert_feature(
         Box([None, 2e-4, None], [None, 5e-4, None]), {"solid": 1}
     )
@@ -468,15 +471,6 @@ def test_overhangs_match_finite_differences(kind):
     assert np.median(errors) < 0.06 and np.max(errors) < 0.17
 
 
-SPACING_ORIGIN = np.array(SPACING) / 2
-
-
-def make_solid(solid):
-    """A part from an array."""
-    part = Material(solid.shape, SPACING_ORIGIN, SPACING)
-    return part.create_fields({"solid": solid.astype(int).ravel()})
-
-
 def test_heat_beside_the_part_is_left_out():
     part = make_part([16, 8, 1])
     across = LaserPath.single_line_scan([4e-4, -5e-4, 4e-5], [4e-4, 9e-4, 4e-5], 1.0, 150.0)  # fmt: skip
@@ -539,9 +533,7 @@ def test_preheat_leaves_out_the_whole_pass_that_melts():
 
 
 def test_number_of_threads_does_not_change_the_map():
-    part = make_part([14, 10, 3])
-    solid = np.random.default_rng(5).random((14, 10, 3)) < 0.9
-    part = part.create_fields({"solid": solid.ravel().astype(int)})
+    part = make_solid(np.random.default_rng(5).random((14, 10, 3)) < 0.9)
     model = make_map(scan_layers(part, 200.0, 1.0, 1e-4, layer_pause=0.05))
     before = numba.get_num_threads()
     results = []

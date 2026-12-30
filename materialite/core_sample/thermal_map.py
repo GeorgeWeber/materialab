@@ -286,7 +286,9 @@ class ThermalMap(Model):
         stretch = wait / (self._STAY - 1)
         oldest = np.sqrt(source.max() ** 2 + 2 * diffusivity * self._STAY * stretch)
         reach = self._REACH * oldest
-        self._check_pauses(layers, scans, self._STAY * stretch)
+        # From the last scan of each layer to the first of the next
+        pauses = [scans[first, 0] - scans[first - 1, 1] for _, first, _ in layers[1:]]
+        self._check_pauses(pauses, self._STAY * stretch)
         parts = np.ceil(spacing / (self._FINE * source[[0, 0, 1]]) - 1e-9).astype(int)
         parts += 1 - parts % 2
         speed = np.linalg.norm(scans[:, 4:6], axis=1).max()
@@ -310,7 +312,6 @@ class ThermalMap(Model):
             self.reheat_temperature - self.initial_temperature,
         )
 
-        pauses = [scans[b, 0] - scans[a - 1, 1] for _, a, b in _pairs(layers)]
         end = self.end_time
         if end is None:
             end = max(pauses, default=1.0)
@@ -458,9 +459,8 @@ class ThermalMap(Model):
             )
         return pieces, np.array(owners)
 
-    def _check_pauses(self, layers, scans, shortest):
-        for _, end, start in _pairs(layers):
-            pause = scans[start, 0] - scans[end - 1, 1]
+    def _check_pauses(self, pauses, shortest):
+        for pause in pauses:
             if pause < shortest:
                 raise ValueError(
                     f"There are {pause:.2g} s between two layers, and the map needs at "
@@ -564,12 +564,6 @@ def _find_starts(starts, time, length, number):
     is_start = np.zeros(number, dtype=bool)
     is_start[steps[(steps >= 0) & (steps < number)]] = True
     return is_start
-
-
-def _pairs(layers):
-    """For each layer but the first: its number, and where its scans begin (twice, as
-    the end of those before it and as the start of its own)."""
-    return [(layer, first, first) for layer, first, _ in layers[1:]]
 
 
 @njit(cache=True, parallel=True)

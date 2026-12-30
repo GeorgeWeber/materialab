@@ -613,34 +613,6 @@ class Tensor(ABC):
         width[self.dims_str.index(dim)] = (before, after)
         return type(self)(np.pad(self.components, width, mode=mode), self.dims_str)
 
-    def contract(self, weights, dim):
-        """
-        Multiply by a Scalar and sum over one dimension.
-
-        ``a.contract(b, "s")`` equals ``(a * b).sum("s")``, but never forms the
-        product, which can be much larger than either tensor or the result.
-
-        Parameters
-        ----------
-        weights : Scalar
-            Anything with dimensions; those it shares with this tensor line up.
-        dim : str
-            The dimension to sum over.
-        """
-        if not isinstance(weights, Scalar):
-            raise ValueError(f"cannot contract with {type(weights).__name__}")
-        dims = order_dims(self.dims_str, weights.dims_str)
-        if dim not in dims:
-            raise ValueError(f"dimension '{dim}' not found in either tensor")
-        dims = dims.replace(dim, "")
-        components = np.einsum(
-            f"{self.indices_str}, {weights.indices_str} -> {dims + self._component_indices}",
-            self.components,
-            weights.components,
-            optimize=True,
-        )
-        return type(self)(components, dims)
-
     @classmethod
     def from_list(cls, tensor):
         if "p" in tensor[0].dims_str:

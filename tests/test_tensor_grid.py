@@ -83,36 +83,6 @@ def test_pad_rejects_other_modes():
         Scalar([1.0, 2.0]).pad("p", after=1, mode="reflect")
 
 
-@pytest.mark.parametrize("tensor_type, component_shape", TENSORS)
-def test_contract_equals_product_then_sum(tensor_type, component_shape):
-    tensor = random_tensor(tensor_type, component_shape, (4, 3), "ps")
-    weights = random_tensor(Scalar, (), (4, 3), "ps")
-    result = tensor.contract(weights, "s")
-    expected = (tensor * weights).sum("s")
-    assert type(result) is tensor_type
-    assert result.dims_str == "p"
-    assert_allclose(result.components, expected.components)
-
-
-def test_contract_applies_a_matrix_along_a_dimension():
-    field = random_tensor(Vector, (3,), (4, 5), "xy")
-    matrix = random_tensor(Scalar, (), (2, 4), "ax")
-    result = field.contract(matrix, "x")
-    assert sorted(result.dims_str) == ["a", "y"]
-    assert_allclose(
-        result.reorder("ay").components,
-        np.einsum("ax, xyj -> ayj", matrix.components, field.components),
-    )
-
-
-def test_contract_checks_its_input():
-    vector = random_tensor(Vector, (3,), (4,), "p")
-    with pytest.raises(ValueError):
-        vector.contract(vector, "p")
-    with pytest.raises(ValueError):
-        vector.contract(Scalar(np.ones(4)), "s")
-
-
 def test_conversions_with_three_dimensions():
     full = Order2Tensor(rng.random((2, 3, 4, 3, 3)), "xyz")
     symmetric = full.sym

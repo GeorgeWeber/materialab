@@ -197,25 +197,6 @@ def test_run_keeps_results_and_unchanged_steps(worker, tmp_path):
     assert len(runs.list()) == 2 and list(tmp_path.iterdir()) == [tmp_path / "runs"]
 
 
-@pytest.mark.parametrize("heat", ["differences", "convolution", "rosenthal"])
-def test_laser_tells_how_far_it_is(heat):
-    """And the grains are those of a run that tells nothing."""
-    calls = recipe(FLAT, PLATE, ("hot_swap", {"heat": heat})).calls()
-    block = calls.run_section(1, calls.run_section(0)["material"])["material"]
-    settings, shares = {"heat": heat}, []
-
-    def watch(name, names):
-        if name == "temperature":
-            end = STEPS["hot_swap"].ends(settings, names)
-            _count_times(names[name], end, shares.append)
-
-    told = calls.run_section(2, block, watch)["material"]
-    assert len(shares) > 10 and shares == sorted(shares)
-    assert shares[0] == 0 and 0.95 < shares[-1] < 1 + 1e-9
-    quiet = calls.run_section(2, block)["material"]
-    assert np.array_equal(told.extract("grain"), quiet.extract("grain"))
-
-
 def test_failing_model_is_explained(worker, tmp_path):
     (tmp_path / "wrong.txt").write_text("this is no table\n")
     r = recipe(("evpfft", {"file": str(tmp_path / "wrong.txt")}))
@@ -267,6 +248,25 @@ def test_calculating_process_ends_with_the_program(tmp_path):
     # The calculating process has the same output, so this waits for the end of both
     done = subprocess.run([sys.executable, "-W", "ignore", str(tmp_path / "parent.py")], capture_output=True, text=True, timeout=60)  # fmt: skip
     assert int(done.stdout.split()[-1]) > 0
+
+
+@pytest.mark.parametrize("heat", ["differences", "convolution", "rosenthal"])
+def test_laser_tells_how_far_it_is(heat):
+    """And the grains are those of a run that tells nothing."""
+    calls = recipe(FLAT, PLATE, ("hot_swap", {"heat": heat})).calls()
+    block = calls.run_section(1, calls.run_section(0)["material"])["material"]
+    settings, shares = {"heat": heat}, []
+
+    def watch(name, names):
+        if name == "temperature":
+            end = STEPS["hot_swap"].ends(settings, names)
+            _count_times(names[name], end, shares.append)
+
+    told = calls.run_section(2, block, watch)["material"]
+    assert len(shares) > 10 and shares == sorted(shares)
+    assert shares[0] == 0 and 0.95 < shares[-1] < 1 + 1e-9
+    quiet = calls.run_section(2, block)["material"]
+    assert np.array_equal(told.extract("grain"), quiet.extract("grain"))
 
 
 def test_gpu_can_be_switched_off(monkeypatch):

@@ -148,6 +148,21 @@ class Listener(io.TextIOBase):
 QUIET = (DeprecationWarning, PendingDeprecationWarning, FutureWarning, ImportWarning, ResourceWarning)  # fmt: skip
 
 
+def _count_times(source, end, tell):
+    """Lets a source of temperatures tell the share of the time that has passed. What it gives stays the same."""
+    give = source.get_temperatures
+
+    def counted(*args, **kwargs):
+        first = None
+        for time_now, temperature in give(*args, **kwargs):
+            first = time_now if first is None else first
+            if end > first:
+                tell(float((time_now - first) / (end - first)))
+            yield time_now, temperature
+
+    source.get_temperatures = counted
+
+
 class Calculator:
     """Runs recipes and remembers the materials of the last one, so that unchanged steps are not run again."""
 
@@ -238,21 +253,6 @@ class Calculator:
         row["curves"], row["numbers"] = _results(s, names)
         row["material"] = bridge.snapshot(material, folder / "arrays", self.states[n].fields)  # fmt: skip
         return row, material
-
-
-def _count_times(source, end, tell):
-    """Lets a source of temperatures tell the share of the time that has passed. What it gives stays the same."""
-    give = source.get_temperatures
-
-    def counted(*args, **kwargs):
-        first = None
-        for time_now, temperature in give(*args, **kwargs):
-            first = time_now if first is None else first
-            if end > first:
-                tell(float((time_now - first) / (end - first)))
-            yield time_now, temperature
-
-    source.get_temperatures = counted
 
 
 def _in_our_words(step, text):

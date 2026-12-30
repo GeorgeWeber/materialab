@@ -99,6 +99,8 @@ def warn_if_z_range_is_shallow(
 
     column_depth is that of the deepest column of heat, or 0 without one.
     """
+    if column_depth <= laser.beam_z_radius:
+        column_depth = 0.0  # as without a column
     dx = material.spacing[0]
     # The window is the z_range voxels below the current layer, cut off at the
     # top and at the bottom of the material. Use the highest layer in the path.

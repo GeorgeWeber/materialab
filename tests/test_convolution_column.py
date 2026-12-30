@@ -216,8 +216,8 @@ def test_melt_pools_are_those_of_the_finite_differences(
 def test_warns_when_the_window_is_too_shallow_for_the_column(module):
     material = get_block([24, 14, 90])
 
-    def get_messages(z_range, share=0.6, material=material):
-        laser = get_laser(module, material, [(2e-5, 1.5e-4, 5e-5, 285.0, 0.96)])
+    def get_messages(z_range, share=0.6, material=material, power=285.0):
+        laser = get_laser(module, material, [(2e-5, 1.5e-4, 5e-5, power, 0.96)])
         model = get_model(module, share, z_range=z_range)
         return catch(
             lambda: model._initiate_temperature_simulation(material, laser, "T")
@@ -230,6 +230,8 @@ def test_warns_when_the_window_is_too_shallow_for_the_column(module):
     assert needed * DX == pytest.approx(1.42 * 281e-6, rel=0.03)
     assert get_messages(needed) == []
     assert "z_range" in get_messages(needed - 1)[0]
+    # The beam alone reaches the bottom of neither window
+    assert not [each for each in get_messages(30, power=25.0) if "z_range" in each]
     # Without a column there is another warning, about the keyhole
     (message,) = get_messages(30, 0.0)
     assert "1 of 1 scans" in message and "beam_z_radius" in message

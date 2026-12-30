@@ -29,7 +29,7 @@ that at which the intensity of the beam is 1/e^2 of that in the middle. They cal
 conduction below 1.4, a transition up to 6, and a keyhole above. Their settings were 100
 to 520 W, 0.3 to 1.2 m/s and radii of 44 to 70 um on bare plates, with keyhole numbers up
 to 38. The absorptivity in the number is not a constant: by their equation 6 it rises with
-the power and stays below 0.7.
+the power and stays below 0.7, and in their measurements it is 0.12 to 0.67.
 
 The heat sources that use this take one absorptivity for all scans, and let the heat fade
 with depth as half of a Gaussian that is down to 1/e^2 at the depth of the law. For them
@@ -160,7 +160,7 @@ def get_column_depths(
             f"{beam_depth * 1e6:.0f} um deep. The melt pool will be too shallow: do not "
             "trust its depth. Set column_share to send a part of the heat down the "
             f"keyhole. If {depth_name} is meant to stand in for the keyhole, a depth of "
-            f"{depths[is_deep].max() * 1e6:.0f} um or more ends this warning.",
+            f"{np.ceil(depths[is_deep].max() * 1e6):.0f} um or more ends this warning.",
             stacklevel=stacklevel + 1,
         )
     return np.full(len(powers), float(beam_depth))

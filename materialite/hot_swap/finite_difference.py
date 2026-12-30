@@ -132,11 +132,12 @@ class FiniteDifferenceTemperature:
     beam made no full keyhole (their numbers are 3.1 to 4.1), and a surface without one
     takes up less heat: 0.7 is too much there. With 0.4 their depths are off by -32 to
     +41 %, and there is no column. By the paper of Gan et al. (equation 6) the absorptivity
-    rises with the power and stays below 0.7, so one value of 0.7 for all tracks is a fit
-    and not a property. Use the two numbers for keyholes only, and fit them again for
-    another alloy, for powder or with latent heat: all of these tracks are on bare plates.
-    The narrowest beam on In718 is the worst case, 22 % too shallow and 18 % too wide, and
-    the widest is 18 % too deep.
+    rises with the power and stays below 0.7. In their measurements it is 0.12 to 0.67, so
+    one value of 0.7 for all tracks lies just above those: it is a fit and not a property.
+    Use the two numbers for keyholes only, and fit them again for another alloy, for
+    powder or with latent heat: all of these tracks are on bare plates. The narrowest beam
+    on In718 is the worst case, 22 % too shallow and 18 % too wide, and the widest is 18 %
+    too deep.
 
     Against the exact solution for a moving beam without latent heat, the peak was off
     by this much. The melt had the right size to within 1.4 % in all of these cases.
@@ -328,7 +329,7 @@ class FiniteDifferenceTemperature:
             warnings.warn(
                 f"{lost:.0%} of the heat of the laser goes in below the body and is lost, "
                 "because the column of heat is deeper than the body. Use a larger margin, "
-                f"or none: the column goes {body.columns.max() * 1e6:.0f} um deep.",
+                f"or leave margin out: the column goes {body.columns.max() * 1e6:.0f} um deep.",
                 stacklevel=3,
             )
 

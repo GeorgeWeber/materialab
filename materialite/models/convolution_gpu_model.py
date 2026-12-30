@@ -66,6 +66,13 @@ class ConvolutionGPUModel(Model):
       temperature is not affected. A warning is issued above a third; a shorter
       step along the path (``laser_step_voxel_fraction`` of the LaserBeam)
       brings the peak down.
+
+    The last digits of a temperature are not the same on every machine or in every
+    version. That matters to no result of this model, but a grain model that settles
+    ties between grains by the last digit can give single points to another grain. With
+    the ``SolidificationModel`` this was the case for up to about a fifth of the melted
+    points of a run, while grain counts and the mean undercooling hardly moved. Compare
+    such runs by averages, not point by point.
     """
 
     def __init__(
@@ -771,18 +778,6 @@ class LaserBeam:
 
         self.time_step = 0
         self.dt_step = None
-
-        self.goldak_prefactor = (
-            6
-            * np.sqrt(3)
-            / (
-                np.pi
-                * np.sqrt(np.pi)
-                * self.beam_x_radius
-                * self.beam_y_radius
-                * self.beam_z_radius
-            )
-        )
 
     def create_build_path(self, material, adjust_domain=False, domain_epsilon=0.0):
         build = Build(self.dx)

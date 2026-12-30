@@ -181,6 +181,16 @@ class SolidificationModel(Model):
     neighbor wins, so their boundary does not follow the crystal. The Material is
     not periodic: nothing grows across its sides.
 
+    Envelopes often reach a point at depths that are equal but for rounding, and the
+    last digit then settles which grain gets the point. Another machine, or another
+    order of the same sums, can round differently, and what follows from one such
+    choice spreads. So single points are not the same everywhere: with a choice that
+    does not hang on rounding, 10 to 18% of the melted points of random grains went
+    to another grain. Averages hold: over 72 such runs, texture was unchanged, the
+    share of boundaries and the mean capture undercooling moved by about 1%, and the
+    number of grains at the top of a melt pool by 3%. Compare runs by such
+    averages, not point by point.
+
     If the Material has the field ``melt_count`` of ``SolidificationConditions``, the
     model warns of points that were melted without known conditions of freezing.
     They are not grown, and the grains around them grow from them as from solid.
@@ -619,33 +629,34 @@ def grow_grains(
     leading_time = np.full(num_points, -np.inf)
     leading_kind = np.full(num_points, -1)
 
-    def get_tips(points, rank=0):
+    def get_tips(points, ranks=(0,), point_rotations=None):
         """
         The corner of each envelope that is furthest ahead, where the liquid cools
         latest: its position, seen from the centre of the envelope in crystal axes,
-        and the liquidus time there. Or the corner that is second (``rank`` 1) or
-        third (2) of the three that point along the direction of cooling.
+        and the liquidus time there. Also for the corner that is second (rank 1)
+        or third (2) of the three that point along the direction of cooling, if
+        asked: a pair of position and time for each rank.
         """
         slope = slopes[points]
-        along_axes = np.einsum("pji, pj -> pi", rotations[crystal[points]], slope)
+        if point_rotations is None:
+            point_rotations = rotations[crystal[points]]
+        along_axes = np.einsum("pji, pj -> pi", point_rotations, slope)
         rows = np.arange(len(points))
-        axis = np.argsort(-np.abs(along_axes), axis=1, kind="stable")[rows, rank]
-        tips = np.zeros((len(points), 3))
-        tips[rows, axis] = np.sign(along_axes[rows, axis]) * sizes[points]
+        axes = np.argsort(-np.abs(along_axes), axis=1, kind="stable")
+        point_sizes = sizes[points]
         later = np.sum(slope * (centers[points] - grid.get_positions(points)), axis=1)
-        later = later + sizes[points] * np.abs(along_axes[rows, axis])
-        return tips, liquidus_time[points] + later
+        centre_time = liquidus_time[points]
+        found = []
+        for rank in ranks:
+            axis = axes[:, rank]
+            along = along_axes[rows, axis]
+            tips = np.zeros((len(points), 3))
+            tips[rows, axis] = np.sign(along) * point_sizes
+            found.append((tips, centre_time + (later + point_sizes * np.abs(along))))
+        return found
 
-    def tip_liquidus_time(points):
-        return get_tips(points)[1]
-
-    def tip_undercooling(points, time):
-        # An envelope grows at the speed of its corner that is furthest ahead, which
-        # is in hotter liquid than the centre of its point. With the undercooling of
-        # the point, the front runs ahead by a part of the grid spacing, which is more
-        # than the distance by which a tilted grain trails an aligned one
-        at_corner = tip_liquidus_time(points)
-        return np.maximum(cooling_rate[points] * (time - at_corner), 0.0)
+    # Where each point of the front is in the list of them
+    place_in_front = np.zeros(num_points, dtype=np.int64)
 
     # Melted points that start to grow when they reach the liquidus: those next to
     # material that did not melt, which take its crystal, and the seeds
@@ -705,9 +716,20 @@ def grow_grains(
         waiting = starters[num_started:]
         waiting = waiting[state[waiting] == _LIQUID]
 
+        # An envelope grows at the speed of its corner that is furthest ahead, which
+        # is in hotter liquid than the centre of its point. With the undercooling of
+        # the point, the front runs ahead by a part of the grid spacing, which is more
+        # than the distance by which a tilted grain trails an aligned one. Where that
+        # corner is does not change until the envelopes grow, so it is found once
+        corner_times = get_tips(growing)[0][1]
+        growing_rates = cooling_rate[growing]
+
+        def tip_undercooling(time):
+            return np.maximum(growing_rates * (time - corner_times), 0.0)
+
         def fastest(time):
             # A trial step can overshoot, so this may ask past the end of a law
-            at_front = tip_undercooling(growing, time)
+            at_front = tip_undercooling(time)
             return np.max(trial_speed(np.append(at_front, undercooling(waiting, time))))
 
         if len(growing) + len(waiting) == 0:
@@ -729,8 +751,8 @@ def grow_grains(
                 step = min(step, next_liquidus - time)
 
             speed = 0.5 * (
-                tip_speed(tip_undercooling(growing, time))
-                + tip_speed(tip_undercooling(growing, time + step))
+                tip_speed(tip_undercooling(time))
+                + tip_speed(tip_undercooling(time + step))
             )
             sizes[growing] += speed * step
             time = time + step
@@ -748,14 +770,16 @@ def grow_grains(
         # Else a grain whose tips pass between the points would trail by a part of
         # the spacing, and be overgrown by a grain that trails it in truth. Of two
         # tips in one point, the one that is further ahead wins
-        tips, tip_times = get_tips(front)
+        all_tips = get_tips(front, (0, 1, 2), front_rotations)
+        tips, tip_times = all_tips[0]
+        place_in_front[front] = np.arange(len(front))
         for rank in range(3):
             # A crystal with two or three corners level, as at 45 degrees to the
             # direction of cooling, leads with each of them
             if rank == 0:
                 tied, level_tips, level_times = np.arange(len(front)), tips, tip_times
             else:
-                level_tips, level_times = get_tips(front, rank)
+                level_tips, level_times = all_tips[rank]
                 margin = 1.0e-9 * slowness[front] * sizes[front]
                 tied = np.nonzero(level_times >= tip_times - margin)[0]
                 level_tips, level_times = level_tips[tied], level_times[tied]
@@ -835,7 +859,7 @@ def grow_grains(
         np.maximum.at(leading_time, beside, beside_times)
         leads = beside_times == leading_time[beside]
         leading_kind[beside[leads]] = beside_kinds[leads]
-        own_times = tip_liquidus_time(captors)
+        own_times = tip_times[place_in_front[captors]]
         margin = 1.0e-9 * np.abs(leading_time[captured])
         held_back = (
             np.all(corners == 0, axis=1)

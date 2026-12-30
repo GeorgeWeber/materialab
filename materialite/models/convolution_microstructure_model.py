@@ -1482,6 +1482,16 @@ def numba_weighted_random_choice(array, weights, size, seed):
     return result
 
 
+def indices_3d_to_1d(input_array, domain_shape):
+    i = input_array[0]
+    j = input_array[1]
+    k = input_array[2]
+    Ny = domain_shape[1]
+    Nz = domain_shape[2]
+
+    return i * (Ny * Nz) + j * Nz + k
+
+
 def _round_down(value, digits):
     """The value rounded down to that many significant digits."""
     if not value > 0:

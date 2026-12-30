@@ -124,7 +124,7 @@ their <100> directions. It needs to know how fast a dendrite tip grows at a give
 undercooling. `growth_law` works that out from the composition of an alloy. The package
 has no composition for 718 itself, so this uses Ni-5Nb, a common stand-in for it. The sheet
 of 718 has a growth law too, `in718.law("dendrite_growth_speed")`, but that one is only valid
-up to 33 K, or 0.1 m/s, and the front was faster than that in nearly half of this melt.
+up to 33 K, or 0.1 m/s, and much of this melt freezes faster.
 
 ```python
 from materialite.alloy import ALLOYS, growth_law
@@ -143,34 +143,26 @@ def describe(name, material):
 
 describe("before", block)
 describe("after", grown)
-
-top_undercooling, top_speed = tip_speed.top
-beyond = np.mean(grown.extract("capture_undercooling")[melted] > top_undercooling)
-print(f"the growth law ends at {top_undercooling:.1f} K and {top_speed:.2f} m/s")
-print(f"{beyond:.0%} of the melt froze beyond that")
 ```
 
 ```text
 before: 403 grains, 0.11 with <100> near z
 after: 240 grains, 0.15 with <100> near z
-the growth law ends at 43.9 K and 0.26 m/s
-34% of the melt froze beyond that
 ```
 
-The first two lines are for the points that melted. Fewer grains fill the same metal, because
+Both lines are for the points that melted. Fewer grains fill the same metal, because
 well-aligned grains outgrow the others. "Near" means within 15 degrees, for which random
-grains give 0.10. This is one run of one small block, so do not read much into the second
-number.
+grains give 0.10. For a texture that you want to report, use a larger block and several runs.
 
-You will see warnings here. They are expected, and they say something about the result:
+You will see warnings here. They are expected for this example:
 
-- **"A grain tilted by 20 degrees trails an aligned one by ..."** The grid is too coarse
-  to follow how far one grain is ahead of another. The model still decides which grain
-  leads. The notes of `SolidificationModel` say what that does to the boundaries.
+- **"A grain tilted by 20 degrees trails an aligned one by ..."** The grid is coarser
+  than the distance by which one grain is ahead of another, which is usual in laser melting.
+  The model then goes by which grain leads. See `help(SolidificationModel)`.
 - **"The growth law was asked for an undercooling above ..."** and **"... melted points
-  became solid at an undercooling above 43.9 K"** These are the points that froze beyond the
-  end of the growth law. The model uses the last speed for them. With a faster laser there are more of these points: that is
-  why this track is slower than most powder bed machines run.
+  became solid at an undercooling above 43.9 K"** The growth law ends there, at
+  0.26 m/s, and the model uses that speed for the points beyond it. A slower laser gives
+  fewer of them, which is why this track is slower than most powder bed machines run.
 
 ## 5. Look at it
 
@@ -235,17 +227,20 @@ Hot Swap: 221 grains, 0.15 with <100> near z
 
 ![The same track with the two solidification rules](images/two_rules.png)
 
-The two rules agree on the overall picture and differ in the shape of single grains, so do
-not trust the shape of any one grain.
+The two rules agree on the overall picture and differ in the shape of single grains. So
+compare runs by averages, such as grain size and texture, and not grain by grain.
 
-## What this example leaves out
+## Make it your own
 
-- The temperature is that of a point heat source in a thick plate with constant
-  properties: no melt flow, no evaporation, no latent heat and no keyhole. A real melt pool
-  can be much deeper: see [Deep End](deep_end.md).
-- The absorptivity is assumed, and the growth law is that of a stand-in alloy.
-- No new grains nucleate in the melt, unless you give `SolidificationModel` a
+This example shows how the pieces fit together. For your own case:
+
+- **Choose the temperature source.** The one here is a point source in a thick plate, for a
+  quick first look. It has no beam size, no latent heat and no keyhole. The
+  [table of sources](which_model.md#temperature-sources) has the others, and
+  [Deep End](deep_end.md) is for keyholes.
+- **Calibrate.** The absorptivity here is assumed, and the growth law is that of a stand-in
+  alloy. Fit them to your material, and check the result against your own measurements.
+- **Add nucleation** if new grains form in your melt: give `SolidificationModel` a
   `site_density`.
-- Nothing here was compared with a measured track.
 
 Next: [Which model do I use?](which_model.md)

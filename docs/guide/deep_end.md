@@ -1,9 +1,8 @@
 # Deep End: when the laser digs a keyhole
 
 A strong, narrow or slow laser boils a hole into the metal, the keyhole, and its heat
-arrives far below the surface. A model that puts all of the heat near the top then gives a
-melt pool that is much too shallow. Deep End is an option that sends part of the heat
-down a column under the laser.
+arrives far below the surface. Deep End is an option that sends part of the heat down a
+column under the laser, so that the melt pool gets deep as well.
 
 It is the setting `column_share` of `FiniteDifferenceTemperature` (Hot Swap) and of
 `ThermalMap` (Core Sample). It is off unless you set it. This page runs one track with and
@@ -110,33 +109,25 @@ plt.show()
 
 ![The melt pool without and with the column, and the measured depth](images/deep_end.png)
 
-Without the column, and with a keyhole number above 6, the source warns that the melt pool
-will be too shallow. The example hides that warning because it does this on purpose.
+This track is one of the seven to which the two numbers, an absorptivity of 0.7 and a share of
+0.6, were fitted. So the picture shows what the option does, and is no test of it.
 
-## How far to trust it
+If the laser makes a keyhole and the column is off, the source warns you. The example hides
+that warning because it leaves the column off on purpose.
 
-This track is one of the seven to which the two numbers, an absorptivity of 0.7 and a
-share of 0.6, were fitted. So the picture shows what the option does, and is no test of it.
+## Use it for your own tracks
 
-- **On the seven tracks** the mean error in depth is 9 %, against 55 % without the column.
-  The narrowest beam comes out 22 % too shallow and the widest 18 % too deep. With each
-  track left out of its own fit, the mean error is about 10 %.
-- **On three tracks in alloy 625 that had no part in the fit**, with a beam 100 um wide, the
-  depth was off by -27 to +18 %.
-- **Use the two numbers for keyholes only.** Where the laser makes none, metal absorbs less.
-  On three tracks with a beam 170 um wide the same numbers gave a pool about twice as deep as
-  measured.
-  There is a warning when the keyhole number is below 6.
-- **Fit them again** for another alloy, for powder or with latent heat. All of these tracks
-  are on bare plates.
-- **The surface still cools too fast** just below melting: 1.6 to 2.3 times the measured
-  rate on the seven tracks.
-- **It is not a model of the keyhole.** There is no vapor, no melt flow and no pore. The
-  depth of the column is an effective one, deeper than the melt pool.
+- **Fit the absorptivity and the share to melt pools that you measured.** The two numbers here
+  come from bare plates of alloy 718, without latent heat in the model. Another alloy, powder
+  or latent heat needs its own.
+- **Use them for keyholes only.** Where the laser makes none, metal absorbs less and the same
+  numbers give a pool that is too deep. There is a warning when the keyhole number is below 6.
+- **Read the depth of the column as an effective one.** It is deeper than the melt pool. There
+  is no vapor, no melt flow and no pore in the model.
+- **In Core Sample**, raise `layers_above` if the pool is deeper than that many layers.
 
-In Core Sample, a pool deeper than `layers_above` layers needs a larger `layers_above`.
-`help(FiniteDifferenceTemperature)` has the full table of errors, and
-`help(materialite.models.keyhole)` the law for the depth and where it was measured.
+`help(FiniteDifferenceTemperature)` says how the option was checked against measured tracks,
+and `help(materialite.models.keyhole)` has the law for the depth and where it was measured.
 `RosenthalTemperature` and the convolution models do not have this option.
 
 Next: [Which model do I use?](which_model.md)

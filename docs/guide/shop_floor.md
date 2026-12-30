@@ -30,10 +30,10 @@ terminal ends the program.
 
 ## What to know
 
-- The limits are those of the models behind it: see
-  [Which model do I use?](which_model.md) A result that looks finished is not a checked one.
-- Orange notes in the result are the warnings of the models. Read them before the picture.
-- Pole figures are for cubic crystals. With few grains, chance alone makes strong peaks, so
+- It runs the models of this package. [Which model do I use?](which_model.md) says what each
+  one is for and which values to calibrate.
+- Orange notes in the result are the warnings of the models.
+- Pole figures are for cubic crystals. With few grains, chance alone makes peaks, so
   compare the highest peak with the number for random grains that is given beside it.
 - Hot Swap shows how far it is, except with a fixed gradient. A thermal map of a part only
   shows the time it has taken.

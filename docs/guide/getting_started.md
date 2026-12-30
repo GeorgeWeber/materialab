@@ -58,8 +58,9 @@ The block is about 0.4 x 0.3 x 0.15 mm, with 1000 grains of random orientation.
 
 ## 2. Look up the alloy
 
-A Heat Sheet is a table of properties in which every value says where it came from. The
-one for alloy 718 comes with the package.
+A Heat Sheet is a table of properties in which every value says how it was obtained. Most
+name a source, and some are marked as assumed without one. The sheet for alloy 718 comes
+with the package.
 
 ```python
 in718 = load_sheet("IN718")
@@ -120,7 +121,9 @@ melt pool 85 um deep, median front speed 0.09 m/s
 `SolidificationModel` lets the grains at the edge of the melt grow back into it along
 their <100> directions. It needs to know how fast a dendrite tip grows at a given
 undercooling. `growth_law` works that out from the composition of an alloy. The package
-has no composition for 718 itself, so this uses Ni-5Nb, a common stand-in for it.
+has no composition for 718 itself, so this uses Ni-5Nb, a common stand-in for it. The sheet
+of 718 has a growth law too, `in718.law("dendrite_growth_speed")`, but that one is only valid
+up to 33 K, or 0.1 m/s, and the front was faster than that in nearly half of this melt.
 
 ```python
 from materialite.alloy import ALLOYS, growth_law
@@ -139,14 +142,21 @@ def describe(name, material):
 
 describe("before", block)
 describe("after", grown)
+
+top_undercooling, top_speed = tip_speed.top
+beyond = np.mean(grown.extract("capture_undercooling")[melted] > top_undercooling)
+print(f"the growth law ends at {top_undercooling:.1f} K and {top_speed:.2f} m/s")
+print(f"{beyond:.0%} of the melt froze beyond that")
 ```
 
 ```text
 before: 403 grains, 0.11 with <100> near z
 after: 240 grains, 0.15 with <100> near z
+the growth law ends at 43.9 K and 0.26 m/s
+34% of the melt froze beyond that
 ```
 
-Both lines are for the points that melted. Fewer grains fill the same metal, because
+The first two lines are for the points that melted. Fewer grains fill the same metal, because
 well-aligned grains outgrow the others. "Near" means within 15 degrees, for which random
 grains give 0.10. This is one run of one small block, so do not read much into the second
 number.
@@ -157,9 +167,8 @@ You will see warnings here. They are expected, and they say something about the 
   to follow how far one grain is ahead of another. The model still decides which grain
   leads. The notes of `SolidificationModel` say what that does to the boundaries.
 - **"The growth law was asked for an undercooling above ..."** and **"... melted points
-  became solid at an undercooling above 43.9 K"** The growth law ends at 0.26 m/s, and about
-  a third of the points here froze at a larger undercooling than it covers. The model uses
-  the last speed for them. With a faster laser there are more of these points: that is
+  became solid at an undercooling above 43.9 K"** These are the points that froze beyond the
+  end of the growth law. The model uses the last speed for them. With a faster laser there are more of these points: that is
   why this track is slower than most powder bed machines run.
 
 ## 5. Look at it

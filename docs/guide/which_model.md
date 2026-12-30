@@ -24,7 +24,8 @@ others work on a small block.
 |---|---|
 | How fast and in how steep a gradient the metal froze under a few tracks | `SolidificationConditions` with a temperature source |
 | The grains after one track | `SolidificationModel` |
-| The grains after overlapping tracks or several layers | `HotSwap` with `AutomatonSolidification` |
+| The grains after overlapping tracks | `HotSwap` with `AutomatonSolidification` |
+| The grains after a layer of powder melts onto the metal | `SolidificationConditions` and `SolidificationModel`, run once for each track. Hot Swap never turns powder (`solid` = 0) into metal |
 | How much the answer depends on the model | `HotSwap`, with one part exchanged at a time |
 | Whether grains grow further in the hot solid | `HotSwap` with `PottsCoarsening` |
 | Which places in a part freeze differently | Core Sample: `ThermalMap` |
@@ -37,21 +38,23 @@ others work on a small block.
 
 ## The named pieces
 
-`help(...)` on any name below gives its settings, its known limits and, for most, a short
-example.
+`help(...)` on the names in this section gives their settings and, for the models, their
+known limits. Most have a short example too.
 
 ### Heat Sheet
 
 `from materialite import load_sheet`
 
-A table of properties for one alloy in which every value has a source, a valid range and
-a note on how it was obtained. `print(sheet.report())` lists what your run used. Alloy 718
-comes with the package, and you can load a sheet of your own.
+A table of properties for one alloy in which every value says how it was obtained:
+measured, from a handbook, calculated or assumed. Most name a source, and some a valid
+range. `print(sheet.report())` lists what your run used. Alloy 718 comes with the package,
+and you can load a sheet of your own.
 
-*Limits.* A sheet shows where a number came from, not that it is right. Some values for 718
-are marked as assumed, among them the constants for grain coarsening.
+*Limits.* A sheet shows where a number came from, not that it is right. The three constants
+for grain coarsening of 718 are marked as assumed, and two of them, `coarsening_K_0` and
+`coarsening_K_MC`, have no known source.
 
-### Growth law from composition ("Tipster" in our pull requests)
+### Growth law from composition, also called Tipster
 
 `from materialite.alloy import ALLOYS, growth_law`
 
@@ -60,8 +63,9 @@ the alloy, and hands the result to `SolidificationModel` or Hot Swap.
 
 *Limits.* It is for dilute alloys with straight liquidus and solidus lines. Two example
 alloys are included, and 718 is not one of them: Ni-5Nb stands in for it. The law ends at
-a top speed, about 0.26 m/s for Ni-5Nb. Points that freeze faster get that top speed and a
-warning.
+a top speed. Points that need more get that speed and a warning. For Ni-5Nb the top speed is
+about 0.26 m/s, but that rests on two choices: solute drag in full, and the highest of three
+published trapping speeds for Nb. The other two give 0.18 and 0.15 m/s.
 
 ### SolidificationConditions
 
@@ -89,6 +93,11 @@ track or use Hot Swap. Boundaries depend on the grid when it is coarser than the
 distance by which one grain leads another, which is the usual case in laser melting. The
 growth does not change the temperature.
 
+*Comparing two runs.* Last-digit differences in the temperatures, as between two machines,
+moved no point in the cases tried (up to 1 part in 10^13). From about 1 part in 10^12, runs
+with several tracks can change, by up to 5 to 6 % of the melted points in the cases tried.
+Compare such runs by averages, not point by point.
+
 ### Hot Swap
 
 `from materialite.hot_swap import HotSwap`
@@ -102,7 +111,8 @@ One simulation with exchangeable parts:
 | Coarsening | `PottsCoarsening`, or none |
 
 Exchange one part and keep the rest to see what that part does to the answer. It runs on
-a CPU, or on a GPU with `device="gpu"`.
+a CPU, or on a GPU with `device="gpu"`. `AutomatonSolidification` always does its work on
+the CPU.
 
 *Limits.* No grains grow in from outside of the block, so keep the melt away from its
 sides. Powder does not turn into metal: use `SolidificationModel` for that. The Rodgers
@@ -114,14 +124,23 @@ existing model, not against the original paper.
 `from materialite.core_sample import ThermalMap, read_shape, scan_layers`
 
 Takes the shape of a part, for example from an STL file, and the laser path over all of
-its layers. It gives each point its gradient, front speed, preheat and number of remelts.
+its layers. It gives each point its gradient, front speed, preheat and the number of times
+it was liquid (`melt_count`, which counts the first melting too).
 Use it to find the places in a part that differ, such as a thin wall and a solid block.
 [This example](core_sample.md) compares the two.
 
 *Limits.* It makes no grains. It has no latent heat, no melt flow and no keyhole, and it
 has not been compared with a measurement. Compare places within a part, and do not rely on
-the value at one of them. It is least accurate over loose powder. `help(ThermalMap)` has a
-table of its errors against a finer simulation.
+the value at one of them. Against a finer simulation of the same heat flow:
+
+- Over loose powder it is too hot, by 10 to 55 K at the median, depending on the case. In
+  blocks and walls the difference is 5 to 6 K.
+- The melt count agrees at 99 % of the points of blocks and walls and at 93 % or more in
+  parts with overhangs, but at only 64 % for AlSi10Mg.
+- Preheat is off by more than 50 K at up to 6 % of the points, and at up to 15 % for
+  AlSi10Mg.
+
+`help(ThermalMap)` has the full table.
 
 ### FrontMorphology
 
@@ -145,29 +164,44 @@ as a metallographer would report them.
 
 ## Temperature sources
 
-All of these work with `SolidificationConditions` and with Hot Swap.
+All of these work with Hot Swap. They work with `SolidificationConditions` too, but there
+`FiniteDifferenceTemperature` and `ConvolutionTemperature` must run on the CPU.
 
 | Source | Good for | Leaves out |
 |---|---|---|
 | `RosenthalTemperature` | Quick first look at one track | Beam size, latent heat, cooling after a scan, heat from earlier tracks |
 | `FiniteDifferenceTemperature` | Several tracks, a beam with a size, latent heat | Properties that change with temperature, heat lost from the surface |
-| `ConvolutionTemperature` | The same physics as the convolution models, on a CPU or a GPU | Heat below its window: see `z_range` |
+| `ConvolutionTemperature` | The same physics as the convolution models | Heat that leaves downward: the bottom of its window (`z_range`) reflects heat, so long runs get too warm |
 | `DirectionalTemperature` | Testing a growth rule against theory: a fixed gradient at a fixed speed | The laser |
 | `FieldTemperature` | A temperature history from another program | |
+
+With `ConvolutionTemperature` the run ends with the laser path, so the path needs a wait at
+its end with the laser off, in which the metal can freeze.
 
 `RosenthalTemperature` and `FieldTemperature` are in `materialite.models`, the others in
 `materialite.hot_swap`.
 
 ## Models that do it all in one
 
-These were in the package before the pieces above. They are still there and still work.
+These were in the package before the pieces above, and they still work. Start from their
+demos: `help(...)` says little on some of them, and nothing on `GrainCoarseningModel`.
 
 | Model | What it does | How it differs |
 |---|---|---|
-| `RosenthalSolidificationModel` | Laser, solidification and coarsening in one call, on a CPU. See its [demo](../_sources/demos/rosenthal_solidification_demo.ipynb) | Needs only grain numbers, not orientations, so it shows grain shapes and not how texture forms |
-| `ConvolutionModel`, `ConvolutionGPUModel` | The temperature alone, with latent heat. See the [demo](../_sources/demos/convolution.ipynb) | Hot Swap can use them as a source |
+| `RosenthalSolidificationModel` | Laser, solidification and coarsening in one call, on a CPU. See its [demo](../_sources/demos/rosenthal_solidification_demo.ipynb) | Needs only grain numbers, not orientations, so it shows grain shapes and not how texture forms. Its coarsening is nearly off at the default constants. It shortens depths by its `z_scale_factor` (0.6), so its melt pool differs from that of `RosenthalTemperature` |
+| `ConvolutionModel`, `ConvolutionGPUModel` | The temperature alone, with latent heat if you give `enthalpy_props`. See the [demo](../_sources/demos/convolution.ipynb) | Hot Swap can use them as a source |
 | `ConvolutionMicrostructureGPUModel` | Laser and grains in one call. See its [demo](../_sources/demos/convolution_microstructure.ipynb) | Needs an NVIDIA GPU and CuPy |
 | `GrainCoarseningModel` | Coarsening of the solid, no laser. See its [demo](../_sources/demos/grain_coarsening.ipynb) | Counts attempts to change a point, not seconds |
+
+`RosenthalSolidificationModel` and `GrainCoarseningModel` are in `materialite.models`. Each
+convolution model has a file of its own, with the `LaserBeam` that belongs to it:
+
+```python
+from materialite.models.convolution_model import ConvolutionModel, LaserBeam
+```
+
+The other two are in `materialite.models.convolution_gpu_model` and
+`materialite.models.convolution_microstructure_model`. Importing those needs CuPy.
 
 ## What none of them do
 

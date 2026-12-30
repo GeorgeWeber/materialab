@@ -116,6 +116,10 @@ because nothing is printed over it and melts it again.
   edge of the layer below, such as a shelf or a sloped underside. There the median error is
   10 to 41 K with layers of 40 um, and about 55 K with layers of 20 um or a beam radius of
   60 um. More points in the plane make it smaller.
+- **Melt count and preheat can jump.** Whether a point melts once more can hang on a few K.
+  The melt count agrees with the finer simulation at 99 % of the points of blocks and walls,
+  and at 93 % or more in parts with overhangs, but at only 64 % for AlSi10Mg. Preheat is off
+  by more than 50 K at up to 6 % of the points (15 % for AlSi10Mg).
 - **These errors are for the heat equation alone.** The model has no melt flow, no
   evaporation, no latent heat and no keyhole. It has not been compared with a measurement.
   Compare places in a part, and do not rely on the value at one of them.

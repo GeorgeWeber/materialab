@@ -37,7 +37,7 @@ from materialite.luck import reroll
 from materialite.models.memory import forget
 from materialite.models.model import Model
 from materialite.tensor import Orientation
-from numba import njit, prange
+from numba import get_num_threads, njit, prange, set_num_threads
 
 # Part of the grid spacing within which two distances count as equal
 _TIE = 1.0e-6
@@ -72,6 +72,23 @@ _PLACE_OF_BIT = np.zeros(32, dtype=np.int64)
 _PLACE_OF_BIT[[(int(_DE_BRUIJN) << bit) % 2**32 >> 27 for bit in range(32)]] = range(32)
 # Points of the front that one thread takes at a time
 _BLOCK = 256
+# Points of the front for each thread. With fewer, a thread costs more than it saves
+_POINTS_PER_THREAD = 512
+# Part of a growth speed within which rounding may let a law decrease
+_LAW_ROUNDING = 1.0e-6
+
+
+def _compile(**options):
+    """Compile with Numba, and keep the result on disk if there is a place for it."""
+
+    def wrap(function):
+        try:
+            return njit(cache=True, **options)(function)
+        except RuntimeError:
+            # No folder that Numba may write to
+            return njit(**options)(function)
+
+    return wrap
 
 
 class SolidificationModel(Model):
@@ -295,10 +312,12 @@ class SolidificationModel(Model):
       gets other new grains of the same distribution.
     - The latent heat of the new grains does not change the temperature.
 
-    The loops over the front run on the threads of Numba, and the grains do not
-    depend on how many there are. The first run on a computer compiles them, which
-    takes about 10 s. To run two models at once in one Python process, Numba needs its
-    threading layer "tbb" or "omp": with "workqueue" it ends Python.
+    The loops over the front run on the threads of Numba, or on fewer where the front is
+    small, and the grains do not depend on how many there are. The first run on a
+    computer compiles them, which takes about 10 s. Where Numba has no folder that it
+    may write to, every new process compiles them again. To run two models at once in
+    one Python process, Numba needs its threading layer "tbb" or "omp": with "workqueue"
+    it ends Python.
 
     ``capture_time`` and ``capture_undercooling`` are those of this run only. A
     second run, such as for the next layer, sets them to NaN outside of its own
@@ -670,7 +689,9 @@ def grow_grains(
         Rotation matrix of the crystal at each point. Its columns are the crystal
         axes. Only those of points that are not melted, and of seeds, are used.
     tip_speed : callable
-        Growth speed in m/s for an array of undercoolings in K.
+        Growth speed in m/s for an array of undercoolings in K. It must not decrease
+        with undercooling, since the longest time step is found from the speed at the
+        largest one. A ``ValueError`` says so if it is seen to.
     step_fraction : float
         The largest part of a grid spacing an envelope may grow in one time step.
     seeds : sequence of int
@@ -752,6 +773,7 @@ def grow_grains(
     else:
         soon = 0.0
     trial_speed = _for_trial_steps(tip_speed)
+    highest = _HighestSpeed()
     # The deepest that a point is in the envelopes that reach it in a time step
     best = np.full(num_points, -np.inf)
     # The liquidus time at the corner of each envelope of the front that is ahead
@@ -845,7 +867,7 @@ def grow_grains(
         # the point, the front runs ahead by a part of the grid spacing, which is more
         # than the distance by which a tilted grain trails an aligned one. Where that
         # corner is does not change until the envelopes grow, so it is found once
-        growing, corner_times = _find_growing(front, reach, points)
+        growing, corner_times = _share_out(_find_growing, front, reach, points)
         growing_rates = cooling_rate[growing]
         num_waiting = _keep_liquid(waiting, waiting_rates, waiting_times, state)
         waiting = waiting[:num_waiting]
@@ -862,7 +884,9 @@ def grow_grains(
                 _get_largest_undercooling(growing_rates, corner_times, time),
                 _get_largest_undercooling(waiting_rates, waiting_times, time),
             )
-            return np.max(trial_speed(np.array([largest])))
+            speed = np.max(trial_speed(np.array([largest])))
+            highest.check(largest, speed)
+            return speed
 
         if len(growing) + len(waiting) == 0:
             # Nothing happens until the next neighbor cools to the liquidus
@@ -889,30 +913,76 @@ def grow_grains(
             if len(growing) == 0 and next_liquidus > time:
                 step = min(step, next_liquidus - time)
 
-            speed = 0.5 * (
-                tip_speed(tip_undercooling(time))
-                + tip_speed(tip_undercooling(time + step))
-            )
+            speed_before = tip_speed(tip_undercooling(time))
+            undercoolings = tip_undercooling(time + step)
+            speed_after = tip_speed(undercoolings)
+            speed = 0.5 * (speed_before + speed_after)
+            if len(growing):
+                highest.check(
+                    undercoolings[np.argmax(speed_after)], np.max(speed_after)
+                )
             sizes[growing] += speed * step
             time = time + step
 
         # Liquid neighbors below the liquidus that an envelope has reached
         if len(reached.captors) < _MOST_REACHED * len(front):
             reached = _Reached.make(int(1.2 * _MOST_REACHED * len(front)))
-        num_reached, num_left, next_liquidus = _find_reached(
-            front, time, soon, points, reached
+        num_reached, num_left, next_liquidus = _share_out(
+            _find_reached, front, time, soon, points, reached
         )
         front = front[:num_left]
         if num_reached == 0:
             continue
-        captured, undercoolings = _capture(
-            num_reached, time, reach, _TIE * smallest, origin, best, points, reached
-        )
+        with np.errstate(over="ignore"):
+            captured, undercoolings = _capture(
+                num_reached, time, reach, _TIE * smallest, origin, best, points, reached
+            )
         capture_time[captured] = time
         capture_undercooling[captured] = undercoolings
         front = np.concatenate([front, captured])
 
     return crystal, capture_time, capture_undercooling
+
+
+class _HighestSpeed:
+    """The highest speed that a growth law gave so far, to find a law that decreases."""
+
+    def __init__(self):
+        self._undercooling, self._speed = 0.0, 0.0
+
+    def check(self, undercooling, speed):
+        low, high = sorted(
+            [(self._undercooling, self._speed), (undercooling, speed)],
+            key=lambda pair: pair[0],
+        )
+        if low[0] < high[0] and high[1] < (1 - _LAW_ROUNDING) * low[1]:
+            raise ValueError(
+                "The tip speed must not decrease with undercooling, but it is "
+                f"{low[1]:.4g} m/s at {low[0]:.4g} K and {high[1]:.4g} m/s at "
+                f"{high[0]:.4g} K. If the law has a peak, let it hold its highest "
+                "speed above that."
+            )
+        if speed > self._speed:
+            self._undercooling, self._speed = undercooling, speed
+
+
+def _share_out(loop, front, *args):
+    """
+    Run a loop over the front on as many threads as pay for its number of points.
+
+    Never on more than Numba is set to use.
+    """
+    most = get_num_threads()
+    num = min(most, 1 + len(front) // _POINTS_PER_THREAD)
+    # Products of whole numbers wrap around, of which Python warns if Numba is off
+    with np.errstate(over="ignore"):
+        if num == most:
+            return loop(front, *args)
+        set_num_threads(num)
+        try:
+            return loop(front, *args)
+        finally:
+            set_num_threads(most)
 
 
 class _Points(NamedTuple):
@@ -963,7 +1033,7 @@ class _Reached(NamedTuple):
         )
 
 
-@njit(cache=True)
+@_compile()
 def _join_front(new, points):
     """Make liquid points part of the front, and keep count of who is next to liquid."""
     ids, dimensions, jumps = points.ids, points.dimensions, points.jumps
@@ -980,7 +1050,7 @@ def _join_front(new, points):
                 liquid_neighbors[neighbor] &= ~np.uint32(1 << _OPPOSITE[n])
 
 
-@njit(cache=True)
+@_compile()
 def _keep_liquid(waiting, cooling_rates, liquidus_times, state):
     """Move the points that are still liquid to the front of the lists, and count them."""
     num = 0
@@ -995,7 +1065,7 @@ def _keep_liquid(waiting, cooling_rates, liquidus_times, state):
     return num
 
 
-@njit(cache=True)
+@_compile()
 def _get_largest_undercooling(cooling_rates, liquidus_times, time):
     largest = 0.0
     for i in range(len(cooling_rates)):
@@ -1003,7 +1073,7 @@ def _get_largest_undercooling(cooling_rates, liquidus_times, time):
     return largest
 
 
-@njit(cache=True)
+@_compile()
 def _turn(x, y, z, rotations, crystal):
     """A vector along the axes of the Material, in those of a crystal."""
     return (
@@ -1019,7 +1089,7 @@ def _turn(x, y, z, rotations, crystal):
     )
 
 
-@njit(cache=True)
+@_compile()
 def _sort_axes(x, y, z):
     """The axes from the largest of three numbers to the smallest."""
     if x >= y:
@@ -1027,7 +1097,7 @@ def _sort_axes(x, y, z):
     return (1, 0, 2) if x >= z else (1, 2, 0) if y >= z else (2, 1, 0)
 
 
-@njit(cache=True, parallel=True)
+@_compile(parallel=True)
 def _find_growing(front, reach, points):
     """
     The envelopes that have neighbors to reach, and the liquidus time at the corner
@@ -1049,7 +1119,7 @@ def _find_growing(front, reach, points):
     return growing[:num], corner_times[:num]
 
 
-@njit(cache=True)
+@_compile()
 def _find_growing_in_block(front, reach, points, growing, corner_times):
     """The same for a part of the front. Returns how many envelopes were written."""
     ids, spacing, centers = points.ids, points.spacing, points.centers
@@ -1072,7 +1142,7 @@ def _find_growing_in_block(front, reach, points, growing, corner_times):
     return num
 
 
-@njit(cache=True, parallel=True)
+@_compile(parallel=True)
 def _find_reached(front, time, soon, points, reached):
     """
     The liquid points below the liquidus that the envelopes of the front have reached.
@@ -1115,7 +1185,7 @@ def _find_reached(front, time, soon, points, reached):
     return num, num_front, np.min(next_liquidus)
 
 
-@njit(cache=True)
+@_compile()
 def _find_reached_in_block(front, time, soon, points, reached, first_row):
     """The same for a part of the front, with the rows written from one place on."""
     ids, spacing, centers = points.ids, points.spacing, points.centers
@@ -1221,7 +1291,7 @@ def _find_reached_in_block(front, time, soon, points, reached, first_row):
     return num - first_row, num_left, next_liquidus
 
 
-@njit(cache=True)
+@_compile()
 def _is_held_back(captor, captured, soon, points):
     """
     Whether a grain that trails would take a point from one that leads.
@@ -1250,7 +1320,7 @@ def _is_held_back(captor, captured, soon, points):
     return own < leading - soon
 
 
-@njit(cache=True)
+@_compile()
 def _drop_held_back(first, end, soon, points, reached):
     """Leave out the rows of envelopes that are held back, and return how many stay."""
     slowness = points.slowness
@@ -1268,7 +1338,7 @@ def _drop_held_back(first, end, soon, points, reached):
     return kept - first
 
 
-@njit(cache=True)
+@_compile()
 def _move(row, to, reached):
     reached.captors[to] = reached.captors[row]
     reached.captured[to] = reached.captured[row]
@@ -1276,7 +1346,7 @@ def _move(row, to, reached):
     reached.corner[to] = reached.corner[row]
 
 
-@njit(cache=True)
+@_compile()
 def _is_at_side(point, ids, dimensions):
     """Whether a point may have neighbors outside of the grid."""
     return not (
@@ -1286,7 +1356,7 @@ def _is_at_side(point, ids, dimensions):
     )
 
 
-@njit(cache=True)
+@_compile()
 def _has_neighbor(point, n, ids, dimensions):
     """Whether the neighbor at one of the offsets is inside the grid."""
     return (
@@ -1296,7 +1366,7 @@ def _has_neighbor(point, n, ids, dimensions):
     )
 
 
-@njit(cache=True)
+@_compile()
 def _capture(num, time, reach, nearly, origin, best, points, reached):
     """
     Let the points of the first rows join the envelope that each belongs to.
@@ -1364,7 +1434,7 @@ def _get_origin(material):
     return np.floor(places + 0.5 + _TIE).astype(int)
 
 
-@njit(cache=True)
+@_compile()
 def _choose(captured, depth, cover, mixed, nearly, best):
     """
     Of the envelopes that reach each point, the place of the one that it joins.
@@ -1401,7 +1471,7 @@ def _choose(captured, depth, cover, mixed, nearly, best):
     return places[:num]
 
 
-@njit(cache=True)
+@_compile()
 def _mix(*numbers):
     """
     A number for each row of whole numbers that is as good as random, but always
@@ -1423,7 +1493,7 @@ def _mix(*numbers):
     return (mixed >> np.uint64(11)).astype(np.int64)
 
 
-@njit(cache=True)
+@_compile()
 def _get_new_envelopes(local, sizes, reach, corners=None):
     """
     The envelope of a point that was just captured.
@@ -1510,7 +1580,11 @@ def _first_step(fastest, time, distance):
     while fastest(time + step) * step < distance:
         step = 2 * step
         if step > 1.0e6:
-            raise ValueError("The tip speed is zero at every undercooling reached.")
+            raise ValueError(
+                "The tip speed is zero, or too low to grow, at every undercooling that "
+                "was tried. It must be above zero at some undercooling, and must not "
+                "decrease above it."
+            )
     return step
 
 

@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from materialite import Material
 from materialite.model_laws import TURN, check_model
+from materialite.models import solidification_model
 from materialite.models.solidification_model import (
     _DE_BRUIJN,
     _OFFSETS,
@@ -1515,6 +1516,213 @@ def test_grains_do_not_depend_on_the_number_of_threads():
     assert np.all(results[0][0] >= 0)
     for one, many in zip(*results):
         assert_array_equal(many, one)
+
+
+def grow_tracks(kind, law=tip_speed):
+    """
+    The number of points of each grain that has any, and the undercoolings.
+
+    "melted again": four tracks side by side, and four across them that melt the upper
+    layers again. "cold seeds": liquid that is coldest far from the solid, where seeds
+    wait for the undercooling at which they start.
+    """
+    dimensions = [40, 30, 9]
+    ids = get_ids(dimensions)
+    x, y, z = ids.T
+    rng = np.random.default_rng(3)
+    is_lower = z < 5
+    start = np.where(is_lower, y // 8 * 4e-4, 2e-3 + x // 10 * 4e-4)
+    time = start + (np.where(is_lower, x, y) / 1.0 + z / 0.2) * 5.0e-6
+    noise = 1.0e-7 * rng.random(len(ids))
+    grain = np.unique(ids // 5, axis=0, return_inverse=True)[1].ravel()
+    melted, seeds = z >= 2, {}
+    if kind == "cold seeds":
+        time, melted = x / 2.5 * 5.0e-6, x < 38
+    cooling_rate = 5.0e5 * (1 + 0.2 * rng.random(len(ids)))
+    angles = rng.uniform(0, 2 * np.pi, (grain.max() + 13, 3))
+    matrices = np.asarray(Orientation.from_euler_angles(angles).rotation_matrix)
+    if kind == "cold seeds":
+        points = np.sort(rng.choice(np.flatnonzero(melted), 12, replace=False))
+        grain[points] = grain.max() + 1 + np.arange(12)
+        # The coldest wait the longest, while others grow
+        undercoolings = np.linspace(60.0, 5.0, 12)
+        seeds = {"seeds": points, "seed_undercoolings": undercoolings}
+    crystal, _, undercooling = grow_grains(
+        dimensions=dimensions,
+        spacing=[5.0e-6] * 3,
+        melted=melted,
+        liquidus_time=time + noise,
+        cooling_rate=cooling_rate,
+        rotations=matrices[grain],
+        tip_speed=law,
+        **seeds,
+    )
+    num_points = np.bincount(grain[crystal[melted]])
+    return num_points[num_points > 0], undercooling[melted]
+
+
+@pytest.mark.parametrize(
+    "kind, num_points, mean, largest",
+    [
+        (
+            "melted again",
+            [
+                119,
+                251,
+                59,
+                200,
+                383,
+                43,
+                337,
+                111,
+                307,
+                121,
+                230,
+                172,
+                154,
+                138,
+                96,
+                233,
+                246,
+                51,
+                303,
+                214,
+                69,
+                310,
+                335,
+                60,
+                149,
+                226,
+                80,
+                262,
+                86,
+                52,
+                242,
+                229,
+                161,
+                47,
+                493,
+                54,
+                198,
+                212,
+                111,
+                270,
+                41,
+                87,
+                210,
+                132,
+                80,
+                48,
+                321,
+                67,
+            ],
+            29.69256178391024,
+            117.62451301023891,
+        ),
+        (
+            "cold seeds",
+            [
+                144,
+                50,
+                61,
+                115,
+                120,
+                144,
+                66,
+                42,
+                121,
+                105,
+                69,
+                85,
+                3921,
+                1507,
+                1053,
+                686,
+                690,
+                233,
+                166,
+                350,
+                233,
+                276,
+                22,
+                1,
+            ],
+            86.85168222321182,
+            123.01563050028548,
+        ),
+    ],
+)
+def test_grains_of_tracks_are_those_stored(kind, num_points, mean, largest):
+    # The results of the loops before they were compiled, written as arrays
+    found, undercooling = grow_tracks(kind)
+    assert_array_equal(found, num_points)
+    assert_allclose(np.mean(undercooling), mean, rtol=1.0e-6)
+    assert_allclose(np.max(undercooling), largest, rtol=1.0e-6)
+
+
+@pytest.mark.parametrize("peak", [40.0, 70.0])
+@pytest.mark.parametrize("kind", ["melted again", "cold seeds"])
+@pytest.mark.parametrize(
+    "above", [lambda part: 0.0 * part, lambda part: part**-2.0], ids=["zero", "slower"]
+)
+def test_law_that_decreases_is_refused(kind, peak, above):
+    def law(undercooling):
+        undercooling = np.asarray(undercooling)
+        beyond = np.maximum(undercooling / peak, 1.0)
+        speed = tip_speed(np.minimum(undercooling, peak))
+        return np.where(undercooling > peak, speed * above(beyond), speed)
+
+    with pytest.raises(ValueError, match="must not decrease with undercooling"):
+        grow_tracks(kind, law)
+
+
+@pytest.mark.parametrize("kind", ["melted again", "cold seeds"])
+def test_law_that_holds_its_speed_but_for_rounding_is_taken(kind):
+    def law(undercooling):
+        speed = tip_speed(np.minimum(undercooling, 50.0))
+        return speed * (1 + 1.0e-12 * np.cos(1.0e3 * np.asarray(undercooling)))
+
+    _, undercooling = grow_tracks(kind, law)
+    assert np.max(undercooling) > 50.0
+
+
+def test_law_that_is_zero_everywhere_is_refused():
+    with pytest.raises(ValueError, match="zero, or too low"):
+        grow_tracks("melted again", lambda undercooling: 0.0 * undercooling)
+
+
+def test_small_front_runs_on_few_threads_and_a_large_one_on_those_allowed():
+    def count(front):
+        return get_num_threads()
+
+    most = get_num_threads()
+    share_out = solidification_model._share_out
+    assert share_out(count, np.zeros(10)) == 1
+    assert share_out(count, np.zeros(600)) == min(2, most)
+    assert share_out(count, np.zeros(10**6)) == most
+    assert get_num_threads() == most
+    try:
+        set_num_threads(1)
+        assert share_out(count, np.zeros(10**6)) == 1
+    finally:
+        set_num_threads(most)
+
+    def fail(front):
+        raise RuntimeError
+
+    with pytest.raises(RuntimeError):
+        share_out(fail, np.zeros(10))
+    assert get_num_threads() == most
+
+
+def test_loops_are_compiled_without_a_place_for_the_cache(monkeypatch):
+    def refuse(cache=False, **options):
+        if cache:
+            raise RuntimeError("cannot cache function: no locator available")
+        return lambda function: function
+
+    monkeypatch.setattr(solidification_model, "njit", refuse)
+    assert solidification_model._compile()(len) is len
 
 
 def test_every_bit_of_the_liquid_neighbors_has_its_place():

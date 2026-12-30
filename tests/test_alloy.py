@@ -212,10 +212,13 @@ def test_columnar_tip_solves_the_published_equations(alloy, speeds, options):
         solute = solute + 2.0 / R * P * slope * s.content * (1.0 - k) * xi / build_up
         temperature = temperature + slope * s.content / build_up
     capillarity = 4.0 * np.pi**2.0 * alloy.gibbs_thomson / R**2.0
-    assert_allclose(capillarity + G, -solute, rtol=1.0e-7)
+    # Tips whose diffusivity depends on their temperature are only settled to 1e-6 K
+    settling = any(s.activation for s in alloy.solutes)
+    assert_allclose(capillarity + G, -solute, rtol=1.0e-7 if settling else 1.0e-8)
     curvature = 2.0 * alloy.gibbs_thomson / R
     temperature = temperature - curvature - V / alloy.kinetic_coefficient
-    assert_allclose(T, temperature, atol=1.0e-5)
+    close = {"rtol": 0, "atol": 1.0e-5} if settling else {"rtol": 1.0e-12}
+    assert_allclose(T, temperature, **close)
 
 
 def test_free_tip_solves_the_published_equation():
@@ -335,11 +338,12 @@ def test_tips_need_a_speed_and_a_gradient(speed, gradient):
 @pytest.mark.parametrize("gradient", [0.0, 2.0e6])
 def test_law_never_decreases(gradient):
     law = growth_law(NI_NB, gradient, above="hold")
-    undercooling = np.concatenate([[-5.0], np.linspace(0.0, 60.0, 5001), [1.0e6]])
+    far = [64.0, 1.0e3, 1.0e5, 1.0e6]
+    undercooling = np.concatenate([[-5.0], np.linspace(0.0, 60.0, 5001), far])
     speed = law(undercooling)
     assert np.all(np.isfinite(speed)) and np.all(np.diff(speed) >= 0)
     assert_array_equal(speed[:2], 0.0)
-    assert speed[-1] == pytest.approx(law.top[1])
+    assert_allclose(speed[-4:], law.top[1])
 
 
 def test_law_ends_at_the_largest_undercooling():

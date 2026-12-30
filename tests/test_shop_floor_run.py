@@ -15,6 +15,7 @@ import json
 import os
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -265,6 +266,12 @@ def test_stop_and_crash_leave_a_working_process(worker, tmp_path):
     assert worker.process.is_alive()
 
 
+def this_copy():
+    """The environment for a program in another folder, so that it finds the package that is tested and no other one."""
+    root = str(Path(bridge.__file__).resolve().parents[2])
+    return os.environ | {"PYTHONPATH": os.pathsep.join([root, os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep)}  # fmt: skip
+
+
 PARENT = """
 import os, time
 from materialite.shop_floor.jobs import Worker
@@ -282,8 +289,34 @@ def test_calculating_process_ends_with_the_program(tmp_path):
     """Also when the program is killed, which leaves it no time to clean up."""
     (tmp_path / "parent.py").write_text(PARENT)
     # The calculating process has the same output, so this waits for the end of both
-    done = subprocess.run([sys.executable, "-W", "ignore", str(tmp_path / "parent.py")], capture_output=True, text=True, timeout=60)  # fmt: skip
-    assert int(done.stdout.split()[-1]) > 0
+    done = subprocess.run([sys.executable, "-W", "ignore", str(tmp_path / "parent.py")], capture_output=True, text=True, timeout=60, env=this_copy())  # fmt: skip
+    assert done.stdout.strip().isdigit(), done.stderr
+
+
+STUCK = """
+import ctypes, os
+from ctypes import wintypes
+from materialite.shop_floor.jobs import Worker
+if __name__ == "__main__":
+    worker = Worker()
+    ctypes.WinDLL("ntdll").NtSuspendProcess(wintypes.HANDLE(worker.process.sentinel))
+    print(worker.process.pid, flush=True)
+    os._exit(1)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a process gets stuck like this on Windows only")
+def test_stuck_calculating_process_ends_with_the_program(tmp_path):
+    """One that can do nothing itself any more."""
+    (tmp_path / "parent.py").write_text(STUCK)
+    parent = subprocess.Popen([sys.executable, "-W", "ignore", str(tmp_path / "parent.py")], stdout=subprocess.PIPE, text=True, env=this_copy())  # fmt: skip
+    pid = int(parent.stdout.readline())
+    try:
+        # The process has the same output: it closes when both are gone
+        parent.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        os.kill(pid, signal.SIGTERM)
+        pytest.fail("the calculating process stays behind")
 
 
 @pytest.mark.parametrize("heat", ["differences", "convolution", "rosenthal"])

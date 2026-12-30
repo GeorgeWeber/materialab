@@ -10,18 +10,144 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+from copy import copy
+
 import numpy as np
-from materialite.tensor import Order2SymmetricTensor
+from materialite.tensor import Order2SymmetricTensor, Vector
+
+FACES = ("x-", "x+", "y-", "y+", "z-", "z+")
 
 
 class LoadSchedule:
-    def __init__(self, strain_increment, stress_increment, stress, stress_mask):
+    """
+    What is done to a Material over time.
+
+    ``strain_increment``, ``stress_increment``, ``stress`` and ``stress_mask``
+    describe the average load: see the ``from_...`` constructors. A solver with
+    free surfaces (``SmallStrainFEM``) applies it to the faces of the Material:
+    strain-controlled components move the faces and stress-controlled ones pull
+    on them. ``with_face``, ``with_grips`` and ``with_periodic`` say more about
+    the faces; each returns a new LoadSchedule.
+
+    Parameters
+    ----------
+    faces : list, optional
+        What ``with_face`` adds, in the order it was added.
+    periodic : str, optional
+        The directions in which the Material repeats. By default, the solver's
+        own: all of them for ``SmallStrainFFT``, none for ``SmallStrainFEM``.
+    """
+
+    def __init__(
+        self,
+        strain_increment,
+        stress_increment,
+        stress,
+        stress_mask,
+        faces=(),
+        periodic=None,
+    ):
+        self.faces = tuple(faces)
+        self.periodic = periodic
         self.strain_increment = strain_increment
         self.stress_increment = stress_increment
         self.stress = stress
         self.stress_mask = stress_mask
         if np.any(np.logical_and(stress_mask != 1, stress_mask != 0)):
             raise ValueError("stress mask can only have zeros and ones")
+
+    def with_face(self, face, displacement=None, traction=None, components=None):
+        """
+        Say what happens to one face of the Material.
+
+        What is given here replaces what the average load says about that face.
+
+        Parameters
+        ----------
+        face : {"x-", "x+", "y-", "y+", "z-", "z+"}
+            The face at the low or high end of a direction.
+        displacement : Vector or callable, optional
+            Where the face is held: a Vector, the same everywhere, or
+            ``displacement(points, time)``, where ``points`` is a Vector of the
+            positions on the face, which returns a Vector for each of them.
+        traction : Vector or callable, optional
+            The force per area on the face, given like ``displacement``. It
+            applies in the directions that are not held.
+        components : str, optional
+            The directions in which ``displacement`` holds the face, e.g. "z".
+            By default, all three.
+
+        Returns
+        -------
+        LoadSchedule
+            A new schedule; this one is unchanged.
+
+        Examples
+        --------
+        A tensile test with one end clamped::
+
+            load_schedule = LoadSchedule.from_constant_uniaxial_strain_rate(
+                1.0, "z"
+            ).with_face("z-", displacement=Vector.zero())
+
+        A bending test::
+
+            def bend(points, time):
+                return time * (points * Vector.Y) * Vector.X
+
+            load_schedule = LoadSchedule.from_free_faces().with_face(
+                "x+", displacement=bend, components="x"
+            )
+        """
+        if face not in FACES:
+            raise ValueError(f"face must be one of {FACES}, got {face!r}")
+        if displacement is None and traction is None:
+            raise ValueError("give a displacement or a traction for the face")
+        if displacement is None:
+            if components is not None:
+                raise ValueError("components says where a displacement holds")
+            components = ""
+        elif components is None:
+            components = "xyz"
+        if not set(components) <= set("xyz"):
+            raise ValueError(f"components must be made of x, y, z, got {components!r}")
+        load_schedule = copy(self)
+        load_schedule.faces = self.faces + (
+            (face, displacement, traction, components),
+        )
+        return load_schedule
+
+    def with_grips(self, direction="z"):
+        """
+        Grip the two faces at the ends of a direction, so that they don't slide.
+
+        The average load still moves or pulls the faces along ``direction``.
+        """
+        sideways = "xyz".replace(direction, "")
+        load_schedule = self
+        for side in "-+":
+            load_schedule = load_schedule.with_face(
+                direction + side, displacement=Vector.zero(), components=sideways
+            )
+        return load_schedule
+
+    def with_periodic(self, directions):
+        """
+        Make the Material repeat in the given directions, e.g. "xy" for a film.
+        """
+        if not set(directions) <= set("xyz"):
+            raise ValueError(f"directions must be made of x, y, z, got {directions!r}")
+        load_schedule = copy(self)
+        load_schedule.periodic = directions
+        return load_schedule
+
+    @classmethod
+    def from_free_faces(cls):
+        """
+        No average load, and every face free: a start for ``with_face``.
+        """
+        zero = Order2SymmetricTensor.zero()
+        return cls.from_constant_rates(zero, zero, np.ones(6))
 
     @staticmethod
     def apply_stress_mask(strain, stress, stress_mask):

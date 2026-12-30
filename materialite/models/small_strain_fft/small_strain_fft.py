@@ -73,6 +73,11 @@ class SmallStrainFFT(Model):
         postprocessor=None,
         G_type="staggered",
     ):
+        if self.load_schedule.faces or self.load_schedule.periodic not in (None, "xyz"):
+            raise ValueError(
+                "SmallStrainFFT is periodic in every direction, so it has no faces: "
+                "use SmallStrainFEM for this LoadSchedule"
+            )
         self._G_type = G_type
         self._sizes = material.sizes
         self._dimensions = material.dimensions

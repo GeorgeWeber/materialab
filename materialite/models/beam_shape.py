@@ -171,7 +171,7 @@ class BeamShape:
         """
         if not (0 < radius_x < np.inf and 0 < radius_y < np.inf and np.isfinite(angle)):
             raise ValueError("The radii must be numbers above zero, and the angle finite.")
-        pixel = min(radius_x, radius_y) / 25
+        pixel = min(radius_x, radius_y) / 50
         turn = np.deg2rad(angle)
         cos, sin = np.cos(turn), np.sin(turn)
         # At 2.5 radii only 4e-6 of the intensity in the middle is left

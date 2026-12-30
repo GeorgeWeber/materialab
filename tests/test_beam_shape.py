@@ -393,10 +393,14 @@ def test_map_of_a_part_with_an_elliptical_beam_that_is_round():
     default = part.run(make_map(path))
     found = part.run(make_map(path, beam_radius=None, beam_shape=round_beam))
     np.testing.assert_array_equal(found.extract("melt_count"), default.extract("melt_count"))  # fmt: skip
-    # Where a point barely melts the front almost stands still, so its speed hangs on less
-    # than 1 K
     for label in ("front_speed", "preheat"):
         first, second = found.extract(label), default.extract(label)
         np.testing.assert_allclose(first, second, atol=0.01 * np.nanmax(second))
-    first, second = [get_length(m.extract("thermal_gradient")) for m in (found, default)]  # fmt: skip
+    # Where a point barely melts the front almost stands still, and its place and gradient
+    # hang on much less than 1 K
+    melts = default.extract("front_speed") > 0.02
+    assert melts.sum() > 100
+    first, second = [
+        get_length(each.extract("thermal_gradient"))[melts] for each in (found, default)
+    ]
     np.testing.assert_allclose(first, second, rtol=0.01)

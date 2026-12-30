@@ -20,6 +20,30 @@ from materialite import Material
 from materialite.tensor import Orientation, Tensor
 
 
+# MaterialEncoder writes arrays and tensors as dictionaries with the keys below, and
+# decoder_object_hook turns every dictionary of that shape back. A dictionary of the
+# user's own with that shape is written with the marker as an extra key, so that it
+# is read back as a dictionary.
+_ENCODER_KEYS = {"data", "type", "dims"}
+_PLAIN_DICT_MARKER = "_materialite_plain_dict"
+
+
+def _mark_plain_dicts(obj):
+    if isinstance(obj, dict):
+        if _PLAIN_DICT_MARKER in obj:
+            raise ValueError(
+                f"cannot write a dictionary with the key '{_PLAIN_DICT_MARKER}' to JSON; "
+                "that key marks dictionaries in the file"
+            )
+        marked = {k: _mark_plain_dicts(v) for k, v in obj.items()}
+        if "data" in obj and obj.keys() <= _ENCODER_KEYS:
+            marked[_PLAIN_DICT_MARKER] = True
+        return marked
+    if isinstance(obj, (list, tuple)):
+        return [_mark_plain_dicts(v) for v in obj]
+    return obj
+
+
 class MaterialEncoder(json.JSONEncoder):
     def default(self, obj):
         if isinstance(obj, Tensor):
@@ -41,8 +65,12 @@ class MaterialEncoder(json.JSONEncoder):
 
 
 def decoder_object_hook(dct):
+    if _PLAIN_DICT_MARKER in dct:
+        # a dictionary of the user's own that looks like one from MaterialEncoder
+        del dct[_PLAIN_DICT_MARKER]
+        return dct
     data = dct.get("data", None)
-    if data is None or not dct.keys() <= {"data", "type", "dims"}:
+    if data is None or not dct.keys() <= _ENCODER_KEYS:
         # not written by MaterialEncoder
         return dct
     data_type = dct.get("type", None)
@@ -122,7 +150,7 @@ def write_to_json(material, filename, compress=False):
             material_dict["metadata"].setdefault("fields", {})[l] = material.extract(l)
         else:
             material_dict[l] = material.extract(l)
-    json_material = json.dumps(material_dict, cls=MaterialEncoder)
+    json_material = json.dumps(_mark_plain_dicts(material_dict), cls=MaterialEncoder)
     if compress:
         json_material = gzip.compress(json_material.encode("utf-8"))
         w_string = "wb"

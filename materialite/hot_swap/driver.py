@@ -57,6 +57,22 @@ class Rule:
         """
         raise NotImplementedError
 
+    def finish(self, state):
+        """
+        Change ``state.grain`` a last time, after the last temperature.
+
+        For a solidification rule that waits until it knows how the metal cools. It may
+        only give grains to points that have cooled below the liquidus.
+        """
+
+    def close(self):
+        """
+        Say what is left to say, and let go of what is not needed any more.
+
+        The driver always calls this at the end, also when a run stops with an error,
+        which can be before ``start``.
+        """
+
 
 @dataclass
 class State:
@@ -83,6 +99,13 @@ class State:
         In K.
     rng : numpy.random.Generator
         The random numbers of the run.
+    capture_time : array
+        Time in s at which each point last became solid, NaN if it is liquid. A rule
+        that knows it better than to one step writes it here together with the grain.
+    last_grain : array of int
+        The grain that each liquid or absent point had when it was last solid. A point
+        that never freezes gets it back. The driver writes it when solid melts. A rule
+        that freezes a point and melts it again in one ``advance`` does so itself.
     """
 
     xp: object
@@ -93,6 +116,14 @@ class State:
     spacing: float
     liquidus_temperature: float
     rng: np.random.Generator
+    capture_time: object = None
+    last_grain: object = None
+
+    def add_grains(self, rotations):
+        """New grains with these rotation matrices, which get the next rows."""
+        if len(rotations):
+            new = self.xp.asarray(rotations)
+            self.rotations = self.xp.concatenate([self.rotations, new])
 
     def random(self, number):
         """Random numbers in [0, 1), the same on a CPU and a GPU."""
@@ -139,11 +170,6 @@ class Step:
     def duration(self):
         return self.end - self.start
 
-    def get_temperature(self, points, time):
-        """Temperature of points at a time within the step."""
-        before, after = self.before[points], self.temperature[points]
-        return before + (time - self.start) / self.duration * (after - before)
-
 
 class HotSwap(Model):
     """
@@ -162,13 +188,14 @@ class HotSwap(Model):
         Anything with ``get_temperatures(material)``, which gives pairs of a time in s
         and the temperature in K of every point, in the order of time: a
         ``ConvolutionTemperature`` on a CPU or a GPU, a ``RosenthalTemperature``, a
-        ``DirectionalTemperature``, a ``FieldTemperature`` with a recorded history, or
-        your own. NaN marks a point that is not there yet. A time given twice marks a
-        jump, in which no metal freezes.
+        ``FiniteDifferenceTemperature``, a ``DirectionalTemperature``, a
+        ``FieldTemperature`` with a recorded history, or your own. NaN marks a point
+        that is not there yet. A time given twice marks a jump, in which no time passes.
     liquidus_temperature : float
         Temperature in K from which on a point is liquid.
     solidification : Rule, optional
-        Such as ``RodgersSolidification``. Without it nothing may melt.
+        ``RodgersSolidification``, ``AutomatonSolidification`` or your own. Without it
+        nothing may melt.
     coarsening : Rule, optional
         Such as ``PottsCoarsening``. Without it the solid keeps its grains.
     seed : int, default 0
@@ -190,7 +217,9 @@ class HotSwap(Model):
     A point that is still liquid at the end, or that falls from the liquidus or above to
     below it in a jump, has no known way of freezing. It gets back the grain it had
     before it melted, its ``capture_time`` is NaN, and a warning says how many there
-    are.
+    are. Liquid that was below the liquidus before the jump goes on freezing after it,
+    at once if it is much colder then, and can take a grain that a point next to it has
+    just got back. The warning does not count these points.
 
     No grains grow in from outside of the Material. The melt should stay away from its
     sides, or the grains near them are too few. ``ConvolutionMicrostructureGPUModel``
@@ -270,7 +299,7 @@ class HotSwap(Model):
 
     def run(self, material):
         self.verify_material(material, [self.grain_label])
-        xp = _get_array_module(self.device)
+        xp = get_array_module(self.device)
         parts = [p for p in (self.solidification, self.coarsening) if p is not None]
         numbers, grain = np.unique(
             material.extract(self.grain_label), return_inverse=True
@@ -280,7 +309,6 @@ class HotSwap(Model):
         state = self._make_state(xp, material, rotations)
         inside = self._get_inside(state)
 
-        # The grain that each point had when it was last solid and there
         last = xp.full(len(state.grain), ABSENT)
         last[inside] = xp.asarray(grain)
         has_metal = xp.zeros(len(last), dtype=bool)
@@ -289,32 +317,40 @@ class HotSwap(Model):
         if "capture_time" in material.get_fields():
             capture_time[inside] = xp.asarray(material.extract("capture_time"))
         melted = xp.zeros(len(last), dtype=bool)
-        history = _History(last, capture_time, melted, xp.zeros(0, dtype=int), 0)
+        state.capture_time, state.last_grain = capture_time, last
+        history = _History(melted, xp.zeros(0, dtype=int), 0)
 
         old_time, old = None, None
-        for time, given in self.temperature.get_temperatures(material):
-            time, new = float(time), xp.full(len(last), np.nan)
-            given = _to_device(xp, given).reshape(-1)
-            if len(given) != material.num_points:
-                raise ValueError(
-                    "The source must give one temperature for each point of the "
-                    "Material."
-                )
-            new[inside] = given
-            new[~has_metal] = np.nan
+        try:
+            for time, given in self.temperature.get_temperatures(material):
+                time, new = float(time), xp.full(len(last), np.nan)
+                given = _to_device(xp, given).reshape(-1)
+                if len(given) != material.num_points:
+                    raise ValueError(
+                        "The source must give one temperature for each point of the "
+                        "Material."
+                    )
+                new[inside] = given
+                new[~has_metal] = np.nan
+                if old is None:
+                    for part in parts:
+                        part.start(state)
+                elif time < old_time:
+                    raise ValueError("The times of the source must not decrease.")
+                if old is not None and time > old_time:
+                    self._cross(state, history, Step(old_time, time, old, new), parts)
+                else:
+                    self._jump(state, history, old, new)
+                old_time, old = time, new
             if old is None:
-                for part in parts:
-                    part.start(state)
-            elif time < old_time:
-                raise ValueError("The times of the source must not decrease.")
-            if old is not None and time > old_time:
-                self._cross(state, history, Step(old_time, time, old, new), parts)
-            else:
-                self._jump(state, history, old, new)
-            old_time, old = time, new
-        if old is None:
-            raise ValueError("The source gave no temperatures.")
-        return self._finish(material, state, history, inside, numbers, rotations)
+                raise ValueError("The source gave no temperatures.")
+            for part in parts:
+                part.finish(state)
+        finally:
+            for part in parts:
+                part.close()
+        self._note_captures(state, history, history.liquid, old_time)
+        return self._finish(material, state, history, inside, numbers)
 
     def _get_rotations(self, material, grain, num_grains, parts):
         """Rotation matrix of each grain, or None if the Material has none."""
@@ -396,11 +432,16 @@ class HotSwap(Model):
         step.undercooled = self._get_undercooled(history, step.temperature)
         if self.solidification is not None:
             self.solidification.advance(state, step)
-            new = step.undercooled[state.grain[step.undercooled] >= 0]
-            history.capture_time[new] = step.end
-            history.liquid = history.liquid[state.grain[history.liquid] == LIQUID]
+            self._note_captures(state, history, step.undercooled, step.end)
         if self.coarsening is not None:
             self.coarsening.advance(state, step)
+
+    def _note_captures(self, state, history, points, time):
+        """Points that a rule froze without saying when did so at this time."""
+        new = points[state.grain[points] >= 0]
+        new = new[state.xp.isnan(state.capture_time[new])]
+        state.capture_time[new] = time
+        history.liquid = history.liquid[state.grain[history.liquid] == LIQUID]
 
     def _get_undercooled(self, history, temperature):
         liquid = history.liquid
@@ -412,11 +453,11 @@ class HotSwap(Model):
         is_there = xp.isfinite(temperature)
         gone = xp.flatnonzero(~is_there & (grain != ABSENT))
         solid = gone[grain[gone] >= 0]
-        history.last[solid] = grain[solid]
+        state.last_grain[solid] = grain[solid]
         grain[gone] = ABSENT
         history.liquid = history.liquid[grain[history.liquid] == LIQUID]
         appearing = xp.flatnonzero(is_there & (grain == ABSENT))
-        grain[appearing] = history.last[appearing]
+        grain[appearing] = state.last_grain[appearing]
 
     def _melt(self, state, history, temperature):
         """Take the grain of the points that are at or above the liquidus."""
@@ -431,8 +472,8 @@ class HotSwap(Model):
                     "to freeze them. Pick one, or use a source that stays below the "
                     f"liquidus of {self.liquidus_temperature} K."
                 )
-            history.last[melting] = grain[melting]
-            history.capture_time[melting] = np.nan
+            state.last_grain[melting] = grain[melting]
+            state.capture_time[melting] = np.nan
             history.melted[melting] = True
             grain[melting] = LIQUID
             history.liquid = xp.sort(xp.concatenate([history.liquid, melting]))
@@ -446,11 +487,11 @@ class HotSwap(Model):
         # Liquid that was below the liquidus before goes on freezing from there
         cold = self._get_undercooled(history, temperature)
         frozen = cold[before[cold] >= self.liquidus_temperature]
-        state.grain[frozen] = history.last[frozen]
+        state.grain[frozen] = state.last_grain[frozen]
         history.liquid = history.liquid[state.grain[history.liquid] == LIQUID]
         history.num_jumped += len(frozen)
 
-    def _finish(self, material, state, history, inside, numbers, rotations):
+    def _finish(self, material, state, history, inside, numbers):
         xp, grain = state.xp, state.grain
         if history.num_jumped:
             warnings.warn(
@@ -468,26 +509,49 @@ class HotSwap(Model):
                 stacklevel=3,
             )
         lost = xp.flatnonzero(grain < 0)
-        grain[lost] = history.last[lost]
+        grain[lost] = state.last_grain[lost]
         new = to_host(grain[inside])
-        fields = {
-            self.grain_label: numbers[new],
-            "capture_time": to_host(history.capture_time[inside]),
-        }
         belongs_to_grains = any(
             region == self.grain_label and self.orientation_label in table.columns
             for region, table in material._regional_fields.items()
         )
+        rotations = None if state.rotations is None else to_host(state.rotations)
+        if rotations is not None and len(rotations) > len(numbers):
+            old_number = len(numbers)
+            numbers = self._add_numbers(material, numbers, len(rotations) - old_number)
+            if self.grain_label in material._regional_fields:
+                rows = {self.grain_label: numbers[old_number:]}
+                if belongs_to_grains:
+                    rows[self.orientation_label] = Orientation(
+                        rotations[old_number:], "p"
+                    )
+                material = material.update_regional_field(self.grain_label, rows)
+        fields = {
+            self.grain_label: numbers[new],
+            "capture_time": to_host(state.capture_time[inside]),
+        }
         if rotations is not None and not belongs_to_grains:
             fields[self.orientation_label] = Orientation(rotations[new], "p")
         melted = to_host(history.melted[inside])
         return forget(material, melted).create_fields(fields)
 
+    def _add_numbers(self, material, numbers, how_many):
+        """Labels of new grains, after the largest of the points and of the table."""
+        known = [numbers]
+        if self.grain_label in material._regional_fields:
+            table = material._regional_fields[self.grain_label]
+            known.append(table[self.grain_label].to_numpy())
+        if not all(np.issubdtype(labels.dtype, np.integer) for labels in known):
+            raise ValueError(
+                f"New grains are numbered on from the largest '{self.grain_label}', "
+                "which needs whole numbers as grain labels."
+            )
+        largest = max(int(labels.max()) for labels in known)
+        return np.append(numbers, largest + 1 + np.arange(how_many))
+
 
 @dataclass
 class _History:
-    last: object
-    capture_time: object
     melted: object
     # The points that are liquid now, in order
     liquid: object
@@ -495,7 +559,7 @@ class _History:
     num_jumped: int
 
 
-def _get_array_module(device):
+def get_array_module(device):
     if device == "cpu":
         return np
     import cupy

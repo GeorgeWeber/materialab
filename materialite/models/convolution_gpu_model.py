@@ -17,7 +17,6 @@ import cupy as cp
 import cupyx.scipy.ndimage
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy.interpolate import RegularGridInterpolator
 from tqdm import trange
 
 from materialite import Material
@@ -27,6 +26,7 @@ from materialite.models.convolution_checks import (
     warn_if_time_step_is_long,
     warn_if_z_range_is_shallow,
 )
+from materialite.models.convolution_grid import extend_sideways
 from materialite.models.discrete_gaussian import discrete_gaussian_weights
 
 
@@ -70,6 +70,13 @@ class ConvolutionGPUModel(Model):
       temperature is not affected. A warning is issued above a third; a shorter
       step along the path (``laser_step_voxel_fraction`` of the LaserBeam)
       brings the peak down.
+
+    The last digits of a temperature are not the same on every machine or in every
+    version. That matters to no result of this model, but a grain model that settles
+    ties between grains by the last digit can give single points to another grain. With
+    the ``SolidificationModel`` this was the case for up to about a fifth of the melted
+    points of a run, while grain counts and the mean undercooling hardly moved. Compare
+    such runs by averages, not point by point.
     """
 
     def __init__(
@@ -489,74 +496,18 @@ class Domain:
         # These should act on fields that have initial values, rather than
         # resultant fields (like phase or enthalpy). Those can be handled
         # with the field class by passing in the domain
-
-        # the data to interpolate
-        x = self.material.fields["x"].to_numpy().reshape(self.material.dimensions)
-        y = self.material.fields["y"].to_numpy().reshape(self.material.dimensions)
-        z = self.material.fields["z"].to_numpy().reshape(self.material.dimensions)
-        temp = (
-            self.material.fields[temperature_label]
-            .to_numpy()
-            .reshape(self.material.dimensions)
+        x, y, z, temperature = extend_sideways(
+            self.material,
+            temperature_label,
+            self.x_adjustment_amount,
+            self.y_adjustment_amount,
         )
-
-        # the inputs / x, y, z positional data
-        x_id = np.unique(self.material.fields["x_id"].to_numpy())
-        y_id = np.unique(self.material.fields["y_id"].to_numpy())
-        z_id = np.unique(self.material.fields["z_id"].to_numpy())
-
-        x_interp = RegularGridInterpolator(
-            (x_id, y_id, z_id), x, method="linear", bounds_error=False, fill_value=None
+        # The coordinates take no memory for the points that repeat them
+        x_field, y_field, z_field = (
+            Field(self, cp.broadcast_to(cp.array(values), temperature.shape))
+            for values in (x, y, z)
         )
-
-        y_interp = RegularGridInterpolator(
-            (x_id, y_id, z_id), y, method="linear", bounds_error=False, fill_value=None
-        )
-
-        z_interp = RegularGridInterpolator(
-            (x_id, y_id, z_id), z, method="linear", bounds_error=False, fill_value=None
-        )
-
-        temp_interp = RegularGridInterpolator(
-            (x_id, y_id, z_id),
-            temp,
-            method="linear",
-            bounds_error=False,
-            fill_value=None,
-        )
-
-        x_new_id = np.concatenate(
-            (
-                np.arange(x_id[0] - self.x_adjustment_amount[0], x_id[0]),
-                x_id,
-                np.arange(x_id[-1] + 1, x_id[-1] + 1 + self.x_adjustment_amount[1]),
-            ),
-            axis=0,
-        )
-
-        y_new_id = np.concatenate(
-            (
-                np.arange(y_id[0] - self.y_adjustment_amount[0], y_id[0]),
-                y_id,
-                np.arange(y_id[-1] + 1, y_id[-1] + 1 + self.y_adjustment_amount[1]),
-            ),
-            axis=0,
-        )
-
-        z_new_id = z_id
-
-        xv, yv, zv = np.meshgrid(x_new_id, y_new_id, z_new_id, indexing="ij")
-        points = np.column_stack((xv.flatten(), yv.flatten(), zv.flatten()))
-
-        x_new = cp.array(x_interp(points).reshape(self.super_dimensions))
-        y_new = cp.array(y_interp(points).reshape(self.super_dimensions))
-        z_new = cp.array(z_interp(points).reshape(self.super_dimensions))
-        temp_new = cp.array(temp_interp(points).reshape(self.super_dimensions))
-
-        x_field = Field(self, x_new)
-        y_field = Field(self, y_new)
-        z_field = Field(self, z_new)
-        temp_field = Field(self, temp_new)
+        temp_field = Field(self, cp.array(temperature))
 
         return x_field, y_field, z_field, temp_field
 
@@ -971,18 +922,17 @@ class LaserBeam:
             + (z - self.z_pos[self.time_step]) ** 2
         )
 
-    def _gaussian_beam(self, x, y, z):
+    def _get_beam_profiles(self, x, y, z):
+        """The shape of the beam along each axis. Their product is the whole beam."""
         # x, y and z are a regular 3D grid: x changes only along the first axis, y
-        # along the second and z along the third. Each term is worked out along
-        # its own axis and the sum fills the grid, which takes far fewer passes
-        # over the grid than working out every term at every point
+        # along the second and z along the third, so one line of each is enough
         x_offset = x[:, :1, :1] - self.x_pos[self.time_step]
         y_offset = y[:1, :, :1] - self.y_pos[self.time_step]
         z_offset = z[:1, :1, :] - self.z_pos[self.time_step]
-        return cp.exp(
-            -2 * x_offset**2 / self.beam_x_radius**2
-            + -2 * y_offset**2 / self.beam_y_radius**2
-            + -2 * z_offset**2 / self.beam_z_radius**2
+        return (
+            cp.exp(-2 * x_offset**2 / self.beam_x_radius**2),
+            cp.exp(-2 * y_offset**2 / self.beam_y_radius**2),
+            cp.exp(-2 * z_offset**2 / self.beam_z_radius**2),
         )
 
     def heat_input(self, x, y, z, voxel_volume=None):
@@ -998,13 +948,15 @@ class LaserBeam:
         # spacing the laser was built with is only right for that grid.
         if voxel_volume is None:
             voxel_volume = self.dx**3
-        q_beam = self.goldak_prefactor * self._gaussian_beam(x, y, z)
-        normalization_coeff = cp.sum(q_beam * voxel_volume)
-        if normalization_coeff == 0:
-            q_beam = 0
-        else:
-            q_beam = q_beam * self.beam_power[self.time_step] / normalization_coeff
-        return q_beam
+        along_x, along_y, along_z = self._get_beam_profiles(x, y, z)
+        in_x, in_y, in_z = along_x.sum(), along_y.sum(), along_z.sum()
+        if in_x * in_y * in_z == 0:
+            return 0  # the beam is too far away
+        # The sum of a product of profiles is the product of their sums. Each profile
+        # is divided by its own, which stays finite for a beam that is far away
+        power_density = self.beam_power[self.time_step] / voxel_volume
+        along_yz = (along_y / in_y) * (along_z / in_z)
+        return power_density * (along_x / in_x) * along_yz
 
     def plot_1d_beam_shape(self, direction="x"):
         if direction == "x":
@@ -1016,7 +968,7 @@ class LaserBeam:
             plt.show()
 
         elif direction == "y":
-            y = np.linspace(-self.beam_x_radius * 3, self.beam_y_radius * 3, 200)
+            y = np.linspace(-self.beam_y_radius * 3, self.beam_y_radius * 3, 200)
             p = np.exp(-2 * ((y - 0) ** 2) / self.beam_y_radius**2)
             plt.plot(y * 1e6, p)
             plt.xlabel("Y-Position (µm)")

@@ -37,7 +37,8 @@ from materialite.models.memory import forget
 from materialite.models.model import Model
 from materialite.tensor import Orientation
 
-_SOLID, _LIQUID, _FRONT = 0, 1, 2
+# An absent point has no metal: powder, a layer that is not there yet, or a gap
+_SOLID, _LIQUID, _FRONT, _ABSENT = 0, 1, 2, 3
 # The tilt for which the model warns that the grid is too coarse for competition
 _TILT = np.deg2rad(20.0)
 _OFFSETS = np.array(
@@ -119,6 +120,21 @@ class SolidificationModel(Model):
     NaN where the material did not melt. A high capture undercooling marks a place
     where the front fell behind the liquidus.
 
+    If the Material has the field ``solid``, a point where it is 0 and that did not
+    melt has no crystal to grow from: powder, a layer that is not laid yet, or a
+    pore. Its grain is a placeholder. No grain grows from it into the melt, and it
+    is left as it is. Only 0 means no metal: a point with a share between 0 and 1,
+    which a surface cuts, is solid here. A melted point is liquid whatever its
+    ``solid`` was. Where a grain captured a point whose ``solid`` was 0, it is 1 in
+    the returned Material, as in ``RosenthalSolidificationModel``, so that the next
+    layer can grow from it. The field keeps its type, such as whole numbers, where
+    that model returns floating point numbers. A melted point that no grain reached
+    keeps its value, and its grain: if it was solid, a later run of the model grows
+    from it as from any solid point. Without the field, every point is solid, and
+    none is added. ``solid`` given by region, in a table, is read as well, but the
+    model cannot write to it: if powder of such a Material melts, give ``solid`` by
+    point.
+
     A grain whose <100> direction is tilted by an angle psi from the direction of
     cooling trails an aligned grain by the distance
 
@@ -181,9 +197,23 @@ class SolidificationModel(Model):
     neighbor wins, so their boundary does not follow the crystal. The Material is
     not periodic: nothing grows across its sides.
 
+    Envelopes often reach a point at depths that are equal but for rounding, and the
+    last digit then settles which grain gets the point. Another machine, or another
+    order of the same sums, can round differently, and what follows from one such
+    choice spreads, so single points need not be the same everywhere. How far runs
+    differ between machines has not been measured. In a trial with another rule for
+    such ties, which is not part of this model, 10 to 18% of the melted points of
+    random grains went to another grain. Averages held: over 72 such runs, texture
+    was unchanged, the share of boundaries and the mean capture undercooling moved
+    by about 1%, and the number of grains at the top of a melt pool by 3%. Compare
+    runs by such averages, not point by point.
+
     If the Material has the field ``melt_count`` of ``SolidificationConditions``, the
-    model warns of points that were melted without known conditions of freezing.
-    They are not grown, and the grains around them grow from them as from solid.
+    model warns of points that were melted without known conditions of freezing,
+    such as those still liquid when a track ends inside the Material. They are not
+    grown, and the grains around them grow from them as from solid. If their
+    ``solid`` was 0, as for melted powder, they stay without metal and nothing
+    grows from them: let the tracks run on past the Material to avoid that.
 
     A melted point that no grain can reach, such as melt with no solid around it,
     keeps its grain and orientation, and a warning says how many there are. These
@@ -303,6 +333,8 @@ class SolidificationModel(Model):
         self._warn_of_coarse_grid(material, melted, liquidus_time, cooling_rate)
         grains = np.array(material.extract(self.grain_label))
         rotations = material.extract(self.orientation_label).rotation_matrix
+        has_solid = "solid" in material.get_fields()
+        absent = self.get_solid(material) == 0 if has_solid else None
         luck = self._get_luck(material)
         sites, site_undercoolings, site_rotations = self._get_sites(
             luck, melted, np.prod(material.spacing)
@@ -321,6 +353,7 @@ class SolidificationModel(Model):
             step_fraction=self.step_fraction,
             seeds=sites,
             seed_undercoolings=site_undercoolings,
+            absent=absent,
         )
         top = _get_top(self.tip_speed)
         if top is not None:
@@ -350,6 +383,19 @@ class SolidificationModel(Model):
             "capture_time": capture_time,
             "capture_undercooling": capture_undercooling,
         }
+        if has_solid:
+            # What a grain captured is metal now, whatever it was before it melted
+            solid = np.array(material.extract("solid"))
+            now_metal = melted & ~still_liquid & (solid == 0)
+            if np.any(now_metal):
+                if "solid" not in material.fields.columns:
+                    raise ValueError(
+                        'Powder melted and became solid, but the field "solid" is '
+                        "given by region, in a table, where the model cannot set it "
+                        "for single points. Give it by point."
+                    )
+                solid[now_metal] = 1
+                fields["solid"] = solid
         if "luck" in material.get_fields() and self.site_density > 0:
             # The next step must not get the same random numbers
             fields["luck"] = reroll(luck, 0)
@@ -432,13 +478,23 @@ class SolidificationModel(Model):
         num_known = np.isfinite(events.reshape(len(events), -1)).sum(axis=1)
         # A point with an earlier known event is regrown from that event
         melt_count = np.asarray(material.extract("melt_count"))
-        num_unknown = np.sum((melt_count > 0) & (num_known == 0))
+        unknown = (melt_count > 0) & (num_known == 0)
+        num_unknown = np.sum(unknown)
         if num_unknown:
-            warnings.warn(
+            message = (
                 f"{num_unknown} points were melted without known conditions of "
                 "freezing, such as those still liquid at the end of a scan. They keep "
                 "their grains, and other grains grow from them as from solid."
             )
+            if "solid" in material.get_fields():
+                num_absent = np.sum(unknown & (self.get_solid(material) == 0))
+                if num_absent:
+                    message += (
+                        f" {num_absent} of them have no metal (solid is 0), such as "
+                        "melted powder: they stay so, and nothing grows from them. "
+                        "Let the tracks run on past the Material to avoid that."
+                    )
+            warnings.warn(message)
 
     def _warn_of_coarse_grid(self, material, melted, liquidus_time, cooling_rate):
         if not np.any(melted):
@@ -550,6 +606,7 @@ def grow_grains(
     step_fraction=0.2,
     seeds=(),
     seed_undercoolings=None,
+    absent=None,
 ):
     """
     Grow crystals into the melted points of a regular grid.
@@ -576,6 +633,9 @@ def grow_grains(
     seed_undercoolings : sequence of float, optional
         Undercooling in K at which each seed starts. The default is 0: at the
         liquidus.
+    absent : ndarray of bool, optional
+        Whether each point has no metal, such as powder. No crystal grows from an
+        absent point that did not melt. The default is that none is absent.
 
     Returns
     -------
@@ -599,6 +659,8 @@ def grow_grains(
     reach = np.linalg.norm(spacing)
 
     state = np.where(melted, _LIQUID, _SOLID).astype(np.int8)
+    if absent is not None:
+        state[np.asarray(absent, dtype=bool) & ~melted] = _ABSENT
     crystal = np.where(melted, -1, np.arange(num_points))
     centers = np.zeros((num_points, 3))
     sizes = np.zeros(num_points)
@@ -619,33 +681,34 @@ def grow_grains(
     leading_time = np.full(num_points, -np.inf)
     leading_kind = np.full(num_points, -1)
 
-    def get_tips(points, rank=0):
+    def get_tips(points, ranks=(0,), point_rotations=None):
         """
         The corner of each envelope that is furthest ahead, where the liquid cools
         latest: its position, seen from the centre of the envelope in crystal axes,
-        and the liquidus time there. Or the corner that is second (``rank`` 1) or
-        third (2) of the three that point along the direction of cooling.
+        and the liquidus time there. Also for the corner that is second (rank 1)
+        or third (2) of the three that point along the direction of cooling, if
+        asked: a pair of position and time for each rank.
         """
         slope = slopes[points]
-        along_axes = np.einsum("pji, pj -> pi", rotations[crystal[points]], slope)
+        if point_rotations is None:
+            point_rotations = rotations[crystal[points]]
+        along_axes = np.einsum("pji, pj -> pi", point_rotations, slope)
         rows = np.arange(len(points))
-        axis = np.argsort(-np.abs(along_axes), axis=1, kind="stable")[rows, rank]
-        tips = np.zeros((len(points), 3))
-        tips[rows, axis] = np.sign(along_axes[rows, axis]) * sizes[points]
+        axes = np.argsort(-np.abs(along_axes), axis=1, kind="stable")
+        point_sizes = sizes[points]
         later = np.sum(slope * (centers[points] - grid.get_positions(points)), axis=1)
-        later = later + sizes[points] * np.abs(along_axes[rows, axis])
-        return tips, liquidus_time[points] + later
+        centre_time = liquidus_time[points]
+        found = []
+        for rank in ranks:
+            axis = axes[:, rank]
+            along = along_axes[rows, axis]
+            tips = np.zeros((len(points), 3))
+            tips[rows, axis] = np.sign(along) * point_sizes
+            found.append((tips, centre_time + (later + point_sizes * np.abs(along))))
+        return found
 
-    def tip_liquidus_time(points):
-        return get_tips(points)[1]
-
-    def tip_undercooling(points, time):
-        # An envelope grows at the speed of its corner that is furthest ahead, which
-        # is in hotter liquid than the centre of its point. With the undercooling of
-        # the point, the front runs ahead by a part of the grid spacing, which is more
-        # than the distance by which a tilted grain trails an aligned one
-        at_corner = tip_liquidus_time(points)
-        return np.maximum(cooling_rate[points] * (time - at_corner), 0.0)
+    # Where each point of the front is in the list of them
+    place_in_front = np.zeros(num_points, dtype=np.int64)
 
     # Melted points that start to grow when they reach the liquidus: those next to
     # material that did not melt, which take its crystal, and the seeds
@@ -705,9 +768,20 @@ def grow_grains(
         waiting = starters[num_started:]
         waiting = waiting[state[waiting] == _LIQUID]
 
+        # An envelope grows at the speed of its corner that is furthest ahead, which
+        # is in hotter liquid than the centre of its point. With the undercooling of
+        # the point, the front runs ahead by a part of the grid spacing, which is more
+        # than the distance by which a tilted grain trails an aligned one. Where that
+        # corner is does not change until the envelopes grow, so it is found once
+        corner_times = get_tips(growing)[0][1]
+        growing_rates = cooling_rate[growing]
+
+        def tip_undercooling(time):
+            return np.maximum(growing_rates * (time - corner_times), 0.0)
+
         def fastest(time):
             # A trial step can overshoot, so this may ask past the end of a law
-            at_front = tip_undercooling(growing, time)
+            at_front = tip_undercooling(time)
             return np.max(trial_speed(np.append(at_front, undercooling(waiting, time))))
 
         if len(growing) + len(waiting) == 0:
@@ -729,8 +803,8 @@ def grow_grains(
                 step = min(step, next_liquidus - time)
 
             speed = 0.5 * (
-                tip_speed(tip_undercooling(growing, time))
-                + tip_speed(tip_undercooling(growing, time + step))
+                tip_speed(tip_undercooling(time))
+                + tip_speed(tip_undercooling(time + step))
             )
             sizes[growing] += speed * step
             time = time + step
@@ -748,14 +822,16 @@ def grow_grains(
         # Else a grain whose tips pass between the points would trail by a part of
         # the spacing, and be overgrown by a grain that trails it in truth. Of two
         # tips in one point, the one that is further ahead wins
-        tips, tip_times = get_tips(front)
+        all_tips = get_tips(front, (0, 1, 2), front_rotations)
+        tips, tip_times = all_tips[0]
+        place_in_front[front] = np.arange(len(front))
         for rank in range(3):
             # A crystal with two or three corners level, as at 45 degrees to the
             # direction of cooling, leads with each of them
             if rank == 0:
                 tied, level_tips, level_times = np.arange(len(front)), tips, tip_times
             else:
-                level_tips, level_times = get_tips(front, rank)
+                level_tips, level_times = all_tips[rank]
                 margin = 1.0e-9 * slowness[front] * sizes[front]
                 tied = np.nonzero(level_times >= tip_times - margin)[0]
                 level_tips, level_times = level_tips[tied], level_times[tied]
@@ -835,7 +911,7 @@ def grow_grains(
         np.maximum.at(leading_time, beside, beside_times)
         leads = beside_times == leading_time[beside]
         leading_kind[beside[leads]] = beside_kinds[leads]
-        own_times = tip_liquidus_time(captors)
+        own_times = tip_times[place_in_front[captors]]
         margin = 1.0e-9 * np.abs(leading_time[captured])
         held_back = (
             np.all(corners == 0, axis=1)
@@ -870,7 +946,6 @@ def grow_grains(
         capture_undercooling[captured] = undercooling(captured, time)
         front = np.concatenate([front, captured])
 
-    state[state == _FRONT] = _SOLID
     return crystal, capture_time, capture_undercooling
 
 

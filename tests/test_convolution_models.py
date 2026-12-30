@@ -168,6 +168,15 @@ def test_z_range_one_voxel_short_of_the_needed_depth_warns(model, material, lase
         model._initiate_temperature_simulation(material, laser, "temperature")
 
 
+@pytest.mark.parametrize("smaller", ["beam_x_radius", "beam_y_radius"])
+def test_z_range_warning_goes_by_the_larger_radius(model, material, laser, smaller):
+    # The other radius is still 50 um. With 25 um the depth would be 98 um
+    setattr(laser, smaller, 25e-6)
+    model.z_range = 27
+    messages = z_range_warnings(model, material, laser)
+    assert len(messages) == 1 and "about 139 um" in messages[0]
+
+
 @pytest.mark.parametrize("z_range, warns", [(19, True), (20, False), (25, False)])
 def test_z_range_warning_stops_exactly_at_the_bottom(
     model, material, wide_laser, z_range, warns
@@ -310,6 +319,24 @@ def test_the_step_of_the_path_the_warning_names_does_not_warn(
     assert not warnings_about("", check_time_step, model, laser)
 
 
+def test_the_fraction_the_warning_names_uses_the_speed_of_an_imported_path(
+    model, material, LaserBeam
+):
+    # Steps of 4.5 us at 0.5 m/s, with a beam made for 1 m/s. The time step to use is
+    # 4.5 us * (2.85 / 3)**2 = 4.06 us, in which this beam moves 0.406 voxels
+    spread = np.sqrt(2 * model.thermal_diffusivity * 4.5e-6)
+    radii = dict(beam_x_radius=10 * spread, beam_y_radius=2.85 * spread)
+    laser = LaserBeam(material, z_start=30, laser_velocity=1.0, **radii)
+    steps, zeros = np.arange(9), np.zeros(9)
+    power = np.full(9, 100.0)
+    laser.import_beam_path(
+        steps * 2.25e-6, zeros, zeros, steps * 4.5e-6, power, zeros, zeros
+    )
+    messages = warnings_about("time step", check_time_step, model, laser)
+    assert len(messages) == 1
+    assert "laser_step_voxel_fraction of 0.4 or less" in messages[0]
+
+
 def test_a_very_small_beam_is_not_told_to_use_no_time_step(model, material, LaserBeam):
     laser = LaserBeam(material, beam_x_radius=0.1e-6, beam_y_radius=0.1e-6, z_start=30)
     laser.create_build_path(material)
@@ -343,6 +370,8 @@ def test_heat_input_follows_the_beam_formula(module, model, material, laser):
     # Different radii in x, y and z, so that mixing up the axes would show
     laser.beam_x_radius, laser.beam_y_radius, laser.beam_z_radius = 60e-6, 40e-6, 30e-6
     laser.time_step = step = 20
+    # The power of this step, and not the laser_power the beam was made with
+    laser.beam_power[step] = 0.6 * laser.laser_power
 
     heat_input = to_numpy(laser.heat_input(*grid))
 
@@ -355,7 +384,6 @@ def test_heat_input_follows_the_beam_formula(module, model, material, laser):
     )
     expected = shape * laser.beam_power[step] / (shape.sum() * laser.dx**3)
 
-    assert laser.beam_power[step] > 0
     assert heat_input.shape == x.shape
     assert np.allclose(heat_input, expected, rtol=1e-8, atol=0.0)
     assert np.isclose(heat_input.sum() * laser.dx**3, laser.beam_power[step])

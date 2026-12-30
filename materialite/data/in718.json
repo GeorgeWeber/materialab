@@ -1,6 +1,6 @@
 {
   "material": "IN718",
-  "note": "Nickel alloy 718. All sources marked as opened were read through a tool that takes the text out of the page or PDF, not by eye. The handbook values (valencia2008) could not be checked against the printed tables, so each was compared with other sources that could be opened; the notes say what those give. An uncertainty here is the largest difference from a measured value, or a value traced to a measurement, in those sources. It is not a measurement uncertainty and does not cover the variation between heats of the alloy. Values that papers use as inputs of simulations without a traceable origin are named in the notes and do not count. A solid thermal conductivity and a full specific heat curve are still missing.",
+  "note": "Nickel alloy 718. All sources marked as opened were read through a tool that takes the text out of the page or PDF, not by eye. The handbook values (valencia2008) could not be checked against the printed tables, so each was compared with other sources that could be opened; the notes say what those give. An uncertainty here is the largest difference from a measured value, or a value traced to a measurement, in those sources. It is not a measurement uncertainty and does not cover the variation between heats of the alloy. Values that papers use as inputs of simulations without a traceable origin are named in the notes and do not count. No solid property covers the last 150 K or so below the solidus.",
   "sources": {
     "valencia2008": {
       "citation": "J. J. Valencia and P. N. Quested, Thermophysical Properties, ASM Handbook 15: Casting, 468-481 (2008)",
@@ -36,7 +36,7 @@
       "citation": "A. Sh. Agazhanov, D. A. Samoshkin and Yu. M. Kozlovskii, Journal of Physics: Conference Series 1382, 012175 (2019)",
       "doi": "10.1088/1742-6596/1382/1/012175",
       "opened": true,
-      "note": "Measurements on a bar of the alloy up to 1473 K, and the melting transition."
+      "note": "Measurements on one bar of the alloy up to 1473 K, and the melting transition. The heat treatment of the bar is not stated."
     },
     "soffel2021": {
       "citation": "F. Soffel, Y. Lin, D. Keller, S. Egorov and K. Wegener, Materials 15, 177 (2021)",
@@ -55,6 +55,24 @@
       "doi": "10.1016/j.addma.2019.03.019",
       "opened": true,
       "note": "Its Table 2 cites a supplier page and Hosaeus et al., High Temperatures-High Pressures 33, 405-410 (2001), without saying which value is from which."
+    },
+    "ornl1985": {
+      "citation": "R. E. Pawel and R. K. Williams, Survey of Physical Property Data for Several Alloys, ORNL/TM-9616 (1985)",
+      "url": "https://digital.library.unt.edu/ark:/67531/metadc1067653/",
+      "opened": true,
+      "note": "A survey of measurements by others. Its Table 5 has this alloy, aged, from 4 to 500 K."
+    },
+    "fang2024": {
+      "citation": "Y. Fang, C. Yu, N. Kropotin, M. Seyring, K. Freiberg, M. Kolbe, S. Lippmann and P. K. Galenko, Crystals 14, 244 (2024)",
+      "doi": "10.3390/cryst14030244",
+      "opened": true,
+      "note": "Speed of the solidification front in levitated drops of the alloy, against undercooling. No value here comes from it. It is compared with dendrite_growth_speed in the note of that record. Fig. 2 was read to about 0.002 m/s and 0.1 K below 100 K, and 0.02 m/s above; about four overlapping points at 100 to 118 K were left out."
+    },
+    "ansaridezfoli2021": {
+      "citation": "A. R. Ansari Dezfoli, Y.-L. Lo and M. M. Raza, Materials 14, 5202 (2021)",
+      "doi": "10.3390/ma14185202",
+      "opened": true,
+      "quotes": "mills2002"
     }
   },
   "properties": {
@@ -85,7 +103,7 @@
       "origin": "recommended",
       "source": "valencia2008",
       "where": "Table 4",
-      "note": "Wei et al. 2019 give the same value from Mills (2002), which confirms the number as Mills printed it and is not an independent measurement. Agazhanov et al. 2019 measured 196850, and Soffel et al. 2021 quote 227000 from the measurements of Pottlacher et al. (2002). Knapp et al. 2019 give 209200, citing Brooks et al. (1996). Simulations also use 270000 and 290000 (Lian et al. 2019), whose origin could not be traced.",
+      "note": "Wei et al. 2019 give the same value from Mills (2002), which confirms the number as Mills printed it and is not an independent measurement. Agazhanov et al. 2019 measured 196850, and Soffel et al. 2021 quote 227000 from the measurements of Pottlacher et al. (2002). Knapp et al. 2019 give 209200, citing Brooks et al. (1996). Ansari Dezfoli et al. 2021 quote 270000 from Mills (2002), against the 210000 that the handbook and Wei et al. quote from the same book, which was not opened. Lian et al. 2019 use 290000, whose origin could not be traced.",
       "sha256": "f7a631382f59cb899c474d8aacaf962585c7871bd95bba6de8a0e8a23ce066ab"
     },
     "density": {
@@ -95,18 +113,32 @@
       "origin": "recommended",
       "source": "valencia2008",
       "where": "Table 9",
-      "note": "At room temperature. Not checked against the printed table. Soffel et al. 2021 quote the same value from Pottlacher et al. (2002). Agazhanov et al. 2019 measured 8170 with an uncertainty of 80, which is the uncertainty here. Wei et al. 2019 and Knapp et al. 2019 use 8100 as an input.",
+      "note": "At room temperature. Not checked against the printed table. Soffel et al. 2021 quote the same value from Pottlacher et al. (2002). Agazhanov et al. 2019 measured 8170 with an uncertainty of 80, which is the uncertainty here. The survey ORNL/TM-9616 (Pawel and Williams 1985) gives 8240 at 293 K. Wei et al. 2019 and Knapp et al. 2019 use 8100 as an input.",
       "sha256": "47793d23a74b88d3e114c8b21ff78f3998b1e5feb88660e89d602b2231ba1874"
     },
+    "thermal_conductivity": {
+      "temperatures": [298.0, 400.0, 500.0, 600.0, 700.0, 800.0, 1100.0, 1200.0, 1300.0, 1400.0],
+      "values": [9.94, 11.59, 13.24, 14.91, 16.61, 18.34, 22.72, 23.61, 24.47, 25.32],
+      "units": "W/(m K)",
+      "valid": [298.0, 1375.0],
+      "relative_uncertainty": 0.12,
+      "origin": "measured",
+      "source": "agazhanov2019",
+      "where": "Table 2",
+      "note": "The authors calculate it from the diffusivity, density and specific heat that they measured, and state an uncertainty of 3 to 5 %. The measurements end near 1375 K, and the range is not extended to the solidus at 1533 K. The row at 1400 K is the authors' own and lies past that end. The source gives no conductivity between 800 and 1100 K, where the alloy goes through a solid-state phase transformation (760 to 1180 K on heating in the expansion measurements), and the line between them is straight. The row at 1100 K is the authors' own, but it extends their fit for high temperatures (Eq. 10), which starts at 1173 K. Their fits of diffusivity (to 980 K) and specific heat (to 900 K), with a density interpolated between the rows, would give about 21.6 at 900 K, 9 % above the line, and about 23.2 at 980 K, 11 % above. The specific heat there includes heat of the transformation, so these are not used as rows. The uncertainty of 12 % covers them. The survey ORNL/TM-9616 (Pawel and Williams 1985) reads 7 to 10 % higher, with 10.9, 12.7 and 14.2 at 300, 400 and 500 K for aged material. The curve that Ansari Dezfoli et al. 2021 quote from Mills (2002) is 12 % lower at 298 K and 11 % higher at 1400 K.",
+      "sha256": "bd7bcf9c0c26992d6d5faa8f6973d8dcd4201dbfc06b00365520c5253b8e6395"
+    },
     "specific_heat": {
-      "value": 435.0,
+      "temperatures": [298.0, 400.0, 500.0, 600.0, 700.0, 800.0, 850.0, 900.0, 1070.0, 1100.0, 1200.0, 1300.0, 1400.0],
+      "values": [425.0, 447.0, 468.0, 489.0, 510.0, 531.0, 565.0, 592.0, 635.0, 635.0, 635.0, 635.0, 634.0],
       "units": "J/(kg K)",
-      "uncertainty": 10.0,
-      "origin": "recommended",
-      "source": "valencia2008",
-      "where": "Table 4",
-      "note": "At 298 K. It rises with temperature, and no curve is here yet. Not checked against the printed table. Agazhanov et al. 2019 measured 425 with an uncertainty of 2 to 3 %. Lian et al. 2019 and Wolff et al. 2019 use 435 for the solid as an input.",
-      "sha256": "bba1fe3a99b924abc4280276378ce5e9969c5c4b4f4645db9ef0a91d155386a4"
+      "valid": [298.0, 1361.0],
+      "relative_uncertainty": 0.03,
+      "origin": "measured",
+      "source": "agazhanov2019",
+      "where": "Table 2, and Eqs. 2 and 3 at 850, 900 and 1070 K",
+      "note": "Measured by differential scanning calorimetry, with a stated uncertainty of 2 to 3 %, which is the uncertainty here. The fit of the authors ends at 1361 K, and the range is not extended to the solidus at 1533 K. The row at 1400 K is the authors' own and lies past that end. The rows of Table 2 are values of the authors' fits (Eqs. 1 and 3), and the rows at 850, 900 and 1070 K are values of their fits too, at the ends of the ranges of Eqs. 2 and 3 and halfway through Eq. 2. The authors give no fit between 900 and 1070 K, where the alloy goes through a solid-state phase transformation, and the line there is straight. The specific heat they measured there is an effective one that includes heat of the transformation, with peaks that differ between heating and cooling. The line leaves those peaks out, and the uncertainty does not cover them. The survey ORNL/TM-9616 (Pawel and Williams 1985) reads 2 to 3 % higher, with 436, 456 and 479 at 300, 400 and 500 K, from Brooks et al. (1978). The ASM Handbook chapter (Valencia and Quested 2008) gives 435 at 298 K.",
+      "sha256": "88859bd3d5b013cf39b1a42b3e8d2344fa5ea53b9e415c90d278a11750c23834"
     },
     "liquid_specific_heat": {
       "value": 720.0,
@@ -125,7 +157,7 @@
       "origin": "recommended",
       "source": "valencia2008",
       "where": "Table 9",
-      "note": "Not checked against the printed table. That holds for the range too. No independent value was found, so there is no uncertainty. Knapp et al. 2019 print the same number, 0.296 at the liquidus, citing Brooks et al. (1996), with units of W/(m K) that must be W/(cm K). Lian et al. 2019 and Wolff et al. 2019 use 31.3 as an input, whose origin could not be traced.",
+      "note": "Not checked against the printed table. That holds for the range too. No independent value was found, so there is no uncertainty. Knapp et al. 2019 print the same number, 0.296 at the liquidus, citing Brooks et al. (1996), with units of W/(m K) that must be W/(cm K). Lian et al. 2019 and Wolff et al. 2019 use 31.3 as an input, whose origin could not be traced. Ansari Dezfoli et al. 2021 quote 29.3 from Mills (2002), which the handbook quotes as 29.6; the book itself was not opened.",
       "sha256": "f0fb73780a5f7a9204b88e9ba01ae43af4e3ad7b4e416274f116fc982f2da698"
     },
     "dendrite_growth_speed": {
@@ -137,7 +169,7 @@
       "origin": "calculated",
       "source": "lian2019",
       "where": "Eq. 16 and Table 4",
-      "note": "A cubic that the authors fitted to the Lipton-Glicksman-Kurz model of a dendrite tip, with the alloy taken as Ni-Nb. Their Fig. B.24 plots the fit from about 2.4 to 33 K of undercooling, and the range here follows that.",
+      "note": "A cubic that the authors fitted to the Lipton-Glicksman-Kurz model of a dendrite tip, with the alloy taken as Ni-Nb. Their Fig. B.24 plots the fit from about 2.4 to 33 K of undercooling, and the range here follows that. Speeds measured on levitated drops (fang2024, 33 points read off Fig. 2) are lower. The law divided by the measured speed, as a geometric mean, is 2.6 at 13 to 30 K (single points 1.1 to 4.3). Beyond the range of the law it is 6.6 at 34 to 48 K, 9.6 at 54 to 71 K, 3.7 at 76 to 97 K and 2.2 at 170 to 263 K. The liquidus behind the measured undercoolings was not found in the text: if they were 5 K lower, the 2.6 would be 1.3, and if 5 K higher, 4.5. A drop solidifies into undercooled liquid, while in a melt pool the heat leaves through the solid, so the comparison does not settle how far the law is off there. The law was not refitted.",
       "sha256": "eeab8343b4a002f6cc24b401e9efeaa806ed22effb8658364169e7b7f2a51784"
     },
     "coarsening_activation_energy": {

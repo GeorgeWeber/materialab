@@ -1,14 +1,17 @@
 """SolidificationConditions against the Rosenthal solution and cases with known answers."""
 
+import sys
+
 import numpy as np
 import pytest
 from materialite import Material
 from materialite.model_laws import check_model
-from materialite.models import LaserPath
+from materialite.models import LaserPath, solidification_conditions
 from materialite.models.solidification_conditions import (
     FieldTemperature,
     RosenthalTemperature,
     SolidificationConditions,
+    _get_gradient,
 )
 from materialite.tensor import Scalar
 from numpy.testing import assert_allclose, assert_array_equal
@@ -33,7 +36,7 @@ def slab(spacing=SPACING):
     return Material(dimensions=num_points, spacing=[spacing] * 3)
 
 
-def rosenthal(time_step, spacing=SPACING):
+def rosenthal(time_step, spacing=SPACING, **options):
     surface = (slab(spacing).dimensions[2] - 1) * spacing
     path = LaserPath.single_line_scan(
         start=[-2.0e-4, TRACK_Y, surface],
@@ -42,7 +45,7 @@ def rosenthal(time_step, spacing=SPACING):
         power=POWER,
     )
     return RosenthalTemperature(
-        path, time_step, CONDUCTIVITY, DIFFUSIVITY, ABSORPTIVITY, INITIAL
+        path, time_step, CONDUCTIVITY, DIFFUSIVITY, ABSORPTIVITY, INITIAL, **options
     )
 
 
@@ -480,3 +483,163 @@ def test_obeys_the_laws_of_a_model():
         skip=["grid"],
     )
     report.assert_ok()
+
+
+def test_gradient_at_chosen_points_is_exact_for_a_plane_with_points_missing():
+    material = Material(dimensions=[6, 6, 6], spacing=[1.0e-6, 2.0e-6, 3.0e-6])
+    positions = material.extract(["x", "y", "z"]).astype(float)
+    slope = np.array([2.0e6, -3.0e6, 5.0e6])
+    temperature = 1000.0 + positions @ slope
+    # Points that are not there, beside which the slope is taken from one side. None
+    # is next to the edge, where it would leave a point with no neighbor
+    temperature[[86, 87, 128]] = np.nan
+    points = np.nonzero(np.isfinite(temperature))[0][::3]
+    gradient = _get_gradient(material, temperature, points)
+    assert gradient.shape == (len(points), 3)
+    assert_allclose(gradient, np.tile(slope, (len(points), 1)), rtol=1.0e-9)
+
+
+def test_gradient_of_no_points_is_empty():
+    material = Material(dimensions=[3, 3, 3], spacing=[1.0e-6] * 3)
+    gradient = _get_gradient(material, np.ones(27), np.empty(0, dtype=int))
+    assert gradient.shape == (0, 3)
+
+
+def need_gpu():
+    cupy = pytest.importorskip("cupy")
+    if not cupy.is_available():
+        pytest.skip("No GPU")
+    return cupy
+
+
+def gradient_on_whole_grid(material, temperature):
+    """The gradient as it was found before it was found at chosen points only."""
+    dimensions = np.asarray(material.dimensions).astype(int)
+    grid = temperature.reshape(dimensions)
+    gradient = np.zeros((*dimensions, 3))
+    for axis in range(3):
+        values = np.moveaxis(grid, axis, 0)
+        missing = np.full((2, *values.shape[1:]), np.nan)
+        padded = np.concatenate([missing, values, missing])
+        here, after, after2 = padded[2:-2], padded[3:-1], padded[4:]
+        before, before2 = padded[1:-3], padded[:-4]
+        has_after, has_after2 = np.isfinite(after), np.isfinite(after2)
+        has_before, has_before2 = np.isfinite(before), np.isfinite(before2)
+        with np.errstate(invalid="ignore"):
+            choices = [
+                (has_after & has_before, (after - before) / 2),
+                (has_after & has_after2, (-3 * here + 4 * after - after2) / 2),
+                (has_before & has_before2, (3 * here - 4 * before + before2) / 2),
+                (has_after, after - here),
+                (has_before, here - before),
+            ]
+        conditions, slopes = zip(*choices)
+        slope = np.select(conditions, slopes, default=0.0) / material.spacing[axis]
+        gradient[..., axis] = np.moveaxis(slope, 0, axis)
+    return gradient.reshape(-1, 3)
+
+
+def test_gradient_at_chosen_points_is_that_of_the_whole_grid_to_the_last_digit():
+    material = Material(dimensions=[7, 6, 5], spacing=[1.0e-6, 2.0e-6, 3.0e-6])
+    rng = np.random.default_rng(0)
+    temperature = 300.0 + 1500.0 * rng.random(material.num_points)
+    temperature[rng.choice(material.num_points, 40, replace=False)] = np.nan
+    points = rng.permutation(material.num_points)[:150]
+    expected = gradient_on_whole_grid(material, temperature)[points]
+    assert_array_equal(_get_gradient(material, temperature, points), expected)
+
+
+def test_cpu_temperature_is_the_rosenthal_sum_to_the_last_digit():
+    # The same operations in the same order, so that a change that only rounds
+    # differently is seen: it would change single points of the grains downstream
+    material = slab()
+    source = rosenthal(5.0e-6)
+    path = source.laser_path
+    start, end = path.start_positions[0], path.end_positions[0]
+    points = material.extract(["x", "y", "z"]).astype(float)
+    time, temperature = list(source.get_temperatures(material))[45]
+    part = (time - path.start_times[0]) / (path.end_times[0] - path.start_times[0])
+    offset = points - (start + part * (end - start))
+    ahead = offset @ ((end - start) / np.linalg.norm(end - start))
+    distance = np.maximum(np.linalg.norm(offset, axis=1), 1.0e-12)
+    rise = (
+        ABSORPTIVITY
+        * POWER
+        / (2 * np.pi * CONDUCTIVITY * distance)
+        * np.exp(-SPEED * (ahead + distance) / (2 * DIFFUSIVITY))
+    )
+    assert np.max(rise) > LIQUIDUS
+    assert_array_equal(temperature, INITIAL + rise)
+
+
+def test_gpu_is_not_used_unless_asked_for(monkeypatch):
+    # With CuPy out of reach, the default must still run
+    monkeypatch.setitem(sys.modules, "cupy", None)
+    source = rosenthal(5.0e-6)
+    assert source.use_gpu is False
+    _, temperature = next(source.get_temperatures(slab()))
+    assert isinstance(temperature, np.ndarray)
+
+
+def test_gpu_is_used_when_asked_for(monkeypatch):
+    asked = []
+    get_module = solidification_conditions._get_array_module
+
+    def record(use_gpu):
+        asked.append(use_gpu)
+        return get_module(False)
+
+    monkeypatch.setattr(solidification_conditions, "_get_array_module", record)
+    source = rosenthal(5.0e-6, use_gpu=True)
+    assert source.use_gpu is True
+    with pytest.raises(AttributeError):
+        # NumPy arrays stand in for those of the GPU and have no get()
+        next(source.get_temperatures(slab()))
+    assert asked and all(asked)
+
+
+def test_gpu_without_a_device_says_what_is_missing(monkeypatch):
+    cupy = pytest.importorskip("cupy")
+    monkeypatch.setattr(cupy, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="needs CuPy and a GPU"):
+        next(rosenthal(5.0e-6, use_gpu=True).get_temperatures(slab()))
+
+
+def test_temperatures_on_the_gpu_are_those_of_the_cpu():
+    need_gpu()
+    material = slab()
+    on_cpu = list(rosenthal(5.0e-6).get_temperatures(material))
+    source = rosenthal(5.0e-6)
+    source.use_gpu = True
+    on_gpu = list(source.get_temperatures(material))
+    assert len(on_gpu) == len(on_cpu)
+    for (time, expected), (gpu_time, temperature) in zip(on_cpu, on_gpu):
+        assert gpu_time == time
+        assert isinstance(temperature, np.ndarray)
+        assert_allclose(temperature, expected, rtol=1.0e-12, atol=0.0)
+
+
+def test_conditions_from_the_gpu_are_those_of_the_cpu():
+    need_gpu()
+    material = slab()
+    source = rosenthal(5.0e-6)
+    on_cpu = SolidificationConditions(source, LIQUIDUS)(material)
+    source.use_gpu = True
+    on_gpu = SolidificationConditions(source, LIQUIDUS)(material)
+    assert_array_equal(on_gpu.extract("melt_count"), on_cpu.extract("melt_count"))
+    for label in ["liquidus_time", "cooling_rate", "thermal_gradient", "front_speed"]:
+        expected, found = on_cpu.extract(label), on_gpu.extract(label)
+        expected = np.asarray(getattr(expected, "components", expected), dtype=float)
+        found = np.asarray(getattr(found, "components", found), dtype=float)
+        assert np.isfinite(expected).any()
+        scale = np.nanmax(np.abs(expected))
+        assert_allclose(found, expected, rtol=1.0e-8, atol=1.0e-8 * scale)
+
+
+def test_gpu_without_cupy_says_what_is_missing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "cupy", None)
+    source = rosenthal(5.0e-6)
+    source.use_gpu = True
+    with pytest.raises(ImportError, match="needs CuPy"):
+        next(source.get_temperatures(slab()))
+

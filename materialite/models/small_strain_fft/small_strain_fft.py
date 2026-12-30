@@ -178,10 +178,17 @@ class SmallStrainFFT(Model):
                 old_equilibrium_error = np.max([equilibrium_error, global_tolerance])
 
                 # Solve A * x = b for fluctuation strains
-                # No tighter than what is left of the equilibrium error needs. A value
-                # tighter than the default asks for accuracy and is used as given
+                # A loose linear solve is made good by the iterations that follow, so
+                # solve no tighter than what is left of the equilibrium error needs.
+                # None may follow in the first time step or with a global tolerance
+                # looser than the default, and a linear tolerance tighter than the
+                # default asks for accuracy: then it is used as given
                 solve_tolerance = linear_solver_tolerance
-                if linear_solver_tolerance >= 1.0e-5:
+                if (
+                    time_step_id > 0
+                    and global_tolerance <= 1.0e-3
+                    and linear_solver_tolerance >= 1.0e-5
+                ):
                     solve_tolerance = np.clip(
                         0.1 * global_tolerance / old_equilibrium_error,
                         linear_solver_tolerance,

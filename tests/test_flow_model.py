@@ -290,6 +290,94 @@ def test_wrong_flow_rule(isotropic_stiffness, result, message):
         one_point(constitutive_model, shear(0.001), 0.001)
 
 
+def hardening_creep(stress, state):
+    mises = np.sqrt(1.5) * stress.dev.norm
+    rate = (mises / state["resistance"]) ** 5
+    flow = 1.5 * rate / mises * stress.dev
+    return flow, {"resistance": 5000.0 * rate}
+
+
+def test_starting_state_of_whole_numbers(isotropic_stiffness):
+    resistances = []
+    for start in (200, 200.0):
+        constitutive_model = FlowModel(
+            isotropic_stiffness, hardening_creep, state={"resistance": start}
+        )
+        one_point(constitutive_model, shear(0.003), 0.01)
+        constitutive_model.update_state_variables()
+        resistance = constitutive_model.state_variables["resistance"]
+        resistances.append(resistance.components[0])
+
+    assert resistances[0] == resistances[1] > 200.1
+
+
+def test_starting_state_for_each_point(isotropic_stiffness):
+    starts = np.array([150.0, 200.0, 300.0])
+    strain = Order2SymmetricTensor(np.tile(shear(0.003).components, (3, 1)))
+    constitutive_model = FlowModel(
+        isotropic_stiffness, hardening_creep, state={"resistance": Scalar(starts)}
+    )
+    constitutive_model.initialize(Orientation.identity().repeat(3))
+
+    stress, _, _ = constitutive_model.calculate_stress_and_tangent(
+        strain, Order2SymmetricTensor.zero().repeat(3), 0.01
+    )
+
+    for i, start in enumerate(starts):
+        uniform = FlowModel(
+            isotropic_stiffness, hardening_creep, state={"resistance": start}
+        )
+        expected, _, _ = one_point(uniform, shear(0.003), 0.01)
+        assert_allclose(stress.components[i], expected.components[0], rtol=1e-4)
+    with pytest.raises(ValueError, match="3 points"):
+        constitutive_model.initialize(Orientation.identity().repeat(2))
+
+
+@pytest.mark.parametrize(
+    "name", ["orientations", "plastic_strains", "stress", "_state"]
+)
+def test_names_the_state_cannot_have(isotropic_stiffness, name):
+    with pytest.raises(ValueError, match=name):
+        FlowModel(isotropic_stiffness, creep, state={name: 0.0})
+
+
+def test_no_strain_at_zero_stress(stiffness_tensor):
+    schmid = SlipSystem.octahedral().schmid_tensor.sym
+
+    def slip(stress, state):
+        ratio = stress * schmid / 150.0
+        rate = ratio.abs**9 * ratio
+        return (rate * schmid).sum("s"), {}
+
+    stress, _, converged = one_point(
+        FlowModel(stiffness_tensor, slip), shear(0.0), 0.001
+    )
+
+    assert converged
+    assert_allclose(stress.components, 0, atol=1e-3)
+
+
+def test_state_that_flows_at_zero_stress(isotropic_stiffness):
+    def creep_from_backstress(stress, state):
+        effective = stress.dev - state["backstress"]
+        mises = np.sqrt(1.5) * effective.norm
+        flow = 1.5 * (mises / 200.0) ** 5 / mises * effective
+        return flow, {"backstress": 0.0 * flow}
+
+    backstress = Order2SymmetricTensor([100.0, -50.0, -50.0, 0.0, 0.0, 0.0])
+    constitutive_model = FlowModel(
+        isotropic_stiffness, creep_from_backstress, state={"backstress": backstress}
+    )
+
+    stress, _, converged = one_point(constitutive_model, shear(0.0), 1.0)
+
+    assert converged
+    # The strain is zero, so the stress is what undoing the flow costs
+    flow, _ = creep_from_backstress(stress, {"backstress": backstress.repeat(1)})
+    expected = isotropic_stiffness @ (-1.0 * flow)
+    assert_allclose(stress.components, expected.components, atol=1e-2)
+
+
 def test_every_state_needs_a_rate(isotropic_stiffness):
     constitutive_model = FlowModel(isotropic_stiffness, creep, state={"damage": 0.0})
 

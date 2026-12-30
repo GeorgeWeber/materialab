@@ -16,6 +16,16 @@ import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Vector
 
+# Names that the model or the solver use for their own results
+_TAKEN_NAMES = (
+    "orientations",
+    "plastic_strains",
+    "thermal_expansion_coefficients",
+    "stress",
+    "strain",
+    "thermal_strain",
+)
+
 
 class FlowModel:
     """
@@ -38,8 +48,10 @@ class FlowModel:
         same points. The first result is an Order2SymmetricTensor and the second
         a dict with the keys of ``state``. It must treat each point on its own.
     state : dict, optional
-        Starting value of each internal variable at one point: a number, a
-        Scalar or an Order2SymmetricTensor.
+        Starting value of each internal variable: a number, a Scalar or an
+        Order2SymmetricTensor (in the crystal frame) for every point alike, or
+        a tensor with a "p" dimension for one value at each of the model's
+        points.
     thermal_expansion_coefficients : Order2SymmetricTensor, optional
         As for the other constitutive models.
 
@@ -67,28 +79,42 @@ class FlowModel:
             stiffness.directional_modulus(Vector([1, 0, 0])).components
         )
         self.flow_rule = flow_rule
-        self.initial_state = {
-            k: v if isinstance(v, Order2SymmetricTensor) else Scalar(v)
-            for k, v in (state or {}).items()
-        }
+        state = state or {}
+        taken = [k for k in state if k in _TAKEN_NAMES or k.startswith("_")]
+        if taken:
+            raise ValueError(f"the state can't use these names: {taken}")
+        self.initial_state = dict()
+        for k, v in state.items():
+            v = v if isinstance(v, Order2SymmetricTensor) else Scalar(v)
+            # whole numbers would otherwise be kept, and hardening cut off
+            v = type(v)(v.components.astype(float), v.dims_str)
+            if "p" in v.dims_str:
+                v = v.reorder("p" + v.dims_str.replace("p", ""))
+            self.initial_state[k] = v
         self.thermal_expansion_coefficients = thermal_expansion_coefficients
 
         self.state_variables = dict()
         self.available_state_variables = ["plastic_strains", *self.initial_state]
         self._state_variable_info = {"plastic_strains": (Order2SymmetricTensor, 0)}
         for k, v in self.initial_state.items():
-            size = v.shape[0] if isinstance(v, Scalar) and v.dims_str else 0
+            entries = v.dims_str.replace("p", "")
+            size = v.shape[-1] if isinstance(v, Scalar) and entries else 0
             self._state_variable_info[k] = (type(v), size)
         self._logger = logging.getLogger("FlowModel")
 
     def initialize(self, orientations):
         num_points = len(orientations)
-        state = {
-            k: np.array(
-                np.broadcast_to(v.components, (num_points, *v.components.shape))
-            )
-            for k, v in self.initial_state.items()
-        }
+        state = dict()
+        for k, v in self.initial_state.items():
+            values = v.components
+            if "p" not in v.dims_str:
+                values = np.broadcast_to(values, (num_points, *values.shape))
+            elif len(values) != num_points:
+                raise ValueError(
+                    f"the starting value of {k!r} has {len(values)} points, but the "
+                    f"model has {num_points} (in Multiphase, those of its phase)"
+                )
+            state[k] = np.array(values)
         self.state_variables = {
             "orientations": orientations,
             "_state": state,
@@ -120,13 +146,16 @@ class FlowModel:
         jacobians = np.zeros((num_points, 6, 6))
         plastic_strains = np.zeros((num_points, 6))
         # Zero stress is always a safe place to fall back towards. Its error is the
-        # elastic trial stress (nothing flows at zero stress).
+        # elastic trial stress (nothing flows at zero stress, unless the state says
+        # otherwise).
         accepted_stresses = np.zeros_like(stresses)
         accepted_state = {k: v.copy() for k, v in state.items()}
         accepted_errors = np.linalg.norm(
             (strains - old_plastic_strains) @ stiffness, axis=1
         )
         active = np.arange(num_points)
+        # A stress too small to matter
+        negligible = 1.0e-12 * self._ref_modulus
         # How far to move each state variable towards its new value, and by how
         # much it was off the last time
         relaxation = {k: np.ones(num_points) for k in state}
@@ -173,7 +202,11 @@ class FlowModel:
                 allowed = np.maximum(
                     2.0 * accepted_errors[active], np.linalg.norm(stress, axis=1)
                 )
-                overshot = ~(errors <= allowed)
+                # Going back is no use from where we would go back to
+                distance = np.linalg.norm(stress - accepted_stresses[active], axis=1)
+                overshot = ~(errors <= allowed) & ~(
+                    (distance <= negligible) & np.isfinite(errors)
+                )
                 if overshot.any():
                     back = active[overshot]
                     halfway = 0.5 * (stresses[back] + accepted_stresses[back])
@@ -285,10 +318,7 @@ class FlowModel:
             )
         result = self.flow_rule(
             Order2SymmetricTensor(stresses, "p"),
-            {
-                k: type(self.initial_state[k])(v, "p" + self.initial_state[k].dims_str)
-                for k, v in state.items()
-            },
+            {k: self._as_tensor(k, v) for k, v in state.items()},
         )
         if not (
             isinstance(result, tuple)
@@ -335,11 +365,15 @@ class FlowModel:
             state_variables["_old_plastic_strains"], "p"
         ).rotate(orientations)
         for k, v in state_variables["_old_state"].items():
-            initial = self.initial_state[k]
-            value = type(initial)(v, "p" + initial.dims_str)
+            value = self._as_tensor(k, v)
             if isinstance(value, Order2SymmetricTensor):
                 value = value.rotate(orientations)
             state_variables[k] = value
+
+    def _as_tensor(self, name, values):
+        """A state variable's array, one row for each point, as its tensor."""
+        initial = self.initial_state[name]
+        return type(initial)(values, "p" + initial.dims_str.replace("p", ""))
 
     def postprocess(self, output_variables=None):
         outputs = self.generate_outputs(output_variables)

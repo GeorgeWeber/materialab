@@ -290,7 +290,7 @@ def app(worker, tmp_path_factory):
 
     def remember(self, *args, **kwargs):
         begin(self, *args, **kwargs)
-        made.append(self)
+        made.append((self, args[0], set(kwargs)))
 
     core.AbstractElement.__init__ = remember
     try:
@@ -315,11 +315,10 @@ def press_run(app):
 def test_no_attribute_is_dropped(app):
     """trame leaves out what it does not know without a word."""
     dropped = set()
-    for w in app.widgets:
+    for w, element, given in app.widgets:
         known = {n if isinstance(n, str) else n[0] for n in w._attr_names + w._event_names}  # fmt: skip
-        known |= {"raw_attrs", "__properties", "__events", "trame_server"}
-        given = w._py_attr if "_py_attr" in vars(w) else w._impl.py_attr  # trame 3, 4
-        dropped |= {(w._elem_name, k) for k in given if k not in known}
+        known |= {"raw_attrs", "__properties", "__events", "trame_server", "children", "ctx_name"}  # fmt: skip
+        dropped |= {(element, k) for k in given - known}
     assert {d for d in dropped if d[0] != "vtk-remote-view"} == set()
 
 

@@ -13,12 +13,15 @@
 
 import ast
 import json
+import re
 import subprocess
 import sys
+import warnings
+from pathlib import Path
 
 import pytest
 
-from materialite.shop_floor import checks, signatures, units
+from materialite.shop_floor import checks, files, signatures, units
 from materialite.shop_floor.recipe import Recipe, RecipeError
 from materialite.shop_floor.registry import LEFT_OUT, STEPS, split
 from materialite.shop_floor.templates import TEMPLATES
@@ -57,14 +60,14 @@ def test_steps_are_described(kind):
         assert setting.unit == "" or setting.unit in units.UNITS
 
 
-def test_everything_public_is_registered_or_left_out_with_a_reason():
+def test_names_that_shop_floor_uses_are_still_there():
     public = signatures.public_names()
     covered = {name for s in STEPS.values() for name in s.covers}
-    known = covered | set(LEFT_OUT)
-    missing = sorted(public - known)
-    assert missing == []
     assert sorted((covered | set(LEFT_OUT)) - public) == []
     assert all(LEFT_OUT.values()) and not covered & set(LEFT_OUT)
+    new = sorted(public - covered - set(LEFT_OUT))
+    if new:  # nobody has to think of Shop Floor when they add something
+        warnings.warn(f"Shop Floor has no step yet for: {', '.join(new)}")
 
 
 def test_public_names_are_found():
@@ -79,12 +82,72 @@ def test_units():
     assert units.convert(5.0, "um", "m") == 5e-6
     assert units.convert(1000.0, "mm/s", "m/s") == 1.0
     assert units.convert(0.0, "degC", "K") == 273.15
+    assert units.convert(243.3, "GPa", "MPa") == 243300.0
+    assert units.convert(210.0, "kJ/kg", "J/kg") == 210000.0
+    assert units.convert(285.0, "kJ/mol", "J/mol") == 285000.0
+    assert units.convert(1.0, "1/mm3", "1/m3") == 1e9
     assert units.text(434.14, "MPa") == "434.1 MPa"
     assert units.plain(2_000_000) == "2 000 000"
     assert units.plain(5e-6) == "5e-06"
 
 
+def test_models_get_the_units_they_take():
+    """The numbers in the script, for units that only a factor tells apart."""
+    pull = recipe(("block", {}), ("voronoi", {}), ("pull", {"C11": 200.0})).script()
+    assert re.search(r"C11=200000(\.0)?\b", pull)
+    melt = recipe(("block", {}), ("voronoi", {}), ("hot_swap", {"fusion": 200.0, "density": 8000.0}))  # fmt: skip
+    assert re.search(r"heat_of_fusion=1600000000(\.0)?\b", melt.script())
+
+
 # --------------------------------------------------------------------------------------------- files
+
+
+ELSEWHERE = [
+    r"\\host\share\x.dream3d", "//host/share/x.dream3d", r"\/host/share/x.dream3d", r" \\host\share\x",
+    r"\\?\UNC\host\share\x", r"\\.\UNC\host\share\x", r"\??\UNC\host\share\x",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("path", ELSEWHERE)
+def test_recipe_cannot_make_this_computer_contact_another_one(path, monkeypatch):
+    data = [recipe((k, {})).to_dict() for k in ("dream3d", "evpfft", "spparks", "part")]
+    data[-1]["steps"][0]["settings"]["shape"] = "file"
+    for d in data:
+        d["steps"][0]["settings"]["file"] = path
+        looked, said = [], ""
+        with monkeypatch.context() as watched:  # pytest itself needs these to report a failure
+            for name in ("is_file", "stat", "exists", "open"):
+                watched.setattr(Path, name, lambda *a, n=name, **k: looked.append(n))
+            try:
+                checks.look(Recipe.from_dict(d))
+            except RecipeError as problem:
+                said = str(problem)
+        assert looked == [] and "another computer" in said
+
+
+def test_files_here_are_not_refused():
+    for path in (r"C:\data\x.dream3d", r"Z:\share\x.dream3d", "/home/me/x.dream3d", "x.dream3d", ""):
+        assert not files.is_elsewhere(path)
+        assert recipe(("dream3d", {"file": path})).steps[0].settings["file"] == path
+
+
+@pytest.mark.parametrize("name", [r"..\..\evil.bat", "../evil.bat", "/evil", "C:evil", "..", " ", ""])
+def test_recipe_cannot_write_outside_the_folder_of_the_run(name):
+    data = recipe(("block", {}), ("to_evpfft", {})).to_dict()
+    data["steps"][1]["settings"]["file"] = name
+    with pytest.raises(RecipeError, match="plain file name"):
+        Recipe.from_dict(data)
+
+
+def test_strange_characters_in_a_name_do_no_harm(tmp_path):
+    data = recipe(("block", {})).to_dict()
+    data.update(name="a\0b\ud800c\rd", about="one\ntwo\0\udfff")
+    r = Recipe.from_dict(data)
+    assert (r.name, r.about) == ("abcd", "one\ntwo")
+    r.save(tmp_path / "r.json")
+    ast.parse(r.script().encode("utf-8").decode("utf-8"))
+    data["name"] = "\0"
+    assert Recipe.from_dict(data).name == "Recipe"
 
 
 @pytest.mark.parametrize("template", TEMPLATES, ids=lambda t: t.key)
@@ -216,6 +279,48 @@ def test_values_out_of_range():
 def test_too_much_memory():
     r = recipe(("block", {"size": [900, 900, 900]}), ("voronoi", {}), ("pull", {}))
     assert any("memory" in p.text for p in errors(r))
+
+
+def test_memory_is_counted_from_the_first_step():
+    size = {"size": [1024, 1024, 1024]}
+    for steps in ([("block", size)], [("block", size), ("voronoi", {})]):
+        assert any("memory" in p.text for p in checks.look(recipe(*steps), GPU))
+
+
+def test_free_memory_is_known_without_more_packages(monkeypatch):
+    from materialite.shop_floor.worker import free_memory
+
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    if sys.platform == "win32" or sys.platform.startswith("linux"):
+        assert 2**20 < free_memory() < 2**50
+
+
+def test_temperature_that_coarsening_cannot_read_is_told_before():
+    r = recipe(("block", {}), ("voronoi", {}), ("rosenthal", {}), ("coarsening", {}))
+    (problem,) = errors(r)
+    assert "'temperature'" in problem.text and problem.step == r.steps[3].id
+    (fix,) = problem.fixes
+    r.add(fix.add, position=3, **dict(fix.change))
+    assert errors(r) == []
+
+
+@pytest.mark.parametrize(
+    "settings, name",
+    [
+        ({"law": "power", "growth": 0.0}, "growth"),
+        ({"law": "power", "growth_power": 0.0}, "growth_power"),
+        ({"activation": 0.0}, "activation"),
+        ({"K_MC": 1e-20}, "activation"),
+    ],
+)
+def test_hot_swap_refuses_values_with_which_it_would_fail_or_never_end(settings, name):
+    r = recipe(("block", {}), ("voronoi", {}), ("hot_swap", settings))
+    assert name in [p.setting for p in errors(r)]
+
+
+def test_thermal_map_needs_a_pause_between_layers():
+    r = recipe(("part", {}), ("thermal_map", {"layer_pause": 0.0}))
+    assert [p.setting for p in errors(r)] == ["layer_pause"]
 
 
 def test_only_the_file_is_asked_for_while_there_is_none(tmp_path):

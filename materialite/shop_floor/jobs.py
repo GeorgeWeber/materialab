@@ -147,7 +147,7 @@ class Runs:
 
     def path(self, name):
         path = self.folder / name
-        if Path(name).name != name or not path.is_dir():
+        if name in ("", ".", "..") or Path(name).name != name or not path.is_dir():
             raise FileNotFoundError(name)
         return path
 

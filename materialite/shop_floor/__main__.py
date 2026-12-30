@@ -17,6 +17,7 @@ import os
 import secrets
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 def main(arguments=None):
@@ -28,6 +29,9 @@ def main(arguments=None):
     given = parser.parse_args(arguments)
     sys.argv = sys.argv[:1]  # trame reads the command line too
     os.environ.setdefault("TRAME_DISABLE_V3_WARNING", "1")
+    key = os.environ.get("SHOP_FLOOR_KEY") or secrets.token_urlsafe(16)
+    if len(key) < 16:
+        parser.error("SHOP_FLOOR_KEY has to be at least 16 characters long")
 
     from .app import App
     from .screen import build
@@ -39,7 +43,6 @@ def main(arguments=None):
         if problem:
             app.leave()
             parser.error(f"{given.recipe}: {problem}")
-    key = os.environ.get("SHOP_FLOOR_KEY") or secrets.token_urlsafe(16)
     server = app.server
     server.cli.set_defaults(authKey=key)
     app.state.address = f"/?secret={key}"
@@ -53,6 +56,7 @@ def main(arguments=None):
 
             webbrowser.open(address)
 
+    server.controller.on_server_bind.add(lambda made: _answer_only_here(made.app, server))  # fmt: skip
     server.controller.on_server_ready.add_task(app.loop)
     try:
         server.start(port=given.port, host="127.0.0.1", open_browser=False, show_connection_info=False, timeout=0)  # fmt: skip
@@ -60,6 +64,26 @@ def main(arguments=None):
         pass
     finally:
         app.leave()
+
+
+def _answer_only_here(web_app, server):
+    """Refuses what a page of another site sends to this program through the browser. The key is needed all the same."""
+    from aiohttp import web
+
+    def is_here(address):
+        address = urlsplit(address)
+        return address.hostname in ("127.0.0.1", "localhost") and (address.port or 80) == server.port  # fmt: skip
+
+    @web.middleware
+    async def only_here(request, handler):
+        origin = request.headers.get("Origin")
+        try:
+            fine = is_here(f"//{request.host}") and (origin is None or is_here(origin))
+        except ValueError:
+            fine = False
+        return await handler(request) if fine else web.Response(status=403)
+
+    web_app.middlewares.append(only_here)
 
 
 if __name__ == "__main__":

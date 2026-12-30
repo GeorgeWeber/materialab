@@ -27,7 +27,7 @@ from trame.app import get_server
 
 from . import bridge, charts, checks, templates, units, view
 from .jobs import Runs, Worker
-from .recipe import Recipe, RecipeError, RecipeStep, check_type
+from .recipe import Recipe, RecipeError, RecipeStep, check_type, readable
 from .registry import GROUPS, STEPS
 
 EMPTY_SHOWN = dict(name="", title="", when="", status="", words="", problem="", details="", cautions=[], numbers=[], chart="",
@@ -209,7 +209,7 @@ class App:
             out["choices"] = [dict(value=str(n), title=t) for n, (_, t) in enumerate(options)]  # fmt: skip
             out["value"] = str([v for v, _ in options].index(value))
             out["options"] = [v for v, _ in options]
-        elif setting.kind == "text":
+        elif setting.kind in ("text", "name"):
             # what an empty box means is shown in grey, not as text that has to be deleted
             out["value"] = value if typed is None else typed
             out["empty"] = next((t for v, t in setting.choices if v == ""), "")
@@ -289,14 +289,14 @@ class App:
         self._changed(position)
 
     def set_name(self, name):
-        self.recipe.name = " ".join(str(name).split())[:80] or "Recipe"
+        self.recipe.name = readable(" ".join(str(name).split()))[:80] or "Recipe"
         self.state.recipe_name = self.recipe.name
 
     def toggle_step(self, id):
         self.open_step = "" if self.open_step == id else id
         self.refresh()
 
-    def add_step(self, kind, before=None):
+    def add_step(self, kind, before=None, settings=None):
         """After the open step, or in front of the step `before`. A step that makes a material replaces the first one."""
         self._remember()
         steps = self.recipe.steps
@@ -310,7 +310,7 @@ class App:
             position = self.recipe.find(self.open_step)[0] + 1
         else:
             position = len(steps)
-        new = self.recipe.add(kind, position)
+        new = self.recipe.add(kind, position, **(settings or {}))
         self.open_step = new.id
         self.state.dialog = ""
         self._changed(position)
@@ -350,7 +350,7 @@ class App:
         fix = self.found[index].fixes[n]
         if fix.add:
             step = STEPS[fix.add]
-            self.add_step(fix.add, None if step.starts else fix.step)
+            self.add_step(fix.add, None if step.starts else fix.step, dict(fix.change))
         else:
             self._remember()
             position, s = self.recipe.find(fix.step)
@@ -372,7 +372,7 @@ class App:
 
     def use_template(self, key):
         recipe = templates.find(key).recipe()
-        first = next((s.id for s in recipe.steps if any(x.kind == "file" for x in s.step.settings)), "")  # fmt: skip
+        first = next((s.id for s in recipe.steps if any(x.kind == "file" and x.active(s.settings) for x in s.step.settings)), "")  # fmt: skip
         self._new_recipe(recipe, first or recipe.steps[-1].id)
 
     def start_empty(self):
@@ -424,7 +424,8 @@ class App:
             if folder == "":
                 entries = [dict(name=d, folder=True, path=d) for d in _drives()]
             else:
-                path = path.resolve()
+                # `resolve` would turn a drive letter for a shared folder into the name of the other computer
+                path = Path(os.path.abspath(path))
                 for p in sorted(path.iterdir(), key=lambda p: p.name.lower()):
                     if p.name.startswith((".", "$")):
                         continue

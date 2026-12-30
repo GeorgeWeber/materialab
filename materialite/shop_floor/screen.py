@@ -204,7 +204,7 @@ def _setting(app):
             html.Span("{{ r.label }}")
             html.Span("changed", v_if="r.changed && !['file','item','sizes','field'].includes(r.kind)", classes="dot", raw_attrs=raw(title="'Standard: ' + r.standard + ' ' + r.unit"))  # fmt: skip
         with html.Span(classes="field"):
-            html.Input(v_if="['number','integer','text'].includes(r.kind)", type="text", value=("r.value",), change=change, raw_attrs=[*raw(id=name, placeholder="r.empty", inputmode="r.kind == 'text' ? 'text' : 'decimal'"), 'autocomplete="off"', 'spellcheck="false"'])  # fmt: skip
+            html.Input(v_if="['number','integer','text','name'].includes(r.kind)", type="text", value=("r.value",), change=change, raw_attrs=[*raw(id=name, placeholder="r.empty", inputmode="['text','name'].includes(r.kind) ? 'text' : 'decimal'"), 'autocomplete="off"', 'spellcheck="false"'])  # fmt: skip
             with html.Span(v_if="['choice','field','item'].includes(r.kind)"):
                 select("r.value", "r.choices", change, id=name)
             html.Input(v_if="r.kind == 'switch'", type="checkbox", raw_attrs=raw(id=name, checked="r.value"), change=(app.set_value, "[s.id, r.name, $event.target.checked]"))  # fmt: skip

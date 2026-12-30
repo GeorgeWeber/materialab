@@ -11,8 +11,6 @@
 
 """Core Sample as steps: the shape of a part, and the conditions in which it solidified."""
 
-from pathlib import Path
-
 from ..registry import Field, Number, Setting, Shape, Step, register
 
 UNITS = {"mm": 1e-3, "um": 1e-6, "m": 1.0}
@@ -59,11 +57,8 @@ def _part_shape(s, before):
 
 def _look_at_part(s, before):
     if s["shape"] == "file":
-        if s["file"] and not Path(s["file"]).is_file():
-            yield "error", "file", "There is no such file."
-        elif not s["file"]:
-            yield "error", "file", "Choose the file with the surface of the part."
-    elif s["shape"] != "block" and s["wall"] >= s["width"]:
+        return
+    if s["shape"] != "block" and s["wall"] >= s["width"]:
         yield "error", "wall", "The wall has to be thinner than the part is wide."
 
 
@@ -88,7 +83,7 @@ register(
         starts=True,
         settings=(
             Setting("shape", "Shape", kind="choice", default="wall", choices=SHAPES),
-            Setting("file", "File", "A closed surface.", kind="text", default="", when=FILE),
+            Setting("file", "File", "A closed surface.", kind="file", default="", choices=SURFACES, when=FILE),
             Setting("length", "Lengths in the file are in", kind="choice", default="mm", choices=LENGTHS, when=FILE),
             Setting("width", "Width along x", unit="mm", default=2.0, low=1e-3, when=SIMPLE),
             Setting("depth", "Depth along y", unit="mm", default=1.0, low=1e-3, when=SIMPLE),
@@ -100,6 +95,7 @@ register(
         makes=lambda s: [SOLID],
         shape=_part_shape,
         look=_look_at_part,
+        memory=lambda s, points: 200 * points,
         build=_part,
     )
 )
@@ -159,7 +155,7 @@ register(
             Setting("hatch", "Distance between lines", unit="um", default=100.0, low=1e-3, group="Scan path"),
             Setting("angle", "Direction of the first lines", "0° is along x, 90° along y.", unit="deg", default=0.0, group="Scan path"),
             Setting("turn", "Turn of the lines per layer", unit="deg", default=67.0, group="Scan path"),
-            Setting("layer_pause", "Pause between layers", "In which new powder is spread.", unit="s", default=10.0, low=0.0, group="Scan path"),
+            Setting("layer_pause", "Pause between layers", "In which new powder is spread.", unit="s", default=10.0, low=0.1, group="Scan path"),
             Setting("pause", "Pause between lines", unit="ms", default=0.5, low=0.0, group="Scan path", advanced=True),
             Setting("inset", "Lines stop short of the edge by", unit="um", default=0.0, low=0.0, group="Scan path", advanced=True),
             Setting("liquidus", "Liquidus temperature", "Value for IN718 from its property sheet.", unit="K", default=1609.0, low=1.0, group="Metal"),

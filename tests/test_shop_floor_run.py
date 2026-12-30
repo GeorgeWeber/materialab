@@ -197,6 +197,30 @@ def test_run_keeps_results_and_unchanged_steps(worker, tmp_path):
     assert len(runs.list()) == 2 and list(tmp_path.iterdir()) == [tmp_path / "runs"]
 
 
+HALF = {"low": [0.0, 0.0, 50.0]}
+MOVED = {"offset": [500.0, -300.0, 70.0]}
+
+
+@pytest.mark.parametrize("kind, settings", [("hot_swap", {}), ("hot_swap", {"heat": "rosenthal"}), ("rosenthal", {})])
+def test_laser_follows_a_block_that_was_cropped_or_moved(kind, settings):
+    """The same block gets the same temperatures wherever it is."""
+
+    def run(*steps):
+        names = recipe(*steps, (kind, settings)).calls().run()
+        return names["material"].extract("grain"), names.get("melted_share")
+
+    whole = ("block", {"size": [30, 24, 20], "voxel": 10.0})
+    there, share = run(whole, PLATE)
+    before = recipe(whole, PLATE).calls().run()["material"].extract("grain")
+    assert np.mean(there != before) > 0.02
+    moved, moved_share = run(whole, PLATE, ("scale", MOVED))
+    assert np.mean(moved != there) < 0.01 and moved_share == pytest.approx(share)
+
+    before = recipe(whole, PLATE, ("crop", HALF)).calls().run()["material"].extract("grain")
+    cropped, _ = run(whole, PLATE, ("crop", HALF))
+    assert np.mean(cropped != before) > 0.04
+
+
 def test_failing_model_is_explained(worker, tmp_path):
     (tmp_path / "wrong.txt").write_text("this is no table\n")
     r = recipe(("evpfft", {"file": str(tmp_path / "wrong.txt")}))
@@ -286,7 +310,7 @@ def app(worker, tmp_path_factory):
 
     def remember(self, *args, **kwargs):
         begin(self, *args, **kwargs)
-        made.append(self)
+        made.append((self, args[0], set(kwargs)))
 
     core.AbstractElement.__init__ = remember
     try:
@@ -311,10 +335,10 @@ def press_run(app):
 def test_no_attribute_is_dropped(app):
     """trame leaves out what it does not know without a word."""
     dropped = set()
-    for w in app.widgets:
+    for w, element, given in app.widgets:
         known = {n if isinstance(n, str) else n[0] for n in w._attr_names + w._event_names}  # fmt: skip
-        known |= {"raw_attrs", "__properties", "__events", "trame_server"}
-        dropped |= {(w._elem_name, k) for k in w._py_attr if k not in known}
+        known |= {"raw_attrs", "__properties", "__events", "trame_server", "children", "ctx_name"}  # fmt: skip
+        dropped |= {(element, k) for k in given - known}
     assert {d for d in dropped if d[0] != "vtk-remote-view"} == set()
 
 
@@ -415,6 +439,61 @@ def test_program_listens_on_this_computer_only(monkeypatch, tmp_path):
     program.main(["--no-browser", "--folder", str(tmp_path / "runs")])
     assert given["host"] == "127.0.0.1" and given["open_browser"] is False
     assert quiet.left and not os.path.exists(tmp_path / "runs")
+
+
+def test_program_makes_a_key_and_refuses_a_weak_one(monkeypatch, tmp_path):
+    from materialite.shop_floor import __main__ as program
+
+    class Quiet:
+        ready, busy, leave = False, None, lambda self: None
+
+    keys = []
+    monkeypatch.setattr("materialite.shop_floor.app.Worker", Quiet)
+    monkeypatch.setattr("trame_server.core.Server.start", lambda self, **k: keys.append(self.cli.get_default("authKey")))  # fmt: skip
+    monkeypatch.delenv("SHOP_FLOOR_KEY", raising=False)
+    given = ["--no-browser", "--folder", str(tmp_path / "runs")]
+    program.main(given)
+    program.main(given)
+    assert len(keys) == 2 and len(set(keys)) == 2 and min(map(len, keys)) >= 16
+    monkeypatch.setenv("SHOP_FLOOR_KEY", "short")
+    with pytest.raises(SystemExit):
+        program.main(given)
+    assert len(keys) == 2
+
+
+def test_other_sites_get_no_answer():
+    import asyncio
+    from types import SimpleNamespace
+
+    from aiohttp import test_utils, web
+
+    from materialite.shop_floor.__main__ import _answer_only_here
+
+    async def ask():
+        async def hello(request):
+            return web.Response(text="hello")
+
+        web_app, here = web.Application(), SimpleNamespace(port=0)
+        web_app.router.add_get("/", hello)
+        _answer_only_here(web_app, here)
+        async with test_utils.TestClient(test_utils.TestServer(web_app)) as client:
+            here.port = client.port
+            mine = f"127.0.0.1:{client.port}"
+            asked = [{}, {"Origin": f"http://{mine}"}, {"Origin": "http://evil.example"}, {"Origin": "null"},
+                     {"Host": f"evil.example:{client.port}"}, {"Host": "127.0.0.1:1"}]  # fmt: skip
+            return [(await client.get("/", headers={"Host": mine, **h})).status for h in asked]  # fmt: skip
+
+    assert asyncio.run(ask()) == [200, 200, 403, 403, 403, 403]
+
+
+def test_runs_are_only_looked_for_in_their_folder(tmp_path):
+    runs = Runs(tmp_path / "runs")
+    (tmp_path / "runs" / "one").mkdir(parents=True)
+    (tmp_path / "other").mkdir()
+    assert runs.path("one").is_dir()
+    for name in ("../other", "..", ".", "", str(tmp_path / "other"), "gone"):
+        with pytest.raises(FileNotFoundError):
+            runs.path(name)
 
 
 def test_a_voxel_without_a_number_leaves_a_hole_in_the_picture():

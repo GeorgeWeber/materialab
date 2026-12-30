@@ -46,6 +46,7 @@ register(
             Setting("voxel", "Voxel size", "Edge of one cube. The laser models depend on it: use about a tenth of the beam or less. Grain coarsening and pull tests do not.",
                     unit="um", feeds="material.spacing", default=5.0, low=1e-4, high=1e6),  # fmt: skip
         ),
+        memory=lambda s, points: 80 * points,
         build=_block,
         shape=lambda s, before: Shape(tuple(s["size"]), s["voxel"] * 1e-6),
     )

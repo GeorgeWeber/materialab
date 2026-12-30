@@ -62,7 +62,9 @@ class Registration(Model):
     the typical block, ``unmatched`` the share of blocks that do not correlate, and the
     ``residual`` field shows where. A warning is raised when the match is below 0.6 or more
     than 8% of blocks are unmatched. A good match does not by itself prove that the strain
-    is right.
+    is right. A warning is also raised when the first scan has fewer than three separate
+    features, such as a single pore: nothing then shows how it turned, and the match can
+    still look perfect.
 
     Limits, measured on virtual pore scans of 192 x 192 points with about 14 points between
     pores:
@@ -71,8 +73,8 @@ class Registration(Model):
       pore spacings long came back within about 15% of its size, and a swirl of seven
       spacings, varying in both directions, within 40%. A wave three spacings long could be
       lost altogether.
-    - Shifts up to half the scan and uniform stretches up to 20% were found. Larger ones were
-      not tested.
+    - Shifts up to half the scan and uniform stretches up to 15% were found. At 20% some
+      pairs failed, with a warning.
     - In 3D, a 48-point cube took about 1 minute on one core, 96 points 1.5 minutes, and 128
       points 3 minutes and 3 GB. Larger volumes have not been run.
 
@@ -135,6 +137,12 @@ class Registration(Model):
                 self.verify_material(material, [term.field])
                 self.verify_material(self.deformed_material, [term.field])
         terms = [term.bind(material, self.deformed_material) for term in self.match]
+        if all(getattr(term, "too_few", False) for term in terms):
+            warnings.warn(
+                "The first scan has fewer than three separate features, too few to show "
+                "how it turned or strained, so the displacement and strain are not to be "
+                "trusted."
+            )
 
         rotation, shift = self._start(material, terms, axes)
         turned = np.eye(3)
@@ -372,6 +380,8 @@ class Registration(Model):
                             product = (slope[:, :, i] * slope[:, :, j]).sum(1)
                             hessian[i][j] = hessian[i][j] + basis.gram(weight * product)
                 if information <= 0:
+                    if trial:  # everything with something to follow is hidden
+                        return control
                     raise ValueError(
                         "The two scans do not overlap anywhere. Check start."
                     )

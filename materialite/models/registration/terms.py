@@ -44,6 +44,7 @@ For example, markers whose positions are known in both scans::
 import numpy as np
 from scipy.ndimage import (
     binary_dilation,
+    find_objects,
     gaussian_filter,
     label,
     map_coordinates,
@@ -144,10 +145,18 @@ class _Image:
         self.solid = gaussian_filter(first, 1.0) > 0.5
         self.smoothed = gaussian_filter(second, 1.0)
         features = self.solid if self.solid.mean() <= 0.5 else ~self.solid
-        sizes = np.bincount(label(features)[0].ravel())[1:]
+        labels = label(features)[0]
+        sizes = np.bincount(labels.ravel())[1:]
         sizes = sizes[sizes >= 5]
         self.size = np.median(sizes) if len(sizes) else 5.0
         self.spacing = (first.size / max(len(sizes), 1)) ** (1 / first.ndim)
+        # One or two features cannot show a turn, unless one is a network that reaches
+        # across the scan, such as a lattice.
+        network = any(
+            all(2 * (s.stop - s.start) > n for s, n in zip(box, first.shape))
+            for box in find_objects(labels)
+        )
+        self.too_few = len(sizes) < 3 and not network
 
     def level(self, blur):
         first, second = self.images

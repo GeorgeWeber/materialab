@@ -1,0 +1,33 @@
+# Copyright 2026 Brodan Richter
+#
+# Licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+"""
+Core Sample: the conditions of solidification at every place of a printed part.
+
+A part has far too many points for a simulation of its grains, and most of them have
+seen nearly the same laser. The first question is which places differ, and how. Core
+Sample answers it with the heat alone: from the shape of the part and the path of the
+laser over all of its layers, ``ThermalMap`` gives each point the thermal gradient and
+the speed of the front when it last solidified, how hot it was before that, and how
+often it got hot again under the layers above.
+
+The shape is a Material with the field "solid", the path is a ``LaserPath``, and the
+result is a Material again::
+
+    part = read_shape("bracket.stl", spacing=[50e-6, 50e-6, 40e-6])
+    path = scan_layers(part, power=285.0, speed=0.96, hatch_spacing=110e-6)
+    part = part.run(ThermalMap(path, liquidus_temperature=1609.0, ...))
+    part.export_to_vtk("bracket.vtk")
+"""
+
+from .scan import scan_layers
+from .shape import read_shape
+from .thermal_map import ThermalMap

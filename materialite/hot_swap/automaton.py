@@ -48,9 +48,10 @@ class AutomatonSolidification(Rule):
       coarsening rule does not see it and leaves out that time.
     - A growth can end later than the time at which it is run, so a ``capture_time`` can
       be later than the last time of the source.
-    - The model runs on the CPU, also with ``device="gpu"``. The melt is then copied
-      each time that it runs. Its warnings are shown when ``HotSwap`` ends, also with
-      an error: each kind once, with how often it came and the largest numbers.
+    - The model runs on the CPU, also with ``device="gpu"``, unless it was made with
+      ``use_gpu=True``. The melt is copied each time that it runs. Its warnings are
+      shown when ``HotSwap`` ends, also with an error: each kind once, with how often
+      it came and the largest numbers.
     - Where a powder point, with a ``solid`` of 0, gets hot, it stays powder. No part of
       Hot Swap melts it. ``SolidificationModel`` does, and sets ``solid`` to 1.
     - Boundaries depend on the grid, and nucleation has limits of its own: see

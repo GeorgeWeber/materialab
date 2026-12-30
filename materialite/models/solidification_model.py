@@ -150,6 +150,12 @@ class SolidificationModel(Model):
         and still count as level with them. With the default, the grain that leads
         takes every point that both can reach. This is a parameter to calibrate, and
         there is no recommended value: see the notes.
+    use_gpu : bool, default False
+        Run the time steps on a CUDA GPU, which needs CuPy. The grains, capture
+        times and undercoolings are the same as on the CPU, point for point. It
+        pays for fine grids: with fronts below about 10,000 points the CPU is the
+        faster, and the model says so. The growth law is still evaluated on the
+        CPU. The device holds about 260 bytes for each point of the Material.
 
     Notes
     -----
@@ -395,6 +401,7 @@ class SolidificationModel(Model):
         nucleation_spread=0.0,
         seed=None,
         sharing_distance=0.0,
+        use_gpu=False,
     ):
         # Written so that NaN is refused too
         if not (0 <= site_density < np.inf and 0 <= nucleation_spread < np.inf):
@@ -419,6 +426,12 @@ class SolidificationModel(Model):
         self.nucleation_spread = nucleation_spread
         self.seed = seed
         self.sharing_distance = sharing_distance
+        self.use_gpu = bool(use_gpu)
+        if self.use_gpu:
+            # Say now what is missing, and not after the conditions are worked out
+            from materialite.models import solidification_gpu
+
+            solidification_gpu.get_cupy()
 
     def run(self, material):
         labels = [self.grain_label, self.orientation_label]
@@ -455,6 +468,7 @@ class SolidificationModel(Model):
             absent=absent,
             origin=_get_origin(material),
             sharing_distance=self.sharing_distance,
+            use_gpu=self.use_gpu,
         )
         top = _get_top(self.tip_speed)
         if top is not None:
@@ -728,6 +742,7 @@ def grow_grains(
     absent=None,
     origin=(0, 0, 0),
     sharing_distance=0.0,
+    use_gpu=False,
 ):
     """
     Grow crystals into the melted points of a regular grid.
@@ -767,6 +782,8 @@ def grow_grains(
     sharing_distance : float, default 0
         Distance in m by which the tips of an envelope may trail those of another and
         still count as level with them.
+    use_gpu : bool, default False
+        Run the time steps on a GPU, which needs CuPy. What is returned is the same.
 
     Returns
     -------
@@ -866,6 +883,31 @@ def grow_grains(
     # Those that are still liquid, with their cooling rates and liquidus times
     waiting = starters.copy()
     waiting_rates, waiting_times = cooling_rate[starters], liquidus_time[starters]
+
+    if use_gpu:
+        from materialite.models import solidification_gpu
+
+        return solidification_gpu.grow_front(
+            dimensions=dimensions,
+            spacing=spacing,
+            origin=origin,
+            state=state,
+            crystal=crystal,
+            liquidus_time=liquidus_time,
+            cooling_rate=cooling_rate,
+            slopes=slopes,
+            slowness=slowness,
+            rotations=rotations,
+            kinds=kinds,
+            starters=starters,
+            parents=parents,
+            start_times=start_times,
+            start_undercoolings=start_undercoolings,
+            tip_speed=tip_speed,
+            trial_speed=trial_speed,
+            step_fraction=step_fraction,
+            soon=soon,
+        )
 
     # What the loops over the front need to know of the points
     points = _Points(

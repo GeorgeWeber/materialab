@@ -99,6 +99,12 @@ after each track or use Hot Swap. Keep the same grid spacing in runs that you wa
 compare, because the boundaries depend on it. A warning tells you when the grid is coarser
 than the distance by which one grain leads another, which is usual in laser melting.
 
+`sharing_distance` is an optional length in metres, and it is off by default. A grain whose
+tips trail its neighbor's by no more than this length still counts as level with it, so
+well-aligned grains take over more slowly. It is a calibration parameter with no recommended
+value. Fit it to measured grain maps of your alloy and process, at the grid spacing you will
+use, and check it on maps that you did not fit.
+
 Compare runs with several tracks by averages, not point by point: tiny differences in the
 temperatures, as between two machines, can move single points to another grain.
 

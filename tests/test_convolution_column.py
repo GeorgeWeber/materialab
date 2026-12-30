@@ -127,8 +127,20 @@ def test_each_scan_of_the_path_has_the_depth_of_the_law():
         )
 
 
+def test_a_laser_that_rests_and_hops_has_its_speed_overall():
+    material = get_block([60, 20, 50])
+    # Three points at each place
+    laser = get_laser(convolution_model, material, [(0.0, 4e-4, 4e-5, 285.0, 0.96)])
+    on = laser.beam_power > 0
+    laser.x_pos = np.where(on, laser.x_pos[np.arange(len(on)) // 3 * 3], 0.0)
+    depths = get_columns_of_path(get_model(convolution_model), laser)
+    expected = get_keyhole_depth(ABSORPTIVITY * 285.0, 0.96, RADIUS, *METAL)
+    np.testing.assert_allclose(depths, expected, rtol=0.03)
+
+
+@pytest.mark.parametrize("latent", [False, True], ids=["", "latent heat"])
 @pytest.mark.parametrize("module", MODULES[1:], ids=["gpu", "microstructure"])
-def test_the_gpu_models_give_the_temperature_of_the_cpu_model(module):
+def test_the_gpu_models_give_the_temperature_of_the_cpu_model(module, latent):
     material = get_block([24, 14, 40])
     grains = np.random.default_rng(0).integers(1, 20, material.num_points)
     material = material.create_fields({"grain": grains})
@@ -139,6 +151,14 @@ def test_the_gpu_models_give_the_temperature_of_the_cpu_model(module):
         labels = ("T", "grain") if each is MODULES[2] else ("T",)
         changes = {"seed": 0, "orientations": Orientation.random(20)}
         changes = changes if each is MODULES[2] else {}
+        if latent:
+            changes["enthalpy_props"] = {
+                "vapor_temperature": 3000,
+                "heat_of_fusion": 1.7e9,
+                "heat_of_vapor": 0,
+                "melt_range": 76,
+                "vapor_range": 0,
+            }
         new = get_model(each, z_range=39, **changes).run(material, laser, *labels)
         results.append(new.extract("T").reshape(24, 14, 40)[:, :, :39])
     assert results[0].max() > 1000
@@ -224,7 +244,7 @@ def test_warns_when_the_window_is_too_shallow_for_the_column(module):
         )
 
     (message,) = get_messages(30)
-    assert "240 um deep, but the column of heat goes 281 um deep" in message
+    assert "240 um deep in a layer" in message and "goes 281 um deep" in message
     needed = int(re.search(r"z_range >= (\d+)", message)[1])
     # 1.4 times the depth of the column, and a little for the heat that spreads
     assert needed * DX == pytest.approx(1.42 * 281e-6, rel=0.03)
@@ -237,7 +257,29 @@ def test_warns_when_the_window_is_too_shallow_for_the_column(module):
     assert "1 of 1 scans" in message and "beam_z_radius" in message
     # A window down to the bottom of a thin block keeps the heat in just the same
     (message,) = get_messages(60, material=get_block([24, 14, 31]))
-    assert "a Material with" in message
+    assert "and a Material with 21 more voxels" in message
+
+
+def test_warns_when_a_lower_layer_has_too_little_metal_below_it():
+    """The window under the highest layer is deep enough."""
+    material = get_block([24, 14, 91])
+    scan = (2e-5, 1.5e-4, 5e-5, 285.0, 0.96)
+    laser = get_laser(convolution_model, material, [scan, scan])
+    laser.layer_number = laser.scan_number.copy()
+    laser.z_pos = np.where(laser.layer_number == 0, 20, 90) * DX
+
+    def get_messages():
+        model = get_model(convolution_model, z_range=60)
+        return catch(
+            lambda: model._initiate_temperature_simulation(material, laser, "T")
+        )
+
+    (message,) = get_messages()
+    assert "160 um deep in a layer" in message
+    assert "more voxels at its bottom" in message
+    # Not if that layer makes no keyhole
+    laser.beam_power = np.where(laser.layer_number == 0, 20.0, laser.beam_power)
+    assert not [each for each in get_messages() if "z_range" in each]
 
 
 def test_refuses_a_column_that_makes_no_sense():

@@ -87,8 +87,16 @@ class ConvolutionMicrostructureGPUModel(Model):
       ``melt_temperature`` by a law for keyholes. The notes of
       ``FiniteDifferenceTemperature`` in ``materialite.hot_swap`` say what the law is
       worth, and which share and absorptivity fit measured tracks in In718.
-    - All heat stays in the thermal window. A column deeper than the window makes it
-      too hot, and a warning says how large ``z_range`` has to be.
+    - There is one depth for each scan number of a layer, from its median speed and
+      power. Where the power or the speed changes along a line of an imported path,
+      give each part its own scan number.
+    - All heat stays in the thermal window. A column deeper than the window, or than
+      the material below a layer, makes it too hot. A warning says how large
+      ``z_range`` has to be.
+    - Melt pools were 2 to 5 % deeper than those of ``FiniteDifferenceTemperature``.
+      Most of that is the time step, for the reason above: with 8 um voxels and steps
+      of 0.7, 0.25 and 0.1 voxels a pool was 146, 143 and 142 um deep, and 140 um by the
+      exact solution.
     - A warning also says when there should be a column, and when the law does not
       hold.
 
@@ -1020,7 +1028,7 @@ class ConvolutionMicrostructureGPUModel(Model):
             laser,
             self.z_range,
             self.thermal_diffusivity,
-            self._column_depths.max() if self.column_share > 0 else 0.0,
+            self._column_depths if self.column_share > 0 else None,
         )
         warn_if_time_step_is_long(laser, self.thermal_diffusivity)
 

@@ -49,6 +49,17 @@ def get_columns_of_path(model, laser):
         raise ValueError(
             "A column_share needs a melt_temperature above the initial temperature."
         )
+    beam_radius = np.sqrt(laser.beam_x_radius * laser.beam_y_radius)
+    if not np.isclose(laser.beam_x_radius, laser.beam_y_radius, rtol=1e-6, atol=0):
+        warnings.warn(
+            "The depth of the column comes from a law that was measured with round "
+            "Gaussian beams only. For this beam, whose beam_x_radius and beam_y_radius "
+            "differ, it is that of a round one with a radius of "
+            f"{beam_radius * 1e6:.0f} um, so do not trust the depth of the melt pool. To "
+            "set the depth from a measurement of this beam, use column_share=0 and set "
+            "beam_z_radius.",
+            stacklevel=2,  # the model, so that each model shows its own
+        )
     x, y, time, power, scan, layer = (
         _on_cpu(values)
         for values in (
@@ -79,7 +90,7 @@ def get_columns_of_path(model, laser):
         speeds,
         model.column_share,
         laser.beam_z_radius,
-        np.sqrt(laser.beam_x_radius * laser.beam_y_radius),
+        beam_radius,
         model.thermal_diffusivity * model.volumetric_specific_heat,
         model.volumetric_specific_heat,
         model.melt_temperature - model.initial_temperature,

@@ -399,6 +399,18 @@ def test_wrong_input_does_not_run(app):
     assert app.recipe.steps[-1].settings["strain"] == 1.0
 
 
+@pytest.mark.parametrize("name", ["voxel", "layer"])
+def test_zero_in_a_part_is_called_too_low(app, name):
+    app.use_template("core_sample")
+    part = app.recipe.steps[0]
+    assert part.kind == "part"
+    app.set_value(part.id, name, "0")
+    said = [p["text"] for p in app.state.problems if p["level"] == "error"]
+    assert len(said) == 1 and "0 µm is too low; the lowest is 1 µm" in said[0]
+    app.set_value(part.id, name, "50")
+    assert not [p for p in app.state.problems if p["level"] == "error"]
+
+
 def test_steps_are_added_and_problems_mended(app):
     app._new_recipe(Recipe())
     app.add_step("block")

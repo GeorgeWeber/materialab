@@ -107,7 +107,8 @@ def spparks_shape(path, skip):
     import pandas as pd
 
     try:
-        if Path(path).stat().st_size > 3e8:
+        size = Path(path).stat().st_size
+        if size > 3e8 or skip > size:  # pandas makes a list as long as `skip`
             return None
         sites = pd.read_csv(path, sep=" ", header=None, skiprows=skip, usecols=[2, 3, 4], dtype=float)  # fmt: skip
         return tuple(int(n) for n in sites.max() - sites.min() + 1)

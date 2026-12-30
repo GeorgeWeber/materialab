@@ -69,6 +69,13 @@ class ConvolutionModel(Model):
       temperature is not affected. A warning is issued above a third; a shorter
       step along the path (``laser_step_voxel_fraction`` of the LaserBeam)
       brings the peak down.
+
+    The last digits of a temperature are not the same on every machine or in every
+    version. That matters to no result of this model, but a grain model that settles
+    ties between grains by the last digit can give single points to another grain. With
+    the ``SolidificationModel`` this was the case for up to about a fifth of the melted
+    points of a run, while grain counts and the mean undercooling hardly moved. Compare
+    such runs by averages, not point by point.
     """
 
     def __init__(
@@ -1003,18 +1010,17 @@ class LaserBeam:
             + (z - self.z_pos[self.time_step]) ** 2
         )
 
-    def _gaussian_beam(self, x, y, z):
+    def _get_beam_profiles(self, x, y, z):
+        """The shape of the beam along each axis. Their product is the whole beam."""
         # x, y and z are a regular 3D grid: x changes only along the first axis, y
-        # along the second and z along the third. Each term is worked out along
-        # its own axis and the sum fills the grid, which takes far fewer passes
-        # over the grid than working out every term at every point
+        # along the second and z along the third, so one line of each is enough
         x_offset = x[:, :1, :1] - self.x_pos[self.time_step]
         y_offset = y[:1, :, :1] - self.y_pos[self.time_step]
         z_offset = z[:1, :1, :] - self.z_pos[self.time_step]
-        return np.exp(
-            -2 * x_offset**2 / self.beam_x_radius**2
-            + -2 * y_offset**2 / self.beam_y_radius**2
-            + -2 * z_offset**2 / self.beam_z_radius**2
+        return (
+            np.exp(-2 * x_offset**2 / self.beam_x_radius**2),
+            np.exp(-2 * y_offset**2 / self.beam_y_radius**2),
+            np.exp(-2 * z_offset**2 / self.beam_z_radius**2),
         )
 
     def heat_input(self, x, y, z, voxel_volume=None):
@@ -1030,15 +1036,15 @@ class LaserBeam:
         # spacing the laser was built with is only right for that grid.
         if voxel_volume is None:
             voxel_volume = self.dx**3
-        # Changed in place, which on a fine grid is faster than new arrays
-        q_beam = self._gaussian_beam(x, y, z)
-        q_beam *= self.goldak_prefactor
-        normalization_coeff = np.sum(q_beam * voxel_volume)
-        if normalization_coeff == 0:
-            return 0
-        q_beam *= self.beam_power[self.time_step]
-        q_beam /= normalization_coeff
-        return q_beam
+        along_x, along_y, along_z = self._get_beam_profiles(x, y, z)
+        in_x, in_y, in_z = along_x.sum(), along_y.sum(), along_z.sum()
+        if in_x * in_y * in_z == 0:
+            return 0  # the beam is too far away
+        # The sum of a product of profiles is the product of their sums. Each profile
+        # is divided by its own, which stays finite for a beam that is far away
+        power_density = self.beam_power[self.time_step] / voxel_volume
+        along_yz = (along_y / in_y) * (along_z / in_z)
+        return power_density * (along_x / in_x) * along_yz
 
     def plot_1d_beam_shape(self, direction="x"):
         if direction == "x":

@@ -1,0 +1,423 @@
+# Copyright 2026 Brodan Richter
+#
+# Licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+"""Heat conduction by finite differences, as a temperature source of Hot Swap."""
+
+import numpy as np
+from materialite.hot_swap.driver import get_array_module
+from scipy.special import ndtr
+
+# Outside of the Material each gap between two points is this much longer than the last
+_STRETCH = 1.3
+
+
+class FiniteDifferenceTemperature:
+    """
+    Temperature around a moving laser, from the heat equation by finite differences.
+
+    The laser puts its heat into a body that is wider and deeper than the Material, and
+    the heat spreads from there. Unlike in ``RosenthalTemperature``, the metal cools
+    after a scan, tracks warm each other, the beam has a size, and melting can take up
+    latent heat, which freezing gives back.
+
+    Parameters
+    ----------
+    laser_path : LaserPath
+        Position and power of the laser. Its height is that of the surface.
+    time_step : float
+        Longest time between two temperatures that are given, in s. The heat equation
+        is solved with shorter steps if it needs them.
+    beam_radius : float
+        In m. The heat goes in as exp(-2 * (distance / beam_radius)**2), as in the
+        convolution models.
+    beam_depth : float, optional
+        As the radius, but for the depth below the surface. By default the same as the
+        radius, as in the convolution models. With 0 the heat goes in at the surface,
+        which gives about twice the peak temperature.
+    conductivity : float, default 10.0
+        Thermal conductivity in W/(m K). The default is a round number, not the
+        property of an alloy, as are the next two.
+    volumetric_specific_heat : float, default 2.0e6
+        In J/(m^3 K).
+    absorptivity : float, default 0.5
+        Fraction of the laser power that heats the metal.
+    initial_temperature : float, default 300.0
+        In K.
+    heat_of_fusion : float, default 0
+        Latent heat in J/m^3. It is taken up evenly between the solidus and the
+        liquidus temperature.
+    solidus_temperature, liquidus_temperature : float, optional
+        In K. Needed with a ``heat_of_fusion``.
+    cooling_time : float, default 0
+        Time in s for which the metal cools after the end of the path.
+    margin : float, optional
+        How far the body goes on outside of the Material, at its four sides and below,
+        in m. By default as far as the laser goes and the heat spreads. With 0, the
+        Material is all there is.
+    device : {"cpu", "gpu"}, default "cpu"
+        "gpu" needs CuPy.
+
+    Notes
+    -----
+    No heat leaves the body, by radiation, by evaporation or into a gas, so the metal
+    under a small beam gets hotter than in truth. The properties are the same at all
+    temperatures. The heat of fusion follows the temperature of a point and not its
+    grain: liquid that is undercooled has given back a part of it already.
+
+    A point of the Material has the temperature at its own position, and the surface is
+    at the height of the laser, as in ``RosenthalTemperature``, or at the top of the
+    Material if the laser is higher. Points above the surface are not there yet (NaN).
+    When the laser moves up, the layers up to its new height appear at the initial
+    temperature.
+
+    The gaps between points are those of the Material inside of it. Outside of it, each
+    is 1.3 times as long as the one before, so a wide margin costs little. Heat of a
+    beam that falls beside a narrow body is lost.
+
+    Against the exact solution for a moving beam without latent heat, the peak was off
+    by this much. The melt had the right size to within 1.4 % in all of these cases.
+
+    ======================  ======  ======  ======  ======
+    Beam radius in points   2       3       4       6
+    ======================  ======  ======  ======  ======
+    Depth as the radius     +1.4 %  +1.0 %  +0.5 %  +0.2 %
+    Depth 0                 -13 %   -5.0 %  -3.4 %  -1.8 %
+    ======================  ======  ======  ======  ======
+
+    The beam moves by at most half its radius in one step of the solver, which keeps the
+    peak to within about 1 % where a fast beam meets a slow conductor.
+
+    Examples
+    --------
+    One track. The solidus and liquidus temperatures are round numbers, as are the
+    other properties.
+
+    >>> from materialite import Material
+    >>> from materialite.hot_swap import FiniteDifferenceTemperature
+    >>> from materialite.models import LaserPath
+    >>> material = Material(dimensions=[30, 20, 12], spacing=[5e-6, 5e-6, 5e-6])
+    >>> path = LaserPath.single_line_scan(
+    ...     start=[3e-5, 5e-5, 55e-6], end=[1.2e-4, 5e-5, 55e-6], velocity=0.5, power=25
+    ... )
+    >>> source = FiniteDifferenceTemperature(
+    ...     path,
+    ...     time_step=5e-6,
+    ...     beam_radius=25e-6,
+    ...     heat_of_fusion=1.5e9,
+    ...     solidus_temperature=1500.0,
+    ...     liquidus_temperature=1600.0,
+    ...     cooling_time=1e-3,
+    ... )
+    >>> for time, temperature in source.get_temperatures(material):
+    ...     hottest = temperature.max()
+    >>> bool(hottest < 1500.0)
+    True
+    """
+
+    def __init__(
+        self,
+        laser_path,
+        time_step,
+        beam_radius,
+        beam_depth=None,
+        conductivity=10.0,
+        volumetric_specific_heat=2.0e6,
+        absorptivity=0.5,
+        initial_temperature=300.0,
+        heat_of_fusion=0.0,
+        solidus_temperature=None,
+        liquidus_temperature=None,
+        cooling_time=0.0,
+        margin=None,
+        device="cpu",
+    ):
+        for name, value in {
+            "time_step": time_step,
+            "beam_radius": beam_radius,
+            "conductivity": conductivity,
+            "volumetric_specific_heat": volumetric_specific_heat,
+        }.items():
+            if not 0 < value < np.inf:
+                raise ValueError(f"{name} must be a number above zero.")
+        beam_depth = beam_radius if beam_depth is None else beam_depth
+        for name, value in {
+            "beam_depth": beam_depth,
+            "heat_of_fusion": heat_of_fusion,
+            "cooling_time": cooling_time,
+            "margin": 0.0 if margin is None else margin,
+        }.items():
+            if not 0 <= value < np.inf:
+                raise ValueError(f"{name} must be a number of zero or above.")
+        if heat_of_fusion > 0 and (
+            solidus_temperature is None
+            or liquidus_temperature is None
+            or not solidus_temperature < liquidus_temperature
+        ):
+            raise ValueError(
+                "A heat of fusion needs a solidus temperature and a liquidus "
+                "temperature above it."
+            )
+        if np.any(np.diff(laser_path.start_positions[:, 2]) < 0):
+            raise ValueError("The laser must not move down from one scan to the next.")
+        if np.any(laser_path.start_positions[:, 2] != laser_path.end_positions[:, 2]):
+            raise ValueError("The laser must stay at one height during a scan.")
+        self.laser_path = laser_path
+        self.time_step = time_step
+        self.beam_radius = beam_radius
+        self.beam_depth = beam_depth
+        self.conductivity = conductivity
+        self.volumetric_specific_heat = volumetric_specific_heat
+        self.absorptivity = absorptivity
+        self.initial_temperature = initial_temperature
+        self.heat_of_fusion = heat_of_fusion
+        self.solidus_temperature = solidus_temperature
+        self.liquidus_temperature = liquidus_temperature
+        self.cooling_time = cooling_time
+        self.margin = margin
+        self.device = device
+
+    def get_temperatures(self, material):
+        """Give each time and the temperature of every point at that time, in turn."""
+        path = self.laser_path
+        body = self._make_body(material)
+        time = path.start_times[0]
+        is_first = True
+        for scan in range(path.n_scans):
+            start, end = path.start_times[scan], path.end_times[scan]
+            if start > time:
+                yield from self._go_on(body, time, start)
+            body.add_layers_up_to(path.start_positions[scan][2])
+            if is_first:
+                yield start, body.get_temperature()
+                is_first = False
+            yield from self._go_on(body, start, end, scan)
+            time = end
+        if self.cooling_time > 0:
+            yield from self._go_on(body, time, time + self.cooling_time)
+
+    def _go_on(self, body, start, end, scan=None):
+        """From one time to the next, with the laser on one scan or off."""
+        number = max(int(np.ceil((end - start) / self.time_step - 1.0e-9)), 1)
+        times = np.linspace(start, end, number + 1)
+        path = self.laser_path
+        longest = body.longest_step
+        if scan is not None:
+            way = path.end_positions[scan] - path.start_positions[scan]
+            length = np.linalg.norm(way)
+            if length > 0:
+                longest = min(longest, 0.5 * self.beam_radius * (end - start) / length)
+        for before, after in zip(times[:-1], times[1:]):
+            parts = np.linspace(
+                before,
+                after,
+                int(np.ceil((after - before) / longest - 1.0e-9)) + 1,
+            )
+            for low, high in zip(parts[:-1], parts[1:]):
+                if scan is None:
+                    body.take_step(high - low)
+                    continue
+                share = (0.5 * (low + high) - start) / (end - start)
+                position = path.start_positions[scan] + share * way
+                body.take_step(high - low, position, path.powers[scan])
+            yield float(after), body.get_temperature()
+
+    def _make_body(self, material):
+        path = self.laser_path
+        positions = [
+            np.unique(np.asarray(material.extract(axis), dtype=float)) for axis in "xyz"
+        ]
+        margins = np.zeros((3, 2))
+        if self.margin is not None:
+            margins[:] = self.margin
+        else:
+            duration = path.end_times[-1] - path.start_times[0] + self.cooling_time
+            diffusivity = self.conductivity / self.volumetric_specific_heat
+            # Heat that comes back from this far is exp(-9) of what went there
+            spread = 3 * np.sqrt(diffusivity * duration) + self.beam_radius
+            ends = np.concatenate([path.start_positions, path.end_positions])
+            for axis, x in enumerate(positions):
+                margins[axis, 0] = max(x[0] - ends[:, axis].min(), 0) + spread
+                margins[axis, 1] = max(ends[:, axis].max() - x[-1], 0) + spread
+        margins[2, 1] = 0.0
+        return _Body(self, positions, material.spacing, margins)
+
+
+class _Body:
+    """The metal of the Material and around it, and the heat in it."""
+
+    def __init__(self, source, positions, spacing, margins):
+        self.source = source
+        self.xp = xp = get_array_module(source.device)
+        nodes, inside = zip(*map(_extend, positions, spacing, margins))
+        self._nodes = nodes
+        self._spacing = np.asarray(spacing, dtype=float)
+        self._inside = inside
+        self._num_points = tuple(len(x) for x in positions)
+        shape = tuple(len(x) for x in nodes)
+        self.initial_heat = float(self._get_heat(source.initial_temperature))
+        self.heat = xp.full(shape, self.initial_heat)
+        self._temperature = xp.zeros(shape)
+        self._set_height(0)
+
+    def _set_height(self, num_layers):
+        """The body ends at this many layers from below."""
+        self.num_layers = num_layers
+        nodes = [*self._nodes[:2], self._nodes[2][:num_layers]]
+        self._edges = [
+            np.concatenate([x[:1], 0.5 * (x[1:] + x[:-1]), x[-1:]]) for x in nodes
+        ]
+        # One point alone stands for metal as thick as the spacing, or for half of that
+        # if it is the lowest of several layers and the next is still to come
+        for axis, x in enumerate(nodes):
+            if len(x) == 1:
+                width = self._spacing[axis] / (2 if len(self._nodes[axis]) > 1 else 1)
+                low = x[0] - width * (1.0 if axis == 2 else 0.5)
+                self._edges[axis] = np.array([low, low + width])
+        self.widths = [np.diff(edges) for edges in self._edges]
+        self._gaps = [np.diff(x) for x in nodes]
+        fastest = 0.0
+        for gaps, widths in zip(self._gaps, self.widths):
+            if len(gaps):
+                rate = np.append(1 / gaps, 0) + np.append(0, 1 / gaps)
+                fastest += (rate / widths).max()
+        source = self.source
+        diffusivity = source.conductivity / source.volumetric_specific_heat
+        self.longest_step = 1 / (diffusivity * fastest) if fastest else np.inf
+        self._conductances = [
+            self._along(axis, source.conductivity / gaps)
+            for axis, gaps in enumerate(self._gaps)
+        ]
+        self._per_width = [
+            self._along(axis, 1 / w) for axis, w in enumerate(self.widths)
+        ]
+
+    def _along(self, axis, values):
+        shape = [1, 1, 1]
+        shape[axis] = -1
+        return self.xp.asarray(values).reshape(shape)
+
+    def _get_heat(self, temperature):
+        """Heat content in J/m^3, from 0 K, for the initial temperature."""
+        source = self.source
+        heat = source.volumetric_specific_heat * temperature
+        if source.heat_of_fusion > 0:
+            low, high = source.solidus_temperature, source.liquidus_temperature
+            part = np.clip((temperature - low) / (high - low), 0, 1)
+            heat = heat + source.heat_of_fusion * part
+        return heat
+
+    def add_layers_up_to(self, height):
+        """New metal at the initial temperature, up to the height of the laser."""
+        tolerance = (
+            1.0e-6 * np.ptp(self._nodes[2][-2:]) if len(self._nodes[2]) > 1 else 0
+        )
+        number = int(np.sum(self._nodes[2] <= height + tolerance))
+        if number == 0:
+            raise ValueError("The laser is below the Material.")
+        if number <= self.num_layers:
+            return
+        old_number, old_widths = self.num_layers, (
+            self.widths[2] if self.num_layers else 0
+        )
+        self._set_height(number)
+        if old_number > 0:
+            # The point that was at the surface now stands for metal on both sides
+            top = old_number - 1
+            share = old_widths[top] / self.widths[2][top]
+            heat = self.heat[:, :, top]
+            heat[:] = share * heat + (1 - share) * self.initial_heat
+
+    def get_total_heat(self):
+        """Heat in J that the body has more than at the initial temperature."""
+        x, y, z = (self.xp.asarray(w) for w in self.widths)
+        more = self.heat[:, :, : self.num_layers] - self.initial_heat
+        return float(self.xp.einsum("xyz,x,y,z->", more, x, y, z))
+
+    def get_temperature(self):
+        """Temperature of the points of the Material, NaN where there is none yet."""
+        x, y, z = self._inside
+        temperature = self._update_temperature()[x, y, z.start :]
+        new = self.xp.full(self._num_points, np.nan)
+        new[:, :, : temperature.shape[2]] = temperature
+        return new.reshape(-1)
+
+    def _update_temperature(self):
+        source = self.source
+        heat = self.heat[:, :, : self.num_layers]
+        temperature = self._temperature[:, :, : self.num_layers]
+        if source.heat_of_fusion > 0:
+            low = self._get_heat(source.solidus_temperature)
+            high = self._get_heat(source.liquidus_temperature)
+            self.xp.subtract(heat, low, out=temperature)
+            temperature *= source.heat_of_fusion / (high - low)
+            self.xp.clip(temperature, 0, source.heat_of_fusion, out=temperature)
+            self.xp.subtract(heat, temperature, out=temperature)
+        else:
+            temperature[:] = heat
+        temperature /= source.volumetric_specific_heat
+        return temperature
+
+    def take_step(self, duration, position=None, power=0.0):
+        """Let heat flow for a time, and add that of a laser at a position."""
+        temperature = self._update_temperature()
+        heat = self.heat[:, :, : self.num_layers]
+        for axis in range(3):
+            if len(self._gaps[axis]) == 0:
+                continue
+            before = tuple(slice(None, -1 if a == axis else None) for a in range(3))
+            after = tuple(slice(1 if a == axis else None, None) for a in range(3))
+            # What flows down over each gap, in J/m^2
+            flow = temperature[after] - temperature[before]
+            flow *= duration * self._conductances[axis]
+            per_width = self._per_width[axis]
+            heat[before] += flow * per_width[before]
+            heat[after] -= flow * per_width[after]
+        if position is not None and power != 0:
+            self._add_beam(duration * power * self.source.absorptivity, position)
+
+    def _add_beam(self, energy, position):
+        """Each point gets the heat that falls into the volume around it."""
+        source = self.source
+        radii = [source.beam_radius, source.beam_radius, source.beam_depth]
+        places, shares = [], []
+        for axis in range(3):
+            edges = self._edges[axis]
+            if axis == 2:
+                center, above = edges[-1], 2.0
+            else:
+                center, above = position[axis], 1.0
+            if radii[axis] > 0:
+                inside = np.diff(ndtr(2 * (edges - center) / radii[axis])) * above
+            else:
+                inside = np.zeros(len(edges) - 1)
+                inside[-1] = 1.0
+            near = np.flatnonzero(inside > 1.0e-9)
+            if len(near) == 0:
+                return  # The laser is outside of the body
+            place = slice(near[0], near[-1] + 1)
+            places.append(place)
+            shares.append(self._along(axis, inside[place] / self.widths[axis][place]))
+        x, y, z = shares
+        self.heat[tuple(places)] += (energy * x) * y * z
+
+
+def _extend(positions, spacing, margins):
+    """Points along one direction with those outside of the Material, and its own."""
+    sides = []
+    for margin in margins:
+        gaps, reach = [], 0.0
+        while reach < margin * (1 - 1.0e-9):
+            gaps.append(_STRETCH ** (len(gaps) + 1) * float(spacing))
+            reach += gaps[-1]
+        sides.append(np.cumsum(gaps))
+    low, high = sides
+    nodes = np.concatenate([positions[0] - low[::-1], positions, positions[-1] + high])
+    return nodes, slice(len(low), len(low) + len(positions))

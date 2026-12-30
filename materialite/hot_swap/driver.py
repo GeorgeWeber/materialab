@@ -170,11 +170,6 @@ class Step:
     def duration(self):
         return self.end - self.start
 
-    def get_temperature(self, points, time):
-        """Temperature of points at a time within the step."""
-        before, after = self.before[points], self.temperature[points]
-        return before + (time - self.start) / self.duration * (after - before)
-
 
 class HotSwap(Model):
     """

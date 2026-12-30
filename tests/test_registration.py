@@ -409,6 +409,22 @@ def test_warns_when_the_scans_do_not_match():
     assert registered_material.state["match"] < 0.6
 
 
+def test_warns_when_part_of_the_scans_does_not_match():
+    reference_material, deformed_material = soft_scans(stretched)
+    _, unrelated_material = soft_scans(stretched, seed=1, scene_seed=1)
+    gray = deformed_material.extract("gray").reshape(128, 128).copy()
+    gray[90:] = unrelated_material.extract("gray").reshape(128, 128)[90:]
+    deformed_material = deformed_material.create_fields({"gray": gray.ravel()})
+
+    with pytest.warns(UserWarning, match="do not match in"):
+        registered_material = reference_material.run(
+            Registration(deformed_material, "gray")
+        )
+
+    assert registered_material.state["match"] > 0.6
+    assert registered_material.state["unmatched"] > 0.15
+
+
 def test_finds_a_shift_of_a_third_of_the_scan():
     reference_material, deformed_material = soft_scans(
         lambda x: np.zeros_like(x) + [42.0, -5.0]
@@ -418,6 +434,7 @@ def test_finds_a_shift_of_a_third_of_the_scan():
     )
 
     assert registered_material.state["match"] > 0.9
+    assert registered_material.state["unmatched"] == 0
     assert_allclose(registered_material.state["shift"], [42.0, -5.0, 0.0], atol=0.1)
     # points that left the second scan have nothing to be compared with
     assert np.isnan(registered_material.extract("residual")).any()

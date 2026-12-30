@@ -130,11 +130,15 @@ class ThermalMap(Model):
     tracks have been compared with measurements, not a part. Use the map to compare places
     in a part, more than for the value at one of them.
 
-    **Keyholes.** ``column_share`` is the share of the absorbed heat that goes as deep as
-    the keyhole of the laser, which comes from the power and speed of each scan, the beam
-    radius and the liquidus temperature. See the notes of ``FiniteDifferenceTemperature``
-    in ``materialite.hot_swap`` for what it does, for the numbers that fit measured tracks
-    in In718 (a share of 0.6 with an absorptivity of 0.7) and for where these fail. Heat
+    **Keyholes.** ``column_share`` is the share of the absorbed heat that goes down a
+    column, whose effective depth comes from the power and speed of each scan, the beam
+    radius and the liquidus temperature by a law for keyholes. A share of 0.6 with an
+    absorptivity of 0.7 fits single tracks on bare plates of In718. These two numbers are
+    for keyholes only: where the laser makes none (a keyhole number below 6) the metal
+    absorbs less, and they make the melt pool about twice too deep. They have to be fitted
+    again for another alloy or for powder, and the law itself was measured on Ti-6Al-4V,
+    aluminum 6061 and stainless steel 316, on bare plates. See the notes of
+    ``FiniteDifferenceTemperature`` in ``materialite.hot_swap`` for all the errors. Heat
     of the column goes no further down than the first gap in the metal, and the rest of it
     into the metal above. If the melt pool is deeper than ``layers_above`` layers, raise
     that number, or the lowest points that it melts are missed. Without a column there is

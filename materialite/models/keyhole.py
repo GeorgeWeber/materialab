@@ -27,7 +27,14 @@ with the keyhole number
 where the rise is that from the initial to the liquidus temperature, and the radius is
 that at which the intensity of the beam is 1/e^2 of that in the middle. They call it
 conduction below 1.4, a transition up to 6, and a keyhole above. Their settings were 100
-to 520 W, 0.3 to 1.2 m/s and radii of 44 to 70 um on bare plates.
+to 520 W, 0.3 to 1.2 m/s and radii of 44 to 70 um on bare plates, with keyhole numbers up
+to 38. The absorptivity in the number is not a constant: by their equation 6 it rises with
+the power and stays below 0.7.
+
+The heat sources that use this take one absorptivity for all scans, and let the heat fade
+with depth as half of a Gaussian that is down to 1/e^2 at the depth of the law. For them
+it is an effective depth and not a prediction of the keyhole: with the numbers that fit
+tracks on In718 it is 1.5 to 2.4 times as deep as the whole melt pool.
 
 Z. Gan, O. L. Kafka, N. Parab, C. Zhao, L. Fang, O. Heinonen, T. Sun and W. K. Liu,
 Universal scaling laws of keyhole stability and porosity in 3D printing of metals, Nature
@@ -40,6 +47,8 @@ import numpy as np
 
 # Above this keyhole number Gan et al. speak of a keyhole
 _KEYHOLE = 6.0
+# The highest of their measurements
+_HIGHEST = 38.0
 
 
 def get_keyhole_number(
@@ -75,8 +84,8 @@ def get_keyhole_number(
     below = temperature_rise * np.pi * heat_capacity
     below = below * np.sqrt(diffusivity * speed * beam_radius**3)
     number = np.full(power.shape, np.inf)
-    np.divide(power, below, out=number, where=below > 0)
-    return np.where(power > 0, number, 0.0)[()]
+    np.divide(power, below, out=number, where=below != 0)
+    return np.where(power == 0, 0.0, number)[()]
 
 
 def get_keyhole_depth(
@@ -106,8 +115,9 @@ def check_column_share(share):
 
 def get_column_depths(powers, speeds, share, beam_depth, *properties, stacklevel=2):
     """
-    How deep the column of heat of each scan goes, in m: as deep as the keyhole, but at
-    least as deep as the rest of the heat.
+    How deep the column of heat of each scan goes, in m: to the depth of the law, but at
+    least as deep as the rest of the heat. There is a warning if a scan makes no full
+    keyhole, or if the law was not measured that far.
 
     Without a share of the heat for it the column is as deep as the rest, and there is a
     warning if a scan makes a keyhole that is deeper.
@@ -116,17 +126,22 @@ def get_column_depths(powers, speeds, share, beam_depth, *properties, stacklevel
     of ``get_keyhole_number``.
     """
     powers, speeds = np.asarray(powers, dtype=float), np.asarray(speeds, dtype=float)
-    depths = get_keyhole_depth(powers, speeds, *properties)
     moves = speeds > 0
     if share > 0:
+        if not np.all((powers >= 0) & (powers < np.inf)):
+            raise ValueError("The power of each scan must be a number of zero or more.")
         if np.any(~moves & (powers > 0)):
             raise ValueError(
                 "The depth of the column is known only for a laser that moves, and in at "
                 "least one scan it stands still. Use column_share=0 and a beam_depth."
             )
+        numbers = get_keyhole_number(powers, speeds, *properties)
+        _check_range(numbers[powers > 0], stacklevel)
+        depths = get_keyhole_depth(powers, speeds, *properties)
         # To the nanometer, so that scans that differ by rounding alone share a depth
         return np.maximum(np.round(depths, 9), beam_depth)
     numbers = get_keyhole_number(powers, speeds, *properties)
+    depths = get_keyhole_depth(powers, speeds, *properties)
     is_deep = moves & (numbers > _KEYHOLE) & (depths > beam_depth)
     if np.any(is_deep):
         warnings.warn(
@@ -135,7 +150,28 @@ def get_column_depths(powers, speeds, share, beam_depth, *properties, stacklevel
             f"keyholes start at about {_KEYHOLE:g}), but the heat goes in only "
             f"{beam_depth * 1e6:.0f} um deep. The melt pool will be too shallow: do not "
             "trust its depth. Set column_share to send a part of the heat down the "
-            "keyhole.",
+            "keyhole. If beam_depth is meant to stand in for the keyhole, a depth of "
+            f"{depths[is_deep].max() * 1e6:.0f} um or more ends this warning.",
             stacklevel=stacklevel + 1,
         )
     return np.full(len(powers), float(beam_depth))
+
+
+def _check_range(numbers, stacklevel):
+    """Warn where the keyhole numbers are not those of keyholes that were measured."""
+    low, high = numbers < _KEYHOLE, numbers > _HIGHEST
+    if np.any(low):
+        warnings.warn(
+            f"In {low.sum()} of {len(numbers)} scans the keyhole number is below "
+            f"{_KEYHOLE:g} (down to {numbers.min():.1f}), so there is no full keyhole. A "
+            "surface without one absorbs less: an absorptivity fitted to keyholes makes "
+            "these melt pools too deep (about twice on In625).",
+            stacklevel=stacklevel + 2,
+        )
+    if np.any(high):
+        warnings.warn(
+            f"In {high.sum()} of {len(numbers)} scans the keyhole number is above "
+            f"{_HIGHEST:g} (up to {numbers.max():.0f}). The law for the depth was not "
+            "measured that far, so do not trust the depth of these melt pools.",
+            stacklevel=stacklevel + 2,
+        )

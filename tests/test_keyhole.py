@@ -77,6 +77,7 @@ def test_the_law_for_several_scans_and_at_its_ends():
     depths = get_keyhole_depth(powers, speeds, *metal)
     assert list(depths[[0, 1, 4]]) == [0, 0, 0]
     assert np.isinf(get_keyhole_number(1.0, 0.0, *metal))
+    assert np.isnan(get_keyhole_depth(np.nan, 1.0, *metal))
 
 
 def test_the_column_starts_from_the_depth_of_the_rest_without_a_jump():
@@ -109,8 +110,64 @@ def test_warns_only_when_the_heat_does_not_go_as_deep_as_the_keyhole():
         part.run(make_map(lines))
 
 
+def test_warns_where_the_law_does_not_hold():
+    """Scans with keyhole numbers of 2.3, 9 and 55, and one with the laser off."""
+    powers, speeds = np.array([18.0, 70.0, 70.0, 0.0]), np.array([1.0, 1.0, 0.027, 1.0])
+    numbers = get_keyhole_number(powers, speeds, RADIUS, *METAL)
+    assert 2 < numbers[0] < 6 < numbers[1] < 38 < numbers[2]
+
+    def get_messages(which, share=0.6):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            get_column_depths(
+                powers[which], speeds[which], share, 1e-3, RADIUS, *METAL
+            )
+        return [str(each.message) for each in caught]
+
+    low, high = get_messages(slice(None))
+    assert "In 1 of 3 scans the keyhole number is below 6 (down to 2." in low
+    assert "absorbs less" in low
+    assert "In 1 of 3 scans the keyhole number is above 38 (up to" in high
+    assert get_messages([1, 3]) == [] and get_messages(slice(None), 0.0) == []
+    # Both programs say it
+    path = scan_layers(make_part([8, 8, 1]), 100.0, 1.0, 1e-4)
+    with pytest.warns(UserWarning, match="no full keyhole"):
+        make_part([8, 8, 1]).run(make_map(path, column_share=0.5))
+    material = Material([4, 4, 4], origin=[0, 0, -3 * SPACING], spacing=[SPACING] * 3)
+    slow = track([0, 0, 0], [1e-6, 0, 0], speed=0.02)
+    with pytest.warns(UserWarning, match="not measured that far"):
+        next(get_source(slow).get_temperatures(material))
+
+
+@pytest.mark.parametrize("margin", [0.0, 1e-4])
+def test_warns_when_a_thin_margin_loses_the_heat_of_the_column(monkeypatch, margin):
+    material = Material([30, 20, 11], spacing=[SPACING] * 3)
+    top = 10 * SPACING
+    path = track([8e-5, 7e-5, top], [1.4e-4, 7e-5, top], 300.0)
+    source = get_source(path, 1.0, margin=margin)
+    bodies = watch_body(monkeypatch, source)
+    with pytest.warns(UserWarning, match="goes in below the body and is lost") as caught:
+        times, _ = get_all(source, material)
+    said = float(str(caught[0].message).split("%")[0]) / 100
+    # Beside the body some more of it is lost
+    lost = 1 - bodies[0].get_total_heat() / (210.0 * times[-1])
+    assert said > 0.01 and lost == pytest.approx(said, abs=0.02)
+
+
+def test_the_default_margin_holds_a_column_deeper_than_the_heat_spreads(monkeypatch):
+    material = Material([12, 10, 6], origin=[0, 0, -5 * SPACING], spacing=[SPACING] * 3)
+    source = get_source(track([0, 0, 0], [6e-5, 0, 0], 300.0, speed=2.0), 1.0)
+    bodies = watch_body(monkeypatch, source)
+    times, _ = get_all(source, material)
+    given = 0.7 * 300.0 * times[-1]
+    np.testing.assert_allclose(bodies[0].get_total_heat(), given, rtol=1e-3)
+
+
 def test_refuses_a_column_that_makes_no_sense():
     path = track([0, 0, 0], [1e-4, 0, 0])
+    for power in (-1.0, np.nan, np.inf):
+        with pytest.raises(ValueError, match="power of each scan"):
+            get_column_depths([100.0, power], [1.0, 1.0], 0.5, 1e-5, RADIUS, *METAL)
     for share in (-0.1, 1.1, np.nan):
         with pytest.raises(ValueError, match="column_share is a fraction"):
             get_source(path, share)
@@ -280,31 +337,31 @@ def test_patch_keeps_the_heat_of_all_columns_in_the_metal():
     assert np.all(patch.rise[~patch.solid] == 0)
 
 
-def test_map_with_a_column_matches_the_exact_temperature():
+@pytest.mark.parametrize("share, num_scans", [(0.6, 4), (1.0, 1)])
+def test_map_with_a_column_matches_the_exact_temperature(share, num_scans):
     """Tracks along a wall, two of them stronger. The power of each decides how deep its
-    column goes."""
+    column goes. Or one track, whose column goes much deeper than its heat spreads."""
     part = make_part([16, 8, 1])
     path = scan_layers(part, 200.0, 1.0, 1e-4)
-    powers = np.where(np.arange(path.n_scans) % 2, 200.0, 300.0)
-    path = LaserPath(
-        path.start_positions, path.end_positions, path.start_times, path.end_times,
-        powers,
-    )  # fmt: skip
-    model = make_map(path, column_share=0.6, absorptivity=0.8, beam_depth=30e-6)
+    powers = [900.0] if num_scans == 1 else [300.0, 200.0, 300.0, 200.0]
+    arrays = path.start_positions, path.end_positions, path.start_times, path.end_times
+    path = LaserPath(*[each[:num_scans] for each in arrays], powers)
+    powers = np.array(powers)
+    model = make_map(path, column_share=share, absorptivity=0.8, beam_depth=30e-6)
     result = part.run(model)
     columns = get_keyhole_depth(
         0.8 * powers, 1.0, 80e-6, model.conductivity, model.heat_capacity, 1309.0
     )
-    assert len(np.unique(columns)) == 2 and columns.min() > 30e-6
+    assert len(np.unique(columns)) == min(num_scans, 2) and columns.min() > 30e-6
     walls = (0, 8e-4), (0, 4e-4)
     time = result.extract("solidification_time")
     froze = np.flatnonzero(np.isfinite(time))
-    assert len(froze) > part.num_points / 2
+    assert len(froze) >= part.num_points / 4
     gradient = result.extract("thermal_gradient").components
     for n in np.random.default_rng(0).choice(froze, 12, replace=False):
         place = part.extract(["x", "y", "z"])[n]
-        exact = 0.4 * get_exact(place, path, time[n], walls, depths=15e-6)
-        exact += 0.6 * get_exact(place, path, time[n], walls, depths=columns / 2)
+        exact = (1 - share) * get_exact(place, path, time[n], walls, depths=15e-6)
+        exact += share * get_exact(place, path, time[n], walls, depths=columns / 2)
         # That has an absorptivity of 0.4
         exact *= 2
         assert abs(300 + exact[0] - LIQUIDUS) < 3

@@ -11,6 +11,8 @@
 
 """Heat conduction by finite differences, as a temperature source of Hot Swap."""
 
+import warnings
+
 import numba as nb
 import numpy as np
 from materialite.hot_swap.driver import get_array_module
@@ -91,12 +93,19 @@ class FiniteDifferenceTemperature:
 
     **Keyholes.** A strong, narrow or slow laser boils a hole into the metal, and its heat
     arrives far below the surface. ``column_share`` is the share of the absorbed heat that
-    goes in that way: as wide as the rest, but as deep as the keyhole. The depth of each
-    scan comes from its power and speed, the beam radius and the liquidus temperature by
-    the law of Gan et al. as they published it (see ``materialite.models.keyhole``). Where
-    the keyhole is not deeper than ``beam_depth``, which by default is up to a keyhole
-    number of 3.9, the heat goes in exactly as without a column. With the default of 0
-    there is no column, and a warning says when there should be one.
+    goes in that way: as wide as the rest, but in a column that takes the place of
+    ``beam_depth``. How deep the column of each scan goes comes from its power and speed,
+    the beam radius and the liquidus temperature by the law of Gan et al. for keyholes
+    (see ``materialite.models.keyhole``). They measured it on Ti-6Al-4V, aluminum 6061 and
+    stainless steel 316. Take it as an effective depth and not as that of the keyhole:
+    the heat fades with depth, and on the tracks on In718 below the depth of the law is
+    1.5 to 2.4 times that of the whole melt pool.
+
+    Where the law gives no more than ``beam_depth``, which by default is up to a keyhole
+    number of 3.9, the heat goes in exactly as without a column. Warnings say when there
+    is no full keyhole (below a number of 6), when the number is higher than any that was
+    measured (38), and when a ``margin`` is too small for the column. With the default of
+    0 there is no column, and a warning says when there should be one.
 
     The share and the absorptivity have to be found from measured melt pools. For the
     seven single tracks on bare In718 of NIST's AM Bench 2022 (AMB2022-03: 245 to 325 W,
@@ -120,11 +129,14 @@ class FiniteDifferenceTemperature:
     to 3.6 times on the tracks on In718.
 
     The tracks on In625 (Lane et al., 2020) had no part in the fit. Those with the wide
-    beam made no keyhole, and a surface without one takes up less heat: 0.7 is too much
-    there. With 0.4 their depths are off by -32 to +41 %, and there is no column. So use
-    the two numbers for keyholes only, and fit them again for another alloy: the law was
-    measured on others than these, and always on bare plates. The narrowest beam on In718
-    is the worst case, 22 % too shallow and 18 % too wide, and the widest is 18 % too deep.
+    beam made no full keyhole (their numbers are 3.1 to 4.1), and a surface without one
+    takes up less heat: 0.7 is too much there. With 0.4 their depths are off by -32 to
+    +41 %, and there is no column. By the paper of Gan et al. (equation 6) the absorptivity
+    rises with the power and stays below 0.7, so one value of 0.7 for all tracks is a fit
+    and not a property. Use the two numbers for keyholes only, and fit them again for
+    another alloy, for powder or with latent heat: all of these tracks are on bare plates.
+    The narrowest beam on In718 is the worst case, 22 % too shallow and 18 % too wide, and
+    the widest is 18 % too deep.
 
     Against the exact solution for a moving beam without latent heat, the peak was off
     by this much. The melt had the right size to within 1.4 % in all of these cases.
@@ -242,6 +254,7 @@ class FiniteDifferenceTemperature:
         """Give each time and the temperature of every point at that time, in turn."""
         path = self.laser_path
         body = self._make_body(material)
+        self._check_columns(body)
         time = path.start_times[0]
         is_first = True
         for scan in range(path.n_scans):
@@ -300,6 +313,24 @@ class FiniteDifferenceTemperature:
             self.liquidus_temperature - self.initial_temperature,
             stacklevel=4,
         )
+
+    def _check_columns(self, body):
+        """Warn if the columns go on below the body, where their heat is lost."""
+        path = self.laser_path
+        energies = np.asarray(path.powers) * (path.end_times - path.start_times)
+        deep = (body.columns > self.beam_depth) & (energies > 0)
+        if self.column_share == 0 or not np.any(deep):
+            return
+        reach = body.get_depth(path.start_positions[deep, 2])
+        lost = 2 * ndtr(-2 * reach / body.columns[deep])
+        lost = self.column_share * np.sum(energies[deep] * lost) / np.sum(energies)
+        if lost > 0.01:
+            warnings.warn(
+                f"{lost:.0%} of the heat of the laser goes in below the body and is lost, "
+                "because the column of heat is deeper than the body. Use a larger margin, "
+                f"or none: the column goes {body.columns.max() * 1e6:.0f} um deep.",
+                stacklevel=3,
+            )
 
     def _make_body(self, material):
         path = self.laser_path
@@ -376,6 +407,13 @@ class _Body:
         self._per_width = [
             self._along(axis, 1 / w) for axis, w in enumerate(self.widths)
         ]
+
+    def get_depth(self, heights):
+        """How much metal there is below the laser at some heights, in m."""
+        nodes = self._nodes[2]
+        if len(nodes) == 1:
+            return np.full(len(heights), self._spacing[2])
+        return np.clip(heights, nodes[0], nodes[-1]) - nodes[0]
 
     def _along(self, axis, values):
         shape = [1, 1, 1]

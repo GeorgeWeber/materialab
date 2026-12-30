@@ -34,6 +34,13 @@ DX, RADIUS = 8e-6, 33.5e-6
 CONDUCTIVITY, HEAT_CAPACITY, MELT = 25.0, 8190.0 * 635.0, 1609.0
 ABSORPTIVITY, INITIAL = 0.7, 298.0
 METAL = CONDUCTIVITY, HEAT_CAPACITY, MELT - INITIAL
+LATENT_HEAT = {
+    "vapor_temperature": 3000,
+    "heat_of_fusion": 1.7e9,
+    "heat_of_vapor": 0,
+    "melt_range": 76,
+    "vapor_range": 0,
+}
 
 
 def get_model(module, share=0.6, z_range=60, **changes):
@@ -152,17 +159,57 @@ def test_the_gpu_models_give_the_temperature_of_the_cpu_model(module, latent):
         changes = {"seed": 0, "orientations": Orientation.random(20)}
         changes = changes if each is MODULES[2] else {}
         if latent:
-            changes["enthalpy_props"] = {
-                "vapor_temperature": 3000,
-                "heat_of_fusion": 1.7e9,
-                "heat_of_vapor": 0,
-                "melt_range": 76,
-                "vapor_range": 0,
-            }
+            changes["enthalpy_props"] = LATENT_HEAT
         new = get_model(each, z_range=39, **changes).run(material, laser, *labels)
         results.append(new.extract("T").reshape(24, 14, 40)[:, :, :39])
     assert results[0].max() > 1000
     np.testing.assert_allclose(results[1], results[0], rtol=1e-6)
+
+
+def heat_input_before(self, x, y, z, voxel_volume=None, column=None):
+    """LaserBeam.heat_input as it was before there were columns."""
+    assert column is None
+    along_x, along_y, along_z = self._get_beam_profiles(x, y, z)
+    in_x, in_y, in_z = along_x.sum(), along_y.sum(), along_z.sum()
+    power_density = self.beam_power[self.time_step] / voxel_volume
+    along_yz = (along_y / in_y) * (along_z / in_z)
+    return power_density * (along_x / in_x) * along_yz
+
+
+@pytest.mark.parametrize("latent", [False, True], ids=["", "latent heat"])
+@pytest.mark.parametrize("module", MODULES, ids=["cpu", "gpu", "microstructure"])
+def test_with_the_column_off_nothing_warns_and_nothing_changes(
+    module, latent, monkeypatch
+):
+    """By default, for scans that would make a keyhole and for a laser that rests."""
+    material = get_block([24, 14, 40])
+    grains = np.random.default_rng(0).integers(1, 20, material.num_points)
+    material = material.create_fields({"grain": grains})
+    scans = [(2e-5, 1.5e-4, 5e-5, 285.0, 0.96), (2e-5, 1.5e-4, 6e-5, 200.0, 0.8)]
+    labels = ("T", "grain") if module is MODULES[2] else ("T",)
+    changes = {"seed": 0, "orientations": Orientation.random(20)}
+    changes = changes if module is MODULES[2] else {}
+    if latent:
+        changes["enthalpy_props"] = LATENT_HEAT
+    default = get_model(module, z_range=39, **changes)
+    default.column_share = type(default)().column_share
+    results = []
+
+    def run_all():
+        for rests in (False, True):
+            laser = get_laser(module, material, scans)
+            if rests:
+                laser.x_pos = np.full_like(laser.x_pos, 8e-5)
+            results.append(default.run(material, laser, *labels))
+
+    # These short runs end with a melt pool, of which the model with grains warns
+    messages = [each for each in catch(run_all) if "had not solidified" not in each]
+    assert messages == []
+    monkeypatch.setattr(module.LaserBeam, "heat_input", heat_input_before)
+    run_all()
+    for now, before in zip(results[:2], results[2:]):
+        for label in ("T", "phase", "grain"):
+            np.testing.assert_array_equal(now.extract(label), before.extract(label))
 
 
 def test_without_a_keyhole_all_is_as_without_a_column():
@@ -252,9 +299,6 @@ def test_warns_when_the_window_is_too_shallow_for_the_column(module):
     assert "z_range" in get_messages(needed - 1)[0]
     # The beam alone reaches the bottom of neither window
     assert not [each for each in get_messages(30, power=25.0) if "z_range" in each]
-    # Without a column there is another warning, about the keyhole
-    (message,) = get_messages(30, 0.0)
-    assert "1 of 1 scans" in message and "beam_z_radius" in message
     # A window down to the bottom of a thin block keeps the heat in just the same
     (message,) = get_messages(60, material=get_block([24, 14, 31]))
     assert "and a Material with 21 more voxels" in message

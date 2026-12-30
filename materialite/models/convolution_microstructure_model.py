@@ -80,7 +80,11 @@ class ConvolutionMicrostructureGPUModel(Model):
 
     ``column_share`` is the share of the absorbed heat that goes down a column under
     the beam, as a keyhole takes it there. It is 0 by default, and then there is no
-    column.
+    column. The melt pool of a laser that digs a keyhole is then much too shallow, and
+    no warning says so: a strong, narrow or slow beam digs one, also that of the
+    default settings (50 W, 1 m/s and radii of 10 um).
+    ``materialite.models.keyhole.get_keyhole_number`` tells: above 6 there is a keyhole,
+    so do not trust the depth without a column.
 
     - In the column a depth takes the place of ``beam_z_radius``. It comes from the
       speed and power of each scan, the width of the beam and the
@@ -97,8 +101,7 @@ class ConvolutionMicrostructureGPUModel(Model):
       Most of that is the time step, for the reason above: with 8 um voxels and steps
       of 0.7, 0.25 and 0.1 voxels a pool was 146, 143 and 142 um deep, and 140 um by the
       exact solution.
-    - A warning also says when there should be a column, and when the law does not
-      hold.
+    - With a column, a warning also says when the law for it does not hold.
 
     The solidification front moves by capture: a mushy voxel beside a solid one
     gathers a capture distance of ``a_dendrite * undercooling**b_dendrite`` [m/s]
@@ -1028,7 +1031,7 @@ class ConvolutionMicrostructureGPUModel(Model):
             laser,
             self.z_range,
             self.thermal_diffusivity,
-            self._column_depths if self.column_share > 0 else None,
+            self._column_depths,
         )
         warn_if_time_step_is_long(laser, self.thermal_diffusivity)
 

@@ -38,12 +38,14 @@ def check_path_is_on_the_cpu(laser):
 
 
 def get_columns_of_path(model, laser):
-    """How deep the column of heat goes at each point of the path [m].
+    """How deep the column of heat goes at each point of the path [m], or None without.
 
     Each scan number of a layer has one depth, from its usual speed and power. The power
     that the metal absorbs and its other properties are those of the model.
     """
-    if model.column_share > 0 and model.melt_temperature <= model.initial_temperature:
+    if model.column_share == 0:
+        return None
+    if model.melt_temperature <= model.initial_temperature:
         raise ValueError(
             "A column_share needs a melt_temperature above the initial temperature."
         )
@@ -88,9 +90,11 @@ def get_columns_of_path(model, laser):
 
 def get_column(model, laser):
     """The share of the heat in the column and its depth now, or None without one."""
+    if model._column_depths is None:
+        return None
     depth = model._column_depths[laser.time_step]
     # A column that is no deeper than the beam is the same as no column
-    if model.column_share == 0 or depth <= laser.beam_z_radius:
+    if depth <= laser.beam_z_radius:
         return None
     return model.column_share, depth
 

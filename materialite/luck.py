@@ -12,10 +12,10 @@
 
 
 """
-Random numbers that belong to a place.
+Random numbers that belong to a point.
 
-A ``Part`` gives each of its points one random number in [0, 1), its ``luck``, the same
-number however the part is cropped. Whatever happens by chance at a point follows from it.
+A field ``luck`` holds one number in [0, 1) for each point. What happens by chance at a
+point can then follow from it, and does not depend on the order of the points.
 
 ``reroll(luck, 1)``, ``reroll(luck, 2)``, and so on are further random numbers for the
 same points. A step that has used them leaves ``reroll(luck, 0)`` as the new luck, so that

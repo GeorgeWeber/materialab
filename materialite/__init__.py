@@ -29,5 +29,4 @@ from .importers import import_dream3d, import_evpfft, import_spparks, import_vgs
 from .compare import compare_materials
 from .models import Crop
 from .luck import reroll
-from .part import Part
 from .properties import load_sheet

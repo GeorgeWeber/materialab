@@ -9,7 +9,6 @@ from materialite import (
     Order2SymmetricTensor,
     Order4SymmetricTensor,
     Orientation,
-    Part,
     SlipSystem,
     Sphere,
     reroll,
@@ -254,22 +253,18 @@ def test_print_without_solid_adds_no_field():
     assert "solid" not in result.get_fields()
 
 
-@pytest.mark.parametrize("from_luck", [False, True])
 @pytest.mark.parametrize("only_neighbors", [True, False])
-def test_loose_point_keeps_its_grain(only_neighbors, from_luck):
+def test_loose_point_keeps_its_grain(only_neighbors):
     material = Material([3, 3, 3]).create_random_integer_field("grain", 1, 9)
     solid = 1.0 * (np.arange(27) == 13)
     material = material.create_fields({"solid": solid})
-    if from_luck:
-        material = material.create_fields({"luck": np.random.default_rng(0).random(27)})
     model = GrainCoarseningModel(num_flip_attempts=1000, only_neighbors=only_neighbors)
     result = material.run(model)
     assert_array_equal(result.extract("grain"), material.extract("grain"))
 
 
-@pytest.mark.parametrize("from_luck", [False, True])
 @pytest.mark.parametrize("only_neighbors", [True, False])
-def test_grains_do_not_grow_across_or_into_empty_points(only_neighbors, from_luck):
+def test_grains_do_not_grow_across_or_into_empty_points(only_neighbors):
     material = Material([12, 12, 9]).create_random_integer_field(
         "grain", 0, 30, rng=np.random.default_rng(0)
     )
@@ -278,9 +273,6 @@ def test_grains_do_not_grow_across_or_into_empty_points(only_neighbors, from_luc
     grains = 2 * material.extract("grain") + (height > 4)
     grains[height == 4] = 100
     material = material.create_fields({"grain": grains, "solid": 1.0 * (height != 4)})
-    if from_luck:
-        luck = np.random.default_rng(0).random(material.num_points)
-        material = material.create_fields({"luck": luck})
     model = GrainCoarseningModel(
         max_grain_id=61, num_flip_attempts=30000, seed=1, only_neighbors=only_neighbors
     )
@@ -295,24 +287,6 @@ def test_grains_do_not_grow_across_or_into_empty_points(only_neighbors, from_luc
     # Filling the gap afterwards opens it to the grains again
     filled = result.create_uniform_field("solid", 1).run(model)
     assert np.any(filled.extract("grain")[height == 4] != 100)
-
-
-def test_growth_from_luck_around_a_pore_equals_separate_pieces():
-    # A gap that no grain can cross is the same as two materials
-    rng = np.random.default_rng(0)
-    material = Material([10, 10, 9]).create_random_integer_field(
-        "grain", 0, 40, rng=rng
-    )
-    material = material.create_fields({"luck": rng.random(material.num_points)})
-    height = material.extract("z")
-    whole = material.create_fields({"solid": 1.0 * (height != 4)})
-    whole = whole.run(GrainCoarseningModel(num_flip_attempts=3 * 900))
-    for z in ([0, 3], [5, 8]):
-        piece = material.crop(z=z)
-        piece = piece.run(GrainCoarseningModel(num_flip_attempts=3 * 400))
-        inside = (height >= z[0]) & (height <= z[1])
-        for label in ("grain", "luck"):
-            assert_array_equal(whole.extract(label)[inside], piece.extract(label))
 
 
 @pytest.mark.parametrize("law", ["crystal", "two_phases"])
@@ -392,21 +366,3 @@ def test_filled_point_has_the_hardening_of_its_old_metal_only():
     assert_allclose(
         filled.extract("yield_stresses").components, 100.0 + 0.25 * hardening
     )
-
-
-@pytest.mark.parametrize("shape", [None, pv.Sphere(radius=20.3)])
-def test_part_with_pores_or_a_free_surface(shape):
-    def process(material):
-        material = material.create_voronoi(material.num_points / 6**3, label="grain")
-        luck = material.extract("luck")
-        solid = material.extract("inside") & (reroll(luck, 7) > 0.02)
-        material = material.create_fields({"solid": solid.astype(float)})
-        attempts = 4 * material.num_points
-        return material.run(GrainCoarseningModel(num_flip_attempts=attempts))
-
-    part, first = Part(shape, seed=1).run(process), np.array([10, 0, 0])
-    region = part.crop(*np.transpose([first, first + 9]))
-    whole = part._calculate(first - 40, first + 49).crop_by_id(*[(40, 49)] * 3)
-    assert 0 < np.mean(region.extract("solid")) < 1
-    for label in ("grain", "solid", "luck"):
-        assert_array_equal(region.extract(label), whole.extract(label))

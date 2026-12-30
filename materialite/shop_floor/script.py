@@ -325,13 +325,19 @@ class Script:
             out[local] = module if name is None else getattr(module, name)
         return out
 
-    def run_section(self, number, material=None):
-        """Carries out one section, which sees the imports, the material, and nothing of the others."""
+    def run_section(self, number, material=None, watch=None):
+        """
+        Carries out one section, which sees the imports, the material, and nothing of the others.
+
+        watch(name, names) is called after each value that gets a name.
+        """
         names = {**self.imported(), "material": material}
         for name, what, _ in self.sections[number][1]:
             result = value(what, names)
             if name:
                 names[name] = result
+                if watch is not None:
+                    watch(name, names)
         return names
 
     def run(self):

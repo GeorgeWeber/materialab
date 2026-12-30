@@ -205,6 +205,17 @@ def _hot_swap(w, s):
     w.let("new_grains", np.unique(material.extract("grain")[frozen]).size)
 
 
+def _end(settings, names):
+    """Time at which the temperatures end. A fixed gradient is done too soon to need it."""
+    if settings["heat"] == "directional":
+        return None
+    if settings["heat"] == "convolution":
+        # The path gets its waits when it runs, and the model leaves out the last two points
+        return float(names["laser"]._with_time_steps(names["material"]).time[-3])
+    path, source = names["path"], names["temperature"]
+    return float(path.end_times[-1]) + getattr(source, "cooling_time", 0.0)
+
+
 # -------------------------------------------------------------------------------- the form
 
 
@@ -356,5 +367,6 @@ register(
         memory=lambda s, points: 700 * points,
         cut="x",
         build=_hot_swap,
+        ends=_end,
     )
 )

@@ -165,7 +165,7 @@ class Calculator:
         begun, kept, material = time.perf_counter(), {}, None
         here = os.getcwd()
         with open(folder / "log.txt", "a", encoding="utf-8") as log:
-            listener = Listener(self.say, log)
+            self.listener = listener = Listener(self.say, log)
             undo = sys.stdout, sys.stderr
             sys.stdout = sys.stderr = listener
             stop_logging = _listen_to_models(listener)
@@ -206,13 +206,27 @@ class Calculator:
                 free_gpu()
         return result["status"]
 
+    def _watch(self, s):
+        """What to do with the named values of a step while it runs, to show how far it is."""
+        if s.step.ends is None:
+            return None
+        listener = self.listener
+
+        def watch(name, names):
+            if name == "temperature":
+                end = s.step.ends(s.settings, names)
+                if end is not None:
+                    _count_times(names[name], end, listener.progress)
+
+        return watch
+
     def _step(self, n, s, calls, material, folder):
         from . import bridge
 
         begun = time.perf_counter()
         with warnings.catch_warnings(record=True) as heard:
             warnings.simplefilter("always")
-            names = calls.run_section(n, material)
+            names = calls.run_section(n, material, self._watch(s))
         seconds = time.perf_counter() - begun
         material = names["material"]
         said = []
@@ -224,6 +238,21 @@ class Calculator:
         row["curves"], row["numbers"] = _results(s, names)
         row["material"] = bridge.snapshot(material, folder / "arrays", self.states[n].fields)  # fmt: skip
         return row, material
+
+
+def _count_times(source, end, tell):
+    """Lets a source of temperatures tell the share of the time that has passed. What it gives stays the same."""
+    give = source.get_temperatures
+
+    def counted(*args, **kwargs):
+        first = None
+        for time_now, temperature in give(*args, **kwargs):
+            first = time_now if first is None else first
+            if end > first:
+                tell(float((time_now - first) / (end - first)))
+            yield time_now, temperature
+
+    source.get_temperatures = counted
 
 
 def _in_our_words(step, text):

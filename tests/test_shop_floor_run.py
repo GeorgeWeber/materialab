@@ -27,7 +27,8 @@ from materialite.shop_floor import bridge, checks, view
 from materialite.shop_floor.app import App
 from materialite.shop_floor.jobs import Runs, Worker
 from materialite.shop_floor.recipe import Recipe
-from materialite.shop_floor.worker import machine
+from materialite.shop_floor.registry import STEPS
+from materialite.shop_floor.worker import _count_times, machine
 
 try:
     import cupy
@@ -194,6 +195,25 @@ def test_run_keeps_results_and_unchanged_steps(worker, tmp_path):
     result, _ = calculate(worker, runs, r)
     assert [s["kept"] for s in result["steps"]] == [True, True, False]
     assert len(runs.list()) == 2 and list(tmp_path.iterdir()) == [tmp_path / "runs"]
+
+
+@pytest.mark.parametrize("heat", ["differences", "convolution", "rosenthal"])
+def test_laser_tells_how_far_it_is(heat):
+    """And the grains are those of a run that tells nothing."""
+    calls = recipe(FLAT, PLATE, ("hot_swap", {"heat": heat})).calls()
+    block = calls.run_section(1, calls.run_section(0)["material"])["material"]
+    settings, shares = {"heat": heat}, []
+
+    def watch(name, names):
+        if name == "temperature":
+            end = STEPS["hot_swap"].ends(settings, names)
+            _count_times(names[name], end, shares.append)
+
+    told = calls.run_section(2, block, watch)["material"]
+    assert len(shares) > 10 and shares == sorted(shares)
+    assert shares[0] == 0 and 0.95 < shares[-1] < 1 + 1e-9
+    quiet = calls.run_section(2, block)["material"]
+    assert np.array_equal(told.extract("grain"), quiet.extract("grain"))
 
 
 def test_failing_model_is_explained(worker, tmp_path):

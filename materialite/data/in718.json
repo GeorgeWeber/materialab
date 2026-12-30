@@ -1,6 +1,6 @@
 {
   "material": "IN718",
-  "note": "Nickel alloy 718. All sources marked as opened were read through a tool that takes the text out of the page or PDF, not by eye. The handbook values (valencia2008) could not be checked against the printed tables, so each was compared with other sources that could be opened; the notes say what those give. An uncertainty here is the largest difference from a measured value, or a value traced to a measurement, in those sources. It is not a measurement uncertainty and does not cover the variation between heats of the alloy. Values that papers use as inputs of simulations without a traceable origin are named in the notes and do not count. A solid thermal conductivity and a full specific heat curve are still missing.",
+  "note": "Nickel alloy 718. All sources marked as opened were read through a tool that takes the text out of the page or PDF, not by eye. The handbook values (valencia2008) could not be checked against the printed tables, so each was compared with other sources that could be opened; the notes say what those give. An uncertainty here is the largest difference from a measured value, or a value traced to a measurement, in those sources. It is not a measurement uncertainty and does not cover the variation between heats of the alloy. Values that papers use as inputs of simulations without a traceable origin are named in the notes and do not count. No solid property covers the last 150 K or so below the solidus.",
   "sources": {
     "valencia2008": {
       "citation": "J. J. Valencia and P. N. Quested, Thermophysical Properties, ASM Handbook 15: Casting, 468-481 (2008)",
@@ -36,7 +36,7 @@
       "citation": "A. Sh. Agazhanov, D. A. Samoshkin and Yu. M. Kozlovskii, Journal of Physics: Conference Series 1382, 012175 (2019)",
       "doi": "10.1088/1742-6596/1382/1/012175",
       "opened": true,
-      "note": "Measurements on a bar of the alloy up to 1473 K, and the melting transition."
+      "note": "Measurements on one bar of the alloy up to 1473 K, and the melting transition. The heat treatment of the bar is not stated."
     },
     "soffel2021": {
       "citation": "F. Soffel, Y. Lin, D. Keller, S. Egorov and K. Wegener, Materials 15, 177 (2021)",
@@ -55,6 +55,18 @@
       "doi": "10.1016/j.addma.2019.03.019",
       "opened": true,
       "note": "Its Table 2 cites a supplier page and Hosaeus et al., High Temperatures-High Pressures 33, 405-410 (2001), without saying which value is from which."
+    },
+    "ornl1985": {
+      "citation": "R. E. Pawel and R. K. Williams, Survey of Physical Property Data for Several Alloys, ORNL/TM-9616 (1985)",
+      "url": "https://digital.library.unt.edu/ark:/67531/metadc1067653/",
+      "opened": true,
+      "note": "A survey of measurements by others. Its Table 5 has this alloy, aged, from 4 to 500 K."
+    },
+    "ansaridezfoli2021": {
+      "citation": "A. R. Ansari Dezfoli, Y.-L. Lo and M. M. Raza, Materials 14, 5202 (2021)",
+      "doi": "10.3390/ma14185202",
+      "opened": true,
+      "quotes": "mills2002"
     }
   },
   "properties": {
@@ -85,7 +97,7 @@
       "origin": "recommended",
       "source": "valencia2008",
       "where": "Table 4",
-      "note": "Wei et al. 2019 give the same value from Mills (2002), which confirms the number as Mills printed it and is not an independent measurement. Agazhanov et al. 2019 measured 196850, and Soffel et al. 2021 quote 227000 from the measurements of Pottlacher et al. (2002). Knapp et al. 2019 give 209200, citing Brooks et al. (1996). Simulations also use 270000 and 290000 (Lian et al. 2019), whose origin could not be traced.",
+      "note": "Wei et al. 2019 give the same value from Mills (2002), which confirms the number as Mills printed it and is not an independent measurement. Agazhanov et al. 2019 measured 196850, and Soffel et al. 2021 quote 227000 from the measurements of Pottlacher et al. (2002). Knapp et al. 2019 give 209200, citing Brooks et al. (1996). Ansari Dezfoli et al. 2021 quote 270000 from Mills (2002), against the 210000 that the handbook and Wei et al. quote from the same book, which was not opened. Lian et al. 2019 use 290000, whose origin could not be traced.",
       "sha256": "f7a631382f59cb899c474d8aacaf962585c7871bd95bba6de8a0e8a23ce066ab"
     },
     "density": {
@@ -98,15 +110,29 @@
       "note": "At room temperature. Not checked against the printed table. Soffel et al. 2021 quote the same value from Pottlacher et al. (2002). Agazhanov et al. 2019 measured 8170 with an uncertainty of 80, which is the uncertainty here. Wei et al. 2019 and Knapp et al. 2019 use 8100 as an input.",
       "sha256": "47793d23a74b88d3e114c8b21ff78f3998b1e5feb88660e89d602b2231ba1874"
     },
+    "thermal_conductivity": {
+      "temperatures": [298.0, 400.0, 500.0, 600.0, 700.0, 800.0, 1100.0, 1200.0, 1300.0, 1400.0],
+      "values": [9.94, 11.59, 13.24, 14.91, 16.61, 18.34, 22.72, 23.61, 24.47, 25.32],
+      "units": "W/(m K)",
+      "valid": [298.0, 1375.0],
+      "relative_uncertainty": 0.1,
+      "origin": "measured",
+      "source": "agazhanov2019",
+      "where": "Table 2",
+      "note": "The authors calculate it from the diffusivity, density and specific heat that they measured, and state an uncertainty of 3 to 5 %. The measurements end near 1375 K, and the range is not extended to the solidus at 1533 K. The row at 1400 K is the authors' own and lies past that end. Precipitates form and dissolve between 800 and 1100 K, where the source has no rows and the line between them is straight. The survey ORNL/TM-9616 (Pawel and Williams 1985) reads 7 to 10 % higher, with 10.9, 12.7 and 14.2 at 300, 400 and 500 K for aged material; the uncertainty of 10 % follows from that. The curve that Ansari Dezfoli et al. 2021 quote from Mills (2002) is 12 % lower at 298 K and 11 % higher at 1400 K.",
+      "sha256": "bd7bcf9c0c26992d6d5faa8f6973d8dcd4201dbfc06b00365520c5253b8e6395"
+    },
     "specific_heat": {
-      "value": 435.0,
+      "temperatures": [298.0, 400.0, 500.0, 600.0, 700.0, 800.0, 1100.0, 1200.0, 1300.0, 1400.0],
+      "values": [425.0, 447.0, 468.0, 489.0, 510.0, 531.0, 635.0, 635.0, 635.0, 634.0],
       "units": "J/(kg K)",
-      "uncertainty": 10.0,
-      "origin": "recommended",
-      "source": "valencia2008",
-      "where": "Table 4",
-      "note": "At 298 K. It rises with temperature, and no curve is here yet. Not checked against the printed table. Agazhanov et al. 2019 measured 425 with an uncertainty of 2 to 3 %. Lian et al. 2019 and Wolff et al. 2019 use 435 for the solid as an input.",
-      "sha256": "bba1fe3a99b924abc4280276378ce5e9969c5c4b4f4645db9ef0a91d155386a4"
+      "valid": [298.0, 1361.0],
+      "relative_uncertainty": 0.03,
+      "origin": "measured",
+      "source": "agazhanov2019",
+      "where": "Table 2",
+      "note": "Measured by differential scanning calorimetry, with a stated uncertainty of 2 to 3 %, which is the uncertainty here. The fit of the authors ends at 1361 K, and the range is not extended to the solidus at 1533 K. The row at 1400 K is the authors' own and lies past that end. Precipitates form and dissolve between 800 and 1100 K, where the source has no rows and the line between them is straight. At 900 K the authors' fit gives 592 and the line here 566. The survey ORNL/TM-9616 (Pawel and Williams 1985) reads 2 to 3 % higher, with 436, 456 and 479 at 300, 400 and 500 K, from Brooks et al. (1978). The ASM Handbook chapter (Valencia and Quested 2008) gives 435 at 298 K.",
+      "sha256": "b0fa4fe81f85d15bb479035f888a1cf38daf7d1664f00eaae52bb6525ac8184f"
     },
     "liquid_specific_heat": {
       "value": 720.0,
@@ -125,7 +151,7 @@
       "origin": "recommended",
       "source": "valencia2008",
       "where": "Table 9",
-      "note": "Not checked against the printed table. That holds for the range too. No independent value was found, so there is no uncertainty. Knapp et al. 2019 print the same number, 0.296 at the liquidus, citing Brooks et al. (1996), with units of W/(m K) that must be W/(cm K). Lian et al. 2019 and Wolff et al. 2019 use 31.3 as an input, whose origin could not be traced.",
+      "note": "Not checked against the printed table. That holds for the range too. No independent value was found, so there is no uncertainty. Knapp et al. 2019 print the same number, 0.296 at the liquidus, citing Brooks et al. (1996), with units of W/(m K) that must be W/(cm K). Lian et al. 2019 and Wolff et al. 2019 use 31.3 as an input, whose origin could not be traced. Ansari Dezfoli et al. 2021 quote 29.3 from Mills (2002), which the handbook quotes as 29.6; the book itself was not opened.",
       "sha256": "f0fb73780a5f7a9204b88e9ba01ae43af4e3ad7b4e416274f116fc982f2da698"
     },
     "dendrite_growth_speed": {

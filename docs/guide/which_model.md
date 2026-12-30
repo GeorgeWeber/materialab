@@ -32,6 +32,7 @@ others work on a small block.
 | How deep the melt pool is when the laser makes a keyhole | [Deep End](deep_end.md), an option of `FiniteDifferenceTemperature`, `ThermalMap` and the convolution models |
 | Which places in a part freeze differently | Core Sample: `ThermalMap` |
 | Where a part may have columnar or equiaxed grains, and how fine the dendrites are | Core Sample's grain estimates: `GrainEstimates` |
+| Width, shape and texture of the grains all over a part | Core Sample: `simulate_heat`, `measure_grains` and `GrainMaps` |
 | Where the front may not be dendritic | `FrontMorphology` |
 | How a grain structure coarsens in the solid, without a laser | `GrainCoarseningModel` |
 | How fast dendrites grow in my alloy | `growth_law` in `materialite.alloy` |

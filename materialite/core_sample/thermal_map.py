@@ -322,6 +322,8 @@ class ThermalMap(Model):
     _STAY = 3
     # How much longer the time steps are on a fine grid that the laser has left
     _SLOWER = 4
+    # What also follows the temperature, in the boxes of ``simulate_boxes``
+    _watchers = ()
 
     def run(self, material):
         solid = get_solid(material)
@@ -436,16 +438,20 @@ class ThermalMap(Model):
         known[:, _RISE] = known[:, _LOWEST] = grid.rise[tuple(ids.T)]
         starts = _find_passes(scans)
         plan = self._plan(scans, stop, stretch)
+        watchers = [w for w in self._watchers if w.start_layer(grid, fine[3], starts)]
 
         def follow(number):
             """All of the time of the patch that starts with a stretch."""
             patch = Patch(grid, plan[number][2], *fine)
             inside, row = _find_inside(patch, ids)
+            others = None
+            if watchers:
+                others = np.concatenate([w.find_places(patch) for w in watchers])
             values = []
             for time, length, _ in plan[number : number + self._STAY]:
                 # Without the laser the temperature changes more slowly
                 steps = count if patch.stop > time else count // self._SLOWER
-                values.append(patch.follow(time, length, steps, ids[inside]))
+                values.append(patch.follow(time, length, steps, ids[inside], others))
             patch.finish()
             return patch, row, values
 
@@ -461,9 +467,13 @@ class ThermalMap(Model):
                 patches.update(zip(nexts, pool.map(follow, nexts)))
             old = np.empty((self._STEPS + 1, len(ids), 4))
             old[0] = grid.sample(ids)
+            for watcher in watchers:
+                watcher.add_old(grid)
             for n in range(self._STEPS):
                 grid.spread(length / self._STEPS)
                 old[n + 1] = grid.sample(ids)
+                for watcher in watchers:
+                    watcher.add_old(grid)
             # The places of patches that are not there stay empty
             new = [np.empty((count + 1, 0, 4))] * self._STAY
             rows = [np.full(len(ids), -1)] * self._STAY
@@ -479,8 +489,13 @@ class ThermalMap(Model):
                 known, old, tuple(new), tuple(rows), time, length, old_starts,
                 new_starts, *limits, 8 * get_num_threads(),
             )  # fmt: skip
+            for watcher in watchers:
+                parts = [(patches[n][0], patches[n][0].seen[number - n]) for n in here]
+                watcher.follow(time, length, count, parts)
             if number - self._STAY + 1 in patches:
                 patches.pop(number - self._STAY + 1)[0].give_to(grid)
+        for watcher in watchers:
+            watcher.end_layer()
 
     def _plan(self, scans, stop, stretch):
         """The stretches of time of a layer: start, length and the scans in it, or None if

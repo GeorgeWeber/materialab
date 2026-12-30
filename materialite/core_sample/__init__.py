@@ -29,9 +29,21 @@ result is a Material again::
 
 ``GrainEstimates`` then puts these conditions into formulas, for a first idea of the grains:
 columnar or equiaxed, the spacing of the dendrites, and how far the grains coarsen.
+
+For the grains themselves, ``simulate_heat`` follows the heat in small boxes at a few spots,
+``measure_grains`` grows the grains in them, and ``GrainMaps`` learns from these boxes how
+wide, how long and how textured the grains are at all other points::
+
+    thermal_map = ThermalMap(path, liquidus_temperature=1609.0, ...)
+    part = part.run(thermal_map)
+    boxes = simulate_heat(part, thermal_map, pick_spots(part, 6))
+    grains = measure_grains(boxes, SolidificationModel(...), [1.2e14, 2.65e14, 6e14])
+    part = part.run(GrainMaps(grains, site_density=2.65e14))
 """
 
+from .boxes import GrainBox, get_conditions, pick_spots, simulate_heat
 from .grain_estimates import GrainEstimates, get_likely_texture, get_spacings
+from .grain_maps import GrainMaps, measure_grains
 from .scan import scan_layers
 from .shape import read_shape
 from .thermal_map import ThermalMap

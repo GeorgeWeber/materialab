@@ -107,6 +107,8 @@ class Patch:
         self.is_held = self.corner[2] == 0
         self._faces = _find_faces(self.solid, np.float32)
         self._factors = {}
+        #: The rises at other points, one array for each time that ``follow`` was called
+        self.seen = []
 
         # What each point gets of the heat that goes into its column
         metal = np.logical_and.accumulate(self.solid[:, :, ::-1], axis=2)[:, :, ::-1]
@@ -141,13 +143,15 @@ class Patch:
         """Let the heat flow for a short time from a start, with the laser on its way."""
         self.follow(start, duration, 1, np.zeros((0, 3), dtype=np.int64))
 
-    def follow(self, start, duration, number, ids):
+    def follow(self, start, duration, number, ids, others=None):
         """
         Let the heat flow for a time in a number of equal steps, with the laser on its
         way.
 
         Returns what ``sample`` gives for the points before the first step and after each
-        one: the times are the first axis. It runs on one thread, and lets others run.
+        one: the times are the first axis. The rises at other points, given by their
+        places in the patch, are added to ``seen``. It runs on one thread, and lets others
+        run.
         """
         step = duration / number
         if step not in self._factors:
@@ -157,9 +161,13 @@ class Patch:
             )
         spots = self._get_spots(start + np.arange(number) * duration / number, step)
         values = np.empty((number + 1, len(ids), 4))
+        if others is None:
+            others = np.zeros((0, 3), dtype=np.int64)
+        self.seen.append(np.empty((number + 1, len(others)), dtype=self.rise.dtype))
         _follow_patch(
             values, self.rise, self.solid, self.spacing, self._find_middles(ids),
             self._factors[step], spots, self._mirror, self._share, self._lowest,
+            others, self.seen[-1],
         )  # fmt: skip
         return values
 
@@ -630,13 +638,16 @@ def _go_down(new, after, factor, tiny):
 
 @njit(cache=True, nogil=True)
 def _follow_patch(
-    values, rise, solid, spacing, ids, factors, spots, mirror, share, lowest
+    values, rise, solid, spacing, ids, factors, spots, mirror, share, lowest, others,
+    seen,
 ):  # fmt: skip
     """The steps of ``Patch.follow``."""
     # One for each of the ways to share out the heat over the depth
     columns = np.empty(share.shape[:3], dtype=rise.dtype)
     work = np.empty(_divide(rise.shape, 1)[2], dtype=rise.dtype)
     _sample_on_one_thread(values[0], rise, solid, spacing, ids)
+    for n in range(len(others)):
+        seen[0, n] = rise[others[n, 0], others[n, 1], others[n, 2]]
     for step in range(len(values) - 1):
         first, last = spots[0][step], spots[0][step + 1]
         if last > first:
@@ -650,6 +661,8 @@ def _follow_patch(
             for kind in range(len(share)):
                 _add_heat(rise, columns[kind], share[kind], lowest)
         _sample_on_one_thread(values[step + 1], rise, solid, spacing, ids)
+        for n in range(len(others)):
+            seen[step + 1, n] = rise[others[n, 0], others[n, 1], others[n, 2]]
 
 
 @njit(cache=True)

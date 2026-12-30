@@ -261,11 +261,11 @@ def test_map_of_a_wall_matches_the_exact_temperature(rows):
     for n in np.random.default_rng(0).choice(froze, 25, replace=False):
         place = part.extract(["x", "y", "z"])[n]
         exact = get_exact(place, path, time[n], walls)
-        assert abs(300 + exact[0] - LIQUIDUS) < 10
+        assert abs(300 + exact[0] - LIQUIDUS) < 2
         size = np.linalg.norm(exact[1:])
-        np.testing.assert_allclose(gradient[n], exact[1:], atol=0.03 * size)
+        np.testing.assert_allclose(gradient[n], exact[1:], atol=0.015 * size)
         ends = [get_exact(place, path, time[n] + t, walls)[0] for t in (-1e-7, 1e-7)]
-        np.testing.assert_allclose(rate[n], (ends[0] - ends[1]) / 2e-7, rtol=0.03)
+        np.testing.assert_allclose(rate[n], (ends[0] - ends[1]) / 2e-7, rtol=0.01)
 
 
 def test_history_of_a_wall_matches_the_exact_temperature():
@@ -366,14 +366,15 @@ def test_thin_wall_and_overhang_run_hotter_than_a_block():
 
 
 # Preheat in K, and gradient in K/um, of points of an overhang. From finite differences with
-# explicit steps, on a grid four times finer.
+# explicit steps, on a grid four times finer. None of these points has a peak or a low that
+# just reaches the liquidus, where the last digits decide which pass melts it last.
 SHELF = {
     (5, 6, 1): (556, 10.52, 1.98, 9.90),
     (4, 9, 1): (892, -2.61, -1.19, 4.02),
     (8, 4, 1): (756, -6.39, -2.81, 8.25),
     (1, 3, 2): (1538, -0.95, -1.51, 0.01),
     (8, 0, 2): (924, 0.18, -1.73, 14.53),
-    (4, 7, 2): (952, -11.71, -12.66, 8.33),
+    (4, 6, 2): (819, -7.73, 0.73, 4.88),
     (0, 6, 2): (1287, -0.45, -0.59, 0.00),
     (2, 3, 3): (1431, -1.13, -2.07, 0.14),
     (9, 7, 3): (954, 1.59, -1.65, 3.49),
@@ -388,10 +389,10 @@ SLOPE = {
     (5, 1, 2): (1072, 4.39, -1.54, 0.72),
     (3, 1, 2): (1225, -3.05, -7.39, 4.64),
     (1, 10, 3): (300, -4.40, -0.48, 8.62),
-    (8, 1, 3): (1556, 3.84, -0.05, 1.27),
+    (7, 3, 3): (1228, 3.75, -0.91, 0.26),
     (4, 5, 4): (878, -4.31, -3.31, 4.45),
     (5, 10, 4): (1278, 3.75, 0.48, 2.77),
-    (9, 11, 4): (958, 2.38, 0.03, 0.16),
+    (9, 8, 4): (1092, 2.39, 0.23, 0.16),
 }
 
 
@@ -594,6 +595,10 @@ def test_map_rejects_what_it_cannot_do():
     for label in ("plate_margin", "plate_thickness", "end_time", "reheat_temperature"):
         with pytest.raises(ValueError):
             make_map(too_high, **{label: np.nan})
+    with pytest.raises(ValueError, match="must not be above 1"):
+        make_map(too_high, absorptivity=1.1)
+    with pytest.raises(ValueError, match="finite and not negative"):
+        make_map(too_high, layers_above=np.inf)
     with pytest.raises(ValueError, match="below the liquidus"):
         make_map(too_high, initial_temperature=2000.0)
 

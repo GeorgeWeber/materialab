@@ -127,33 +127,48 @@ class ThermalMap(Model):
     method is fitted.
 
     How well it solves the heat equation: the error in temperature at the moment at which
-    the map says that a point freezes, and in the gradient then, as a vector. Both are
-    for one layer: its median, and what nine of ten points stay under.
+    the map says that a point freezes, and in the gradient then, as a vector. For both,
+    the range of the medians of the layers, and what nine of ten points stay under in the
+    worst layer. In between is the median for the points that hang over powder alone.
 
-    ======================================  ==============  ================
-    Case                                    Temperature     Gradient
-    ======================================  ==============  ================
-    Block, wall 0.3 mm thick, inner corner  5 to 6, 10 K    1 to 2, 2 %
-    Shelf over powder, layers of 40 um      4 to 17, 42 K   1 to 5, 16 %
-    Sloped underside, layers of 40 um       4 to 17, 31 K   1 to 4, 22 %
-    The same, Ti-6Al-4V                     9 to 23, 59 K   2 to 6, 23 %
-    The same, AlSi10Mg                      13 to 21, 29 K  4 to 8, 20 %
-    Shelf over powder, layers of 20 um      3 to 47, 57 K   1 to 5, 10 %
-    Shelf, beam radius 60 um, layers 30 um  2 to 24, 57 K   2 to 5, 18 %
-    ======================================  ==============  ================
+    =======================================  ==============  ===========  ===========
+    Case                                     Temperature     Over powder  Gradient
+    =======================================  ==============  ===========  ===========
+    Block, wall 0.3 mm thick, inner corner   5 to 6, 10 K                 1 to 2, 2 %
+    Shelf over powder, layers of 40 um       4 to 17, 42 K   20 to 41 K   1 to 5, 16 %
+    Sloped underside, layers of 40 um        4 to 17, 31 K   10 to 19 K   1 to 5, 25 %
+    The same, Ti-6Al-4V                      9 to 23, 59 K   30 to 35 K   2 to 6, 23 %
+    The same, AlSi10Mg                       13 to 21, 29 K  30 K         4 to 8, 20 %
+    Shelf over powder, layers of 20 um       3 to 47, 57 K   53 K         1 to 5, 10 %
+    Shelf, beam radius 60 um, layers 30 um   2 to 24, 57 K   55 K         2 to 5, 18 %
+    =======================================  ==============  ===========  ===========
 
     These are against finite differences with 12.5 um between points, for spacings of 50 um
-    in the plane, slopes of one point in each layer, or two, or one in every other, and
-    lines scanned up to the edges. The finite differences are a separate program that is
-    not part of Materialite. In almost all cases the map is too hot. Most of the error is
-    in heat that is left from earlier tracks and layers, on the grid of the part, whose
-    points are as large as the steps of an overhang. So it gets smaller with the
-    spacing: with points three times closer the errors on slopes and on the shelf with
-    thin layers are 1 to 6 K at the median. Points of a layer can be divided along z too:
-    all of them come with the scan at their top, and a warning says so.
+    in the plane, and lines scanned up to the edges. The slopes go out by one to four
+    points in each layer, or by one in every other. The finite differences are a separate
+    program that is not part of Materialite. In a block they are about 4 K too low
+    themselves, which is most of the difference there. Against the exact solution, in a wall
+    that ends with its plate, the map is within 1 K, and the gradient and cooling rate are
+    within 1 %.
 
-    In a wall that ends with its plate, freezing temperatures are within 10 K of the exact
-    solution, and gradient and cooling rate within 3 %.
+    Over powder the errors are those of the map, which is too hot there. They come from the
+    heat that is left from earlier tracks and layers, on the grid of the part, whose points
+    are as large as the steps of an overhang. So they get smaller with the spacing: with
+    points three times closer, the medians on a slope of two points per layer and on the
+    shelf with thin layers are 3 to 6 K. Points of a layer can be divided along z too: all
+    of them come with the scan at their top, and a warning says so.
+
+    Whether a point melts once more can hang on a few K. The melt count is that of the
+    finite differences in 99 % of the points of blocks and walls and in 93 % or more of
+    those of parts with overhangs, but in only 64 % for AlSi10Mg, where points melt about
+    eight times. Mostly it is off by one, rarely by two or three. Preheat is 1 to 17 K off
+    at the median. But where another pass is taken for the last one that melts a point, it
+    is far off: by over 50 K at up to 6 % of the points (15 % for AlSi10Mg), and by 1240 K
+    at most. In parts with overhangs up to 8 % of the points have a preheat within 100 K
+    of the liquidus (half of them for AlSi10Mg).
+
+    Not tested: heat that goes in much less deep than wide, such as a beam radius of 80 um
+    with a depth of 20 um, and different spacings along x and y.
 
     Where the laser reaches over the edge of the metal, what happens to the heat beside
     it is a choice: the map gives it back to the metal as a mirror would. Where the middle
@@ -209,12 +224,18 @@ class ThermalMap(Model):
             )
         if not -np.inf < initial_temperature < liquidus_temperature < np.inf:
             raise ValueError("The initial temperature must be below the liquidus.")
+        if absorptivity > 1:
+            raise ValueError(
+                "The absorptivity is a fraction, so it must not be above 1."
+            )
         if not np.isfinite(reheat_temperature):
             raise ValueError("The reheat temperature must be a number.")
         if not 0 < plate_thickness < np.inf:
             raise ValueError("The base plate must have a thickness.")
-        if not (0 <= plate_margin < np.inf and layers_above >= 0):
-            raise ValueError("The plate margin and layers above must not be negative.")
+        if not (0 <= plate_margin < np.inf and 0 <= layers_above < np.inf):
+            raise ValueError(
+                "The plate margin and layers above must be finite and not negative."
+            )
         if end_time is not None and not 0 <= end_time < np.inf:
             raise ValueError("The end time must not be negative.")
         self.laser_path = laser_path
@@ -235,7 +256,8 @@ class ThermalMap(Model):
     _WIDTH = 2.0
     # The widest spacing of the fine grids, in widths of the new heat
     _FINE = 0.5
-    # How far they go on around the path, in widths of the oldest heat in them
+    # How far they go on around the path, in widths of the oldest heat in them. Keep it at
+    # 3 or more: the heat stops at the edge, and closer by that shows in the temperature.
     _REACH = 3.0
     # Limits of the time step on them: how far the laser moves, in widths of its heat,
     # and the diffusivity times the step over the smallest of these widths squared

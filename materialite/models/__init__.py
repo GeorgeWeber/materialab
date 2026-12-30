@@ -17,5 +17,5 @@ from .grain_coarsening_model import GrainCoarseningModel
 from .laser_path import LaserPath
 from .rosenthal_solidification_model import RosenthalSolidificationModel
 from .taylor_model import TaylorModel
-from .registration import Registration
+from .registration import Registration, SolidStrain
 from .crop import Crop

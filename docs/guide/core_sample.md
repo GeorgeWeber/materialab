@@ -120,6 +120,9 @@ because nothing is printed over it and melts it again.
   more can hang on a few K.
 - **For a keyhole, turn on [Deep End](deep_end.md).** The laser here is too wide for a full
   one. If yours makes one, there is a warning.
+- **For a first idea of the grains**, [grain estimates](which_model.md#grain-estimates) show
+  where to look. Then take the places that stand out and look at them with the models in
+  [Which model do I use?](which_model.md)
 - **For grains, simulate a few small boxes.** `simulate_heat` follows the heat in boxes at
   the spots of `pick_spots`, `measure_grains` grows the grains in them, and `GrainMaps`
   learns from the boxes how wide, how long and how textured the grains are at every other

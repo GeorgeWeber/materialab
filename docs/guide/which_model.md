@@ -31,6 +31,7 @@ others work on a small block.
 | Whether grains grow further in the hot solid | `HotSwap` with `PottsCoarsening` |
 | How deep the melt pool is when the laser makes a keyhole | [Deep End](deep_end.md), an option of `FiniteDifferenceTemperature` and `ThermalMap` |
 | Which places in a part freeze differently | Core Sample: `ThermalMap` |
+| Where a part may have columnar or equiaxed grains, and how fine the dendrites are | Core Sample's grain estimates: `GrainEstimates` |
 | Width, shape and texture of the grains all over a part | Core Sample: `simulate_heat`, `measure_grains` and `GrainMaps` |
 | Where the front may not be dendritic | `FrontMorphology` |
 | How a grain structure coarsens in the solid, without a laser | `GrainCoarseningModel` |
@@ -70,8 +71,9 @@ the alloy, and hands the result to `SolidificationModel` or Hot Swap.
 *What to know.* It is for dilute alloys with straight liquidus and solidus lines. Two example
 alloys are included, and 718 is not one of them: Ni-5Nb stands in for it. The law ends at
 a top speed, about 0.26 m/s for Ni-5Nb with the default settings. Points that need more get
-that speed and a warning. The top speed depends on two settings that you can change: the
-solute drag (`drag`) and the trapping speed of the solute (`trapping_speed`).
+that speed and a warning. The top speed depends on two values that you can change: the
+solute drag, which is the setting `drag` of `growth_law`, and the trapping speed, which is a
+property of each `Solute` of the alloy (`trapping_speed`).
 
 ### SolidificationConditions
 
@@ -134,6 +136,21 @@ Use it to find the places in a part that differ, such as a thin wall and a solid
 turn on [Deep End](#deep-end). It works best for comparing places within a part. Blocks and
 walls are the easiest case. For metal that hangs over loose powder, use a finer spacing.
 `help(ThermalMap)` says how it was checked against a finer simulation.
+
+#### Grain estimates
+
+`from materialite.core_sample import GrainEstimates, get_likely_texture`
+
+`GrainEstimates` puts the map into formulas and quickly gives an estimate for each point:
+columnar or equiaxed grains, the spacing of the dendrites and, if you give the coarsening
+constants, how far the grains coarsen. `get_likely_texture` finds the cube axes that best fit
+the growth directions of many points. Neither gives the width of the grains.
+
+*What to know.* Whether new grains form depends on the number of places where they can start.
+That needs calibration for your alloy and process, so you have to give it, and
+`GrainEstimates.vary` shows the answer for a range of values. The spacings come from published
+formulas for slow growth. Use them to compare places in a part, or calibrate them with a
+spacing that you measured. `help(GrainEstimates)` has the formulas and their sources.
 
 ### Deep End
 

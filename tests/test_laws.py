@@ -292,7 +292,10 @@ BROKEN = {
         lambda: crystal(
             cls=edited(
                 ElasticViscoplastic,
-                ('.sum("s") * time_increment', '.sum("s") * 1.0e-3'),
+                (
+                    "schmid_tensors.components * time_increment",
+                    "schmid_tensors.components * 1.0e-3",
+                ),
                 (
                     "+ time_increment\n            * stiffnesses",
                     "+ 1.0e-3\n            * stiffnesses",

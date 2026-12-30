@@ -292,3 +292,39 @@ def test_conduction_keeps_heat_at_the_top_and_bottom_and_loses_it_at_the_sides(m
     assert heat_left((20, 20, 40)) == pytest.approx(1000.0, rel=1e-9)
     assert heat_left((0, 20, 20)) == pytest.approx(500.0, rel=0.2)
     assert heat_left((20, 40, 20)) == pytest.approx(500.0, rel=0.2)
+
+
+def test_saved_temperatures_carry_the_time_of_their_last_step(material):
+    # Until heat reaches the sides, the heat in the block is power times time
+    laser = LaserBeam(
+        material,
+        laser_power=20,
+        beam_x_radius=15e-6,
+        beam_y_radius=15e-6,
+        beam_z_radius=15e-6,
+        hatch_spacing=100,
+        scan_offset_start=-15,
+        hatch_offset_start=25,
+        hatch_offset_end=-25,
+        z_start=30,
+        time_between_scans=1e-3,
+        minimum_time_step=1e-3,
+    )
+    laser.create_build_path(material, adjust_domain=True)
+    model = ConvolutionModel(
+        time_steps=10, save_frequency=1, z_range=30, progress_bar=False
+    )
+    new_material = model.run(material, laser, "temperature")
+
+    times = new_material.state["time_history"]
+    assert times[0] == 0.0
+    heat_capacity = model.volumetric_specific_heat * 5e-6**3
+    for step, temperature in new_material.state["temperature_history"].items():
+        if step == 0:
+            continue
+        # The model never heats the first point of a path, so heating starts there
+        heat = heat_capacity * np.sum(temperature - 300.0)
+        np.testing.assert_allclose(
+            times[step] - laser.time[0], heat / (0.5 * 20), rtol=1e-3, atol=1e-15
+        )
+        np.testing.assert_allclose(times[step], laser.time[step - 1])

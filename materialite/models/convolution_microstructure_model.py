@@ -1079,8 +1079,9 @@ class ConvolutionMicrostructureGPUModel(Model):
         return None
 
     def _update_time(self, laser):
-        laser.increment_time_step()
+        # The temperature has reached the time of the step just taken, not of the next
         self.time = laser.get_time()
+        laser.increment_time_step()
         self.dt = laser.get_dt_of_step()
         self.previous_time = self.time
         self.time_step += 1

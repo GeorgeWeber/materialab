@@ -253,7 +253,10 @@ class Calculator:
 
         def watch(name, names):
             if name == "temperature":
-                end = s.step.ends(s.settings, names)
+                try:
+                    end = s.step.ends(s.settings, names)
+                except Exception:  # a model has changed: the run goes on and only the time is shown
+                    end = None
                 if end is not None:
                     _count_times(names[name], end, listener.progress)
 

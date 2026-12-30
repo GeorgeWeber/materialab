@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -302,6 +303,20 @@ def test_laser_tells_how_far_it_is(heat):
     assert shares[0] == 0 and 0.95 < shares[-1] < 1 + 1e-9
     quiet = calls.run_section(2, block)["material"]
     assert np.array_equal(told.extract("grain"), quiet.extract("grain"))
+
+
+def test_run_goes_on_when_the_end_is_not_known(monkeypatch, tmp_path):
+    from materialite.shop_floor.worker import Calculator
+
+    def unknown(settings, names):
+        raise AttributeError("changed")
+
+    told = []
+    monkeypatch.setitem(STEPS, "hot_swap", replace(STEPS["hot_swap"], ends=unknown))
+    folder = Runs(tmp_path).new(recipe(FLAT, PLATE, ("hot_swap", {})))
+    Calculator(lambda *said: told.append(said)).run(recipe(FLAT, PLATE, ("hot_swap", {})).to_dict(), folder)
+    result = json.loads((folder / "result.json").read_text(encoding="utf-8"))
+    assert result["status"] == "done" and not [t for t in told if t[0] == "progress"]
 
 
 def test_gpu_can_be_switched_off(monkeypatch):

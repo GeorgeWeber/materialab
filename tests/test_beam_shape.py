@@ -124,14 +124,17 @@ def test_shares_are_the_heat_on_each_box():
     flat = BeamShape.flat_top(50e-6).get_shares(edges, edges)
     assert flat.sum() == pytest.approx(1, abs=1e-12)
     assert flat[12, 12] == pytest.approx(5e-6**2 / (np.pi * 50e-6**2), rel=1e-3)
-    assert flat[0, 12] == 0
+    # To rounding, which is not the same on every machine
+    assert flat[0, 12] == pytest.approx(0, abs=1e-15)
     ring = BeamShape.ring(30e-6, 50e-6).get_shares(edges, edges)
-    assert ring.sum() == pytest.approx(1, abs=1e-12) and ring[12, 12] == 0
+    assert ring.sum() == pytest.approx(1, abs=1e-12)
+    assert ring[12, 12] == pytest.approx(0, abs=1e-15)
     # Boxes of any width, some of them inside one pixel, and several grids at once
     uneven = np.sort(np.random.default_rng(0).uniform(-5e-5, 5e-5, (3, 400)))
     uneven[:, [0, -1]] = -6e-5, 6e-5
     shares = BeamShape.flat_top(50e-6).get_shares(uneven, uneven[::-1])
     np.testing.assert_allclose(shares.sum(axis=(1, 2)), 1, atol=1e-12)
+    # Rounding below zero is cut off
     assert shares.min() >= 0
 
 
@@ -143,7 +146,8 @@ def test_a_picture_lies_on_the_metal_as_on_a_screen():
     shape = BeamShape(picture, 1e-6)
     # The center of the heat is in the middle
     ends = np.array([-1e-5, 0, 1e-5])
-    np.testing.assert_allclose(shape.get_shares(ends, ends), [[0.125, 0], [0.375, 0.5]])
+    expected = [[0.125, 0], [0.375, 0.5]]
+    np.testing.assert_allclose(shape.get_shares(ends, ends), expected, atol=1e-12)
     # Its middle is at an x of 5 and a y of 2 from the lower left pixel
     assert shape.extent == pytest.approx(4e-6)
 

@@ -12,12 +12,13 @@
 """The driver of Hot Swap, which owns the clock and the melting."""
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from materialite.models.memory import forget
 from materialite.models.model import Model
 from materialite.tensor import Orientation, Scalar
+from numba import njit
 
 LIQUID, ABSENT = -1, -2
 # Layers of absent points around the grid, so that a look at a neighbor, or at the
@@ -152,8 +153,8 @@ class Step:
     """
     A piece of time in which the temperature of each point changes linearly.
 
-    The arrays are only good during a call. The driver may change them afterwards, for
-    example where a point appears, so a rule that keeps one must keep a copy.
+    The arrays are only good during a call. The driver writes other temperatures over
+    them in later steps, so a rule that keeps one must keep a copy.
 
     Attributes
     ----------
@@ -328,6 +329,8 @@ class HotSwap(Model):
         history = _History(melted, xp.zeros(0, dtype=int), 0)
 
         old_time, old = None, None
+        # The temperatures with the rim take turns in two arrays
+        spare = [xp.full(len(last), np.nan) for _ in range(2)]
         try:
             for time, given in self.temperature.get_temperatures(material):
                 time = float(time)
@@ -337,7 +340,7 @@ class HotSwap(Model):
                         "The source must give one temperature for each point of the "
                         "Material."
                     )
-                new = self._add_rim(state, given)
+                new = self._add_rim(state, given, spare.pop())
                 if len(no_metal):
                     new[no_metal] = np.nan
                 if old is None:
@@ -349,6 +352,8 @@ class HotSwap(Model):
                     self._cross(state, history, Step(old_time, time, old, new), parts)
                 else:
                     self._jump(state, history, old, new)
+                if old is not None:
+                    spare.append(old)
                 old_time, old = time, new
             if old is None:
                 raise ValueError("The source gave no temperatures.")
@@ -409,11 +414,11 @@ class HotSwap(Model):
         places = x[:, None, None] * sx + y[None, :, None] * sy + z[None, None, :] * sz
         return places.reshape(-1)
 
-    def _add_rim(self, state, given):
-        """The temperatures of the Material in an array with the rim, which is NaN."""
-        new = state.xp.full([n + 2 * RIM for n in state.dimensions], np.nan)
-        new[RIM:-RIM, RIM:-RIM, RIM:-RIM] = given.reshape(state.dimensions)
-        return new.reshape(-1)
+    def _add_rim(self, state, given, new):
+        """Write the temperatures of the Material in an array with a rim of NaN."""
+        with_rim = new.reshape([n + 2 * RIM for n in state.dimensions])
+        with_rim[RIM:-RIM, RIM:-RIM, RIM:-RIM] = given.reshape(state.dimensions)
+        return new
 
     def _cross(self, state, history, whole, parts):
         """Go from one temperature of the source to the next."""
@@ -422,8 +427,8 @@ class HotSwap(Model):
         appearing = self._update_presence(state, history, whole.temperature)
         if len(appearing):
             whole.before[appearing] = whole.temperature[appearing]
-        at_start, change = whole.before, None
-        for _ in range(_MOST_PIECES):
+        at_start = whole.before
+        for number in range(_MOST_PIECES):
             rest = Step(start, whole.end, at_start, whole.temperature)
             rest.undercooled = self._get_undercooled(history, rest.temperature)
             longest = min([p.longest_step(state, rest) for p in parts], default=np.inf)
@@ -432,10 +437,10 @@ class HotSwap(Model):
                 return
             end = start + float(longest)
             share = (end - whole.start) / whole.duration
-            if change is None:
-                change = whole.temperature - whole.before
-            at_end = share * change
-            at_end += whole.before
+            if len(history.pieces) < 2:
+                history.pieces.append(state.xp.empty_like(whole.before))
+            at_end = history.pieces[number % 2]
+            _go_part_of_the_way(whole.before, whole.temperature, share, at_end)
             self._advance(state, history, Step(start, end, at_start, at_end))
             start, at_start = end, at_end
         raise RuntimeError(
@@ -471,22 +476,20 @@ class HotSwap(Model):
         Returns the points that appear.
         """
         xp, grain = state.xp, state.grain
-        is_there = xp.isfinite(temperature)
-        gone = xp.flatnonzero(~is_there & (grain != ABSENT))
+        changed = _find_changed_presence(xp, temperature, grain)
+        is_there = xp.isfinite(temperature[changed])
+        gone, appearing = changed[~is_there], changed[is_there]
         solid = gone[grain[gone] >= 0]
         state.last_grain[solid] = grain[solid]
         grain[gone] = ABSENT
         history.liquid = history.liquid[grain[history.liquid] == LIQUID]
-        appearing = xp.flatnonzero(is_there & (grain == ABSENT))
         grain[appearing] = state.last_grain[appearing]
         return appearing
 
     def _melt(self, state, history, temperature):
         """Take the grain of the points that are at or above the liquidus."""
         xp, grain = state.xp, state.grain
-        melting = xp.flatnonzero(
-            (temperature >= self.liquidus_temperature) & (grain >= 0)
-        )
+        melting = _find_melting(xp, temperature, self.liquidus_temperature, grain)
         if len(melting):
             if self.solidification is None:
                 raise ValueError(
@@ -579,6 +582,68 @@ class _History:
     liquid: object
     # How many points went from liquid to undercooled in a jump
     num_jumped: int
+    # Room for the temperatures at the start and the end of a piece of a step
+    pieces: list = field(default_factory=list)
+
+
+# These look at every point in every step, and mostly find none. Compiled, they go over
+# the points once, where the same in NumPy fills an array for each comparison
+
+
+def _find_changed_presence(xp, temperature, grain):
+    """Points that have a temperature and are absent, or the other way around."""
+    if xp is np:
+        return _find_changed_presence_on_cpu(temperature, grain)
+    return xp.flatnonzero(xp.isfinite(temperature) == (grain == ABSENT))
+
+
+@njit(cache=True)
+def _find_changed_presence_on_cpu(temperature, grain):
+    num = 0
+    for i in range(len(grain)):
+        num += np.isfinite(temperature[i]) == (grain[i] == ABSENT)
+    found, place = np.empty(num, np.intp), 0
+    for i in range(len(grain) if num else 0):
+        if np.isfinite(temperature[i]) == (grain[i] == ABSENT):
+            found[place] = i
+            place += 1
+    return found
+
+
+def _find_melting(xp, temperature, liquidus, grain):
+    """Solid points that are at or above the liquidus."""
+    if xp is np:
+        return _find_melting_on_cpu(temperature, float(liquidus), grain)
+    return xp.flatnonzero((temperature >= liquidus) & (grain >= 0))
+
+
+@njit(cache=True)
+def _find_melting_on_cpu(temperature, liquidus, grain):
+    num = 0
+    for i in range(len(grain)):
+        num += (temperature[i] >= liquidus) & (grain[i] >= 0)
+    found, place = np.empty(num, np.intp), 0
+    for i in range(len(grain) if num else 0):
+        if temperature[i] >= liquidus and grain[i] >= 0:
+            found[place] = i
+            place += 1
+    return found
+
+
+def _go_part_of_the_way(start, end, share, out):
+    """Write the values that lie a share of the way from the start to the end."""
+    if isinstance(out, np.ndarray):
+        _go_part_of_the_way_on_cpu(start, end, share, out)
+        return
+    out[:] = end - start
+    out *= share
+    out += start
+
+
+@njit(cache=True)
+def _go_part_of_the_way_on_cpu(start, end, share, out):
+    for i in range(len(out)):
+        out[i] = share * (end[i] - start[i]) + start[i]
 
 
 def get_array_module(device):

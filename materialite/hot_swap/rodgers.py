@@ -97,6 +97,7 @@ class RodgersSolidification(Rule):
 
     def start(self, state):
         self._traveled = state.xp.zeros(len(state.grain))
+        self._last_front = state.xp.zeros(0, dtype=int)
         self._offsets, self._lengths = state.get_offsets()
 
     def longest_step(self, state, step):
@@ -144,8 +145,9 @@ class RodgersSolidification(Rule):
         # The law may be written for NumPy only
         speed = xp.asarray(self._get_speed(undercooling))
         distance = traveled[front] + speed * step.duration
-        traveled[:] = 0  # of every point that is not at the front
+        traveled[self._last_front] = 0  # of every point that is not at the front
         traveled[front] = distance
+        self._last_front = front
 
         far = xp.flatnonzero(distance > state.spacing)
         front, neighbors, distance = front[far], neighbors[far], distance[far]

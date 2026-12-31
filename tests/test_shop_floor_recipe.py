@@ -619,3 +619,36 @@ def test_a_number_that_rounds_to_ten_thousand_is_shown_without_an_exponent(
 ):
     assert units.text(value, "MPa") == as_text
     assert units.short(value) == as_short
+
+
+HUGE = "1" + "0" * 400  # a whole number that no float can hold
+
+
+@pytest.mark.parametrize(
+    "settings, label",
+    [
+        ('{"size": [16, 16, %s]}' % HUGE, "Voxels in x, y, z"),
+        ('{"voxel": [%s, "um"]}' % HUGE, None),  # in the unit of the setting
+        ('{"voxel": [%s, "mm"]}' % HUGE, None),  # in another unit
+        ('{"voxel": [-%s, "mm"]}' % HUGE, None),
+    ],
+    ids=["whole numbers", "own unit", "other unit", "negative"],
+)
+def test_a_number_too_long_for_a_float_is_refused_in_plain_words(
+    tmp_path, settings, label
+):
+    text = (
+        '{"format": "materialite recipe", "version": 1, "name": "big", "steps": '
+        '[{"step": "block", "settings": %s}]}' % settings
+    )
+    (tmp_path / "big.json").write_text(text)
+
+    with pytest.raises(RecipeError, match="a finite number is expected") as refused:
+        Recipe.load(tmp_path / "big.json")
+
+    assert str(refused.value).startswith("Step 1, Block of voxels, " + (label or ""))
+
+
+def test_a_number_too_long_for_a_float_is_refused_when_typed():
+    with pytest.raises(ValueError, match="a finite number is expected"):
+        Recipe().add("block", size=[16, 16, int(HUGE)])

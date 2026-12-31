@@ -159,6 +159,9 @@ class Recipe:
                     raise RecipeError(f"Step {n}, {step.title}: there is no setting '{name}' in this version.") from None  # fmt: skip
                 try:
                     settings[name] = check_type(setting, _in_unit(setting, value))
+                except OverflowError:
+                    # a whole number with more digits than a float can hold
+                    raise RecipeError(f"Step {n}, {step.title}, {setting.label}: a finite number is expected") from None  # fmt: skip
                 except (ValueError, TypeError) as problem:
                     raise RecipeError(f"Step {n}, {step.title}, {setting.label}: {problem}") from None  # fmt: skip
             out.add(kind, **settings)
@@ -224,7 +227,11 @@ def _number(value, whole):
             raise ValueError(f"'{value}' is not a number" if value else "a number is missing") from None  # fmt: skip
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("a number is expected")
-    if not math.isfinite(value):
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:  # a whole number too large for a float
+        finite = False
+    if not finite:
         raise ValueError("a finite number is expected")
     if whole:
         if value != int(value):

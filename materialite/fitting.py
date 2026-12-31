@@ -148,11 +148,10 @@ def fit(
     measured_part, grains, shifts = _parts(J, R, bends)
     shift = np.clip(z + shifts.mean(axis=0), problem.low, problem.high) - z
     if shift @ np.linalg.solve(measured_part + grains, shift) > size:
-        # the materials moved the answer by more than its range: replay them there,
-        # and let the change of their mean correct the slope
-        R_there = np.array([problem(z + shift, k) for k in range(problem.repeats)])
-        J += np.outer((R_there - R).mean(axis=0) - J @ shift, shift) / (shift @ shift)
-        z, R = z + shift, R_there
+        # the materials moved the answer by more than its range: replay them there
+        z, R = z + shift, np.array(
+            [problem(z + shift, k) for k in range(problem.repeats)]
+        )
     return Fit(problem, z, J, R, bends)
 
 

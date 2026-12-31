@@ -12,6 +12,7 @@
 """The conditions of solidification at every point of a part."""
 
 import warnings
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -476,15 +477,16 @@ class ThermalMap(Model):
             return patch, row, values
 
         # What is on a patch does not depend on anything else, so the patches of the next
-        # stretches go side by side, each on one thread. Not all at once, for the memory.
+        # stretches go side by side, each on one thread, while the heat on the grid of the
+        # part flows. Not all at once, for the memory.
         ahead = max(24, 2 * get_num_threads())
-        # The number of the stretch with which each patch starts, and what it gave
+        nexts = deque(n for n, (_, _, given) in enumerate(plan) if given is not None)
+        # The number of the stretch with which each patch starts, and what it gives
         patches = {}
         for number, (time, length, _) in enumerate(plan):
-            if number % ahead == 0:
-                nexts = range(number, min(number + ahead, len(plan)))
-                nexts = [n for n in nexts if plan[n][2] is not None]
-                patches.update(zip(nexts, pool.map(follow, nexts)))
+            while nexts and nexts[0] < number + ahead:
+                start = nexts.popleft()
+                patches[start] = pool.submit(follow, start)
             old = np.empty((self._STEPS + 1, len(ids), 4))
             old[0] = grid.sample(ids)
             for watcher in watchers:
@@ -497,10 +499,9 @@ class ThermalMap(Model):
             # The places of patches that are not there stay empty
             new = [np.empty((count + 1, 0, 4))] * self._STAY
             rows = [np.full(len(ids), -1)] * self._STAY
-            here = [n for n in patches if n <= number]
-            for m, n in enumerate(here):
-                _, rows[m], values = patches[n]
-                new[m] = values[number - n]
+            here = {n: each.result() for n, each in patches.items() if n <= number}
+            for m, (n, (_, row, values)) in enumerate(here.items()):
+                rows[m], new[m] = row, values[number - n]
             old_starts, new_starts = [
                 _find_starts(starts, time, length, steps)
                 for steps in (self._STEPS, count)
@@ -510,10 +511,12 @@ class ThermalMap(Model):
                 new_starts, *limits, 8 * get_num_threads(),
             )  # fmt: skip
             for watcher in watchers:
-                parts = [(patches[n][0], patches[n][0].seen[number - n]) for n in here]
+                parts = [
+                    (each[0], each[0].seen[number - n]) for n, each in here.items()
+                ]
                 watcher.follow(time, length, count, parts)
             if number - self._STAY + 1 in patches:
-                patches.pop(number - self._STAY + 1)[0].give_to(grid)
+                patches.pop(number - self._STAY + 1).result()[0].give_to(grid)
         for watcher in watchers:
             watcher.end_layer()
 

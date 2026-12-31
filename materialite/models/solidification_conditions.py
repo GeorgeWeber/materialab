@@ -452,16 +452,15 @@ class SolidificationConditions(Model):
         self.liquidus_temperature = liquidus_temperature
 
     def run(self, material):
-        record = _Record(material.num_points)
         if type(self.source) is RosenthalTemperature and self.source._rises_once(
             self.liquidus_temperature
         ):
-            self._follow_scans(material, record)
+            fields = self._follow_scans(material)
         else:
-            self._follow_times(material, record)
-        return material.create_fields(record.get_fields())
+            fields = self._follow_times(material)
+        return material.create_fields(fields)
 
-    def _follow_scans(self, material, record):
+    def _follow_scans(self, material):
         """
         The same as following the times one by one, for the source that is a formula.
 
@@ -470,6 +469,7 @@ class SolidificationConditions(Model):
         """
         source, liquidus = self.source, self.liquidus_temperature
         path = source.laser_path
+        record = _Record(material.num_points)
         points = np.ascontiguousarray(material.extract(["x", "y", "z"]).astype(float).T)
         tolerance = 1.0e-6 * np.min(material.spacing)
         liquid = np.zeros(material.num_points, dtype=bool)
@@ -499,8 +499,8 @@ class SolidificationConditions(Model):
                     numbers[last >= 0],
                     numbers[last == len(times) - 1],
                     freezing,
-                    self._get_conditions(
-                        material, freezing, old_time, new_time, get_old, get_new
+                    _get_conditions(
+                        material, liquidus, freezing, old_time, new_time, get_old, get_new
                     ),
                 )
 
@@ -522,72 +522,80 @@ class SolidificationConditions(Model):
                 record.write(freezing, record.freeze(freezing), *conditions)
                 liquid[at_end] = True
         record.freeze(np.flatnonzero(liquid))
+        return record.get_fields()
 
-    def _follow_times(self, material, record):
-        num_points = material.num_points
-        liquidus = self.liquidus_temperature
-        liquid = np.zeros(num_points, dtype=bool)
-        old_time, old = None, None
+    def _follow_times(self, material):
+        recorder = ConditionsRecorder(material, self.liquidus_temperature)
         if type(self.source) is RosenthalTemperature:
             # The same conditions, without the points that never melt
-            temperatures = self.source.get_temperatures(material, liquidus)
+            temperatures = self.source.get_temperatures(
+                material, self.liquidus_temperature
+            )
         else:
             temperatures = self.source.get_temperatures(material)
-        for new_time, new in temperatures:
-            # A source on a GPU gives CuPy arrays, which NumPy will not take as they are
-            new = new.get() if hasattr(new, "get") else new
-            new = np.asarray(new, dtype=float)
-            if new.shape != (num_points,):
-                raise ValueError(
-                    "The source must give one temperature for each point of the Material."
-                )
-            if old_time is not None and new_time < old_time:
-                raise ValueError("The times of the source must not decrease.")
-            is_liquid = new >= liquidus
-            record.melt(np.flatnonzero(~liquid & is_liquid))
-            freezing = np.flatnonzero(liquid & ~is_liquid)
-            liquid = is_liquid
+        for time, temperature in temperatures:
+            recorder.follow(time, temperature)
+        return recorder.get_fields()
 
-            if len(freezing):
-                event = record.freeze(freezing)
-                # In a jump, or where the point is no longer there, nothing is known
-                known = np.isfinite(new[freezing]) & (new_time > old_time)
-                freezing, event = freezing[known], event[known]
-            if len(freezing):
-                conditions = self._get_conditions(
-                    material,
-                    freezing,
-                    old_time,
-                    new_time,
-                    old.__getitem__,
-                    new.__getitem__,
-                )
-                record.write(freezing, event, *conditions)
-            old_time, old = new_time, new
 
-        if old_time is None:
+class ConditionsRecorder:
+    """
+    Find the conditions of ``SolidificationConditions`` from one temperature at a time.
+
+    For a model that goes through the temperatures of a source itself. Call ``follow``
+    with each of them, and ``get_fields`` after the last one. Points outside of
+    ``is_metal``, an array of bool, get no conditions.
+    """
+
+    def __init__(self, material, liquidus_temperature, is_metal=None):
+        self.material = material
+        self.liquidus_temperature = liquidus_temperature
+        self.is_metal = is_metal
+        self._record = _Record(material.num_points)
+        self._liquid = np.zeros(material.num_points, dtype=bool)
+        self._time, self._temperature = None, None
+
+    def follow(self, time, temperature):
+        """Go on to a time and the temperature of every point then."""
+        old_time, old, record = self._time, self._temperature, self._record
+        # A source on a GPU gives CuPy arrays, which NumPy will not take as they are
+        new = temperature.get() if hasattr(temperature, "get") else temperature
+        new = np.asarray(new, dtype=float)
+        if new.shape != self._liquid.shape:
+            raise ValueError(
+                "The source must give one temperature for each point of the Material."
+            )
+        if old_time is not None and time < old_time:
+            raise ValueError("The times of the source must not decrease.")
+        is_liquid = new >= self.liquidus_temperature
+        if self.is_metal is not None:
+            is_liquid &= self.is_metal
+        record.melt(np.flatnonzero(~self._liquid & is_liquid))
+        freezing = np.flatnonzero(self._liquid & ~is_liquid)
+        self._liquid = is_liquid
+
+        if len(freezing):
+            event = record.freeze(freezing)
+            # In a jump, or where the point is no longer there, nothing is known
+            known = np.isfinite(new[freezing]) & (time > old_time)
+            freezing, event = freezing[known], event[known]
+        if len(freezing):
+            conditions = _get_conditions(
+                self.material,
+                self.liquidus_temperature,
+                freezing,
+                old_time,
+                time,
+                old.__getitem__,
+                new.__getitem__,
+            )
+            record.write(freezing, event, *conditions)
+        self._time, self._temperature = time, new
+
+    def get_fields(self):
+        if self._time is None:
             raise ValueError("The source gave no temperatures.")
-
-    def _get_conditions(self, material, points, old_time, new_time, get_old, get_new):
-        """
-        Time, cooling rate, gradient and front speed of points that freeze in a step.
-
-        ``get_old`` and ``get_new`` give the temperatures at the start and the end of
-        the step for the numbers of as many points.
-        """
-        duration = new_time - old_time
-        # Only at the points that freeze, which are few among all points
-        old_gradient = _get_gradient(material, get_old, points)
-        new_gradient = _get_gradient(material, get_new, points)
-        old, new = get_old(points), get_new(points)
-        drop = old - new
-        # Part of the step that passed before the point reached the liquidus
-        part = (old - self.liquidus_temperature) / drop
-        rate = drop / duration
-        gradient = old_gradient + part[:, np.newaxis] * (new_gradient - old_gradient)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            speed = rate / np.linalg.norm(gradient, axis=1)
-        return old_time + part * duration, rate, gradient, speed
+        return self._record.get_fields()
 
 
 class _Record:
@@ -634,6 +642,28 @@ class _Record:
             "front_speed": self.front_speed,
             "melt_count": self.melt_count,
         }
+
+
+def _get_conditions(material, liquidus, points, old_time, new_time, get_old, get_new):
+    """
+    Time, cooling rate, gradient and front speed of points that freeze in a step.
+
+    ``get_old`` and ``get_new`` give the temperatures at the start and the end of
+    the step for the numbers of as many points.
+    """
+    duration = new_time - old_time
+    # Only at the points that freeze, which are few among all points
+    old_gradient = _get_gradient(material, get_old, points)
+    new_gradient = _get_gradient(material, get_new, points)
+    old, new = get_old(points), get_new(points)
+    drop = old - new
+    # Part of the step that passed before the point reached the liquidus
+    part = (old - liquidus) / drop
+    rate = drop / duration
+    gradient = old_gradient + part[:, np.newaxis] * (new_gradient - old_gradient)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        speed = rate / np.linalg.norm(gradient, axis=1)
+    return old_time + part * duration, rate, gradient, speed
 
 
 def _get_gradient(material, temperature, points):

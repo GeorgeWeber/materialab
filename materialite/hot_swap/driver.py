@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from materialite.models.memory import forget
 from materialite.models.model import Model
+from materialite.models.solidification_conditions import ConditionsRecorder
 from materialite.models.solidification_model import SolidificationModel
 from materialite.tensor import Orientation, Scalar
 from numba import njit
@@ -217,6 +218,8 @@ class HotSwap(Model):
         but its temperatures are copied at every step.
     grain_label, orientation_label : str
         Fields with the grain number and the crystal orientation of each point.
+    record_conditions : bool, default False
+        Whether to also find how each point froze. See the notes.
 
     Notes
     -----
@@ -224,6 +227,13 @@ class HotSwap(Model):
     ``capture_time``: the time in s at which each point last became solid, by the clock
     of the run in which it did. A second run keeps it for the points that it does not
     melt. It is NaN where the material never melted.
+
+    With ``record_conditions`` it has the fields of ``SolidificationConditions`` too, with
+    the same values: ``liquidus_time``, ``cooling_rate``, ``thermal_gradient``,
+    ``front_speed`` and ``melt_count``. They come from the temperatures alone, so they do
+    not depend on the solidification part. Powder has none, because it does not melt here.
+    They are those of this run, also where an earlier run left others. The conditions are
+    found on the CPU.
 
     A point that is still liquid at the end, or that falls from the liquidus or above to
     below it in a jump, has no known way of freezing. It gets back the grain it had
@@ -279,6 +289,7 @@ class HotSwap(Model):
         device="cpu",
         grain_label="grain",
         orientation_label="orientation",
+        record_conditions=False,
     ):
         if not callable(getattr(temperature, "get_temperatures", None)):
             raise TypeError(
@@ -322,6 +333,7 @@ class HotSwap(Model):
         self.device = device
         self.grain_label = grain_label
         self.orientation_label = orientation_label
+        self.record_conditions = record_conditions
 
     def run(self, material):
         self.verify_material(material, [self.grain_label])
@@ -338,7 +350,8 @@ class HotSwap(Model):
         last = xp.full(len(state.grain), ABSENT)
         last[inside] = xp.asarray(grain)
         has_metal = xp.zeros(len(last), dtype=bool)
-        has_metal[inside] = xp.asarray(self.get_solid(material) > 0)
+        is_metal = self.get_solid(material) > 0
+        has_metal[inside] = xp.asarray(is_metal)
         capture_time = xp.full(len(last), np.nan)
         if "capture_time" in material.get_fields():
             capture_time[inside] = xp.asarray(material.extract("capture_time"))
@@ -347,6 +360,9 @@ class HotSwap(Model):
         state.capture_time, state.last_grain = capture_time, last
         history = _History(melted, xp.zeros(0, dtype=int), 0)
 
+        recorder = None
+        if self.record_conditions:
+            recorder = ConditionsRecorder(material, self.liquidus_temperature, is_metal)
         old_time, old = None, None
         # The temperatures with the rim take turns in two arrays
         spare = [xp.full(len(last), np.nan) for _ in range(2)]
@@ -371,6 +387,8 @@ class HotSwap(Model):
                     self._cross(state, history, Step(old_time, time, old, new), parts)
                 else:
                     self._jump(state, history, old, new)
+                if recorder is not None:
+                    recorder.follow(time, given)
                 if old is not None:
                     spare.append(old)
                 old_time, old = time, new
@@ -382,7 +400,8 @@ class HotSwap(Model):
             for part in parts:
                 part.close()
         self._note_captures(state, history, history.liquid, old_time)
-        return self._finish(material, state, history, inside, numbers)
+        new = self._finish(material, state, history, inside, numbers)
+        return new if recorder is None else new.create_fields(recorder.get_fields())
 
     def _get_rotations(self, material, grain, num_grains, parts):
         """Rotation matrix of each grain, or None if the Material has none."""

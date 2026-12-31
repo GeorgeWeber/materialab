@@ -27,7 +27,7 @@ from trame.app import get_server
 from . import bridge, charts, checks, files, templates, units, view
 from .jobs import Runs, Worker
 from .recipe import Recipe, RecipeError, RecipeStep, check_type, readable
-from .registry import GROUPS, STEPS
+from .registry import FIRST, GROUPS, STEPS
 
 EMPTY_SHOWN = dict(texture={"figures": []}, name="", title="", when="", status="", words="", problem="", details="", cautions=[], numbers=[], chart="",
                    legend=[], seconds="", steps=[], changed="")  # fmt: skip
@@ -39,6 +39,7 @@ GROUP_WORDS = {
     "Import": "Open a file",
     "Change": "Change the material",
     "Process models": "Process models: from a process to grains",
+    "All-in-one laser models": "All-in-one laser models: heat and grains in one, or the heat alone",
     "Property models": "Property models: from grains to stress and strain",
 }
 
@@ -90,10 +91,11 @@ class App:
     @staticmethod
     def _catalogue():
         out = []
+        steps = sorted(STEPS.items(), key=lambda item: item[0] not in FIRST)
         for group in GROUPS:
             rows = [dict(kind=k, title=s.title, purpose=s.purpose, starts=s.starts, gpu=s.gpu(s.defaults()),
                          needs=", ".join(n.name for n in s.needs(s.defaults())))
-                    for k, s in STEPS.items() if s.group == group]  # fmt: skip
+                    for k, s in steps if s.group == group]  # fmt: skip
             out.append(dict(name=group, words=GROUP_WORDS[group], rows=rows))
         return out
 

@@ -27,8 +27,11 @@ GROUPS = (
     "Import",
     "Change",
     "Process models",
+    "All-in-one laser models",
     "Property models",
 )
+# These are at the top of their group in the menu
+FIRST = ("hot_swap", "thermal_map")
 
 
 @dataclass(frozen=True)
@@ -41,7 +44,7 @@ class Setting:
     arg: "target.argument" or "target.argument.key" that takes the value as it is; target is a name in
         `Step.targets`. Several may be given. feeds: the same, for a value that is worked on first.
     low, high: outside of these it cannot work. usual: outside of these a note is shown.
-    when: (setting, values): only there if the other setting has one of the values.
+    when: (setting, values): only there if the other setting has one of the values. Several of these pairs may be given.
     example: the value stands for no particular material and is said to be an example.
     """
 
@@ -82,8 +85,11 @@ class Setting:
     def active(self, settings):
         if self.when is None:
             return True
-        name, wanted = self.when
-        return settings.get(name) in (wanted if isinstance(wanted, tuple) else (wanted,))  # fmt: skip
+        pairs = self.when if isinstance(self.when[0], tuple) else (self.when,)
+        return all(
+            settings.get(name) in (wanted if isinstance(wanted, tuple) else (wanted,))
+            for name, wanted in pairs
+        )
 
 
 @dataclass(frozen=True)
@@ -156,7 +162,7 @@ class Step:
     fill(settings, name): other settings to change when the setting `name` was changed.
     progress(settings, line): share of the step that is done, read from a line that the model writes, or None.
     ends(settings, names): time at which the source of temperatures called "temperature" ends, or None. Shows how far a model is that says nothing itself.
-    hears: (pattern, text) for warnings of the model that need other words here; {0} is the first group of the pattern.
+    hears: (pattern, text) for warnings of the model that need other words here; {0} is the first group of the pattern. In place of the text, a function of the voxel size in um and the groups can make it.
     arrays: fields that the model reads if they are there, but only as arrays; see `Field.wrapped`.
     covers: names of materialite that this step makes available.
     """

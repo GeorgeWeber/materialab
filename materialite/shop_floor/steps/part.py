@@ -13,6 +13,7 @@
 
 from ..registry import Field, Number, Setting, Shape, Step, register
 from ..units import convert
+from .process import KEYHOLES, beam_settings, look_at_beam, write_beam
 
 SOLID = Field("solid", "", "1 metal, 0 powder", "label")
 FROM_SHEET = "That of IN718 near 1400 K, from its property sheet."
@@ -124,8 +125,7 @@ def _thermal_map(w, s):
         conductivity=s.conductivity,
         heat_capacity=s.density * s.heat_capacity,
         absorptivity=s.absorbed,
-        beam_radius=s.beam,
-        beam_depth=s.beam_depth,
+        **write_beam(w, s),
         initial_temperature=s.start_temperature,
         reheat_temperature=s.reheat,
         layers_above=s.above,
@@ -140,19 +140,28 @@ def _thermal_map(w, s):
     middle("preheat")
 
 
+def _look_at_map(s, before):
+    # Slim ellipses need such fine grids that the map takes hours or runs out of memory
+    yield from look_at_beam(s, slimmest=10)
+    radii = sorted([s["beam"], s["beam_y"]])
+    if s["form"] == "ellipse" and 3 * radii[0] < radii[1] <= 10.001 * radii[0]:
+        yield "warning", "beam_y", f"The map takes very roughly {(radii[1] / radii[0]) ** 2:.0f} times as long as with a round beam."  # fmt: skip
+    if s["start_temperature"] >= s["liquidus"]:
+        yield "error", "start_temperature", "The plate would be liquid."
+
+
 register(
     Step(
         kind="thermal_map",
         title="Core Sample: thermal map of a part",
         group="Process models",
         purpose="Scans every layer of the part and says how each place solidified: thermal gradient, speed of the front, cooling rate, and how hot it was before and after.",
-        covers=("core_sample.ThermalMap", "core_sample.scan_layers"),
+        covers=("core_sample.ThermalMap", "core_sample.scan_layers", "models.BeamShape"),
         note="Heat conduction alone, never compared with a measurement. Compare places in a part with it, more than the values themselves.",
         settings=(
             Setting("power", "Laser power", unit="W", default=250.0, low=1e-6, usual=(20, 1000), group="Laser"),
             Setting("speed", "Scan speed", unit="mm/s", default=1000.0, low=1e-3, usual=(50, 5000), group="Laser"),
-            Setting("beam", "Beam radius", "Distance from the centre at which the intensity is 1/e² of its peak.", unit="um", default=80.0, low=1e-3, usual=(10, 500), group="Laser"),
-            Setting("beam_depth", "Depth of the heat source", "The same for the depth below the surface.", unit="um", default=80.0, low=1e-3, group="Laser"),
+            *beam_settings(80.0, 80.0),
             Setting("hatch", "Distance between lines", unit="um", default=100.0, low=1e-3, group="Scan path"),
             Setting("angle", "Direction of the first lines", "0° is along x, 90° along y.", unit="deg", default=0.0, group="Scan path"),
             Setting("turn", "Turn of the lines per layer", unit="deg", default=67.0, group="Scan path"),
@@ -183,11 +192,8 @@ register(
             Number("front_speed", "Speed of the front, median", "m/s", "mm/s"),
             Number("preheat", "Preheat, median", "K"),
         ),
-        look=lambda s, before: [
-            ("error", "start_temperature", "The plate would be liquid.")
-        ]
-        if s["start_temperature"] >= s["liquidus"]
-        else [],
+        look=_look_at_map,
+        hears=KEYHOLES,
         memory=lambda s, points: 1000 * points,
         build=_thermal_map,
     )

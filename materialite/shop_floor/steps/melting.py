@@ -248,9 +248,10 @@ def _look(s, before):
     if 2 * s["edge"] >= min(x, y):
         room = f"{min(x, y):.4g} µm"
         yield "error", "edge", f"The block is only {room} wide: no line is left."
-    if (s["layers"] - 1) * s["thickness"] >= z:
+    # The last layer is at the highest points, and the first has to reach the lowest ones
+    if (s["layers"] - 1) * s["thickness"] > z - um * (1 - 1e-6):
         layers = f"{s['layers']} layers of {s['thickness']:.4g} µm"
-        yield "error", "layers", f"The block is {z:.4g} µm high, too low for {layers}."
+        yield "error", "layers", f"From the lowest points of the block to the highest there are {z - um:.4g} µm, too few for {layers}."  # fmt: skip
     if s["heat"] != "rosenthal" and s["beam"] < 2 * um:
         size = f"{s['beam'] / um:.1f} voxels"
         yield (

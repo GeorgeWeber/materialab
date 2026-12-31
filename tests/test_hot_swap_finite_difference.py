@@ -279,11 +279,26 @@ def test_refuses_what_makes_no_sense():
         FiniteDifferenceTemperature(down, 1e-5, 1e-5)
     with pytest.raises(ValueError, match="stay at one height"):
         FiniteDifferenceTemperature(line([0, 0, 0], [1e-4, 0, 1e-5]), 1e-5, 1e-5)
-    below = FiniteDifferenceTemperature(
-        line([0, 0, -1e-3], [1e-4, 0, -1e-3]), 1e-5, 1e-5, margin=0.0
-    )
-    with pytest.raises(ValueError, match="below the Material"):
-        next(below.get_temperatures(Material(dimensions=[4, 4, 4], spacing=[1e-5] * 3)))
+
+
+@pytest.mark.parametrize("margin", [0.0, None])
+def test_a_scan_below_the_material_is_an_error(margin):
+    """Also where there is metal below the Material, that the scan would heat unseen."""
+    material = Material([4, 4, 4], spacing=[1e-5] * 3, origin=[0, 0, 3e-5])
+    # The laser at the lowest points is not below, also if it is off by rounding
+    for height in (3e-5, 3e-5 * (1 - 1e-15)):
+        source = FiniteDifferenceTemperature(
+            line([0, 0, height], [3e-5, 0, height]), 1e-5, 1e-5, margin=margin
+        )
+        temperatures = get_all(source, material)[1].reshape(-1, 4, 4, 4)
+        assert np.all(np.isfinite(temperatures).any(axis=(0, 1, 2)) == [1, 0, 0, 0])
+    below = [line([0, 0, 2.5e-5], [3e-5, 0, 2.5e-5])]
+    for scans in (below, [*below, line([0, 0, 5e-5], [3e-5, 0, 5e-5], start_time=1.0)]):
+        source = FiniteDifferenceTemperature(
+            LaserPath.from_list(scans), 1e-5, 1e-5, margin=margin
+        )
+        with pytest.raises(ValueError, match="below the Material"):
+            next(source.get_temperatures(material))
 
 
 @needs_gpu
@@ -375,7 +390,9 @@ def test_threads_do_not_change_the_heat(latent, monkeypatch):
     monkeypatch.setattr(
         nb, "set_num_threads", lambda number: used.append(number) or set_threads(number)
     )
-    most, heats = nb.get_num_threads(), []
+    # Bodies of earlier tests are small, and could have left Numba on one thread
+    most, heats = nb.config.NUMBA_NUM_THREADS, []
+    set_threads(most)
     for points_per_thread in (10**9, 1):
         monkeypatch.setattr(finite_difference, "_POINTS_PER_THREAD", points_per_thread)
         body = source._make_body(material)

@@ -17,9 +17,11 @@ See ``HotSwap``. What it takes from ``materialite.models`` can be imported from 
 """
 
 from materialite.models import (
+    Beam,
     BeamShape,
     FieldTemperature,
     LaserPath,
+    Metal,
     RosenthalTemperature,
     SolidificationModel,
 )

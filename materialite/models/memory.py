@@ -158,6 +158,22 @@ def forget(material, points):
     return material.create_fields({"memory": memory})
 
 
+def quantities(constitutive_model, num_points):
+    """
+    The quantities in the memory that a load cycle changes, each as its points and its columns:
+    strain, stress, thermal strain, birth strain, and every remembered state variable of the
+    constitutive model, which must be initialized. Rotations and identities don't change.
+    """
+    every_point = np.arange(num_points)
+    found = [(every_point, slice(start, start + 6)) for start in [0] + _ENDS[:3]]
+    for model, points in _get_parts(constitutive_model, num_points):
+        end = _ENDS[-1]
+        for values in _get_values(model, len(points)):
+            start, end = end, end + values.shape[1]
+            found.append((points, slice(start, end)))
+    return found
+
+
 def warn_if_unused(model, material):
     if "memory" in material.get_fields():
         warnings.warn(
@@ -198,10 +214,14 @@ def _get_variables(model, num_points):
     return [v if "p" in v.dims_str else v.repeat(num_points) for v in variables]
 
 
-def _get_state(model, num_points):
+def _get_values(model, num_points):
+    """What a constitutive model remembers, as an array (points, components) for each variable."""
     variables = _get_variables(model, num_points)
-    values = [v.components.reshape(num_points, -1) for v in variables]
-    return np.hstack([np.empty((num_points, 0)), *values])
+    return [v.components.reshape(num_points, -1) for v in variables]
+
+
+def _get_state(model, num_points):
+    return np.hstack([np.empty((num_points, 0)), *_get_values(model, num_points)])
 
 
 def _set_state(model, state):

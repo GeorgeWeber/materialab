@@ -18,6 +18,7 @@ from .front_morphology import FrontMorphology
 from .grain_coarsening_model import GrainCoarseningModel
 from .laser_path import LaserPath
 from .memory import forget
+from .cycle_jump import CycleJump
 from .rosenthal_solidification_model import RosenthalSolidificationModel
 from .taylor_model import TaylorModel
 from .registration import Registration, SolidStrain

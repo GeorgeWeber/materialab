@@ -84,11 +84,16 @@ def text(value, unit=""):
     if isinstance(value, int) and abs(value) < 10_000_000:
         number = plain(value)
     elif value == 0 or 1e-3 <= abs(value) < 1e5:
-        number = f"{value:.4g}" if abs(value) < 1e4 else plain(round(value))
+        number = f"{value:.4g}" if _below_ten_thousand(value) else plain(round(value))
     else:
         number = f"{value:.3g}"
     unit = shown(unit)
     return number + ("" if unit in ("", "%", "°") else " ") + unit
+
+
+def _below_ten_thousand(value):
+    """Whether four digits show the number without an exponent: 9999.7 rounds to 10 000."""
+    return abs(float(f"{value:.4g}")) < 1e4
 
 
 def plain(value):
@@ -105,5 +110,5 @@ def plain(value):
 def short(value):
     """Three or four digits, for the ends of a colour bar and for tables."""
     if value == 0 or 1e-3 <= abs(value) < 1e6:
-        return f"{value:.4g}" if abs(value) < 1e4 else f"{value:.0f}"
+        return f"{value:.4g}" if _below_ten_thousand(value) else f"{value:.0f}"
     return f"{value:.3g}"

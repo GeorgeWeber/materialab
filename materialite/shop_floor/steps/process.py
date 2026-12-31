@@ -266,6 +266,7 @@ register(
 # ------------------------------------------------------------------------------------- laser, heat
 
 HEAT = {"cpu": "materialite.models.convolution_model", "gpu": "materialite.models.convolution_gpu_model"}  # fmt: skip
+DEVICES = (("cpu", "processor"), ("gpu", "graphics card"))
 
 
 def _heat(w, s):
@@ -296,7 +297,7 @@ register(
                 "Calculate on",
                 kind="choice",
                 default="cpu",
-                choices=(("cpu", "processor"), ("gpu", "graphics card")),
+                choices=DEVICES,
                 group="Calculation",
             ),
             Setting(
@@ -329,8 +330,24 @@ PATH = "materialite.models.laser_path:LaserPath.angled_raster_scan"
 IN625 = "Value for Inconel 625 from the Rosenthal notebook."
 
 
-def _rosenthal(w, s):
+def write_layers(w, s, scan, top, angle, turn):
+    """The calls for a `LaserPath` over all layers, the last one at the top of the block. Angles in degrees."""
     LaserPath = w.use("materialite.models", "LaserPath")
+    layers = []
+    for n in range(s.layers):
+        below = (s.layers - 1 - n) * s.thickness
+        later = {"start_time": layers[-1].total_time + s.pause} if layers else {}
+        path = LaserPath.angled_raster_scan(
+            angle=angle + n * turn,
+            z_height=top - below if below else top,
+            **later,
+            **{"**": scan},
+        )
+        layers.append(w.let("path" if s.layers == 1 else f"layer_{n + 1}", path))
+    return layers[0] if s.layers == 1 else w.let("path", LaserPath.from_list(layers))
+
+
+def _rosenthal(w, s):
     # A block that was cropped or moved does not start at 0
     low = w.let("low", w.material.origin)
     high = w.let("high", low + w.material.sizes)
@@ -338,22 +355,7 @@ def _rosenthal(w, s):
     scan.pop("angle")
     scan.update(x_bounds=[low[0], high[0]], y_bounds=[low[1], high[1]], domain_offset=s.hatch / 2)  # fmt: skip
     scan = w.let("scan", scan, "The same for every layer")
-    layers = []
-    for n in range(s.layers):
-        below = (s.layers - 1 - n) * s.thickness
-        more = {"start_time": layers[-1].total_time + s.pause} if layers else {}
-        layers.append(
-            w.let(
-                f"layer_{n + 1}",
-                LaserPath.angled_raster_scan(
-                    angle=s.angle + n * s.turn,
-                    z_height=high[2] - below if below else high[2],
-                    **more,
-                    **{"**": scan},
-                ),
-            )
-        )
-    path = w.let("path", LaserPath.from_list(layers)) if len(layers) > 1 else layers[0]
+    path = write_layers(w, s, scan, high[2], s.angle, s.turn)
     given = s.arguments("model")
     given["time_step_duration"] = s.travel * w.material.spacing[0] / s.speed
     model = w.let("model", w.use("materialite.models", "RosenthalSolidificationModel")(laser_path=path, **given))  # fmt: skip

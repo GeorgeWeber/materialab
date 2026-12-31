@@ -39,7 +39,8 @@ change in the next run. Changing the fields ``strain`` and ``stress`` has no eff
 
 A constitutive model needs one line to be remembered: ``memory = [...]``, with the names of the
 state variables that a time step starts from. ``update_state_variables`` must set all others that
-change, such as old values.
+change, such as old values. A model that keeps its state elsewhere, as ``FlowModel`` does, has the
+methods ``get_memory`` and ``set_memory`` instead.
 """
 
 import warnings
@@ -158,6 +159,22 @@ def forget(material, points):
     return material.create_fields({"memory": memory})
 
 
+def quantities(constitutive_model, num_points):
+    """
+    The quantities in the memory that a load cycle changes, each as its points and its columns:
+    strain, stress, thermal strain, birth strain, and every remembered state variable of the
+    constitutive model, which must be initialized. Rotations and identities don't change.
+    """
+    every_point = np.arange(num_points)
+    found = [(every_point, slice(start, start + 6)) for start in [0] + _ENDS[:3]]
+    for model, points in _get_parts(constitutive_model, num_points):
+        end = _ENDS[-1]
+        for values in _get_values(model, len(points)):
+            start, end = end, end + values.shape[1]
+            found.append((points, slice(start, end)))
+    return found
+
+
 def warn_if_unused(model, material):
     if "memory" in material.get_fields():
         warnings.warn(
@@ -185,7 +202,7 @@ def _get_parts(constitutive_model, num_points):
     models = getattr(constitutive_model, "models", [constitutive_model])
     indices = getattr(constitutive_model, "indices", [np.arange(num_points)])
     for model, points in zip(models, indices):
-        if not hasattr(model, "memory"):
+        if not (hasattr(model, "memory") or hasattr(model, "get_memory")):
             raise ValueError(
                 f"{type(model).__name__} can't be remembered: it has no list 'memory' of state variables."
             )
@@ -198,13 +215,22 @@ def _get_variables(model, num_points):
     return [v if "p" in v.dims_str else v.repeat(num_points) for v in variables]
 
 
-def _get_state(model, num_points):
+def _get_values(model, num_points):
+    """What a constitutive model remembers, as an array (points, components) for each variable."""
+    if hasattr(model, "get_memory"):
+        return model.get_memory()
     variables = _get_variables(model, num_points)
-    values = [v.components.reshape(num_points, -1) for v in variables]
-    return np.hstack([np.empty((num_points, 0)), *values])
+    return [v.components.reshape(num_points, -1) for v in variables]
+
+
+def _get_state(model, num_points):
+    return np.hstack([np.empty((num_points, 0)), *_get_values(model, num_points)])
 
 
 def _set_state(model, state):
+    if hasattr(model, "set_memory"):
+        model.set_memory(state)
+        return
     end = 0
     for name, variable in zip(model.memory, _get_variables(model, len(state))):
         start, end = end, end + variable.components[0].size

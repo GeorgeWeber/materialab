@@ -5,9 +5,9 @@ arrives far below the surface. An option of the heat sources sends part of the h
 column under the laser, so that the melt pool gets deep as well.
 
 It is the `column_share` of a `Beam`, for `FiniteDifferenceTemperature` (Hot Swap) and
-`ThermalMap` (Core Sample), and a setting of the convolution models. It is off unless you set it. This
-page runs one track with and without it, next to a measurement. It needs no GPU and takes well
-under a minute.
+`ThermalMap` (Core Sample), and a setting of the convolution models. It is off unless you
+set it. This page runs one track with and without it. It needs no GPU and takes well under a
+minute.
 
 If you have not installed the package yet, start with
 [Getting started](getting_started.md).
@@ -17,7 +17,7 @@ If you have not installed the package yet, start with
 The keyhole number compares the power of the laser with what the metal can carry away.
 Below 1.4 there is no keyhole, and above 6 there is a full one.
 
-This is one of the tracks that NIST measured on bare plates of alloy 718
+These are the laser settings of one of the NIST tracks on bare plates of alloy 718
 ([AMB2022-03](https://www.nist.gov/system/files/documents/2022/05/26/AMB2022-03%20Measurement%20and%20Challenge%20Descriptions_1.01.pdf)):
 285 W at 0.96 m/s, with a beam 67 um wide.
 
@@ -79,7 +79,7 @@ def melt(absorptivity, column_share):
 
 with warnings.catch_warnings():
     warnings.simplefilter("ignore")  # the first run warns of the missing column
-    pools = {
+    pools = {  # example values: fit your own
         "Without the column": melt(absorptivity=0.4, column_share=0.0),
         "With the column": melt(absorptivity=0.7, column_share=0.6),
     }
@@ -87,13 +87,11 @@ with warnings.catch_warnings():
 for name, pool in pools.items():
     depth, width = 5 * pool.any(axis=0).sum(), 5 * pool.any(axis=1).sum()
     print(f"{name}: {depth} um deep, {width} um wide")
-print("Measured: 140 um deep, 136 um wide")
 ```
 
 ```text
 Without the column: 65 um deep, 125 um wide
 With the column: 145 um deep, 125 um wide
-Measured: 140 um deep, 136 um wide
 ```
 
 ```python
@@ -102,35 +100,31 @@ for ax, (name, pool) in zip(axes, pools.items()):
     ax.imshow(
         pool.T, origin="lower", extent=[-102.5, 102.5, -222.5, 2.5], cmap="Oranges"
     )
-    ax.axhline(-140, color="black", linestyle="--")
     ax.set(title=name, xlabel="across the track (um)")
 axes[0].set_ylabel("height from the surface (um)")
-axes[0].text(-98, -154, "measured depth")
 fig.tight_layout()
 plt.show()
 ```
 
-![The melt pool without and with the column, and the measured depth](images/deep_end.png)
+![The melt pool without and with the column](images/deep_end.png)
 
-This track is one of the seven to which the two numbers, an absorptivity of 0.7 and a share of
-0.6, were fitted. So the picture shows what the option does, and is no test of it.
+The column makes the pool deeper. The absorptivity and the share are example values here.
 
 If the laser makes a keyhole and the column is off, the source warns you. The example hides
 that warning because it leaves the column off on purpose.
 
 ## Use it for your own tracks
 
-- **Fit the absorptivity and the share to melt pools that you measured.** The two numbers here
-  come from bare plates of alloy 718, without latent heat in the model. Another alloy, powder
-  or latent heat needs its own.
+- **Fit both the absorptivity and the share to your own melt pools.** Another alloy, powder in
+  place of a bare plate, or latent heat in the model needs its own numbers.
 - **Use them for keyholes only.** Where the laser makes none, metal absorbs less and the same
   numbers give a pool that is too deep. There is a warning when the keyhole number is below 6.
 - **Read the depth of the column as an effective one.** It is deeper than the melt pool. There
   is no vapor, no melt flow and no pore in the model.
 - **In Core Sample**, raise `layers_above` if the pool is deeper than that many layers.
 
-`help(FiniteDifferenceTemperature)` says how the option was checked against measured tracks,
-and `help(materialite.models.keyhole)` has the law for the depth and where it was measured.
+`help(FiniteDifferenceTemperature)` says more about the option, and
+`help(materialite.models.keyhole)` has the law for the depth and its source.
 
 The convolution models, and Hot Swap's `ConvolutionTemperature`, do not warn about a keyhole
 while the column is off. With it on they need a deep window, and a warning names a `z_range`

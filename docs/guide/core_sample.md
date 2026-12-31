@@ -59,8 +59,11 @@ happened to it before and after. `help(ThermalMap)` lists all the fields.
 
 ```python
 points = part.get_fields()
-metal = points[points["solid"] > 0]
-places = {"block": metal[metal["x"] < 1.0e-3], "wall": metal[metal["x"] > 1.6e-3]}
+printed = points[points["solid"] > 0]
+places = {
+    "block": printed[printed["x"] < 1.0e-3],
+    "wall": printed[printed["x"] > 1.6e-3],
+}
 
 for name, place in places.items():
     cooling = place["last_cooling_rate"].median()

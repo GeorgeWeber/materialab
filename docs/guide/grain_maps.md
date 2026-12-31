@@ -2,8 +2,8 @@
 
 [Core Sample](core_sample.md) shows where a part freezes differently. This page goes on to the
 grains: it simulates them in a few small boxes, and learns from the boxes how wide, how long
-and how textured the grains are at every other point. It needs no GPU. The code runs in about
-a minute on a laptop with four cores, because it loads the one slow step from a file.
+and how textured the grains are at every other point. It needs no GPU. The code runs in a
+minute or two on a laptop with four cores, because it loads the one slow step from a file.
 
 If you have not installed the package yet, start with
 [Getting started](getting_started.md).

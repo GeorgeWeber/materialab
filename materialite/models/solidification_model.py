@@ -36,6 +36,7 @@ from typing import NamedTuple
 
 import numpy as np
 from materialite.luck import reroll
+from materialite.material import Material
 from materialite.models.memory import forget
 from materialite.models.model import Model
 from materialite.tensor import Orientation
@@ -421,20 +422,21 @@ class SolidificationModel(Model):
         self.sharing_distance = sharing_distance
 
     def run(self, material):
+        read = _ReadOnce(material)
         labels = [self.grain_label, self.orientation_label]
-        self.verify_material(material, labels + ["liquidus_time", "cooling_rate"])
-        liquidus_time = _last_event(material.extract("liquidus_time"))
-        cooling_rate = _last_event(material.extract("cooling_rate"))
+        self.verify_material(read, labels + ["liquidus_time", "cooling_rate"])
+        liquidus_time = _last_event(read.extract("liquidus_time"))
+        cooling_rate = _last_event(read.extract("cooling_rate"))
         melted = np.isfinite(liquidus_time) & np.isfinite(cooling_rate)
         has_orientations_of_grains = self._has_orientations_of_grains(material)
-        self._warn_of_unknown_conditions(material)
+        self._warn_of_unknown_conditions(read)
         self._warn_of_coarse_grid(material, melted, liquidus_time, cooling_rate)
         self._warn_of_long_sharing_distance(material)
-        grains = np.array(material.extract(self.grain_label))
-        rotations = material.extract(self.orientation_label).rotation_matrix
-        has_solid = "solid" in material.get_fields()
-        absent = self.get_solid(material) == 0 if has_solid else None
-        luck = self._get_luck(material)
+        grains = np.array(read.extract(self.grain_label))
+        rotations = read.extract(self.orientation_label).rotation_matrix
+        has_solid = "solid" in read.get_fields()
+        absent = self.get_solid(read) == 0 if has_solid else None
+        luck = self._get_luck(read)
         sites, site_undercoolings, site_rotations = self._get_sites(
             luck, melted, np.prod(material.spacing)
         )
@@ -486,7 +488,7 @@ class SolidificationModel(Model):
         }
         if has_solid:
             # What a grain captured is metal now, whatever it was before it melted
-            solid = np.array(material.extract("solid"))
+            solid = np.array(read.extract("solid"))
             now_metal = melted & ~still_liquid & (solid == 0)
             if np.any(now_metal):
                 if "solid" not in material.fields.columns:
@@ -497,7 +499,7 @@ class SolidificationModel(Model):
                     )
                 solid[now_metal] = 1
                 fields["solid"] = solid
-        if "luck" in material.get_fields() and self.site_density > 0:
+        if "luck" in read.get_fields() and self.site_density > 0:
             # The next step must not get the same random numbers
             fields["luck"] = reroll(luck, 0)
         if self.grain_label in material._regional_fields and len(nucleated) > 0:
@@ -509,7 +511,9 @@ class SolidificationModel(Model):
             material = material.update_regional_field(self.grain_label, rows)
         if not has_orientations_of_grains:
             fields[self.orientation_label] = Orientation(rotations[source], "p")
-        return forget(material, melted).create_fields(fields)
+        if "memory" in read.get_fields():
+            material = forget(material, melted)
+        return material.create_fields(fields)
 
     def _get_new_grain_numbers(self, material, grains, num_new):
         """Numbers for new grains, after the largest of the points and of the table."""
@@ -642,6 +646,34 @@ class SolidificationModel(Model):
                 f"the longest side of the Material, {longest:.3g} m, so all grains "
                 "count as level. It is a length in m: 1 micrometre is 1.0e-6."
             )
+
+
+class _ReadOnce:
+    """
+    A Material to read from, whose table of all fields is put together only once.
+
+    ``Material.get_fields`` and ``extract`` join the tables of the regions to that of the
+    points in each call, which takes longer than the growth itself in a small melt.
+    """
+
+    def __init__(self, material):
+        self._material = material
+        self._table = None
+
+    def __getattr__(self, name):
+        return getattr(self._material, name)
+
+    def get_fields(self):
+        if self._table is None:
+            self._table = self._material.get_fields()
+        return self._table
+
+    def extract(self, labels):
+        if isinstance(labels, str):
+            column = self.get_fields()[labels]
+            if column.dtype in (np.float64, np.int64):
+                return column.to_numpy(copy=True)
+        return Material.extract(self, labels)
 
 
 def _check_sharing_distance(distance):

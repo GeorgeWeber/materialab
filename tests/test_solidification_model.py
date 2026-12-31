@@ -1764,6 +1764,52 @@ def test_infinite_speed_that_only_trial_steps_ask_for_changes_nothing(
         assert_array_equal(found, wanted)
 
 
+def test_reading_once_gives_what_the_material_gives():
+    material, _ = melted_bar()
+    n = material.num_points
+    material = material.create_fields(
+        {
+            "whole": np.arange(n),
+            "small": np.arange(n, dtype=np.int32),
+            "single": np.linspace(0, 1, n, dtype=np.float32),
+            "yes": np.arange(n) % 2 == 0,
+            "name": np.array(["a", "b"])[np.arange(n) % 2],
+        }
+    )
+    grains = np.unique(np.asarray(material.extract("grain")))
+    material = material.create_regional_fields(
+        "grain", {"grain": grains, "size": grains * 0.5}
+    )
+    read = solidification_model._ReadOnce(material)
+    for label in material.get_fields().columns:
+        found, expected = read.extract(label), material.extract(label)
+        assert type(found) is type(expected)
+        found, expected = [
+            np.asarray(getattr(each, "components", each)) if label != "orientation"
+            else each.rotation_matrix
+            for each in (found, expected)
+        ]  # fmt: skip
+        assert found.dtype == expected.dtype
+        assert_array_equal(found, expected)
+    assert_array_equal(read.extract(["x", "size"]), material.extract(["x", "size"]))
+    # What a model writes into a field that it read stays its own
+    read.extract("whole")[:] = -1
+    assert_array_equal(read.extract("whole"), np.arange(n))
+    assert_array_equal(material.extract("whole"), np.arange(n))
+
+
+def test_a_run_joins_the_tables_of_the_material_once(monkeypatch):
+    material, _ = melted_bar()
+    calls, join = [], Material.get_fields
+    monkeypatch.setattr(
+        Material, "get_fields", lambda self: calls.append(1) or join(self)
+    )
+    SolidificationModel(tip_speed, site_density=1e13, nucleation_undercooling=30.0)(
+        material
+    )
+    assert len(calls) == 1
+
+
 def test_pairs_of_a_law_are_compared_with_their_neighbors_in_any_order():
     law = solidification_model._LawSoFar()
     for undercooling, speed in [(50, 5.0), (90, 9.0), (70, 7.0), (70, 7.0), (60, 6.0)]:

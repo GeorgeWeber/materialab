@@ -43,13 +43,18 @@ class PottsCoarsening(Rule):
         use 0.21 for the mean intercept and 0.44 for the diameter of a sphere of the
         mean grain volume. The 0.27695 of the In718 sheet is meant for the cube root of
         the mean grain volume.
+    in_groups : bool, default True
+        Whether long steps, such as the hold of a heat treatment, run on the parallel
+        loop of ``GrainCoarseningModel``. False lets all steps pick single points, which
+        is much slower for holds, and gives the grains of versions without this setting.
 
     Notes
     -----
     A step in which a point at the liquidus would try once or more, as in the hold of a
     heat treatment, runs on the loop that ``GrainCoarseningModel`` uses with
-    ``in_groups``. Shorter steps, as those of laser tracks, pick single points, which is
-    faster for few tries. The rule is the same, and grains grow at the same rate.
+    ``in_groups``. Shorter steps, as those of laser tracks, pick single points whatever
+    ``in_groups`` says, which is faster for few tries. The rule is the same, and grains
+    grow at the same rate, but a seed gives other grains in long steps.
 
     References
     ----------
@@ -59,10 +64,11 @@ class PottsCoarsening(Rule):
     # At most this share of the points tries at once, so that tries follow each other
     _SHARE = 0.25
 
-    def __init__(self, Q, K_0, K_MC):
+    def __init__(self, Q, K_0, K_MC, in_groups=True):
         self.Q = float(Q)
         self.K_0 = float(K_0)
         self.K_MC = float(K_MC)
+        self.in_groups = in_groups
 
     def get_rate(self, temperature, spacing):
         """Tries per second of a point."""
@@ -75,7 +81,7 @@ class PottsCoarsening(Rule):
         # Points are picked at the highest rate there is, at the liquidus, and colder
         # ones then let most of their turns pass
         most = self.get_rate(liquidus, state.spacing) * step.duration * num_points
-        if most >= num_points:
+        if self.in_groups and most >= num_points:
             self._advance_all(state, step)
             return
         num_picks = int(state.rng.poisson(most))

@@ -12,7 +12,7 @@
 import numpy as np
 import pytest
 from cupy_stand_in import load_gpu_model
-from materialite.hot_swap import driver, neighbors, rodgers
+from materialite.hot_swap import driver, neighbors, potts, rodgers
 from materialite.hot_swap import (
     ConvolutionTemperature,
     DirectionalTemperature,
@@ -362,15 +362,37 @@ def test_each_pick_is_one_turn_and_no_point_has_two_at_once(monkeypatch):
     monkeypatch.setattr(neighbors, "_take_turns", watch)
     # So close to the liquidus no point lets its turn pass
     temperature = LIQUIDUS - 1e-9
-    rule = Watched(Q=2e5, K_0=1e-3, K_MC=0.3)
-    # Steps of less than one try per point, which go point by point
-    times = 0.75 * np.arange(5) / rule.get_rate(LIQUIDUS, SPACING)
-    source = recorded(times, *[temperature] * 5)
+    rule = Watched(Q=2e5, K_0=1e-3, K_MC=0.3, in_groups=False)
+    source = recorded(
+        [0, 3 / rule.get_rate(LIQUIDUS, SPACING)], temperature, temperature
+    )
     HotSwap(source, LIQUIDUS, coarsening=rule)(grains([8, 8, 8], 60))
     assert len(turns) > len(picked)
     np.testing.assert_array_equal(
         np.sort(np.concatenate(turns)), np.sort(np.concatenate(picked))
     )
+
+
+def test_long_steps_can_give_the_grains_that_they_gave_before(monkeypatch):
+    """The numbers are from the version that had no in_groups."""
+    material = Material(dimensions=[10, 10, 10], spacing=[5e-6] * 3)
+    material = material.create_fields({"grain": np.arange(1000)})
+    source = recorded([0, 5.0], 1400.0, 1400.0)
+
+    def run(**more):
+        rule = PottsCoarsening(Q=285e3, K_0=0.2994, K_MC=0.27695, **more)
+        new = HotSwap(source, 1609.0, coarsening=rule, seed=3)(material)
+        return new.extract("grain")
+
+    in_groups = run()
+    np.testing.assert_array_equal(in_groups, run(in_groups=True))
+    monkeypatch.setattr(potts, "coarsen_in_groups", None)
+    one_by_one = run(in_groups=False)
+    assert np.any(one_by_one != in_groups)
+    assert len(np.unique(one_by_one)) == 100
+    assert np.sum(one_by_one * np.arange(1000)) == 328385031
+    first = [112, 112, 12, 112, 305, 17, 17, 17, 119, 119, 112, 112]
+    np.testing.assert_array_equal(one_by_one[:12], first)
 
 
 def test_a_long_step_coarsens_as_much_as_many_short_ones():

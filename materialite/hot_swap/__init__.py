@@ -13,8 +13,16 @@
 Hot Swap: simulate laser melting from parts that can be exchanged one by one.
 
 Pick a temperature, a solidification rule and a coarsening rule, in any combination.
-See ``HotSwap``.
+See ``HotSwap``. What it takes from ``materialite.models`` can be imported from here too.
 """
+
+from materialite.models import (
+    BeamShape,
+    FieldTemperature,
+    LaserPath,
+    RosenthalTemperature,
+    SolidificationModel,
+)
 
 from .automaton import AutomatonSolidification
 from .driver import HotSwap, Rule, State, Step

@@ -50,17 +50,21 @@ class CycleJump(Model):
     Parameters
     ----------
     model : SmallStrainFFT
-        A simulation of one load cycle, which is repeated.
+        A simulation of one load cycle. It is repeated as it is: in every cycle, its load
+        schedule runs from start_time to end_time.
     num_cycles : int
         The number of cycles.
     tolerance : float, default 0.01
-        The error accepted in one jump: the largest difference at any point between the jumped
-        state and the solved one, relative to the largest value of that quantity. The jumps choose
-        their lengths to keep their estimated errors below it. Errors of successive jumps can add
-        up.
+        The estimated error accepted in one jump: the largest difference at any point between
+        the jumped state and the solved one, relative to the largest value that the quantity has
+        (not to how much it has changed). It is an estimate, not a bound, and the errors of
+        successive jumps can add up.
     record : callable, optional
         Takes the Material after a solved cycle and returns a dict of numbers, which become
         columns of the history.
+    max_jump : int, optional
+        The longest jump, at least 5 cycles. A change that starts and ends within one jump is
+        never seen, so give one where something short-lived can happen.
 
     Examples
     --------
@@ -79,11 +83,14 @@ class CycleJump(Model):
     its memory, from which it can be loaded further. To see inside a cycle, run one more with
     ``output_times``.
 
-    A jump cannot see what happens between its ends. Where the response changes abruptly, such as
-    at the onset of softening or damage, the estimate is only checked after the landing.
+    A jump only sees its two ends. Where the response changes for good, such as at the onset of
+    softening or damage, the cycles after the landing disagree with the prediction and the jump
+    is shortened, but a change that is over before the landing goes unnoticed. Jumps are also
+    rejected where one solved cycle differs from the next because of the numerics, such as time
+    steps too coarse for the model, and then little is gained.
     """
 
-    def __init__(self, model, num_cycles, tolerance=0.01, record=None):
+    def __init__(self, model, num_cycles, tolerance=0.01, record=None, max_jump=None):
         if not hasattr(model, "_constitutive_model"):
             raise ValueError(
                 "CycleJump takes a SmallStrainFFT that simulates one cycle."
@@ -92,10 +99,13 @@ class CycleJump(Model):
             raise ValueError("num_cycles must be a positive whole number.")
         if not tolerance > 0:
             raise ValueError("tolerance must be positive.")
+        if max_jump is not None and max_jump < _WINDOW:
+            raise ValueError(f"max_jump must be at least {_WINDOW}.")
         self.model = model
         self.num_cycles = int(num_cycles)
         self.tolerance = tolerance
         self.record = record
+        self.max_jump = max_jump
         self._logger = logging.getLogger("CycleJump")
 
     def run(self, material, **kwargs):
@@ -116,8 +126,8 @@ class CycleJump(Model):
             After ``num_cycles`` cycles. ``state["cycle_history"]`` is a DataFrame with a row for
             each solved cycle that was kept: its number ("cycle"), how many cycles were jumped
             just before it ("jump"), the estimated error of that jump ("error_estimate"), and
-            what ``record`` returned. ``state["num_solved_cycles"]`` also counts the cycles of
-            jumps that were rejected.
+            what ``record`` returned. ``state["num_solved_cycles"]`` counts every cycle that was
+            solved: those, the cycles of rejected jumps, and one to look inside the first cycle.
         """
         for name in ("remember", "output_times", "postprocessor"):
             if name in kwargs:
@@ -130,6 +140,8 @@ class CycleJump(Model):
         states = [cycle.first()]  # at the ends of the last solved cycles
         n = 1  # cycles simulated, solved or jumped
         jump = _WINDOW
+        wait = _WINDOW  # cycles solved after the shortest jump fails, doubled each time
+        longest = np.inf if self.max_jump is None else int(self.max_jump)
         history = [self._row(n, cycle.last)]
 
         def solve(num_cycles):
@@ -141,7 +153,7 @@ class CycleJump(Model):
 
         solve(_FIRST - 1)
         while True:
-            size = min(jump, self.num_cycles - n - _SETTLE - _WINDOW)
+            size = min(jump, longest, self.num_cycles - n - _SETTLE - _WINDOW)
             if size < _WINDOW:
                 break
             modes = _Modes(np.array(states[-_WINDOW - 1 :]), cycle.groups)
@@ -154,8 +166,9 @@ class CycleJump(Model):
                 predicted = modes.ahead(size + _SETTLE + _WINDOW)[1]
                 measured = states[-1] - states[-2]
                 estimate = 0.5 * size * cycle.error(measured - predicted, states)
-            except ValueError:  # the solver finds no solution where the jump landed
+            except _SolveFailed:  # no solution where the jump landed
                 estimate = np.inf
+            estimate = estimate if np.isfinite(estimate) else np.inf
             growth = 0.8 * (self.tolerance / max(estimate, 1.0e-30)) ** (1 / 3)
             growth = np.clip(growth, 0.3, 3.0)
             if estimate <= self.tolerance:
@@ -165,6 +178,7 @@ class CycleJump(Model):
                     f"{cycle.num_solved} cycles solved"
                 )
                 jump = max(_WINDOW, int(size * growth))
+                wait = _WINDOW
             else:
                 states, n, cycle.last = saved
                 del history[landing:]
@@ -172,7 +186,8 @@ class CycleJump(Model):
                     f"cycle {n}: rejected a jump of {size}, estimated error {estimate:.1e}"
                 )
                 if size <= _WINDOW:  # even the shortest jump is too long here
-                    solve(_WINDOW)
+                    solve(wait)
+                    wait *= 2  # so that jumping costs little where it doesn't work
                 jump = max(_WINDOW, int(size * min(growth, 0.6)))
         solve(self.num_cycles - n)
 
@@ -186,6 +201,10 @@ class CycleJump(Model):
         if self.record is not None:
             row.update(self.record(material))
         return row
+
+
+class _SolveFailed(ValueError):
+    """A cycle that could not be solved"""
 
 
 class _Cycles:
@@ -215,7 +234,7 @@ class _Cycles:
         self.groups = [
             (points, slice(*np.searchsorted(self.columns, [c.start, c.stop])))
             for points, c in found
-            if c.stop > c.start
+            if c.stop > c.start and len(points)
         ]
         self.floors = [0.0] * len(self.groups)
         if self.num_cycles >= _SHORTEST_JUMPABLE:
@@ -227,15 +246,18 @@ class _Cycles:
             for i, label in enumerate(["strain", "stress"]):
                 self.floors[i] = np.abs(inside.extract(label).components).max()
         self.last = result
+        # NaN fills the columns that a phase with fewer state variables doesn't use
+        self.padding = np.isnan(self.memory[:, self.columns])
         return self._state(result)
 
     def __call__(self, state):
         memory = self.memory.copy()
-        memory[:, self.columns] = np.where(
-            np.isnan(memory[:, self.columns]), np.nan, state
-        )
+        memory[:, self.columns] = np.where(self.padding, np.nan, state)
         start = self.material.create_fields({"memory": Scalar(memory, "ps")})
-        self.last = self._run(start)
+        try:
+            self.last = self._run(start)
+        except ValueError as error:
+            raise _SolveFailed(*error.args) from error
         return self._state(self.last)
 
     def error(self, difference, states):
@@ -246,7 +268,7 @@ class _Cycles:
             scale = max(floor, *(np.abs(s[points, columns]).max() for s in recent))
             if scale > 0:
                 errors.append(np.abs(difference[points, columns]).max() / scale)
-        return max(errors)
+        return np.max(errors)
 
     def _run(self, material, **look):
         self.num_solved += 1
@@ -254,8 +276,10 @@ class _Cycles:
 
     def _state(self, material):
         memory = material.extract("memory").components
-        # NaN fills the columns that a phase with fewer state variables doesn't use
-        return np.nan_to_num(memory[:, self.columns])
+        state = np.where(self.padding, 0.0, memory[:, self.columns])
+        if not np.isfinite(state).all():
+            raise _SolveFailed("A cycle ended in values that are not finite.")
+        return state
 
 
 class _Modes:

@@ -88,12 +88,25 @@ class LinearCycle:
 
     start_time, end_time = 0.0, 1.0
 
-    def __init__(self, num_points, largest_step=np.inf):
+    def __init__(
+        self,
+        num_points,
+        largest_step=np.inf,
+        faster_after=np.inf,
+        noise=0.0,
+        nan_after=np.inf,
+    ):
         rng = np.random.default_rng(0)
         self.limits = rng.uniform(50.0, 100.0, (2, num_points))
         self.slip_per_cycle = rng.uniform(1.0e-3, 2.0e-3, num_points)
         self.rates = np.array([0.05, 0.002])[:, None]
         self.largest_step = largest_step
+        self.faster_after = (
+            faster_after  # cycle from which hardening is five times faster
+        )
+        self.noise = noise  # random change of the slip in each cycle
+        self.nan_after = nan_after
+        self.rng = rng
         self.last_slip = None
         self._constitutive_model = _Relaxation(num_points)
         self._constitutive_model.initialize(None)
@@ -113,9 +126,13 @@ class LinearCycle:
         if self.last_slip is not None:
             if np.abs(memory[:, self.slip] - self.last_slip).max() > self.largest_step:
                 raise ValueError("min time increment reached")
+        cycles = memory[:, self.slip] / self.slip_per_cycle
+        rates = self.rates * np.where(cycles > self.faster_after - 0.5, 5.0, 1.0)
         hardenings = memory[:, self.hardenings]
-        memory[:, self.hardenings] += (self.rates * (self.limits - hardenings.T)).T
+        memory[:, self.hardenings] += (rates * (self.limits - hardenings.T)).T
+        memory[:, self.hardenings][cycles > self.nan_after] = np.nan
         memory[:, self.slip] += self.slip_per_cycle
+        memory[:, self.slip] += self.noise * self.rng.standard_normal(num_points)
         self.last_slip = memory[:, self.slip]
         zero = Order2SymmetricTensor.zero().repeat(num_points)
         return material.create_fields(
@@ -159,6 +176,65 @@ def test_a_jump_that_has_no_solution_is_shortened():
     state = result.extract("memory").components[:, -3:]
     assert_allclose(state, model.after(2000), rtol=1.0e-4)
     assert result.state["cycle_history"].jump.max() <= 200
+
+
+def test_a_jump_across_a_change_of_behaviour_is_rejected():
+    material = oriented_points()
+    model = LinearCycle(material.num_points, faster_after=500)
+
+    result = material.run(CycleJump(model, num_cycles=2000, tolerance=0.01))
+
+    solved = np.zeros_like(model.limits)
+    for n in range(2000):
+        solved += model.rates * (5.0 if n >= 500 else 1.0) * (model.limits - solved)
+    state = result.extract("memory").components[:, -3:-1]
+    assert_allclose(state, solved.T, rtol=0.01)
+    history = result.state["cycle_history"]
+    assert result.state["num_solved_cycles"] > len(history) + 1  # some were rejected
+    assert history.jump.sum() > 1500
+
+
+def test_jumping_costs_little_where_it_does_not_work():
+    material = oriented_points()
+    model = LinearCycle(material.num_points, noise=1.0e-4)
+
+    result = material.run(CycleJump(model, num_cycles=1000, tolerance=1.0e-6))
+
+    assert result.state["num_solved_cycles"] < 1100
+
+
+def test_max_jump():
+    material = oriented_points()
+
+    result = material.run(
+        CycleJump(LinearCycle(material.num_points), num_cycles=1000, max_jump=50)
+    )
+
+    assert result.state["cycle_history"].jump.max() == 50
+
+
+def test_values_that_are_not_finite_are_not_hidden():
+    material = oriented_points()
+    model = LinearCycle(material.num_points, nan_after=100)
+
+    with pytest.raises(ValueError, match="not finite"):
+        material.run(CycleJump(model, num_cycles=1000))
+
+
+def test_an_error_in_record_is_not_taken_for_a_failed_jump():
+    material = oriented_points()
+    model = LinearCycle(material.num_points)
+    calls = []
+
+    def record(material):
+        calls.append(1)
+        if len(calls) == 10:
+            raise ValueError("a mistake in record")
+        return {}
+
+    with pytest.raises(ValueError, match="a mistake in record"):
+        material.run(CycleJump(model, num_cycles=1000, record=record))
+    assert len(calls) == 10
 
 
 def test_crystal_plasticity_agrees_with_solving_every_cycle():
@@ -268,6 +344,11 @@ def test_options_that_cycle_jump_sets_itself(name):
 def test_number_of_cycles(num_cycles):
     with pytest.raises(ValueError, match="num_cycles"):
         CycleJump(one_cycle(viscoplastic()), num_cycles=num_cycles)
+
+
+def test_shortest_max_jump():
+    with pytest.raises(ValueError, match="max_jump"):
+        CycleJump(one_cycle(viscoplastic()), num_cycles=10, max_jump=2)
 
 
 def test_takes_a_simulation_of_one_cycle():

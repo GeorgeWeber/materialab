@@ -1,0 +1,177 @@
+"""Coarsening of many points at a time, against the model that picks them one by one."""
+
+import numpy as np
+import pytest
+from materialite.models import GrainCoarseningModel, potts_groups
+from materialite.models.potts_groups import coarsen_in_groups
+from numpy.testing import assert_allclose, assert_array_equal
+
+from materialite import Material
+
+try:
+    import cupy
+
+    has_gpu = cupy.is_available()
+except Exception:
+    has_gpu = False
+needs_gpu = pytest.mark.skipif(not has_gpu, reason="needs CuPy and a GPU")
+
+
+def one_grain_per_point(*shape):
+    return np.arange(np.prod(shape)).reshape(shape)
+
+
+def coarsen_one_by_one(grains, sweeps, seed, kbTs=0.0, **fields):
+    fields = {name: np.ravel(values) for name, values in fields.items()}
+    material = Material(grains.shape).create_fields({"grain": grains.ravel(), **fields})
+    attempts = int(sweeps * grains.size)
+    model = GrainCoarseningModel(
+        num_flip_attempts=attempts, seed=seed, kbTs=kbTs, record_frequency=0
+    )
+    return model(material).extract("grain").reshape(grains.shape)
+
+
+def count_grains(grains):
+    return np.unique(grains).size
+
+
+@pytest.mark.parametrize("shape", [(9, 10, 11), (12, 13, 1), (2, 3, 5), (1, 1, 1)])
+def test_points_of_a_group_do_not_touch(shape):
+    group_of = np.full(shape, -1)
+    groups, _ = potts_groups._draw_groups(shape, 200, np.random.default_rng(0))
+    for number, (x, y, z) in enumerate(np.unique(groups, axis=0)):
+        apart = potts_groups._APART
+        group_of[x::apart, y::apart, z::apart] = number
+    assert group_of.min() == 0  # each point is in a group
+
+    for step in np.ndindex(3, 3, 3):
+        step = np.array(step) - 1
+        if not step.any():
+            continue
+        ahead = tuple(slice(max(s, 0), n + min(s, 0)) for s, n in zip(step, shape))
+        behind = tuple(slice(max(-s, 0), n + min(-s, 0)) for s, n in zip(step, shape))
+        assert not np.any(group_of[ahead] == group_of[behind])
+
+
+def test_grains_grow_as_fast_as_with_points_picked_one_by_one_in_2d():
+    # The mean area of a grain grows by 0.58 points per sweep in long runs of the
+    # model (see test_grain_growth_law.py). If each point had one try per sweep, as in
+    # a plain loop over the groups, it would grow by 0.87
+    times, mean_area = [40, 80, 160, 320], []
+    grains, now = one_grain_per_point(600, 600, 1), 0
+    for time in times:
+        grains = coarsen_in_groups(grains, time - now, seed=time)
+        now = time
+        mean_area.append(grains.size / count_grains(grains))
+    assert_allclose(np.polyfit(times, mean_area, 1)[0], 0.57, atol=0.05)
+
+
+@pytest.mark.parametrize("kbTs", [0.0, 0.8])
+def test_as_many_grains_are_left_as_with_points_picked_one_by_one_in_3d(kbTs):
+    start = one_grain_per_point(36, 36, 36)
+    ours, theirs = [
+        np.mean([count_grains(coarsen(start, 40, seed=i, kbTs=kbTs)) for i in range(6)])
+        for coarsen in (coarsen_in_groups, coarsen_one_by_one)
+    ]
+    # One try per point and sweep would leave 20 % fewer
+    assert_allclose(ours, theirs, rtol=0.08)
+
+
+def test_mobility_and_empty_points_act_as_in_the_model():
+    start = one_grain_per_point(40, 40, 40)
+    mobility = np.ones(start.shape) * np.linspace(1, 0, 40)[:, None, None]
+    solid = np.random.default_rng(0).random(start.shape) > 0.15
+    ours = coarsen_in_groups(start, 60, seed=1, mobility=mobility, solid=solid)
+    theirs = coarsen_one_by_one(
+        start, 60, seed=1, mobility=mobility, solid=solid.astype(float)
+    )
+
+    assert_array_equal(ours[~solid], start[~solid])
+    assert_array_equal(ours[-1], start[-1])  # no mobility
+    for part in (slice(0, 10), slice(10, 20), slice(20, 30), slice(30, 40)):
+        counts = [count_grains(g[part][solid[part]]) for g in (ours, theirs)]
+        assert_allclose(*counts, rtol=0.1)
+
+
+def test_no_grain_crosses_a_wall_of_empty_points():
+    grains = np.ones((20, 10, 10), dtype=int)
+    grains[11:] = 2
+    solid = np.ones(grains.shape, dtype=bool)
+    solid[10] = False
+    assert_array_equal(coarsen_in_groups(grains, 50, seed=0, solid=solid), grains)
+
+
+def test_without_kbTs_no_group_adds_boundary():
+    def count_unlike_pairs(grains):
+        padded = np.pad(grains, 1, constant_values=-1)
+        unlike = 0
+        for step in np.ndindex(3, 3, 3):
+            other = np.roll(padded, np.array(step) - 1, axis=(0, 1, 2))
+            unlike += np.sum((padded != other) & (padded >= 0) & (other >= 0))
+        return unlike
+
+    grains = one_grain_per_point(12, 12, 12)
+    before = count_unlike_pairs(grains)
+    for seed in range(200):
+        grains = coarsen_in_groups(grains, 1 / 64, seed=seed)  # one group
+        after = count_unlike_pairs(grains)
+        assert after <= before
+        before = after
+
+
+@pytest.mark.parametrize("sweeps", [0.004, 0.02])
+def test_less_than_one_group_or_a_few_make_the_right_number_of_tries(sweeps):
+    # Every try changes a point as long as each point is a grain of its own
+    start = one_grain_per_point(60, 60, 60)
+    changed = np.mean(
+        [coarsen_in_groups(start, sweeps, seed=i) != start for i in range(5)]
+    )
+    assert_allclose(changed, sweeps, rtol=0.1)
+
+
+def test_seed_and_input():
+    start = one_grain_per_point(10, 11, 12).astype(np.int16)
+    copy = start.copy()
+    first = coarsen_in_groups(start, 5.3, seed=7)
+    assert first.dtype == np.int16
+    assert_array_equal(start, copy)
+    assert_array_equal(first, coarsen_in_groups(start, 5.3, seed=7))
+    assert np.any(first != coarsen_in_groups(start, 5.3, seed=8))
+    assert_array_equal(coarsen_in_groups(start, 0, seed=7), start)
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ({"grains": np.ones((3, 3), dtype=int)}, "shape"),
+        ({"grains": np.ones((3, 3, 3))}, "integers"),
+        ({"grains": -np.ones((3, 3, 3), dtype=int)}, "numbers of the grains"),
+        ({"sweeps": -1}, "sweeps"),
+        ({"sweeps": np.inf}, "sweeps"),
+        ({"kbTs": -1}, "kbTs"),
+        ({"mobility": np.full((3, 3, 3), 1.5)}, "from 0 to 1"),
+        ({"mobility": np.full((3, 3, 3), np.nan)}, "from 0 to 1"),
+        ({"mobility": np.ones(27)}, "mobility has the shape"),
+        ({"solid": np.ones((3, 3, 1))}, "solid has the shape"),
+    ],
+)
+def test_wrong_input_is_refused(change, message):
+    values = {"grains": np.ones((3, 3, 3), dtype=int), "sweeps": 1} | change
+    with pytest.raises(ValueError, match=message):
+        coarsen_in_groups(**values)
+
+
+@needs_gpu
+@pytest.mark.parametrize("shape", [(21, 22, 23), (40, 1, 31), (3, 2, 50)])
+@pytest.mark.parametrize("all_fields", [False, True])
+def test_gpu_gives_the_same_grains(shape, all_fields):
+    rng = np.random.default_rng(5)
+    fields = {}
+    if all_fields:
+        solid = rng.random(shape) > 0.2
+        fields = {"mobility": rng.random(shape), "solid": solid, "kbTs": 1.5}
+    start = one_grain_per_point(*shape)
+    on_cpu = coarsen_in_groups(start, 30.7, seed=2, **fields)
+    on_gpu = coarsen_in_groups(start, 30.7, seed=2, use_gpu=True, **fields)
+    assert np.any(on_cpu != start)
+    assert_array_equal(on_gpu, on_cpu)

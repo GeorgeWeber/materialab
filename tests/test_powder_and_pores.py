@@ -11,6 +11,7 @@
 
 import numpy as np
 import pytest
+from gpu_check import needs_gpu
 from materialite.hot_swap import (
     HotSwap,
     KeyholePores,
@@ -23,13 +24,6 @@ from materialite.hot_swap import (
 )
 
 from materialite import Material, Orientation
-
-try:
-    import cupy
-
-    has_gpu = cupy.is_available()
-except Exception:  # CuPy is not there, or finds no driver
-    has_gpu = False
 
 LAYER, UNMELTED, PORE, BASE, MELTED = MaterialState
 LIQUIDUS = 1609.0
@@ -461,7 +455,7 @@ def test_keyhole_pores_need_powder_that_melts_and_the_same_liquidus():
         make_pores(initial_temperature=2000.0)
 
 
-@pytest.mark.skipif(not has_gpu, reason="needs CuPy and a GPU")
+@needs_gpu
 def test_the_gpu_leaves_the_pores_of_the_cpu(monkeypatch):
     pores = make_pores([BALL], monkeypatch)
     on_cpu, on_gpu = (melt_pools(pores, POOL + SECOND, name) for name in ("cpu", "gpu"))

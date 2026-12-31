@@ -34,7 +34,8 @@ def run_page():
 # The warnings are part of what the pages explain.
 @pytest.mark.filterwarnings("ignore::UserWarning")
 @pytest.mark.parametrize("page", PAGES)
-def test_page_prints_what_it_says(run_page, page):
+def test_page_prints_what_it_says(run_page, page, monkeypatch):
+    monkeypatch.chdir(GUIDE.parents[1])  # the pages name files from there
     printed, expected = run_page(page)
 
     assert printed == expected

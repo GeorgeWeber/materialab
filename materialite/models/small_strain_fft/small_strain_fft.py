@@ -22,12 +22,31 @@ import numpy as np
 
 from scipy.sparse.linalg import LinearOperator
 from materialite.models import Model
+from materialite.models.small_strain_fft.green_jacobi import GreenJacobiSolver
 from materialite.models.small_strain_fft.minres import minres
 from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor
 from scipy.fft import fftfreq, rfftfreq, rfftn, irfftn
 
 
 class SmallStrainFFT(Model):
+    """Small strain solver on the voxel grid of a Material.
+
+    A constitutive model may have fields of its own on the grid, such as the damage of
+    Cracking, which are solved together with the stress. It does so with two methods:
+
+    set_material(material)
+        Called before initialize, to take the grid and any fields of the Material.
+    update_fields(time_increment)
+        Called after the stresses are computed. Returns (stress, tangent, unsettled,
+        growth): the stress and tangent with the updated fields, how far the fields still
+        are from settled, and how much they changed in this load step, both as multiples
+        of what is accepted. The step is redone shorter if growth is above 1.
+
+    solve_field solves the usual equation of such a field. A model may also have an
+    attribute softened, True while its stiffness varies strongly and smoothly; the
+    "staggered" scheme then uses a second linear solver that is faster there.
+    """
+
     def __init__(
         self,
         load_schedule,
@@ -89,6 +108,23 @@ class SmallStrainFFT(Model):
             next_output_time = np.inf
         new_state = defaultdict(list)
 
+        model = self._constitutive_model
+        if hasattr(model, "set_material"):
+            model.set_material(material)
+        has_fields = hasattr(model, "update_fields")
+        if has_fields:
+            # A load step is not shortened below this for the growth of the fields,
+            # which can be sudden however short the step is
+            shortest_for_growth = (
+                min(
+                    self.initial_time_increment,
+                    self.max_time_increment,
+                    (self.end_time - self.start_time) / 100,
+                )
+                / 16
+            )
+        preconditioned_solver = None
+
         # Values that stay constant
         orientations = material.extract(orientation_label)
         self._projection = self._get_projection_operator()
@@ -126,6 +162,7 @@ class SmallStrainFFT(Model):
                     self._num_points
                 )
             strain = old_strain + strain_increment + old_fluctuation_strain
+            initial_fluctuation_strain = old_fluctuation_strain
 
             # Stress and thermal strain increments
             if not np.all(stress_increment.components < 1.0e-14):
@@ -144,7 +181,9 @@ class SmallStrainFFT(Model):
             else:
                 guess_stress = old_stress + stress_increment
 
-            MAX_ITERATIONS = 100
+            # Fields that are solved along with the stress take more iterations
+            MAX_ITERATIONS = 1000 if has_fields else 100
+            unsettled = growth = 0.0
             converged = False
             iteration = 0
             all_constit_iters = []
@@ -160,6 +199,10 @@ class SmallStrainFFT(Model):
                     if not constit_iters:
                         tangent = old_tangent.copy()
                         break
+                    if has_fields:
+                        stress, tangent, unsettled, growth = model.update_fields(
+                            time_increment
+                        )
                     b = self._apply_projection_tensor(mean_applied_stress - stress)
                     mean_von_mises_stress = stress.mean().dev.norm.components * np.sqrt(
                         1.5
@@ -177,9 +220,23 @@ class SmallStrainFFT(Model):
                 old_equilibrium_error = np.max([equilibrium_error, global_tolerance])
 
                 # Solve A * x = b for fluctuation strains
-                fluctuation_strain = self._get_fluctuation_strain(
-                    tangent, ndof, b, linear_solver_tolerance
-                )
+                if getattr(model, "softened", False) and G_type == "staggered":
+                    if preconditioned_solver is None:
+                        preconditioned_solver = GreenJacobiSolver(
+                            self._get_strain_operator(self._frequencies()),
+                            self._dimensions,
+                            self.load_schedule.stress_mask,
+                        )
+                    # A loose solve is enough, since the fields change after it
+                    fluctuation_strain = preconditioned_solver.solve(
+                        tangent,
+                        mean_applied_stress - stress,
+                        max(linear_solver_tolerance, 0.1),
+                    )
+                else:
+                    fluctuation_strain = self._get_fluctuation_strain(
+                        tangent, ndof, b, linear_solver_tolerance
+                    )
                 strain += fluctuation_strain
                 old_fluctuation_strain += fluctuation_strain
 
@@ -188,10 +245,33 @@ class SmallStrainFFT(Model):
                         strain - thermal_strain, guess_stress, time_increment
                     )
                 )
+                # Around a crack, a correction can be more than the constitutive model
+                # can follow. Half of it serves better than a shorter load step
+                halvings = 0
+                while has_fields and not constit_iters and halvings < 30:
+                    halvings += 1
+                    fluctuation_strain = fluctuation_strain * 0.5
+                    strain = strain - fluctuation_strain
+                    old_fluctuation_strain = (
+                        old_fluctuation_strain - fluctuation_strain
+                    )
+                    stress, tangent, constit_iters = (
+                        self._constitutive_model.calculate_stress_and_tangent(
+                            strain - thermal_strain, guess_stress, time_increment
+                        )
+                    )
                 if not constit_iters:
                     tangent = old_tangent.copy()
                     break
                 all_constit_iters.append(constit_iters)
+                if has_fields:
+                    stress, tangent, unsettled, growth = model.update_fields(
+                        time_increment
+                    )
+                    if growth > 1.0 and time_increment > shortest_for_growth:
+                        self._logger.info("The fields grew too much in this step")
+                        tangent = old_tangent.copy()
+                        break
 
                 # Update right-hand-side with new stresses
                 b = self._apply_projection_tensor(mean_applied_stress - stress)
@@ -221,8 +301,11 @@ class SmallStrainFFT(Model):
                     scaled_strain_error * equilibrium_error / old_equilibrium_error
                 )
 
-                if equilibrium_error < global_tolerance and (
-                    scaled_strain_error < strain_correction_tolerance
+                if equilibrium_error < global_tolerance and unsettled <= 1.0 and (
+                    # A crack's corrections are large next to the stress increment of
+                    # a short step. Equilibrium and settled fields are the test there
+                    has_fields
+                    or scaled_strain_error < strain_correction_tolerance
                     or projected_scaled_strain_error < strain_correction_tolerance
                     or time_step_id == 0
                     or equilibrium_error < 1e-8
@@ -268,13 +351,25 @@ class SmallStrainFFT(Model):
                     next_output_time,
                     max_constit_iters,
                 )
+                # Keep the steps short enough for the fields
+                if growth > 0.6:
+                    new_time_increment = min(
+                        new_time_increment,
+                        max(time_increment / 2.0, shortest_for_growth),
+                    )
+                elif growth > 0.25:
+                    new_time_increment = min(new_time_increment, time_increment)
                 old_fluctuation_strain = (
                     old_fluctuation_strain * new_time_increment / time_increment
                 )
                 time_increment = new_time_increment
             else:
                 time_increment = time_increment / 2.0
-                old_fluctuation_strain = old_fluctuation_strain / 2.0
+                # With fields, leave out the corrections of the failed try: they can
+                # hold the broken state that a too long step jumped to
+                old_fluctuation_strain = (
+                    initial_fluctuation_strain if has_fields else old_fluctuation_strain
+                ) / 2.0
                 if time_increment < self.min_time_increment:
                     raise ValueError("min time increment reached")
 
@@ -354,20 +449,7 @@ class SmallStrainFFT(Model):
         k = self._frequencies()
         freq_points = k.shape[1:]
         if self._G_type == "staggered":
-            k0 = np.ravel(k[0, ...])
-            k1 = np.ravel(k[1, ...])
-            k2 = np.ravel(k[2, ...])
-            B = np.zeros((*k0.shape, 6, 3), dtype="complex")
-            B[:, 0, 0] = k0
-            B[:, 1, 1] = k1
-            B[:, 2, 2] = k2
-            k_minus = -np.conj(k) / np.sqrt(2)
-            B[:, 3, 1] = k_minus[2, ...].ravel()
-            B[:, 4, 0] = k_minus[2, ...].ravel()
-            B[:, 3, 2] = k_minus[1, ...].ravel()
-            B[:, 5, 0] = k_minus[1, ...].ravel()
-            B[:, 4, 2] = k_minus[0, ...].ravel()
-            B[:, 5, 1] = k_minus[0, ...].ravel()
+            B = self._get_strain_operator(k)
             B_star = np.einsum("pij -> pji", np.conj(B), optimize=True)
             tensor = np.einsum("pij, pjk -> pik", B_star, B, optimize=True)
             tensor_inv = np.zeros_like(tensor)
@@ -403,6 +485,25 @@ class SmallStrainFFT(Model):
             stress_bc[indices, indices] = 1
             tensor[0] = Order4SymmetricTensor(stress_bc)
         return tensor.components.reshape((*freq_points, 6, 6))
+
+    @staticmethod
+    def _get_strain_operator(k):
+        # Strain from displacement in Fourier space, for the staggered scheme
+        k0 = np.ravel(k[0, ...])
+        k1 = np.ravel(k[1, ...])
+        k2 = np.ravel(k[2, ...])
+        B = np.zeros((*k0.shape, 6, 3), dtype="complex")
+        B[:, 0, 0] = k0
+        B[:, 1, 1] = k1
+        B[:, 2, 2] = k2
+        k_minus = -np.conj(k) / np.sqrt(2)
+        B[:, 3, 1] = k_minus[2, ...].ravel()
+        B[:, 4, 0] = k_minus[2, ...].ravel()
+        B[:, 3, 2] = k_minus[1, ...].ravel()
+        B[:, 5, 0] = k_minus[1, ...].ravel()
+        B[:, 4, 2] = k_minus[0, ...].ravel()
+        B[:, 5, 1] = k_minus[0, ...].ravel()
+        return B
 
     def _frequencies(self):
         Nx, Ny, Nz = self._dimensions

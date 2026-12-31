@@ -10,8 +10,10 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+from .cracking import Cracking
 from .elastic import Elastic
 from .elastic_viscoplastic import ElasticViscoplastic
+from .field import solve_field
 from .hardening_laws import armstrong_frederick, linear, perfect_plasticity, voce
 from .isotropic_elastic_plastic import IsotropicElasticPlastic
 from .load_schedule import LoadSchedule

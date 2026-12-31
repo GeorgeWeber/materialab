@@ -111,6 +111,60 @@ def test_block_of_the_melt_breaks_ties_as_the_whole_material_does(origin):
     np.testing.assert_array_equal(new.extract("grain"), expected.extract("grain"))
 
 
+CONDITIONS = (
+    "liquidus_time", "cooling_rate", "thermal_gradient", "front_speed", "melt_count"
+)  # fmt: skip
+
+
+def two_tracks():
+    """The second one melts a part of the first again."""
+    path = LaserPath(
+        start_positions=[[3e-5, 4e-5, 5.5e-5], [3e-5, 5.5e-5, 5.5e-5]],
+        end_positions=[[9e-5, 4e-5, 5.5e-5], [9e-5, 5.5e-5, 5.5e-5]],
+        start_times=[0.0, 5e-4],
+        end_times=[1.2e-4, 6.2e-4],
+        powers=[25.0, 25.0],
+    )
+    return FiniteDifferenceTemperature(path, 4e-6, 25e-6, cooling_time=4e-4)
+
+
+@pytest.mark.parametrize("source", [*ALL_SOURCES, "two tracks"])
+def test_the_conditions_are_those_of_solidification_conditions(source):
+    make = {**ALL_SOURCES, "two tracks": two_tracks}[source]
+    material = grains([24, 20, 12], 30)
+    expected = SolidificationConditions(make(), LIQUIDUS)(material)
+    plain = HotSwap(make(), LIQUIDUS, automaton())(material)
+    new = HotSwap(make(), LIQUIDUS, automaton(), record_conditions=True)(material)
+    most = {"two tracks": 2}.get(source, 1)
+    assert new.extract("melt_count").max() == most
+    for field in CONDITIONS:
+        values = [
+            getattr(m.extract(field), "components", m.extract(field))
+            for m in (new, expected)
+        ]
+        np.testing.assert_array_equal(*values)
+    # Nothing else changes, and nobody gets them unasked
+    assert set(new.get_fields()) - set(plain.get_fields()) == set(CONDITIONS)
+    for field in ("grain", "capture_time"):
+        np.testing.assert_array_equal(new.extract(field), plain.extract(field))
+
+
+def test_powder_that_gets_hot_has_no_conditions():
+    material = grains([24, 20, 12], 30)
+    powder = material.extract("z_id") == 11
+    material = material.create_fields({"solid": np.where(powder, 0.0, 1.0)})
+    new = HotSwap(finite_difference(), solidification=automaton(), record_conditions=True)
+    new = new(material)
+    assert new.extract("melt_count")[powder].max() == 0
+    assert np.all(np.isnan(new.extract("front_speed")[powder]))
+    # The metal below keeps the conditions that the temperatures give it
+    expected = SolidificationConditions(finite_difference(), LIQUIDUS)(material)
+    for field in ("melt_count", "front_speed"):
+        there, here = expected.extract(field)[~powder], new.extract(field)[~powder]
+        np.testing.assert_array_equal(here, there)
+    assert np.nanmax(new.extract("front_speed")) > 0
+
+
 def test_the_model_can_be_given_by_itself():
     material = grains([24, 20, 12], 30)
     # With nucleation, so that the random numbers count too

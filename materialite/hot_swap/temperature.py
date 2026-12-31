@@ -190,9 +190,11 @@ class ConvolutionTemperature:
     def __init__(self, model, laser):
         self.model = model
         self.laser = laser
+        # The convolution models warn of their own heat of fusion when they are made
+        is_convolution = type(model).__module__.startswith("materialite.models.convolution")
         warn_of_heat_per_mass(
             getattr(model, "volumetric_specific_heat", None),
-            getattr(model, "heat_of_fusion", None),
+            None if is_convolution else getattr(model, "heat_of_fusion", None),
         )
 
     @classmethod

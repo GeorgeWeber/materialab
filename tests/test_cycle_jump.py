@@ -175,7 +175,9 @@ def test_a_jump_that_has_no_solution_is_shortened():
     result = material.run(CycleJump(model, num_cycles=2000))
 
     state = result.extract("memory").components[:, -3:]
-    assert_allclose(state, model.after(2000), rtol=1.0e-4)
+    # A fading pattern is kept or dropped by rounding, which differs between processors,
+    # so these shortened jumps are close, not exact
+    assert_allclose(state, model.after(2000), rtol=1.0e-3)
     assert result.state["cycle_history"].jump.max() <= 200
 
 

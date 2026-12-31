@@ -12,6 +12,7 @@
 import builtins
 import warnings
 from pathlib import Path
+from time import monotonic
 
 import numpy as np
 import pytest
@@ -290,6 +291,27 @@ def not_a_number(undercooling):
     [(decreasing, "must not decrease"), (not_a_number, "not a number")],
 )
 def test_law_that_the_cpu_refuses_is_refused_with_the_same_words(law, words):
+    case = {**pool(), "tip_speed": law}
+    on_cpu = refusal(case, use_gpu=False)
+    assert words in on_cpu
+    assert refusal(case, use_gpu=True) == on_cpu
+
+
+@needs_gpu
+@pytest.mark.parametrize(
+    "value, words", [(np.inf, "is infinite at"), (1e300, "1e+300")]
+)
+def test_law_that_is_too_fast_for_any_time_step_ends_with_the_words_of_the_cpu(
+    value, words
+):
+    # The time once stood still here, so the law stops a run that does not end
+    end = monotonic() + 60
+
+    def law(undercooling):
+        if monotonic() > end:
+            pytest.fail("the model did not stop within 60 s")
+        return np.where(np.asarray(undercooling) > 3.0, value, tip_speed(undercooling))
+
     case = {**pool(), "tip_speed": law}
     on_cpu = refusal(case, use_gpu=False)
     assert words in on_cpu

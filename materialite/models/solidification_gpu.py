@@ -719,8 +719,9 @@ def _grow_front(
                 if np.isfinite(stride)
                 else cpu._first_step(fastest, time, smallest * step_fraction)
             )
-            while fastest(time + step) * step > step_fraction * smallest:
-                step = step / 2
+            step = cpu._shorten_step(
+                fastest, time, step, smallest * step_fraction, law_so_far
+            )
             stride = step
             if num_started < len(start_times):
                 next_start = start_times[num_started]

@@ -24,7 +24,8 @@ the range it is valid in, how it was obtained and a citation::
 
 What a sheet gives out is a plain float, array or function, so every model takes it
 as it takes any number. The sheet remembers what was read from it, and ``report``
-lists that with its sources.
+lists that with its sources. ``in718.metal(at=1350)`` gives the thermal properties
+together, per volume where the models want them so.
 
 A record is a constant (``value``), a table against temperature that is interpolated
 linearly (``temperatures`` and ``values``), or a polynomial (``coefficients``, lowest
@@ -231,6 +232,7 @@ class Sheet:
         self._curves = {}
         self._reads = {}
         self._more = {}
+        self._products = {}
         self._warned = set()
 
     def __contains__(self, name):
@@ -315,6 +317,54 @@ class Sheet:
         self._read(record, curve, "function")
         return curve
 
+    def metal(self, at):
+        """
+        The thermal properties at one temperature in K, for the ``metal`` of a heat source.
+
+        Models that keep these constant take values from near the melting point, but the
+        measurements often end below it: ``at=1350`` is inside of those of In718. Outside,
+        the value at the edge is used, with a warning. The conductivity and specific heat
+        are those of the solid. Heats per kg are multiplied by the ``density``, which is
+        that of the sheet, often at room temperature. The solidus temperature and the heat
+        of fusion are left out if the sheet has none.
+
+        Returns
+        -------
+        materialite.models.Metal
+        """
+        from materialite.models.metal_and_beam import Metal
+
+        def read(name):
+            return self[name] if self.record(name).kind == "constant" else self.at(name, at)
+
+        density = read("density")
+        heat_of_fusion = None
+        if "heat_of_fusion" in self:
+            heat_of_fusion = self._derive(
+                "heat_of_fusion", read("heat_of_fusion") * density, "times density", "J/m3"
+            )
+        metal = Metal(
+            conductivity=read("thermal_conductivity"),
+            volumetric_specific_heat=self._derive(
+                "specific_heat",
+                read("specific_heat") * density,
+                f"at {at:g} K, times density",
+                "J/(m3 K)",
+            ),
+            liquidus_temperature=read("liquidus_temperature"),
+            solidus_temperature=(
+                read("solidus_temperature") if "solidus_temperature" in self else None
+            ),
+            heat_of_fusion=heat_of_fusion,
+        )
+        self._derive(
+            "thermal_conductivity",
+            metal.diffusivity,
+            f"at {at:g} K, over specific heat and density",
+            "m2/s",
+        )
+        return metal
+
     def replace(
         self,
         name,
@@ -365,10 +415,11 @@ class Sheet:
 
         The report compares numbers. It does not know what a model did with them. A
         value that was changed before it reached a model, such as one multiplied by
-        a factor, is not found. A setting that equals a value of the sheet by chance
-        is listed as equal to it; a setting equal to more than one value read is
-        flagged. Settings that are not plain numbers, such as arrays, other objects
-        and functions that are not from the sheet, are listed as not checked.
+        a factor, is not found, unless ``metal`` changed it. A setting that equals a
+        value of the sheet by chance is listed as equal to it; a setting equal to more
+        than one value read is flagged. Settings that are not plain numbers, such as
+        arrays, other objects and functions that are not from the sheet, are listed as
+        not checked.
         """
         return Report(self, models)
 
@@ -387,6 +438,11 @@ class Sheet:
             )
         if not self._has_read(record, value, how):
             self._reads[_key(record, value, how)] = (record.name, value, how, is_at)
+        return value
+
+    def _derive(self, name, value, how, units):
+        """Keep a value that was worked out from a record, for the report."""
+        self._products[name, value, how] = units
         return value
 
     def _has_read(self, record, value, how):
@@ -412,7 +468,9 @@ class Report:
         matches = {}
         self.rows = []
         self.notes = []
-        for name, value, how, _ in sheet._reads.values():
+        reads = [(*read[:3], None) for read in sheet._reads.values()]
+        reads += [(*product, units) for product, units in sheet._products.items()]
+        for name, value, how, units in reads:
             record = sheet.record(name)
             is_law = isinstance(value, Curve)
             places = [
@@ -427,7 +485,7 @@ class Report:
                     "name": name,
                     "value": record.kind if is_law else value,
                     "how": how,
-                    "units": record.units,
+                    "units": units or record.units,
                     "origin": record.origin,
                     "valid": record.range,
                     "uncertainty": _describe_uncertainty(record),

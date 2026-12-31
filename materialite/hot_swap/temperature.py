@@ -14,6 +14,7 @@
 import copy
 
 import numpy as np
+from materialite.models.metal_and_beam import warn_of_heat_per_mass
 
 
 class DirectionalTemperature:
@@ -102,6 +103,10 @@ class ConvolutionTemperature:
     def __init__(self, model, laser):
         self.model = model
         self.laser = laser
+        warn_of_heat_per_mass(
+            getattr(model, "volumetric_specific_heat", None),
+            getattr(model, "heat_of_fusion", None),
+        )
 
     @property
     def liquidus_temperature(self):

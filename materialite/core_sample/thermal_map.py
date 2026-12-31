@@ -22,6 +22,7 @@ from materialite.core_sample.heat import HeatGrid, Patch
 from materialite.core_sample.scan import cut_line, get_solid
 from materialite.models.beam_shape import check_column_of_shape, get_beam_radius
 from materialite.models.keyhole import check_column_share, get_column_depths
+from materialite.models.metal_and_beam import takes_metal_and_beam, warn_of_heat_per_mass
 from materialite.models.model import Model
 from materialite.tensor import Vector
 
@@ -93,6 +94,12 @@ class ThermalMap(Model):
         A beam that is not a round Gaussian, such as a flat top, a ring or a measured one,
         in place of the ``beam_radius``. See ``materialite.models.BeamShape``. Its
         ``radius`` is then the default of the ``beam_depth``.
+    metal : Metal, optional
+        In place of the ``liquidus_temperature``, ``conductivity`` and ``heat_capacity``.
+        Latent heat is left out.
+    beam : Beam, optional
+        In place of the ``absorptivity``, ``beam_radius``, ``beam_depth``, ``column_share``
+        and ``beam_shape``.
 
     Notes
     -----
@@ -247,6 +254,20 @@ class ThermalMap(Model):
     >>> speed = part.extract("front_speed")
     """
 
+    @takes_metal_and_beam(
+        metal={
+            "liquidus_temperature": "liquidus_temperature",
+            "conductivity": "conductivity",
+            "volumetric_specific_heat": "heat_capacity",
+        },
+        beam={
+            "absorptivity": "absorptivity",
+            "radius": "beam_radius",
+            "depth": "beam_depth",
+            "shape": "beam_shape",
+            "column_share": "column_share",
+        },
+    )
     def __init__(
         self,
         laser_path,
@@ -289,7 +310,8 @@ class ThermalMap(Model):
         if end_time is not None and not 0 <= end_time < np.inf:
             raise ValueError("The end time must not be negative.")
         check_column_share(column_share)
-        check_column_of_shape(column_share, beam_shape)
+        check_column_of_shape(column_share, beam_shape, stacklevel=3)
+        warn_of_heat_per_mass(heat_capacity, stacklevel=3)
         self.laser_path = laser_path
         self.liquidus_temperature = liquidus_temperature
         self.conductivity = conductivity

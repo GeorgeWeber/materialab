@@ -357,6 +357,8 @@ LEFT_OUT = {
     # models
     "models.Model": "abstract",
     "models.FieldTemperature": "not yet: needs a recorded history",
+    "models.Metal": "the steps have a setting for each property",
+    "models.Beam": "the steps have a setting for each property",
     "models.FrontMorphology": "not yet: where the front is planar",
     "models.Nested": "not yet",
     "models.SolidificationConditions": "Hot Swap works these out itself",

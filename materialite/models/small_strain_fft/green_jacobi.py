@@ -116,7 +116,7 @@ class GreenJacobiSolver:
             uniform[i] += weight[0, 0, 0].real * reference[a, b]
         diagonal = irfftn(diagonal, grid, axes=(1, 2, 3))
         uniform = uniform[:, None, None, None]
-        stiff = diagonal > 1.0e-6 * uniform  # points without stiffness are left alone
+        stiff = diagonal > 1.0e-12 * uniform  # points without stiffness are left alone
         scale = np.where(stiff, np.sqrt(uniform / np.where(stiff, diagonal, 1.0)), 0.0)
 
         def precondition(r):

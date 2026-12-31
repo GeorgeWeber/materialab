@@ -39,15 +39,20 @@ class Damage:
     ----------
     toughness : float or str
         Energy to make a crack, per area (N/mm with stresses in MPa and lengths in mm). A
-        number, or the label of a field of the Material.
+        number, or the label of a field of the Material. 0 marks an empty point, such as
+        a pore: no damage there, and none spreads through it.
     length : float
         Width scale of a crack, in the units of the grid spacing, at least two spacings. It
         is a property of the material, not of the grid: a smaller length makes it stronger.
     max_damage_increment : float, default 0.025
-        Largest growth of the damage at any point in one load step.
+        Largest growth of the damage at any point in one load step. A step that damages
+        more is redone shorter, down to the shortest step Coupled takes for this; a
+        sudden break can pass it, with a warning.
     tolerance : float, default 2.0e-3
         The damage is settled when it is expected to change by less than this.
     """
+
+    needs = ("driving_energy",)
 
     def __init__(self, toughness, length, max_damage_increment=0.025, tolerance=2.0e-3):
         self.toughness = toughness
@@ -59,8 +64,10 @@ class Damage:
         self._dimensions = material.dimensions
         self._spacing = material.spacing
         self._toughness = field_values(material, self.toughness)
-        if not (np.all(self._toughness > 0) and self.length > 0):
-            raise ValueError("toughness and length must be positive")
+        if not (np.all(self._toughness >= 0) and np.any(self._toughness > 0)):
+            raise ValueError("toughness can't be negative or zero everywhere")
+        if not self.length > 0:
+            raise ValueError("length must be positive")
         self._damage = Scalar(np.zeros(material.num_points), "p")
         return {"damage": self._damage}
 
@@ -68,15 +75,19 @@ class Damage:
         self._kept = fields["damage"]
 
     def iterate(self, fields, settled):
-        source = 2.0 * fields["driving_energy"].components
-        damage = solve_field(
-            self._toughness / self.length + source,
-            self._toughness * self.length,
-            source,
-            self._dimensions,
-            self._spacing,
-            guess=fields["damage"].components,
-        )
+        empty = self._toughness == 0
+        source = np.where(empty, 0.0, 2.0 * fields["driving_energy"].components)
+        try:
+            damage = solve_field(
+                self._toughness / self.length + source + empty,
+                self._toughness * self.length,
+                source,
+                self._dimensions,
+                self._spacing,
+                guess=fields["damage"].components,
+            )
+        except RuntimeError:
+            return None
         self._damage = Scalar(np.clip(damage, self._kept.components, 1.0), "p")
         return {"damage": self._damage}, True
 

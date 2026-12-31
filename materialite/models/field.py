@@ -118,6 +118,8 @@ def conjugate_gradient(
     Preconditioned conjugate gradients for a symmetric positive definite operator.
     Stops when the remainder is below tolerance times the norm of b.
     """
+    if not np.any(b):
+        return np.zeros_like(b)
     x = np.zeros_like(b) if guess is None else guess.copy()
     r = b - matvec(x) if guess is not None else b.copy()
     limit = tolerance * np.linalg.norm(b)
@@ -128,12 +130,13 @@ def conjugate_gradient(
         if np.linalg.norm(r) <= limit:
             return x
         Ap = matvec(p)
-        step = rz / (p @ Ap)
+        curvature = p @ Ap
+        if not curvature > 0:  # not positive definite, or not a number
+            break
+        step = rz / curvature
         x += step * p
         r -= step * Ap
         z = precondition(r)
         rz, previous = r @ z, rz
         p = z + (rz / previous) * p
-    raise RuntimeError(
-        f"conjugate gradients did not converge in {max_iterations} steps"
-    )
+    raise RuntimeError("conjugate gradients did not converge")

@@ -43,20 +43,24 @@ class Coupled(Model):
 
         start(material)
             Set up. Returns a dict with the first values of the fields it provides.
+            It also takes the settings of run that the model names in "settings".
         begin_step(time, time_increment, fields)
             Begin a try at a load step, from the fields kept last.
         iterate(fields, settled)
             Check the equations with these fields. If they hold, change nothing; if
             not, improve once. Returns (the fields it provides, whether they held), or
-            None if it failed. settled is False while some field still moves.
+            None if it failed. settled is False while some field still moves. A model
+            that solves its field outright may say True, and then has to give that
+            field a tolerance.
         accept()
             Keep the step. Returns how much longer the next one may be, as a factor.
         outputs(output_variables, final)
             The fields to put on the Material.
 
-        A model may also have two dicts, by the label of a field that it provides:
-        tolerances, how close two turns must agree, and max_changes, how much the field
-        may change in one load step.
+        A model may also have needs, the labels of fields that another model has to
+        provide, and two dicts by the label of a field that it provides: tolerances,
+        how close two turns must agree, and max_changes, how much the field may change
+        in one load step.
     end_time, initial_time_increment, max_time_increment, min_time_increment, start_time
         As in SmallStrainFFT. The settings of the models themselves are not used.
 
@@ -103,11 +107,18 @@ class Coupled(Model):
         self._logger = logging.getLogger("Coupled")
 
     def run(
-        self, material, output_variables=None, output_times=None, postprocessor=None
+        self,
+        material,
+        output_variables=None,
+        output_times=None,
+        postprocessor=None,
+        **settings,
     ):
-        fields = {}
-        for model in self.models:
-            fields.update(model.start(material))
+        """
+        Run the models on a Material. Other keyword arguments are settings of the
+        models' own run, such as global_tolerance of SmallStrainFFT.
+        """
+        fields = self._start(material, settings)
         tolerances = self._collect("tolerances")
         max_changes = self._collect("max_changes")
         # A load step is not shortened below this for the growth of fields, which can
@@ -142,6 +153,11 @@ class Coupled(Model):
                 continue
 
             growth = _growth(new_fields, fields, max_changes)
+            if growth > 1.0:
+                self._logger.warning(
+                    f"A field changed by {growth:.1f} times its limit in one load step "
+                    f"at time {time}, in a step too short to shorten further"
+                )
             factor = min([model.accept() for model in self.models])
             fields = new_fields
             time += time_increment
@@ -217,6 +233,30 @@ class Coupled(Model):
         self._logger.info("Too many turns in this step")
         return None
 
+    def _start(self, material, settings):
+        """Set up the models. Returns the first values of all the fields."""
+        names = [getattr(model, "settings", ()) for model in self.models]
+        unknown = set(settings).difference(*names)
+        if unknown:
+            raise TypeError(f"no model takes the settings {sorted(unknown)}")
+        fields = {}
+        for model, known in zip(self.models, names):
+            provided = model.start(
+                material, **{k: v for k, v in settings.items() if k in known}
+            )
+            twice = fields.keys() & provided.keys()
+            if twice:
+                raise ValueError(f"two models provide the fields {sorted(twice)}")
+            fields.update(provided)
+        for model in self.models:
+            missing = set(getattr(model, "needs", ())) - fields.keys()
+            if missing:
+                raise ValueError(
+                    f"{type(model).__name__} needs the fields {sorted(missing)} "
+                    "from another model"
+                )
+        return fields
+
     def _collect(self, name):
         collected = {}
         for model in self.models:
@@ -235,12 +275,16 @@ def _settled(changes, tolerances):
     for label, history in changes.items():
         if not history:
             return False
-        change = remaining = history[-1]
+        change = history[-1]
+        if change <= 1.0e-12:
+            continue
         # A small change doesn't mean settled: a field can creep on for many turns.
         # Estimate what is left if the changes keep shrinking as they did lately
-        if len(history) > 3 and change > 1.0e-12:
-            ratio = (change / max(history[-4], 1.0e-300)) ** (1.0 / 3.0)
-            remaining = change / (1.0 - min(ratio, 0.98))
+        turns = min(len(history) - 1, 3)
+        if turns == 0:
+            return False
+        ratio = (change / max(history[-1 - turns], 1.0e-300)) ** (1.0 / turns)
+        remaining = change / (1.0 - min(ratio, 0.98))
         if remaining > tolerances[label]:
             return False
     return True

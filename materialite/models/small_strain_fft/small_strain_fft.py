@@ -16,7 +16,6 @@
 # [3]: T.W.J. de Geus, J. Vondrejc. FFT-based non-linear solvers made simple (v0.1.0). Zenodo, 2019. doi:10.5281/zenodo.3550748. url:https://github.com/tdegeus/GooseFFT
 
 import logging
-from copy import copy
 
 import numpy as np
 
@@ -37,12 +36,13 @@ class SmallStrainFFT(Model):
     receive(fields) and provides its own with send(), as Damageable does.
     """
 
-    _SETTINGS = dict(
-        orientation_label="orientation",
-        global_tolerance=1.0e-3,
-        strain_correction_tolerance=1.0e-2,
-        linear_solver_tolerance=1.0e-5,
-        G_type="staggered",
+    # What run takes that a load step needs, also in Coupled
+    settings = (
+        "orientation_label",
+        "global_tolerance",
+        "strain_correction_tolerance",
+        "linear_solver_tolerance",
+        "G_type",
     )
 
     def __init__(
@@ -77,7 +77,6 @@ class SmallStrainFFT(Model):
         self._num_points = None
         self._projection = None
         self._G_type = None
-        self._settings = self._SETTINGS
 
     def run(
         self,
@@ -91,34 +90,50 @@ class SmallStrainFFT(Model):
         postprocessor=None,
         G_type="staggered",
     ):
-        solver = copy(self)
-        solver._settings = dict(
+        return Coupled(
+            [self],
+            self.end_time,
+            self.initial_time_increment,
+            self.max_time_increment,
+            self.min_time_increment,
+            self.start_time,
+        ).run(
+            material,
+            output_variables,
+            output_times,
+            postprocessor,
             orientation_label=orientation_label,
             global_tolerance=global_tolerance,
             strain_correction_tolerance=strain_correction_tolerance,
             linear_solver_tolerance=linear_solver_tolerance,
             G_type=G_type,
         )
-        return Coupled(
-            [solver],
-            self.end_time,
-            self.initial_time_increment,
-            self.max_time_increment,
-            self.min_time_increment,
-            self.start_time,
-        ).run(material, output_variables, output_times, postprocessor)
 
     # A load step, as Coupled takes it
 
-    def start(self, material):
-        self._G_type = self._settings["G_type"]
+    def start(
+        self,
+        material,
+        orientation_label="orientation",
+        global_tolerance=1.0e-3,
+        strain_correction_tolerance=1.0e-2,
+        linear_solver_tolerance=1.0e-5,
+        G_type="staggered",
+    ):
+        self._global_tolerance = global_tolerance
+        self._strain_correction_tolerance = strain_correction_tolerance
+        self._linear_solver_tolerance = linear_solver_tolerance
+        self._G_type = G_type
         self._sizes = material.sizes
         self._dimensions = material.dimensions
         self._num_points = material.num_points
         model = self._constitutive_model
         if hasattr(model, "set_material"):
             model.set_material(material)
-        orientations = material.extract(self._settings["orientation_label"])
+        # A constitutive model that takes fields, such as damage, has a stiffness that
+        # changes within a load step, which needs a more patient solve
+        self._takes_fields = hasattr(model, "receive")
+        orientations = material.extract(orientation_label)
         self._projection = self._get_projection_operator()
         self._preconditioned_solver = None
 
@@ -131,6 +146,7 @@ class SmallStrainFFT(Model):
             stress=zero,
             strain=zero,
             thermal_strain=zero,
+            temperature=None,
             tangent=tangent.copy(),
             max_strain_increment=0.0,
             summed_von_mises_stress=0.0,
@@ -139,16 +155,16 @@ class SmallStrainFFT(Model):
         self._stress = self._strain = self._thermal_strain = zero
         self._tangent = tangent
         self._fluctuation = zero
-        self._start_temperature = None
+        self._temperature = None
         self._accepted = True
         self._time_increment = None
-        fields = model.send() if hasattr(model, "send") else {}
-        self._own_fields = set(fields)
-        return fields
+        return self._send()
 
     def begin_step(self, time, time_increment, fields):
         kept = self._kept
-        self._coupled = bool(fields.keys() - self._own_fields)
+        model = self._constitutive_model
+        if hasattr(model, "begin_step"):
+            model.begin_step()
         strain_increment = self.load_schedule.strain_increment(time, time_increment)
         stress_increment = self.load_schedule.stress_increment(time, time_increment)
         self._mean_applied_stress = self.load_schedule.stress(time, time_increment)
@@ -162,7 +178,7 @@ class SmallStrainFFT(Model):
             # With fields, leave out the corrections of the failed try: they can
             # hold the broken state that a too long step jumped to
             fluctuation = (
-                self._first_fluctuation if self._coupled else self._fluctuation
+                self._first_fluctuation if self._takes_fields else self._fluctuation
             ) * (time_increment / self._time_increment)
         # Check for load path change to reset initial guess for fluctuation strains
         max_strain_increment_idx = np.argmax(np.abs(strain_increment.components))
@@ -172,7 +188,7 @@ class SmallStrainFFT(Model):
         self._fluctuation = self._first_fluctuation = fluctuation
         strain = kept["strain"] + strain_increment + fluctuation
 
-        if self._coupled and not self._accepted:
+        if self._takes_fields and not self._accepted:
             self._tangent = kept["tangent"].copy()
         # Stress and thermal strain increments
         if not np.all(stress_increment.components < 1.0e-14):
@@ -190,7 +206,11 @@ class SmallStrainFFT(Model):
             self._thermal_strain = self._thermal_strain + (
                 self._constitutive_model.calculate_thermal_strain(delta_temperature)
             )
-        self._start_temperature = self._temperature = fields.get("temperature")
+        # The temperature that goes with the thermal strain that was kept
+        self._temperature = kept["temperature"]
+        if self._temperature is None:
+            self._temperature = fields.get("temperature")
+        self._start_temperature = self._temperature
         if kept["steps"] == 0:
             # Avoid possibility of zero guess stress
             self._guess_stress = stress_increment + self._tangent @ strain_increment
@@ -235,7 +255,7 @@ class SmallStrainFFT(Model):
         if self._solves > 0 and settled and self._holds():
             return self._send(), True
         # Fields that are solved along with the stress take more iterations
-        if self._solves == (1000 if self._coupled else 100):
+        if self._solves == (1000 if self._takes_fields else 100):
             self._logger.info("Too many iterations in macroloading loop")
             return None
         if not self._improve():
@@ -248,6 +268,7 @@ class SmallStrainFFT(Model):
             stress=self._stress.copy(),
             strain=self._strain.copy(),
             thermal_strain=self._thermal_strain.copy(),
+            temperature=self._temperature,
             tangent=self._tangent.copy(),
             max_strain_increment=self._max_strain_increment,
             summed_von_mises_stress=self._kept["summed_von_mises_stress"]
@@ -264,13 +285,16 @@ class SmallStrainFFT(Model):
         else:
             outputs = model.generate_outputs(output_variables)
         outputs.update({"stress": self._stress, "strain": self._strain})
-        if self.temperature_history is not None or self._start_temperature is not None:
+        if self.temperature_history is not None or self._temperature is not None:
             outputs.update({"thermal_strain": self._thermal_strain})
         return outputs
 
     def _send(self):
+        fields = {"stress": self._stress, "strain": self._strain}
         model = self._constitutive_model
-        return model.send() if hasattr(model, "send") else {}
+        if hasattr(model, "send"):
+            fields.update(model.send())
+        return fields
 
     def _evaluate(self):
         """Stress and tangent at the strain as it is. False if the model failed."""
@@ -307,14 +331,14 @@ class SmallStrainFFT(Model):
 
     def _improve(self):
         """One solve for the fluctuation strains. False if the constitutive model failed."""
-        settings = self._settings
-        tolerance = settings["linear_solver_tolerance"]
+        tolerance = self._linear_solver_tolerance
         old_equilibrium_error = np.max(
-            [self._equilibrium_error, settings["global_tolerance"]]
+            [self._equilibrium_error, self._global_tolerance]
         )
 
         # Solve A * x = b for fluctuation strains
         softened = getattr(self._constitutive_model, "softened", False)
+        correction = None
         if softened and self._G_type == "staggered":
             if self._preconditioned_solver is None:
                 self._preconditioned_solver = GreenJacobiSolver(
@@ -322,13 +346,16 @@ class SmallStrainFFT(Model):
                     self._dimensions,
                     self.load_schedule.stress_mask,
                 )
-            # A loose solve is enough, since the fields change after it
-            correction = self._preconditioned_solver.solve(
-                self._tangent,
-                self._mean_applied_stress - self._stress,
-                max(tolerance, 0.1),
-            )
-        else:
+            try:
+                # A loose solve is enough, since the fields change after it
+                correction = self._preconditioned_solver.solve(
+                    self._tangent,
+                    self._mean_applied_stress - self._stress,
+                    max(tolerance, 0.1),
+                )
+            except RuntimeError:
+                self._logger.info("Falling back on the standard linear solver")
+        if correction is None:
             correction = self._get_fluctuation_strain(
                 self._tangent, self._num_points * 6, self._residual, tolerance
             )
@@ -339,7 +366,7 @@ class SmallStrainFFT(Model):
         # Around a crack, a correction can be more than the constitutive model
         # can follow. Half of it serves better than a shorter load step
         halvings = 0
-        while self._coupled and not converged and halvings < 5:
+        while self._takes_fields and not converged and halvings < 5:
             halvings += 1
             correction = correction * 0.5
             self._strain = self._strain - correction
@@ -369,11 +396,11 @@ class SmallStrainFFT(Model):
         return True
 
     def _holds(self):
-        tolerance = self._settings["strain_correction_tolerance"]
-        return self._equilibrium_error < self._settings["global_tolerance"] and (
+        tolerance = self._strain_correction_tolerance
+        return self._equilibrium_error < self._global_tolerance and (
             # A crack's corrections are large next to the stress increment of a short
             # step. Equilibrium and settled fields are the test there
-            self._coupled
+            self._takes_fields
             or self._strain_error < tolerance
             or self._projected_strain_error < tolerance
             or self._kept["steps"] == 0

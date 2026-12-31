@@ -16,6 +16,7 @@ from materialite.models.small_strain_fft import (
     ElasticViscoplastic,
     IsotropicElasticPlastic,
     LoadSchedule,
+    Multiphase,
     SmallStrainFFT,
     perfect_plasticity,
     voce,
@@ -189,6 +190,40 @@ def test_tough_material_behaves_as_the_model_alone(make_model):
     assert np.allclose(tough, alone, atol=1.0e-3 * np.abs(alone).max())
 
 
+def test_a_damaged_crystal_lowers_all_but_the_pressure_on_a_shut_crack():
+    stiffness = Order4SymmetricTensor.from_cubic_constants(243300, 156700, 117800)
+    orientations = Orientation.random(2, rng=np.random.default_rng(0))
+    turned = Elastic(stiffness).initialize(orientations)[0]
+    model = Damageable(Elastic(stiffness))
+    model.initialize(orientations)
+    g = 0.4**2 * (1 - 1.0e-3) + 1.0e-3
+
+    def stress_and_tangent(strain):
+        model.receive({"damage": Scalar(np.full(2, 0.6), "p")})
+        model.begin_step()
+        stress, tangent, _ = model.calculate_stress_and_tangent(
+            strain.repeat(2), Order2SymmetricTensor.zero().repeat(2), 1.0
+        )
+        return stress[0], tangent[0]
+
+    squeeze = Order2SymmetricTensor([-1.0e-3, -1.0e-3, -1.0e-3, 0, 0, 0])
+    shear = Order2SymmetricTensor([0, 0, 0, 1.0e-3, 0, 0])
+    stretch = -1.0 * squeeze
+    for strain, share in [(squeeze, 1.0), (shear, g), (stretch, g)]:
+        stress, _ = stress_and_tangent(strain)
+        assert np.allclose(stress.components, share * (turned @ strain).components)
+
+    mixed = squeeze + shear  # the tangent is the derivative of the stress
+    tangent = stress_and_tangent(mixed)[1].components
+    step = 1.0e-7 * np.eye(6)
+    differences = [
+        stress_and_tangent(mixed + Order2SymmetricTensor(h))[0].components
+        - stress_and_tangent(mixed - Order2SymmetricTensor(h))[0].components
+        for h in step
+    ]
+    assert np.allclose(tangent, np.array(differences).T / 2.0e-7, atol=1.0e-2)
+
+
 # ------------------------------------------------------------------- cracks
 
 
@@ -269,6 +304,134 @@ def test_crack_runs_through_a_crystal_plasticity_polycrystal():
     assert np.mean(damage > 0.9) < 0.3  # a crack, not damage everywhere
 
 
+def test_a_pore_stores_nothing_and_does_not_disturb_the_rest():
+    material = uniform_material([8, 8, 1])
+    pore = np.zeros(64, dtype=bool)
+    pore[[27, 28, 35, 36]] = True
+
+    def phases():
+        models = [Elastic(STIFFNESS), Elastic(0.0 * STIFFNESS)]
+        return Multiphase(
+            [0, 1], models, [np.flatnonzero(~pore), np.flatnonzero(pore)], 64
+        )
+
+    times = dict(end_time=0.001)
+    alone = material.run(SmallStrainFFT(PULL, constitutive_model=phases(), **times))
+    tough = material.run(cracking(PULL, phases(), 1.0e12, 0.5, **times))
+    assert np.allclose(
+        tough.extract("stress").components,
+        alone.extract("stress").components,
+        atol=1.0e-3 * E * 0.001,
+    )
+
+
+def test_each_phase_can_have_its_own_threshold():
+    material = uniform_material([8, 4, 1]).create_fields(
+        {"threshold": Scalar(np.repeat([0.0, 1.0e9], 16), "p")}
+    )
+    model = cracking(
+        PULL, Elastic(STIFFNESS), 10.0, 0.5, threshold="threshold", end_time=0.002
+    )
+    damage = material.run(model).extract("damage").components
+    assert damage[:16].min() > damage[16:].max()
+
+
+# ----------------------------------------------------------------- the coupler
+
+
+def test_an_idle_field_changes_nothing():
+    material = polycrystal([6, 6, 6], 8)
+    times = dict(end_time=0.004, initial_time_increment=0.001)
+    alone = material.run(SmallStrainFFT(PULL, constitutive_model=crystal(), **times))
+    with_heat = material.run(
+        Coupled(
+            [SmallStrainFFT(PULL, constitutive_model=crystal()), HeatConduction(1.0)],
+            **times,
+        )
+    )
+    assert np.array_equal(
+        with_heat.extract("stress").components, alone.extract("stress").components
+    )
+
+
+def test_settings_of_the_models_are_given_to_run():
+    material = uniform_material([4, 4, 1]).create_fields(
+        {"other": Orientation.identity().repeat(16)}
+    )
+    model = cracking(PULL, Elastic(STIFFNESS), 1.0, 0.5, end_time=0.001)
+    result = material.run(model, orientation_label="other", global_tolerance=1.0e-6)
+    assert "damage" in result.get_fields()
+    with pytest.raises(TypeError, match="global_tolerence"):
+        material.run(model, global_tolerence=1.0e-6)
+
+
+def test_a_model_without_its_partner_is_refused():
+    model = Coupled(
+        [
+            SmallStrainFFT(PULL, constitutive_model=Elastic(STIFFNESS)),
+            Damage(1.0, 0.5),
+        ]
+    )
+    with pytest.raises(ValueError, match="driving_energy"):
+        uniform_material([4, 4, 1]).run(model)
+
+
+class Creeping:
+    """A field that comes one fiftieth closer to 0.15 in each turn."""
+
+    tolerances = {"value": 2.0e-3}
+
+    def start(self, material):
+        self.value = Scalar(np.zeros(material.num_points), "p")
+        return {"value": self.value}
+
+    def begin_step(self, time, time_increment, fields):
+        pass
+
+    def iterate(self, fields, settled):
+        self.value = fields["value"] + 0.02 * (0.15 - fields["value"])
+        return {"value": self.value}, True
+
+    def accept(self):
+        return np.inf
+
+    def outputs(self, output_variables, final):
+        return {"value": self.value}
+
+
+def test_a_field_that_creeps_is_not_taken_as_settled():
+    result = uniform_material([2, 2, 1]).run(Coupled([Creeping()]))
+    assert np.allclose(result.extract("value").components, 0.15, atol=2.0e-3)
+
+
+def test_damage_and_heat_together_in_any_order():
+    material = weak_plane_material([16, 4, 1])
+    expansion = Order2SymmetricTensor([1.0e-5] * 3 + [0.0] * 3)
+    held = LoadSchedule.from_constant_rates(
+        Order2SymmetricTensor.zero(),
+        Order2SymmetricTensor.zero(),
+        np.array([0, 1, 1, 1, 1, 1]),
+    )
+    results = []
+    for order in (1, -1):
+        models = [
+            SmallStrainFFT(
+                held, constitutive_model=Damageable(Elastic(STIFFNESS, expansion))
+            ),
+            Damage("toughness", 0.125),
+            HeatConduction(1.0, source=-600.0),  # cooled while held in x
+        ]
+        model = Coupled(models[::order], end_time=1.0, initial_time_increment=0.05)
+        results.append(material.run(model).extract("damage").components)
+    assert results[0].max() > 0.95
+    assert np.allclose(*results, atol=1.0e-3)
+
+
+def test_field_without_a_source_is_zero():
+    zero = solve_field(1.0, 1.0, 0.0, [8, 1, 1], [1, 1, 1], guess=np.arange(8.0))
+    assert np.all(zero == 0.0)
+
+
 # ---------------------------------------------------------- the two linear solvers
 
 
@@ -345,9 +508,7 @@ def test_heat_conduction_of_a_cosine():
 def test_thermal_stress_of_a_cooling_cosine(heat_first):
     expansion = 1.0e-5
     material, initial = cosine_material()
-    elastic = Elastic(
-        STIFFNESS, Order2SymmetricTensor([expansion] * 3 + [0.0] * 3)
-    )
+    elastic = Elastic(STIFFNESS, Order2SymmetricTensor([expansion] * 3 + [0.0] * 3))
     no_load = LoadSchedule.from_constant_rates(
         Order2SymmetricTensor.zero(), Order2SymmetricTensor.zero(), np.ones(6)
     )

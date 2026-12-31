@@ -38,7 +38,8 @@ made orthogonal in the elastic energy [5].
 """
 
 import numpy as np
-from materialite.tensor import Order2SymmetricTensor, Scalar
+from materialite.models.field import field_values
+from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor, Scalar
 
 IDENTITY = Order2SymmetricTensor.identity()
 
@@ -48,17 +49,23 @@ class Damageable:
     A constitutive model that can be damaged: any other one, wrapped.
 
     Use it like any other constitutive model in SmallStrainFFT. In Coupled, it takes the
-    field "damage", such as from Damage, and provides the field "driving_energy".
+    field "damage", such as from Damage, and provides the field "driving_energy". For
+    several phases, wrap the Multiphase, not each model in it.
+
+    Where a load is given as a stress, a broken body still carries it, on the little
+    stiffness left in the crack: watch the strain.
 
     Parameters
     ----------
     model
         The constitutive model of the intact material, such as Elastic, ElasticViscoplastic
         or Multiphase.
-    plastic_fraction : float, default 0.0
-        Share of the plastic work that drives the damage.
-    threshold : float, default 0.0
+    plastic_fraction : float or str, default 0.0
+        Share of the plastic work that drives the damage. A number, or the label of a
+        field of the Material.
+    threshold : float or str, default 0.0
         Stored energy per volume (in units of stress) below which nothing is damaged.
+        A number, or the label of a field of the Material.
     residual_stiffness : float, default 1.0e-3
         Share of the stiffness left in a crack, so that it can be solved.
     """
@@ -70,8 +77,13 @@ class Damageable:
         self.plastic_fraction = plastic_fraction
         self.threshold = threshold
         self.residual_stiffness = residual_stiffness
+        self._fraction, self._threshold = plastic_fraction, threshold
 
     def set_material(self, material):
+        self._fraction, self._threshold = (
+            Scalar(field_values(material, v), "p") if isinstance(v, str) else v
+            for v in (self.plastic_fraction, self.threshold)
+        )
         if hasattr(self.model, "set_material"):
             self.model.set_material(material)
 
@@ -80,9 +92,13 @@ class Damageable:
         num_points = len(orientations)
         if "p" not in stiffness.dims_str:
             stiffness = stiffness.repeat(num_points)
-        self._compliance = stiffness.inv
+        # A pore has no stiffness, and here no compliance: it stores nothing
+        empty = stiffness.norm.apply(lambda n: 1.0 * (n == 0.0))
+        self._compliance = (1.0 - empty) * (
+            stiffness + empty * Order4SymmetricTensor.identity()
+        ).inv
         self._volume = self._compliance @ IDENTITY  # S : I
-        self._bulk = IDENTITY * self._volume  # I : S : I
+        self._bulk = IDENTITY * self._volume + empty  # I : S : I
         zero = Scalar(np.zeros(num_points), "p")
         zero_tensor = Order2SymmetricTensor.zero().repeat(num_points)
         self.damage = zero
@@ -94,15 +110,16 @@ class Damageable:
             effective_stress=zero_tensor,
             anchor=None,
         )
-        self._time_increment = self._anchor = None
+        self._anchor = None
         self._closed = self._history_now = None
         return stiffness
 
+    def begin_step(self):
+        """A new try at a load step, from what was kept."""
+        self._anchor = self._kept["anchor"]
+        self._closed = self._history_now = None
+
     def calculate_stress_and_tangent(self, strain, guess_stress, time_increment):
-        if time_increment != self._time_increment:  # a new try at a load step
-            self._time_increment = time_increment
-            self._anchor = self._kept["anchor"]
-            self._closed = self._history_now = None
         # The wrapped model needs a guess of the effective stress. Undoing the damage of
         # the solver's guess would divide by almost nothing in a crack, so go on from the
         # last one solved
@@ -151,7 +168,6 @@ class Damageable:
             effective_stress=self._anchor[1],
             anchor=self._anchor,
         )
-        self._time_increment = None
         self.model.update_state_variables()
 
     def calculate_thermal_strain(self, temperature_increment):
@@ -182,7 +198,7 @@ class Damageable:
                 middle * (plastic_strain - kept["plastic_strain"])
             ).apply(lambda w: np.maximum(w, 0.0))
             history = _larger(
-                kept["history"], energy + self.plastic_fraction * work - self.threshold
+                kept["history"], energy + self._fraction * work - self._threshold
             )
             self._history_now = history, work, plastic_strain
         return self._history_now

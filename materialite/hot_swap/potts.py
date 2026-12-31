@@ -43,9 +43,9 @@ class PottsCoarsening(Rule):
     Notes
     -----
     A step in which a point at the liquidus would try once or more, as in the hold of a
-    heat treatment, runs on the parallel loop that ``GrainCoarseningModel`` uses with
-    ``in_groups``. Shorter steps, as those of laser tracks, try point by point, which is
-    faster for few tries. The rule is the same, and so are the average grains.
+    heat treatment, runs on the loop that ``GrainCoarseningModel`` uses with
+    ``in_groups``. Shorter steps, as those of laser tracks, pick single points, which is
+    faster for few tries. The rule is the same, and grains grow at the same rate.
 
     References
     ----------

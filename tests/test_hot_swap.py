@@ -851,6 +851,50 @@ def test_molten_powder_that_does_not_freeze_is_powder_again(times, last, message
         np.testing.assert_array_equal(new.extract("grain"), [1, 1, 1, 1])
 
 
+def test_metal_from_powder_stays_metal_when_it_is_liquid_or_away_at_the_end():
+    hot, cold = np.array([1000.0, 1500, 1700, 1700]), np.full(4, 1000.0)
+    away = np.where(np.arange(4) > 1, np.nan, 1000.0)
+    times = 1e-3 * np.arange(5)
+    with pytest.warns(UserWarning, match="still liquid"):
+        new = melt_powder(recorded(times, cold, hot, cold, cold, hot))
+    gone = melt_powder(recorded(times, cold, hot, cold, cold, away))
+    for result in (new, gone):
+        np.testing.assert_array_equal(result.extract("solid"), 1)
+        np.testing.assert_array_equal(result.extract("grain"), 1)
+
+
+def test_powder_that_melts_has_a_temperature_at_the_start_and_the_end_of_each_step():
+    class Watch(RodgersSolidification):
+        pieces = 0
+
+        def longest_step(self, state, step):
+            return 0.3e-3
+
+        def advance(self, state, step):
+            is_liquid = state.grain == LIQUID
+            assert np.all(np.isfinite(step.before[is_liquid]))
+            assert np.all(np.isfinite(step.temperature[is_liquid]))
+            self.pieces += int(is_liquid.sum() > 0)
+            super().advance(state, step)
+
+    hot, cold = np.array([1000.0, 1500, 1700, 1700]), np.full(4, 1000.0)
+    rule = Watch(lambda undercooling: 0.0 * undercooling + 1.0)
+    source = recorded([0, 1e-3, 2e-3, 3e-3], cold, hot, cold, cold)
+    new = HotSwap(source, LIQUIDUS, rule, melt_powder=True)(powder_on_a_plate())
+    assert rule.pieces > 4
+    np.testing.assert_array_equal(new.extract("solid"), 1)
+
+
+def test_metal_from_powder_has_the_time_at_which_it_froze_now():
+    hot, cold = np.array([1000.0, 1500, 1700, 1700]), np.full(4, 1000.0)
+    material = powder_on_a_plate().create_uniform_field("capture_time", 5.0)
+    rule = RodgersSolidification(lambda undercooling: 0.0 * undercooling + 1.0)
+    source = recorded([0, 1e-3, 2e-3, 3e-3], cold, hot, cold, cold)
+    new = HotSwap(source, LIQUIDUS, rule, melt_powder=True)(material)
+    np.testing.assert_array_equal(new.extract("capture_time")[:2], 5.0)
+    assert np.all(new.extract("capture_time")[2:] < 3.1e-3)
+
+
 def test_molten_powder_needs_a_solid_field_by_point_and_a_way_to_freeze():
     hot = np.full(4, 1700.0)
     with pytest.raises(ValueError, match="powder melted, and there is no solidification"):

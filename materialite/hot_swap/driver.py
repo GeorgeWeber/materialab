@@ -62,6 +62,13 @@ class Rule:
         """
         raise NotImplementedError
 
+    def leave(self, state, points):
+        """
+        Forget what is known of points that went away, whose temperature became NaN.
+
+        They are ABSENT now. If they come back, they do so as new metal or powder.
+        """
+
     def finish(self, state):
         """
         Change ``state.grain`` a last time, after the last temperature.
@@ -428,7 +435,7 @@ class HotSwap(Model):
             for part in parts:
                 part.close()
         self._note_captures(state, history, history.liquid, old_time)
-        new = self._finish(material, state, history, inside, numbers, is_metal)
+        new = self._finish(material, state, history, inside, numbers)
         return new if recorder is None else new.create_fields(recorder.get_fields())
 
     def _get_rotations(self, material, grain, num_grains, parts):
@@ -548,6 +555,10 @@ class HotSwap(Model):
         solid = gone[grain[gone] >= 0]
         state.last_grain[solid] = grain[solid]
         grain[gone] = ABSENT
+        if len(gone):
+            for part in (self.solidification, self.coarsening):
+                if part is not None:
+                    part.leave(state, gone)
         history.liquid = history.liquid[grain[history.liquid] == LIQUID]
         grain[appearing] = state.last_grain[appearing]
         return appearing
@@ -615,14 +626,19 @@ class HotSwap(Model):
         history.liquid = history.liquid[state.grain[history.liquid] == LIQUID]
         history.num_jumped += len(frozen)
 
-    def _finish(self, material, state, history, inside, numbers, was_metal):
+    def _finish(self, material, state, history, inside, numbers):
         xp, grain = state.xp, state.grain
         solid = None
         if history.powder_grain is not None:
-            is_solid = to_host(grain[inside] >= 0)
-            if np.any(is_solid & ~was_metal):
+            # Also what froze and is liquid again now, or went away since: it gets back
+            # the grain that it had as metal
+            points = history.molten_powder
+            points = points[(grain[points] >= 0) | (state.last_grain[points] >= 0)]
+            is_new = xp.zeros(len(grain), dtype=bool)
+            is_new[points] = True
+            if len(points):
                 solid = np.array(material.extract("solid"))
-                solid[is_solid & ~was_metal] = 1
+                solid[to_host(is_new[inside])] = 1
             no_grain = xp.flatnonzero((grain < 0) & (state.last_grain == ABSENT))
             state.last_grain[no_grain] = history.powder_grain[no_grain]
         if history.num_jumped:

@@ -126,6 +126,9 @@ class AutomatonSolidification(Rule):
         if self._has_new and not is_hot.any():
             self._grow(state)
 
+    def leave(self, state, points):
+        self._liquidus_time[points] = np.nan
+
     def finish(self, state):
         if self._has_new:
             self._grow(state)

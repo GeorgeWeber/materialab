@@ -2,7 +2,8 @@
 
 import sys
 
-from materialite.benchmarks import Pore
+from materialite.benchmarks import Pore, SixtyFour
 
 name, path = sys.argv[1:]
-print(f"{ {'pore': Pore}[name]().score(path):.3f}")
+benchmarks = {"pore": Pore, "sixty-four": SixtyFour}
+print(f"{benchmarks[name]().score(path):.3f}")

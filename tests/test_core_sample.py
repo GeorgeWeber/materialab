@@ -305,6 +305,9 @@ def test_blocks_with_the_same_metal_share_their_factors(monkeypatch):
         for duration in (1e-4, 3e-4):
             grid.spread(duration)
         results.append((grid.rise, patch.rise))
+    # Four points of metal in each block, but only the last is like the first
+    metal = np.array([[1, 1, 0, 0, 1, 1, 1, 1, 0], [1, 1, 0, 1, 1, 0, 1, 1, 0]]) > 0
+    np.testing.assert_array_equal(find(metal, [0, 3, 6, 9]), [0, 3, 0])
     # Of the blocks of each grid, some are like another one and some are not
     assert any(1 < few < number for number, few in shared)
     for found, expected in zip(*results):

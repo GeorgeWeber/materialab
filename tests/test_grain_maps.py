@@ -9,8 +9,11 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+import time
 import warnings
+from functools import partial
 
+import numba
 import numpy as np
 import pandas as pd
 import pytest
@@ -451,6 +454,59 @@ def test_tables_are_checked():
         GrainMaps(table, 3e14)
 
 
+class Recorder:
+    """In place of a box: gives what it was asked for, or fails for one of the seeds."""
+
+    conditions, measured_layers = dict(zip(CONDITIONS, [8.0, 0.0, 0.1, 400.0])), 4
+
+    def __init__(self, folder=None, bad_seed=None):
+        self.folder, self.bad_seed = folder, bad_seed
+
+    def grow(self, model, seed, start_width):
+        if self.folder is not None:
+            (self.folder / f"{model.site_density:.0f}_{seed}").touch()
+            time.sleep(1.5 if seed == self.bad_seed else 0.3)
+        if seed == self.bad_seed:
+            raise ArithmeticError("a bad seed")
+        warnings.warn(f"seed {seed} is done")
+        return seed, start_width
+
+    def measure(self, grown, **labels):
+        found = {"seed": grown[0], "start_width": grown[1]}
+        found.update(num_threads=numba.get_num_threads())
+        return {"width": 1.0, "elongation": 1.0, **found}
+
+
+@pytest.mark.parametrize("num_processes", [1, 2, 1000])
+def test_each_simulation_has_its_seed_and_width_and_share_of_the_threads(num_processes):
+    model = SolidificationModel(growth_law, nucleation_undercooling=5.0)
+    boxes, densities = [Recorder()] * 2, [2.65e14, 16 * 2.65e14]
+    with pytest.warns(UserWarning, match="seed [56] is done") as caught:
+        table = measure_grains(
+            boxes, model, densities, seed=5, num_processes=num_processes
+        )
+    assert len(caught) == 8
+    np.testing.assert_array_equal(table["seed"], [5, 6] * 4)
+    widths = 14e-6 * np.array([0.6, 1.7, 0.3, 0.85] * 2)
+    np.testing.assert_allclose(table["start_width"], widths)
+    share = max(numba.get_num_threads() // min(num_processes, 8), 1)
+    np.testing.assert_array_equal(table["num_threads"], share)
+
+
+def test_an_error_stops_the_other_simulations(tmp_path):
+    model = SolidificationModel(growth_law, nucleation_undercooling=5.0)
+    boxes, densities = [Recorder(tmp_path, bad_seed=1)], np.arange(1, 21) * 1e14
+    # What was said by those that were done before is not lost
+    with pytest.warns(UserWarning, match="seed 0 is done"):
+        with pytest.raises(ArithmeticError, match="a bad seed"):
+            measure_grains(boxes, model, densities, num_processes=2)
+    # Of the 40, some were done before the error. None goes on behind the back of the user
+    num_started = len(list(tmp_path.iterdir()))
+    assert 2 <= num_started < 20
+    time.sleep(2)
+    assert len(list(tmp_path.iterdir())) == num_started
+
+
 def test_measure_grains_makes_the_table():
     box = make_box((16, 16, 24))
     box.measured = 24e-6, 48e-6
@@ -462,11 +518,21 @@ def test_measure_grains_makes_the_table():
         nucleation_undercooling=5.0,
         nucleation_spread=1.0,
     )
-    box.measure = lambda grown, **labels: GrainBox.measure(box, grown, 4e-6, **labels)
+    box.measure = partial(GrainBox.measure, box, edge=4e-6)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         table = measure_grains([box, box], model, [1e15, 1e16], build="block")
         own = measure_grains([box], model)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        threads = numba.get_num_threads()
+        same = measure_grains(
+            [box, box], model, [1e15, 1e16], build="block", num_processes=2
+        )
+        assert numba.get_num_threads() == threads
+    pd.testing.assert_frame_equal(same, table, check_exact=True)
+    # The warnings of the other processes come from here
+    assert any("trails an aligned one" in str(each.message) for each in caught)
 
     assert len(table) == 8 and len(own) == 2
     assert set(table["build"]) == {"block"}
@@ -488,3 +554,12 @@ def test_measure_grains_makes_the_table():
         measure_grains([box], model, [0.0])
     with pytest.raises(ValueError, match="needs a nucleation_undercooling"):
         measure_grains([box], SolidificationModel(model.tip_speed), [1e15])
+    for wrong in (0, 2.0, True):
+        with pytest.raises(ValueError, match="a whole number of 1 or more"):
+            measure_grains([box], model, num_processes=wrong)
+    for boxes, densities in (([], [1e15]), ([box], [])):
+        with pytest.raises(ValueError, match="at least one box"):
+            measure_grains(boxes, model, densities, num_processes=2)
+    model.tip_speed = lambda undercooling: growth_law(undercooling)
+    with pytest.raises(ValueError, match="cannot be sent to other processes"):
+        measure_grains([box], model, num_processes=2)

@@ -30,6 +30,13 @@ from scipy.fft import fftfreq, rfftfreq, rfftn, irfftn
 
 
 class SmallStrainFFT(Model):
+    """Small strain solver on the voxel grid of a Material.
+
+    G_type, given to run, sets how derivatives are taken on the grid. "staggered",
+    the default, is often closer on the mean stress, most of all in shear. "rotated"
+    gives the stress and strain point by point more accurately, at about the same cost.
+    """
+
     def __init__(
         self,
         load_schedule,
@@ -626,9 +633,9 @@ class SmallStrainFFT(Model):
         if self._G_type == "continuum":
             new_frequencies = frequencies
         elif self._G_type == "rotated":
-            c0 = np.cos(q0 / 2)
-            c1 = np.cos(q1 / 2)
-            c2 = np.cos(q2 / 2)
+            cosines = np.cos(frequencies / 2)
+            cosines[np.abs(cosines) < 1.0e-12] = 0.0  # cos(pi / 2)
+            c0, c1, c2 = cosines
             new_frequencies[0, ...] = 2 * np.sin(q0 / 2) * c1 * c2
             new_frequencies[1, ...] = 2 * np.sin(q1 / 2) * c0 * c2
             new_frequencies[2, ...] = 2 * np.sin(q2 / 2) * c0 * c1
@@ -653,12 +660,15 @@ class SmallStrainFFT(Model):
             where=new_frequency_norms != 0,
         )
         k = normalized_new_frequencies
-        if Nx % 2 == 0:
-            k[:, Nx // 2, :, :] = 0.0
-        if Ny % 2 == 0:
-            k[:, :, Ny // 2, :] = 0.0
-        if Nz % 2 == 0:
-            k[:, :, :, -1] = 0.0
+        # The rotated frequencies vanish by themselves where they are undefined, and
+        # are needed on the rest of the Nyquist planes (e.g., alternating layers).
+        if self._G_type != "rotated":
+            if Nx % 2 == 0:
+                k[:, Nx // 2, :, :] = 0.0
+            if Ny % 2 == 0:
+                k[:, :, Ny // 2, :] = 0.0
+            if Nz % 2 == 0:
+                k[:, :, :, -1] = 0.0
         return k
 
     def _left_hand_side(self, deps, d_sigma_d_epsilon):

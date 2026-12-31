@@ -69,6 +69,13 @@ def finite_difference():
 ALL_SOURCES = {**SOURCES, "finite difference": finite_difference}
 
 
+def assert_same_fields(new, expected, fields, where=slice(None)):
+    for field in fields:
+        values = [m.extract(field) for m in (new, expected)]
+        values = [getattr(v, "components", v)[where] for v in values]
+        np.testing.assert_array_equal(*values, err_msg=field)
+
+
 @pytest.mark.parametrize("source", ["rosenthal", "convolution"])
 def test_one_melt_grows_as_in_the_model_by_itself(source):
     material = grains([24, 20, 12], 30)
@@ -76,8 +83,7 @@ def test_one_melt_grows_as_in_the_model_by_itself(source):
     expected = SolidificationModel(tip_speed)(conditions(material))
     new = HotSwap(SOURCES[source](), LIQUIDUS, automaton())(material)
     assert np.isfinite(new.extract("capture_time")).sum() > 1000
-    for field in ("grain", "capture_time"):
-        np.testing.assert_array_equal(new.extract(field), expected.extract(field))
+    assert_same_fields(new, expected, ["grain", "capture_time"])
     np.testing.assert_array_equal(
         new.extract("orientation").rotation_matrix,
         expected.extract("orientation").rotation_matrix,
@@ -141,16 +147,10 @@ def test_the_conditions_are_those_of_solidification_conditions(source):
     new = HotSwap(make(), LIQUIDUS, automaton(), record_conditions=True)(material)
     most = {"two tracks": 2}.get(source, 1)
     assert new.extract("melt_count").max() == most
-    for field in CONDITIONS:
-        values = [
-            getattr(m.extract(field), "components", m.extract(field))
-            for m in (new, expected)
-        ]
-        np.testing.assert_array_equal(*values)
+    assert_same_fields(new, expected, CONDITIONS)
     # Nothing else changes, and nobody gets them unasked
     assert set(new.get_fields()) - set(plain.get_fields()) == set(CONDITIONS)
-    for field in ("grain", "capture_time"):
-        np.testing.assert_array_equal(new.extract(field), plain.extract(field))
+    assert_same_fields(new, plain, ["grain", "capture_time"])
 
 
 def test_powder_that_gets_hot_has_no_conditions():
@@ -163,9 +163,7 @@ def test_powder_that_gets_hot_has_no_conditions():
     assert np.all(np.isnan(new.extract("front_speed")[powder]))
     # The metal below keeps the conditions that the temperatures give it
     expected = SolidificationConditions(finite_difference(), LIQUIDUS)(material)
-    for field in ("melt_count", "front_speed"):
-        there, here = expected.extract(field)[~powder], new.extract(field)[~powder]
-        np.testing.assert_array_equal(here, there)
+    assert_same_fields(new, expected, ["melt_count", "front_speed"], ~powder)
     assert np.nanmax(new.extract("front_speed")) > 0
 
 
@@ -178,8 +176,7 @@ def test_the_model_can_be_given_by_itself():
     wrapped = HotSwap(finite_difference(), LIQUIDUS, AutomatonSolidification(model), seed=3)
     direct, wrapped = direct(material), wrapped(material)
     assert np.isfinite(direct.extract("capture_time")).sum() > 300
-    for label in ("grain", "capture_time"):
-        np.testing.assert_array_equal(direct.extract(label), wrapped.extract(label))
+    assert_same_fields(direct, wrapped, ["grain", "capture_time"])
 
 
 @pytest.mark.parametrize("source", ALL_SOURCES)
@@ -530,8 +527,7 @@ def test_gpu_gives_the_grains_of_the_cpu():
         return simulate(material)
 
     on_cpu, on_gpu = run("cpu"), run("gpu")
-    for field in ("grain", "capture_time"):
-        np.testing.assert_array_equal(on_gpu.extract(field), on_cpu.extract(field))
+    assert_same_fields(on_gpu, on_cpu, ["grain", "capture_time"])
 
 
 def with_powder(material):
@@ -550,9 +546,8 @@ def test_powder_melts_as_in_the_model_by_itself(source):
     )(material)
     solid = new.extract("solid")
     assert solid[powder].sum() > 200 and np.all(solid[~powder] == 1)
-    for field in ("grain", "solid", "capture_time", "melt_count", "cooling_rate"):
-        values = [m.extract(field) for m in (new, expected)]
-        np.testing.assert_array_equal(*[getattr(v, "components", v) for v in values])
+    fields = ["grain", "solid", "capture_time", "melt_count", "cooling_rate"]
+    assert_same_fields(new, expected, fields)
 
 
 @pytest.mark.parametrize("rule", [automaton, lambda: RodgersSolidification(tip_speed)])
@@ -590,14 +585,11 @@ def test_powder_that_goes_away_before_it_is_grown_is_not_grown_later():
     )
     with pytest.warns(UserWarning, match="still liquid"):
         new = HotSwap(source, LIQUIDUS, automaton(), melt_powder=True)(material)
-    np.testing.assert_array_equal(new.extract("solid"), material.extract("solid"))
-    np.testing.assert_array_equal(new.extract("grain"), material.extract("grain"))
+    assert_same_fields(new, material, ["solid", "grain"])
 
 
 def test_powder_does_not_melt_unasked():
     material, powder = with_powder(grains([24, 20, 12], 30))
     new = HotSwap(finite_difference(), solidification=automaton())(material)
-    np.testing.assert_array_equal(new.extract("solid"), material.extract("solid"))
-    np.testing.assert_array_equal(
-        new.extract("grain")[powder], material.extract("grain")[powder]
-    )
+    assert_same_fields(new, material, ["solid"])
+    assert_same_fields(new, material, ["grain"], powder)

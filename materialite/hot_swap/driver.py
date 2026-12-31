@@ -18,6 +18,7 @@ import numpy as np
 from materialite.models.device import check_device, get_array_module
 from materialite.models.memory import forget
 from materialite.models.model import Model
+from materialite.models.shared_elements import share_elements
 from materialite.models.solidification_conditions import ConditionsRecorder
 from materialite.models.solidification_model import SolidificationModel
 from materialite.tensor import Orientation, Scalar
@@ -692,7 +693,8 @@ class HotSwap(Model):
         if solid is not None:
             fields["solid"] = solid
         if rotations is not None and not belongs_to_grains:
-            fields[self.orientation_label] = Orientation(rotations[new], "p")
+            orientations = Orientation(rotations, "p")
+            fields[self.orientation_label] = share_elements(orientations, new)
         melted = to_host(history.melted[inside])
         return forget(material, melted).create_fields(fields)
 

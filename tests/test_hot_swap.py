@@ -20,6 +20,7 @@ from materialite.hot_swap import (
     Rule,
     PottsCoarsening,
     RodgersSolidification,
+    UniformTemperature,
 )
 from materialite.hot_swap.driver import ABSENT, LIQUID
 from materialite.models import FieldTemperature, LaserPath, RosenthalTemperature
@@ -761,3 +762,43 @@ def test_what_a_simulation_needs_can_be_imported_from_one_place():
     for name in ("BeamShape", "FieldTemperature", "LaserPath", "RosenthalTemperature"):
         assert getattr(hot_swap, name) is getattr(models, name)
     assert hot_swap.SolidificationModel is models.SolidificationModel
+
+
+def test_a_uniform_temperature_follows_its_times():
+    material = grains([3, 3, 3], 2)
+    source = UniformTemperature([0, 10, 20, 20], [300, 310, 310, 400], largest_change=4)
+    times, temperatures = zip(*source.get_temperatures(material))
+    # Three steps up, one for the hold and one for the jump
+    np.testing.assert_allclose(times, [0, 10 / 3, 20 / 3, 10, 20, 20])
+    assert [t.shape for t in temperatures] == [(27,)] * 6
+    expected = [300, 300 + 10 / 3, 300 + 20 / 3, 310, 310, 400]
+    np.testing.assert_allclose([t[0] for t in temperatures], expected)
+    assert all(np.ptp(t) == 0 for t in temperatures)
+
+
+def test_a_hold_coarsens_as_with_a_recorded_history():
+    material = grains([16, 16, 16], 200)
+    ends = np.array([0.0, 60.0])
+    recorded_hold = recorded(ends, 1400.0, 1400.0)
+    potts = PottsCoarsening(Q=285e3, K_0=0.2994, K_MC=0.27695)
+    new, old = [
+        HotSwap(source, LIQUIDUS, coarsening=potts)(material).extract("grain")
+        for source in (UniformTemperature(ends, [1400, 1400]), recorded_hold)
+    ]
+    np.testing.assert_array_equal(new, old)
+    assert len(np.unique(new)) < len(np.unique(material.extract("grain")))
+
+
+@pytest.mark.parametrize(
+    "arguments, message",
+    [
+        (([0], [300]), "two or more times"),
+        (([0, 1], [300]), "one temperature for each"),
+        (([1, 0], [300, 300]), "do not decrease"),
+        (([0, 1], [20, -5]), "in K"),
+        (([0, 1], [300, 400], 0), "largest_change"),
+    ],
+)
+def test_a_uniform_temperature_that_cannot_be_is_an_error(arguments, message):
+    with pytest.raises(ValueError, match=message):
+        UniformTemperature(*arguments)

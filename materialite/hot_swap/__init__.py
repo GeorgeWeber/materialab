@@ -29,4 +29,8 @@ from .driver import HotSwap, Rule, State, Step
 from .finite_difference import FiniteDifferenceTemperature
 from .potts import PottsCoarsening
 from .rodgers import RodgersSolidification
-from .temperature import ConvolutionTemperature, DirectionalTemperature
+from .temperature import (
+    ConvolutionTemperature,
+    DirectionalTemperature,
+    UniformTemperature,
+)

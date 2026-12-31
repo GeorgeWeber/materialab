@@ -443,6 +443,25 @@ def test_without_any_pores_the_grains_are_those_without_the_option():
             np.testing.assert_array_equal(new.extract(field), plain.extract(field))
 
 
+@pytest.mark.parametrize("kind", ["PCG64", "MT19937", "Philox", "SFC64"])
+def test_pores_leave_any_generator_as_it_is_and_follow_its_seed(kind, monkeypatch):
+    def draw(self, rng):
+        drawn.append(rng.random())
+        return (np.zeros(0),) * 4
+
+    monkeypatch.setattr(KeyholePores, "draw", draw)
+
+    def run(seed, pores):
+        rng = np.random.Generator(getattr(np.random, kind)(seed))
+        melt_pools(pores, POOL, seed=rng)
+        return rng.random()
+
+    drawn = []
+    after = [run(seed, make_pores()) for seed in (1, 1, 2)]
+    assert drawn[0] == drawn[1] != drawn[2]
+    assert after[0] == run(1, None)
+
+
 def test_keyhole_pores_need_powder_that_melts_and_the_same_liquidus():
     source = Recorded([], [])
     with pytest.raises(ValueError, match="melt_powder=True"):

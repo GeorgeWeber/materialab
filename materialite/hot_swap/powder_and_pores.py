@@ -16,10 +16,12 @@ What each point of a Material is made of: powder, a pore, or metal.
 says where a laser leaves pores in the metal. Give them to ``HotSwap``.
 """
 
+import copy
 import warnings
 from enum import IntEnum
 
 import numpy as np
+from materialite.models.device import to_host
 from materialite.models.keyhole import get_keyhole_number
 
 # The highest keyhole number in the measurements of Forien et al.
@@ -254,8 +256,9 @@ class Bubbles:
     """
 
     def __init__(self, pores, state, rim, absent):
-        # Far ahead in the random numbers of the run, which stay as they are for the grains
-        rng = np.random.default_rng(state.rng.bit_generator.jumped())
+        # Random numbers of their own. The seed comes from a copy of the generator of the run,
+        # which stays as it is for the grains.
+        rng = np.random.default_rng(copy.deepcopy(state.rng).integers(2**32, size=4))
         self._times, x, y, diameters = pores.draw(rng)
         # In points, from the first point of the Material
         self._x = (x - state.origin[0]) / state.spacing
@@ -300,7 +303,7 @@ class Bubbles:
             return nothing
         nz = state.dimensions[2]
         columns = self._get_points(state, self._columns[candidates])
-        columns = _to_host(temperature[state.xp.asarray(columns)]).reshape(-1, nz)
+        columns = to_host(temperature[state.xp.asarray(columns)]).reshape(-1, nz)
         is_hot = columns >= state.liquidus_temperature
         any_hot = is_hot.any(axis=1)
         lowest = np.where(any_hot, is_hot.argmax(axis=1), nz)
@@ -440,7 +443,3 @@ def read_material_state(material):
             f"hot_swap.MaterialState, which go from 0 to {max(MaterialState):d}."
         )
     return old
-
-
-def _to_host(values):
-    return values.get() if hasattr(values, "get") else np.asarray(values)

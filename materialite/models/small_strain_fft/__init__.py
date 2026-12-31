@@ -10,6 +10,7 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+from .damageable import Damageable
 from .elastic import Elastic
 from .elastic_viscoplastic import ElasticViscoplastic
 from .flow_model import FlowModel

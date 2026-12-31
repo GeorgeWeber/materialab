@@ -23,8 +23,8 @@ Only the order of the tries differs from a model that picks one point at a time,
 that order sets how fast grains grow. If every point tries once per sweep, grains grow
 1.5 to 1.9 times faster than with points picked at random. The factor depends on the
 mobility, so a constant can't correct it. With the draws above, the number of grains
-stays within about 1 % of that with random points, and it differs as little from seed to
-seed.
+stays within about 1 % of that with random points (2 % in the first few sweeps), and it
+differs little from seed to seed.
 
 Each cube has to pick a point of its own. If all of them pick the same one, a whole
 group of points shares the luck of the draw however large the grid is, and the number of
@@ -128,7 +128,7 @@ def coarsen_in_groups(
     kbTs : float
         Potts temperature. A try that adds boundary goes ahead with a chance of
         ``exp(-added / (2 * kbTs))``, where ``added`` is the number of neighbors of
-        another grain that the point gains. With 0, it never does.
+        another grain that the point gains. With 0 or below, it never does.
     use_gpu : bool
         Run on a GPU, which needs CuPy.
 
@@ -150,8 +150,8 @@ def coarsen_in_groups(
         raise ValueError(f"{grains.size} points are too many. The limit is 2**32 - 1.")
     if not (np.isfinite(sweeps) and sweeps >= 0):
         raise ValueError(f"sweeps must be zero or above, not {sweeps}.")
-    if not kbTs >= 0:
-        raise ValueError(f"kbTs must be zero or above, not {kbTs}.")
+    if np.isnan(kbTs):
+        raise ValueError("kbTs must not be NaN.")
     if mobility is None:
         mobility = np.ones(shape, dtype=np.float32)
     mobility = _check_shape(mobility, shape, "mobility").astype(np.float32)

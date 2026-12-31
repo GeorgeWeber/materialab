@@ -34,9 +34,10 @@ class Metal:
     """
     The thermal properties of a metal, one number for each, in the same units everywhere.
 
-    ``RosenthalTemperature`` and ``ThermalMap`` take one as their ``metal`` in place of
-    their own arguments for these properties, which go by different names. Read one from a
-    sheet with its ``metal`` method, or give the numbers here.
+    ``RosenthalTemperature``, ``FiniteDifferenceTemperature`` and ``ThermalMap`` take one as
+    their ``metal`` in place of their own arguments for these properties, which go by
+    different names. Read one from a sheet with its ``metal`` method, or give the numbers
+    here.
 
     Parameters
     ----------
@@ -60,7 +61,8 @@ class Metal:
     -----
     A value that can only be per kg stops with an error. A model takes what it has a use
     for: ``RosenthalTemperature`` the conductivity and the diffusivity, and ``ThermalMap``
-    those and the liquidus temperature. Neither has latent heat.
+    those and the liquidus temperature. Neither has latent heat. A model that has it stops
+    with an error if there is no ``heat_of_fusion``: 0 stands for none.
 
     To change a number, use ``dataclasses.replace(metal, conductivity=20.0)``.
 
@@ -109,8 +111,9 @@ class Beam:
     """
     The laser beam: how wide it is, and how its heat gets into the metal.
 
-    ``RosenthalTemperature`` and ``ThermalMap`` take one as their ``beam`` in place of
-    their own arguments. The power and the position come from the laser path.
+    ``RosenthalTemperature``, ``FiniteDifferenceTemperature`` and ``ThermalMap`` take one as
+    their ``beam`` in place of their own arguments. The power and the position come from the
+    laser path.
 
     Parameters
     ----------
@@ -214,6 +217,11 @@ def read_part(model, part, kind, names):
     for setting in ("shape", "column_share"):
         if setting not in names and getattr(part, setting, None):
             raise ValueError(f"{model.__name__} cannot use the {setting} of a {name}.")
+    if "heat_of_fusion" in names and part.heat_of_fusion is None:
+        raise ValueError(
+            "The metal has no heat_of_fusion. For a simulation without latent heat, give "
+            "it a heat_of_fusion of 0."
+        )
     values = {argument: getattr(part, own) for own, argument in names.items()}
     return {argument: v for argument, v in values.items() if v is not None}
 

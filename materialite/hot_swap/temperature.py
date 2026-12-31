@@ -260,8 +260,10 @@ class ConvolutionTemperature:
                 "diffusivity": "thermal_diffusivity",
                 "liquidus_temperature": "melt_temperature",
                 "volumetric_specific_heat": "volumetric_specific_heat",
+                "heat_of_fusion": "heat_of_fusion",
             },
         )
+        heat_of_fusion = thermal.pop("heat_of_fusion")
         light = read_part(
             cls,
             beam,
@@ -277,12 +279,7 @@ class ConvolutionTemperature:
             raise ValueError("The beam needs a radius.")
         if light.get("depth") == 0:
             raise ValueError("The beam needs a depth above zero.")
-        if metal.heat_of_fusion is None:
-            raise ValueError(
-                "The metal has no heat_of_fusion. For a simulation without latent heat, "
-                "give it a heat_of_fusion of 0."
-            )
-        if metal.heat_of_fusion > 0 and metal.solidus_temperature is None:
+        if heat_of_fusion > 0 and metal.solidus_temperature is None:
             raise ValueError("A heat_of_fusion needs a solidus_temperature.")
         for name, value in {
             "cooling_time": cooling_time,
@@ -310,9 +307,9 @@ class ConvolutionTemperature:
 
             make_model = module.ConvolutionModel
         latent = {}
-        if metal.heat_of_fusion > 0:
+        if heat_of_fusion > 0:
             latent["enthalpy_props"] = {
-                "heat_of_fusion": metal.heat_of_fusion,
+                "heat_of_fusion": heat_of_fusion,
                 "melt_range": metal.liquidus_temperature - metal.solidus_temperature,
                 # Nothing boils, so any temperature above the melting will do
                 "vapor_temperature": 2 * metal.liquidus_temperature,

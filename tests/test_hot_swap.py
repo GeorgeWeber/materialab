@@ -759,7 +759,8 @@ def test_a_liquidus_that_nobody_gives_is_an_error():
 def test_what_a_simulation_needs_can_be_imported_from_one_place():
     from materialite import hot_swap, models
 
-    for name in ("BeamShape", "FieldTemperature", "LaserPath", "RosenthalTemperature"):
+    names = "Beam BeamShape FieldTemperature LaserPath Metal RosenthalTemperature".split()
+    for name in names:
         assert getattr(hot_swap, name) is getattr(models, name)
     assert hot_swap.SolidificationModel is models.SolidificationModel
 

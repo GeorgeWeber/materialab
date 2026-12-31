@@ -70,6 +70,28 @@ def test_thermal_map_is_the_same_as_with_its_own_arguments():
         np.testing.assert_array_equal(old.extract(name), new.extract(name))
 
 
+def test_finite_differences_are_the_same_as_with_their_own_arguments():
+    beam = replace(BEAM, column_share=0.6)
+    old = FiniteDifferenceTemperature(
+        PATH, 1e-5, 80e-6, 60e-6, 26.0, 5.6e6, 0.4, 300.0, 1.7e9, 1533.0, 1609.0,
+        column_share=0.6,
+    )  # fmt: skip
+    new = FiniteDifferenceTemperature(PATH, 1e-5, metal=METAL, beam=beam)
+    assert vars(old) == vars(new)
+    beam = Beam(absorptivity=0.4, shape=SHAPE)
+    new = FiniteDifferenceTemperature(PATH, 1e-5, metal=METAL, beam=beam)
+    assert new.beam_shape is SHAPE and new.beam_radius == SHAPE.radius
+
+
+def test_finite_differences_need_to_know_the_latent_heat():
+    metal = replace(METAL, heat_of_fusion=None)
+    with pytest.raises(ValueError, match="give it a heat_of_fusion of 0"):
+        FiniteDifferenceTemperature(PATH, 1e-5, metal=metal, beam=BEAM)
+    metal = replace(METAL, heat_of_fusion=0.0, solidus_temperature=None)
+    source = FiniteDifferenceTemperature(PATH, 1e-5, metal=metal, beam=BEAM)
+    assert source.heat_of_fusion == 0.0
+
+
 def test_every_setting_of_a_beam_arrives():
     beam = Beam(absorptivity=0.4, shape=SHAPE)
     model = ThermalMap(PATH, metal=METAL, beam=beam)
@@ -187,8 +209,12 @@ def test_a_heat_per_kg_in_the_own_arguments_gives_a_warning():
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         ThermalMap(PATH, 1609.0, 26.0, 635.0, 0.4, 80e-6)
-    (message,) = warned_here(caught)
-    assert "looks like one in J/(kg K)" in message
+        FiniteDifferenceTemperature(
+            PATH, 1e-5, 80e-6, 60e-6, 26.0, 635.0, 0.4, 300.0, 210000.0, 1533.0, 1609.0
+        )
+        FiniteDifferenceTemperature(PATH, 1e-5, 80e-6)
+    units = [message.split("looks like one in ")[1] for message in warned_here(caught)]
+    assert [unit[:6] for unit in units] == ["J/(kg ", "J/(kg ", "J/kg. "]
 
 
 def test_the_column_warning_of_a_shape_names_the_line_of_the_user():
@@ -196,8 +222,9 @@ def test_the_column_warning_of_a_shape_names_the_line_of_the_user():
         warnings.simplefilter("always")
         beam = Beam(0.4, shape=SHAPE, column_share=0.5)
         ThermalMap(PATH, metal=METAL, beam=beam)
-    (message,) = warned_here(caught)
-    assert "round Gaussian beams only" in message
+        FiniteDifferenceTemperature(PATH, 1e-5, metal=METAL, beam=beam)
+    messages = warned_here(caught)
+    assert ["round Gaussian beams only" in message for message in messages] == [True] * 2
 
 
 @pytest.mark.parametrize("fusion, warns", [(210000.0, True), (1.7e9, False), (0.0, False)])
@@ -324,18 +351,7 @@ def test_convolution_from_a_path_melts_as_the_finite_differences(fusion, share, 
         path, 4e-6, metal, beam, cooling_time=1e-4
     )
     differences = FiniteDifferenceTemperature(
-        path,
-        4e-6,
-        30e-6,
-        depth,
-        conductivity=metal.conductivity,
-        volumetric_specific_heat=metal.volumetric_specific_heat,
-        absorptivity=0.4,
-        heat_of_fusion=fusion,
-        solidus_temperature=1533.0,
-        liquidus_temperature=1609.0,
-        cooling_time=1e-4,
-        column_share=share,
+        path, 4e-6, metal=metal, beam=beam, cooling_time=1e-4
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")

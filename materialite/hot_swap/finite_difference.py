@@ -18,6 +18,7 @@ import numpy as np
 from materialite.hot_swap.driver import get_array_module
 from materialite.models.beam_shape import check_column_of_shape, get_beam_radius
 from materialite.models.keyhole import check_column_share, get_column_depths
+from materialite.models.metal_and_beam import takes_metal_and_beam, warn_of_heat_per_mass
 from scipy.special import ndtr
 
 # Outside of the Material each gap between two points is this much longer than the last
@@ -80,6 +81,13 @@ class FiniteDifferenceTemperature:
         A beam that is not a round Gaussian, such as a flat top, a ring or a measured one,
         in place of the ``beam_radius``. See ``materialite.models.BeamShape``. Its
         ``radius`` is then the default of the ``beam_depth``.
+    metal : Metal, optional
+        In place of the ``conductivity``, ``volumetric_specific_heat``, ``heat_of_fusion``,
+        ``solidus_temperature`` and ``liquidus_temperature``. It needs a
+        ``heat_of_fusion``: give it 0 for a simulation without latent heat.
+    beam : Beam, optional
+        In place of the ``absorptivity``, ``beam_radius``, ``beam_depth``, ``column_share``
+        and ``beam_shape``.
 
     Notes
     -----
@@ -92,11 +100,14 @@ class FiniteDifferenceTemperature:
     at the height of the laser, as in ``RosenthalTemperature``, or at the top of the
     Material if the laser is higher. Points above the surface are not there yet (NaN).
     When the laser moves up, the layers up to its new height appear at the initial
-    temperature.
+    temperature. A scan below all points of the Material is an error.
 
     The gaps between points are those of the Material inside of it. Outside of it, each
     is 1.3 times as long as the one before, so a wide margin costs little. Heat of a
     beam that falls beside a narrow body is lost.
+
+    On a CPU it runs on the threads of Numba. To run two at once in one Python process,
+    Numba needs its threading layer "tbb" or "omp": with "workqueue" it ends Python.
 
     **Keyholes.** A strong, narrow or slow laser boils a hole into the metal, and its heat
     arrives far below the surface. ``column_share`` is the share of the absorbed heat that
@@ -215,6 +226,25 @@ class FiniteDifferenceTemperature:
     True
     """
 
+    @takes_metal_and_beam(
+        metal={
+            name: name
+            for name in (
+                "conductivity",
+                "volumetric_specific_heat",
+                "heat_of_fusion",
+                "solidus_temperature",
+                "liquidus_temperature",
+            )
+        },
+        beam={
+            "absorptivity": "absorptivity",
+            "radius": "beam_radius",
+            "depth": "beam_depth",
+            "shape": "beam_shape",
+            "column_share": "column_share",
+        },
+    )
     def __init__(
         self,
         laser_path,
@@ -269,7 +299,8 @@ class FiniteDifferenceTemperature:
             raise ValueError(
                 "A column_share needs a liquidus temperature above the initial one."
             )
-        check_column_of_shape(column_share, beam_shape)
+        check_column_of_shape(column_share, beam_shape, stacklevel=3)
+        warn_of_heat_per_mass(volumetric_specific_heat, heat_of_fusion, stacklevel=3)
         if np.any(np.diff(laser_path.start_positions[:, 2]) < 0):
             raise ValueError("The laser must not move down from one scan to the next.")
         if np.any(laser_path.start_positions[:, 2] != laser_path.end_positions[:, 2]):
@@ -497,8 +528,11 @@ class _Body:
             1.0e-6 * np.ptp(self._nodes[2][-2:]) if len(self._nodes[2]) > 1 else 0
         )
         number = int(np.sum(self._nodes[2] <= height + tolerance))
-        if number == 0:
-            raise ValueError("The laser is below the Material.")
+        if number <= self._inside[2].start:
+            raise ValueError(
+                "A scan of the laser is below the Material. Leave it out of the path, or "
+                "take a deeper Material."
+            )
         if number <= self.num_layers:
             return
         old_number, old_widths = self.num_layers, (

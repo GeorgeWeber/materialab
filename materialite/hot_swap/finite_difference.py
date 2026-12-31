@@ -22,6 +22,8 @@ from scipy.special import ndtr
 
 # Outside of the Material each gap between two points is this much longer than the last
 _STRETCH = 1.3
+# With fewer points of the body for each, a thread costs more than it saves
+_POINTS_PER_THREAD = 20_000
 
 
 class FiniteDifferenceTemperature:
@@ -528,20 +530,23 @@ class _Body:
         source = self.source
         heat = self.heat[:, :, : self.num_layers]
         temperature = self._temperature[:, :, : self.num_layers]
+        low, high = 0.0, np.inf
         if source.heat_of_fusion > 0:
             low = self._get_heat(source.solidus_temperature)
             high = self._get_heat(source.liquidus_temperature)
-            if self.xp is np:
-                _get_temperature_of(
-                    self.heat,
-                    self._temperature,
-                    self.num_layers,
-                    float(low),
-                    float(source.heat_of_fusion / (high - low)),
-                    float(source.heat_of_fusion),
-                    float(source.volumetric_specific_heat),
-                )
-                return temperature
+        if self.xp is np:
+            _share_out(
+                _get_temperature_of,
+                self.heat,
+                self._temperature,
+                self.num_layers,
+                float(low),
+                float(source.heat_of_fusion / (high - low)),
+                float(source.heat_of_fusion),
+                float(source.volumetric_specific_heat),
+            )
+            return temperature
+        if source.heat_of_fusion > 0:
             self.xp.subtract(heat, low, out=temperature)
             temperature *= source.heat_of_fusion / (high - low)
             self.xp.clip(temperature, 0, source.heat_of_fusion, out=temperature)
@@ -558,7 +563,9 @@ class _Body:
         if self.xp is np:
             across = [duration * each.ravel() for each in self._conductances]
             per_width = [each.ravel() for each in self._per_width]
-            _let_heat_flow(self.heat, self._temperature, *across, *per_width)
+            _share_out(
+                _let_heat_flow, self.heat, self._temperature, *across, *per_width
+            )
         else:
             self._let_heat_flow_in_arrays(duration)
         if position is not None and power != 0:
@@ -632,7 +639,18 @@ class _Body:
         self.heat[(*places, layers)] += self.xp.asarray(shares)[:, :, None] * z
 
 
-@nb.njit(cache=True)
+def _share_out(loop, heat, *args):
+    """Run a loop over the body on as many threads as pay for its number of points, and
+    never on more than Numba is set to use. The results do not depend on how many."""
+    most = nb.get_num_threads()
+    nb.set_num_threads(min(most, 1 + heat.size // _POINTS_PER_THREAD))
+    try:
+        loop(heat, *args)
+    finally:
+        nb.set_num_threads(most)
+
+
+@nb.njit(cache=True, parallel=True)
 def _get_temperature_of(
     heat, temperature, num_layers, solidus_heat, share, heat_of_fusion, heat_capacity
 ):
@@ -643,7 +661,7 @@ def _get_temperature_of(
     arrays, so rounding is the same.
     """
     num_x, num_y, _ = heat.shape
-    for i in range(num_x):
+    for i in nb.prange(num_x):
         for j in range(num_y):
             total, result = heat[i, j, :num_layers], temperature[i, j, :num_layers]
             for k in range(num_layers):
@@ -652,7 +670,7 @@ def _get_temperature_of(
                 result[k] = (total[k] - latent) / heat_capacity
 
 
-@nb.njit(cache=True)
+@nb.njit(cache=True, parallel=True)
 def _let_heat_flow(
     heat, temperature, over_x, over_y, over_z, per_width_x, per_width_y, per_width_z
 ):
@@ -663,7 +681,7 @@ def _let_heat_flow(
     are added in the order of _let_heat_flow_in_arrays, so rounding is the same.
     """
     num_x, num_y, num_z = len(per_width_x), len(per_width_y), len(per_width_z)
-    for i in range(num_x):
+    for i in nb.prange(num_x):
         for j in range(num_y):
             # One line of points along z. Each loop over it is simple enough for the
             # compiler to do several points at once

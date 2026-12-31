@@ -20,6 +20,7 @@ import numpy as np
 
 from materialite import Box, Material, load_sheet
 from materialite.core_sample import ThermalMap, scan_layers
+from materialite.models import Beam
 
 part = Material(
     dimensions=[38, 20, 12],
@@ -42,16 +43,10 @@ the next. `ThermalMap` follows the heat of all of them.
 ```python
 path = scan_layers(part, power=250.0, speed=1.0, hatch_spacing=100e-6)
 
-in718 = load_sheet("IN718")
-near_melting = 1350.0  # K, close to the end of the measured range
-alloy = {
-    "liquidus_temperature": in718["liquidus_temperature"],
-    "conductivity": in718.at("thermal_conductivity", near_melting),
-    "heat_capacity": in718["density"] * in718.at("specific_heat", near_melting),
-}
-laser = {"absorptivity": 0.4, "beam_radius": 80e-6}  # assumed
+metal = load_sheet("IN718").metal(at=1350)  # K, close to the end of the measured range
+beam = Beam(absorptivity=0.4, radius=80e-6)  # assumed
 
-part = part.run(ThermalMap(path, **alloy, **laser))
+part = part.run(ThermalMap(path, metal=metal, beam=beam))
 ```
 
 The map takes one value for each property. This uses the values near melting, which suit
@@ -64,8 +59,11 @@ happened to it before and after. `help(ThermalMap)` lists all the fields.
 
 ```python
 points = part.get_fields()
-metal = points[points["solid"] > 0]
-places = {"block": metal[metal["x"] < 1.0e-3], "wall": metal[metal["x"] > 1.6e-3]}
+printed = points[points["solid"] > 0]
+places = {
+    "block": printed[printed["x"] < 1.0e-3],
+    "wall": printed[printed["x"] > 1.6e-3],
+}
 
 for name, place in places.items():
     cooling = place["last_cooling_rate"].median()
@@ -118,7 +116,7 @@ because nothing is printed over it and melts it again.
   underside. Blocks and walls need it less.
 - **Look at many points for the melt count and the preheat.** Whether one point melts once
   more can hang on a few K.
-- **For a keyhole, turn on [Deep End](deep_end.md).** The laser here is too wide for a full
+- **For a keyhole, turn on [the option for it](deep_end.md).** The laser here is too wide for a full
   one. If yours makes one, there is a warning.
 - **For a first idea of the grains**, [grain estimates](which_model.md#grain-estimates) put
   the map into formulas.

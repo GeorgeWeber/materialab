@@ -22,6 +22,11 @@ python -m materialite.shop_floor
 5. Press **Script** to get the same recipe as a Python script. That is a good way to learn
    how the code works.
 
+Under **Add a step**, Hot Swap and the thermal map of a part come first among the **Process
+models**. The [all-in-one laser models](which_model.md#all-in-one-laser-models) have a group of
+their own. For a [keyhole](deep_end.md), set the share of the heat that goes down it. A flat
+top, a ring or an ellipse as the beam is under **Advanced**.
+
 **Explain settings** says what each setting means. Two of the examples need an NVIDIA GPU
 and CuPy.
 

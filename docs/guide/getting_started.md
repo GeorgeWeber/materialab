@@ -59,21 +59,24 @@ The block is about 0.4 x 0.3 x 0.15 mm, with 1000 grains of random orientation.
 
 ## 2. Look up the alloy
 
-A Heat Sheet is a table of properties in which every value says how it was obtained. Most
+A property sheet is a table of properties in which every value says how it was obtained. Most
 name a source, and some are marked as assumed without one. The sheet for alloy 718 comes
 with the package.
 
 ```python
 in718 = load_sheet("IN718")
-liquidus = in718["liquidus_temperature"]
-conductivity = in718["liquid_thermal_conductivity"]
-diffusivity = conductivity / (in718["density"] * in718["liquid_specific_heat"])
-print(f"liquidus {liquidus:.0f} K, conductivity {conductivity:.1f} W/(m K)")
+metal = in718.metal(at=1350)
+print(f"liquidus {metal.liquidus_temperature:.0f} K")
+print(f"conductivity {metal.conductivity:.1f} W/(m K)")
 ```
 
 ```text
-liquidus 1609 K, conductivity 29.6 W/(m K)
+liquidus 1609 K
+conductivity 24.9 W/(m K)
 ```
+
+`metal` holds what the heat sources need, one number for each property. Those that change with
+temperature are taken at 1350 K here, close to the end of the measured range.
 
 `print(in718.report())` lists the values you have read so far, with their sources and
 what is uncertain about them.
@@ -88,6 +91,7 @@ block and ends well past it, so that all of the melt in the block has time to fr
 
 ```python
 from materialite.models import (
+    Beam,
     LaserPath,
     RosenthalTemperature,
     SolidificationConditions,
@@ -98,14 +102,9 @@ middle, top = block.sizes[1] / 2, block.sizes[2]
 path = LaserPath.single_line_scan(
     start=[-0.2e-3, middle, top], end=[1.0e-3, middle, top], velocity=0.2, power=150
 )
-laser = RosenthalTemperature(
-    path,
-    time_step=5e-6,
-    conductivity=conductivity,
-    diffusivity=diffusivity,
-    absorptivity=0.4,  # assumed: the sheet has no value
-)
-conditions = block.run(SolidificationConditions(laser, liquidus_temperature=liquidus))
+beam = Beam(absorptivity=0.4)  # assumed: the sheet has no value
+laser = RosenthalTemperature(path, time_step=5e-6, metal=metal, beam=beam)
+conditions = block.run(SolidificationConditions(laser, metal.liquidus_temperature))
 
 melted = conditions.extract("melt_count") > 0
 depth = top - conditions.extract("z")[melted].min()
@@ -114,7 +113,7 @@ print(f"melt pool {depth * 1e6:.0f} um deep, median front speed {speed:.2f} m/s"
 ```
 
 ```text
-melt pool 85 um deep, median front speed 0.09 m/s
+melt pool 90 um deep, median front speed 0.09 m/s
 ```
 
 ## 4. Grow the grains
@@ -146,8 +145,8 @@ describe("after", grown)
 ```
 
 ```text
-before: 403 grains, 0.11 with <100> near z
-after: 240 grains, 0.15 with <100> near z
+before: 452 grains, 0.12 with <100> near z
+after: 255 grains, 0.13 with <100> near z
 ```
 
 Both lines are for the points that melted. Fewer grains fill the same metal, because
@@ -208,7 +207,7 @@ from materialite.hot_swap import HotSwap, PottsCoarsening, RodgersSolidification
 
 simulate = HotSwap(
     temperature=laser,
-    liquidus_temperature=liquidus,
+    liquidus_temperature=metal.liquidus_temperature,
     solidification=RodgersSolidification(tip_speed),
     coarsening=PottsCoarsening(
         Q=in718["coarsening_activation_energy"],
@@ -222,7 +221,7 @@ show({"SolidificationModel": grown, "Hot Swap, Rodgers rule": swapped})
 ```
 
 ```text
-Hot Swap: 221 grains, 0.15 with <100> near z
+Hot Swap: 239 grains, 0.13 with <100> near z
 ```
 
 ![The same track with the two solidification rules](images/two_rules.png)
@@ -237,7 +236,7 @@ This example shows how the pieces fit together. For your own case:
 - **Choose the temperature source.** The one here is a point source in a thick plate, for a
   quick first look. It has no beam size, no latent heat and no keyhole. The
   [table of sources](which_model.md#temperature-sources) has the others, and
-  [Deep End](deep_end.md) is for keyholes.
+  [this page](deep_end.md) is for keyholes.
 - **Calibrate.** The absorptivity here is assumed, and the growth law is that of a stand-in
   alloy. Fit them to your material, and check the result against your own measurements.
 - **Add nucleation** if new grains form in your melt: give `SolidificationModel` a

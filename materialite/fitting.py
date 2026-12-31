@@ -26,7 +26,8 @@ stated ranges honest:
 2. Random grains make a simulation noisy.  The search uses one material; the best
    fit is then replayed on the others.  Each one asks for a small shift of the
    numbers, and the spread of the shifts is the part of the ranges that comes
-   from the grains.
+   from the grains.  If together they move the answer by more than its range,
+   they are replayed once more at the new answer.
 3. The slope used for the ranges is measured across the ranges: the simulation is
    run at both ends of every axis of the error ellipsoid.  How much the two ends
    disagree with a straight line widens the ranges.
@@ -143,6 +144,15 @@ def fit(
         if best[1] is None:
             break
         z, r = best[1:]  # an end of a range fits better than the middle: search on
+
+    measured_part, grains, shifts = _parts(J, R, bends)
+    shift = np.clip(z + shifts.mean(axis=0), problem.low, problem.high) - z
+    if shift @ np.linalg.solve(measured_part + grains, shift) > size:
+        # the materials moved the answer by more than its range: replay them there,
+        # and let the change of their mean correct the slope
+        R_there = np.array([problem(z + shift, k) for k in range(problem.repeats)])
+        J += np.outer((R_there - R).mean(axis=0) - J @ shift, shift) / (shift @ shift)
+        z, R = z + shift, R_there
     return Fit(problem, z, J, R, bends)
 
 

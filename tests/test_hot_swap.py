@@ -796,6 +796,7 @@ def test_a_hold_coarsens_as_with_a_recorded_history():
         (([0, 1], [300]), "one temperature for each"),
         (([1, 0], [300, 300]), "do not decrease"),
         (([0, 1], [20, -5]), "in K"),
+        (([0, 1], [300, np.nan]), "must be numbers"),
         (([0, 1], [300, 400], 0), "largest_change"),
     ],
 )
@@ -907,3 +908,25 @@ def test_molten_powder_needs_a_solid_field_by_point_and_a_way_to_freeze():
     material = material.create_regional_fields("grain", {"grain": [1, 7], "solid": [1.0, 0.0]})
     with pytest.raises(ValueError, match="given by region"):
         HotSwap(recorded([0, 1], hot, hot), LIQUIDUS, melt_powder=True)(material)
+
+
+@pytest.mark.parametrize("name", ["capture_time", "front_speed"])
+def test_a_result_that_is_there_by_region_is_an_error_before_the_run(name):
+    class Never:
+        def get_temperatures(self, material):
+            raise AssertionError("The run has started.")
+
+    material = grains([4, 4, 4], 3)
+    labels = np.unique(material.extract("grain"))
+    material = material.create_regional_fields(
+        "grain", {"grain": labels, name: np.ones(len(labels))}
+    )
+    simulate = HotSwap(Never(), LIQUIDUS, record_conditions=True)
+    with pytest.raises(ValueError, match=f"its own {name}.*by region, for each 'grain'"):
+        simulate(material)
+    # The way out that the message names
+    with pytest.raises(AssertionError, match="has started"):
+        simulate(material.remove_field(name, "grain"))
+    if name != "capture_time":
+        with pytest.raises(AssertionError, match="has started"):
+            HotSwap(Never(), LIQUIDUS)(material)

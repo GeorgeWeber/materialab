@@ -208,8 +208,9 @@ class HotSwap(Model):
         and the temperature in K of every point, in the order of time: a
         ``ConvolutionTemperature`` on a CPU or a GPU, a ``RosenthalTemperature``, a
         ``FiniteDifferenceTemperature``, a ``DirectionalTemperature``, a
-        ``UniformTemperature`` for a heat treatment, a ``FieldTemperature`` with a recorded history, or your own. NaN marks a point
-        that is not there yet. A time given twice marks a jump, in which no time passes.
+        ``UniformTemperature`` for a heat treatment, a ``FieldTemperature`` with a
+        recorded history, or your own. NaN marks a point that is not there yet. A time
+        given twice marks a jump, in which no time passes.
     liquidus_temperature : float, optional
         Temperature in K from which on a point is liquid. By default that of the
         temperature part, if it has one.
@@ -357,6 +358,7 @@ class HotSwap(Model):
 
     def run(self, material):
         self.verify_material(material, [self.grain_label])
+        self._check_new_fields(material)
         xp = get_array_module(self.device)
         parts = [p for p in (self.solidification, self.coarsening) if p is not None]
         numbers, grain = np.unique(
@@ -437,6 +439,20 @@ class HotSwap(Model):
         self._note_captures(state, history, history.liquid, old_time)
         new = self._finish(material, state, history, inside, numbers)
         return new if recorder is None else new.create_fields(recorder.get_fields())
+
+    def _check_new_fields(self, material):
+        """Stop before a long run whose results could not be written."""
+        names = ["capture_time"]
+        if self.record_conditions:
+            names += ConditionsRecorder.FIELDS
+        for region, table in material._regional_fields.items():
+            taken = [name for name in names if name in table.columns]
+            if taken:
+                raise ValueError(
+                    f"Hot Swap gives each point its own {', '.join(taken)}, but the "
+                    f"Material has that by region, for each '{region}'. Remove it first, "
+                    f"with material.remove_field('{taken[0]}', '{region}')."
+                )
 
     def _get_rotations(self, material, grain, num_grains, parts):
         """Rotation matrix of each grain, or None if the Material has none."""

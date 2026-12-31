@@ -557,6 +557,10 @@ class ConditionsRecorder:
     ``is_metal``, an array of bool, get no conditions.
     """
 
+    FIELDS = (
+        "liquidus_time", "cooling_rate", "thermal_gradient", "front_speed", "melt_count"
+    )  # fmt: skip
+
     def __init__(self, material, liquidus_temperature, is_metal=None):
         self.material = material
         self.liquidus_temperature = liquidus_temperature
@@ -570,7 +574,8 @@ class ConditionsRecorder:
         old_time, old, record = self._time, self._temperature, self._record
         # A source on a GPU gives CuPy arrays, which NumPy will not take as they are
         new = temperature.get() if hasattr(temperature, "get") else temperature
-        new = np.asarray(new, dtype=float)
+        # A copy, because a source may write its next temperatures over these
+        new = np.array(new, dtype=float)
         if new.shape != self._liquid.shape:
             raise ValueError(
                 "The source must give one temperature for each point of the Material."

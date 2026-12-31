@@ -101,13 +101,13 @@ class UniformTemperature:
         Largest change in K between two temperatures that are given to the simulation.
         ``PottsCoarsening`` takes the temperature at the end of each step for all of it,
         so in heating and cooling it is off by up to this much. Near 1400 K, 2 K change
-        the rate at which the grains of In718 grow by about 4 %.
+        the rate at which the grains of In718 grow by 3.5 %.
 
     Notes
     -----
-    ``PottsCoarsening`` does as much work per second of the treatment as at the liquidus,
-    also when the metal is colder and little happens. So a hold of an hour takes 60 times
-    as long to simulate as one of a minute, at any temperature.
+    With ``PottsCoarsening`` the time to simulate a hold grows with its length: an hour
+    takes 60 times as long as a minute. Cold metal is faster, but not by as much as its
+    grains grow slower.
 
     Examples
     --------
@@ -135,7 +135,9 @@ class UniformTemperature:
             raise ValueError("Give two or more times, and one temperature for each.")
         if not np.all(np.isfinite(times)) or np.any(np.diff(times) < 0):
             raise ValueError("The times must be numbers that do not decrease.")
-        if not np.all((temperatures > 0) & (temperatures < np.inf)):
+        if not np.all(np.isfinite(temperatures)):
+            raise ValueError("The temperatures must be numbers.")
+        if not np.all(temperatures > 0):
             raise ValueError("The temperatures are in K, so they must be above zero.")
         if not largest_change > 0:
             raise ValueError("The largest_change must be above zero.")

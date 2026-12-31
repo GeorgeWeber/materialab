@@ -322,7 +322,7 @@ class ThermalMap(Model):
     _STAY = 3
     # How much longer the time steps are on a fine grid that the laser has left
     _SLOWER = 4
-    # What also follows the temperature, in the boxes of ``simulate_boxes``
+    # What also follows the temperature, in the boxes of ``simulate_heat``
     _watchers = ()
 
     def run(self, material):

@@ -76,7 +76,7 @@ def get_conditions(part, width=200e-6, layers=4):
     # Convolution turns the window around, so layers above are first in it
     below = (layers - 1) // 2
     window = np.zeros((max(counts[0], 1), max(counts[1], 1), 2 * layers + 1))
-    window[:, :, layers - (layers - 1 - below) : layers + below + 1] = 1
+    window[:, :, below + 1 : layers + below + 1] = 1
 
     def add_up(values):
         values = values.reshape(dimensions).astype(float)
@@ -122,35 +122,36 @@ def pick_spots(part, number, layers=(4, 4, 3), taken=()):
     values = get_conditions(part, layers=layers[1])
     values = np.column_stack([values[label] for label in CONDITIONS])
     positions = np.asarray(part.extract(["x", "y", "z"]), dtype=float)
-    has_room = _have_room(part, positions, layers)
-    known = np.isfinite(values).all(axis=1)
-    if np.sum(known & has_room) < number:
+    is_usable = _have_room(part, positions, layers) & np.isfinite(values).all(axis=1)
+    if is_usable.sum() < number:
         raise ValueError(
-            f"Only {np.sum(known & has_room)} points of the part have known conditions "
+            f"Only {is_usable.sum()} points of the part have known conditions "
             "and room for the layers of a box."
         )
-    spread = np.std(values[known & has_room], axis=0)
+    spread = np.std(values[is_usable], axis=0)
     values = values / np.where(spread > 0, spread, 1)
-    low, high = np.percentile(values[known & has_room], [2, 98], axis=0)
-    is_inner = known & has_room & np.all((values >= low) & (values <= high), axis=1)
+    low, high = np.percentile(values[is_usable], [2, 98], axis=0)
+    is_inner = is_usable & np.all((values >= low) & (values <= high), axis=1)
     if is_inner.sum() < number:
-        is_inner = known & has_room
+        is_inner = is_usable
     spots = np.flatnonzero(is_inner)
+
+    def get_distance(conditions):
+        return np.sum((values[spots] - conditions) ** 2, axis=1)
+
     distance = np.full(len(spots), np.inf)
     for place in np.reshape(taken, (-1, 3)):
         old = values[_find_point(part, place)]
         if np.all(np.isfinite(old)):
-            distance = np.minimum(distance, np.sum((values[spots] - old) ** 2, axis=1))
+            distance = np.minimum(distance, get_distance(old))
     chosen = []
     if np.all(np.isinf(distance)):
-        middle = np.median(values[known & has_room], axis=0)
-        distance = -np.sum((values[spots] - middle) ** 2, axis=1)
-        chosen.append(np.argmax(distance))
-        distance = np.sum((values[spots] - values[spots[chosen[0]]]) ** 2, axis=1)
+        middle = np.median(values[is_usable], axis=0)
+        chosen.append(np.argmin(get_distance(middle)))
+        distance = get_distance(values[spots[chosen[0]]])
     while len(chosen) < number:
         chosen.append(np.argmax(distance))
-        new = np.sum((values[spots] - values[spots[chosen[-1]]]) ** 2, axis=1)
-        distance = np.minimum(distance, new)
+        distance = np.minimum(distance, get_distance(values[spots[chosen[-1]]]))
     return positions[spots[chosen]]
 
 
@@ -428,7 +429,7 @@ class GrainBox:
             raise ValueError("There is no metal in the middle of the box.")
         grains = np.asarray(grown.extract(grain_label)).reshape(shape)
         # Boundaries for each m of a line. Those at the sides of the metal do not count
-        lines = np.zeros((3, 2))
+        lines, counts = np.zeros((3, 2)), np.zeros((2, 2))
         upper = z > np.mean(self.measured)
         halves = [np.broadcast_to(part, shape) for part in (~upper, upper)]
         for axis in range(3):
@@ -439,8 +440,6 @@ class GrainBox:
             both = inside[a] & inside[b]
             crossed = both & (grains[a] != grains[b])
             lines[axis] = [np.sum(crossed), np.sum(both)]
-            if axis == 0:
-                counts = np.zeros((2, 2))
             if axis < 2:
                 counts += [
                     [np.sum(crossed & half[a]), np.sum(both & half[a])]
@@ -580,13 +579,11 @@ class _Watcher:
             for p, d, a, b in zip(places, small, low, high)
         ]
         # The points of the part and the plate that they are in
-        limits = grid.solid.shape
         ids = [np.floor_divide(f, n) + o for f, n, o in zip(fine, parts, grid.offset)]
-        inside = [(i >= 0) & (i < n) for i, n in zip(ids, limits)]
-        self._ids = ids = [np.clip(i, 0, n - 1) for i, n in zip(ids, limits)]
-        self._fine_metal = grid.solid[np.ix_(*ids)] & _combine(inside)
+        self._ids, self._fine_metal = _find_metal(grid.solid, ids)
         self._window = tuple(
-            slice(max(i[0] - 2, 0), min(i[-1] + 3, n)) for i, n in zip(ids, limits)
+            slice(max(i[0] - 2, 0), min(i[-1] + 3, n))
+            for i, n in zip(self._ids, grid.solid.shape)
         )
         self._old_curves = [
             _get_curves((f + 0.5) / n - 0.5 + o - part.start, part.stop - part.start)
@@ -595,9 +592,7 @@ class _Watcher:
         self._places = np.stack(np.meshgrid(*fine, indexing="ij"), axis=-1)
         self._places = self._places.reshape(-1, 3) + grid.offset * parts
         ids = [np.floor(p / d).astype(int) + o for p, d, o in zip(places, size, grid.offset)]  # fmt: skip
-        inside = [(i >= 0) & (i < n) for i, n in zip(ids, limits)]
-        ids = [np.clip(i, 0, n - 1) for i, n in zip(ids, limits)]
-        self.box.metal = grid.solid[np.ix_(*ids)] & _combine(inside)
+        _, self.box.metal = _find_metal(grid.solid, ids)
         self._is_ready = True
 
     def find_places(self, patch):
@@ -706,9 +701,13 @@ class _Watcher:
             self.__dict__ = {"box": box, "first": self.first, "last": self.last}
 
 
-def _combine(inside):
-    x, y, z = inside
-    return x[:, None, None] & y[None, :, None] & z[None, None, :]
+def _find_metal(solid, ids):
+    """The nearest points of a grid to numbers along x, y and z, and where these are on the
+    grid and metal."""
+    x, y, z = [(i >= 0) & (i < n) for i, n in zip(ids, solid.shape)]
+    ids = [np.clip(i, 0, n - 1) for i, n in zip(ids, solid.shape)]
+    is_inside = x[:, None, None] & y[None, :, None] & z[None, None, :]
+    return ids, solid[np.ix_(*ids)] & is_inside
 
 
 def _find_nearest(metal, spacing):

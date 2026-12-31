@@ -162,7 +162,7 @@ class Step:
     fill(settings, name): other settings to change when the setting `name` was changed.
     progress(settings, line): share of the step that is done, read from a line that the model writes, or None.
     ends(settings, names): time at which the source of temperatures called "temperature" ends, or None. Shows how far a model is that says nothing itself.
-    hears: (pattern, text) for warnings of the model that need other words here; {0} is the first group of the pattern.
+    hears: (pattern, text) for warnings of the model that need other words here; {0} is the first group of the pattern. In place of the text, a function of the voxel size in um and the groups can make it.
     arrays: fields that the model reads if they are there, but only as arrays; see `Field.wrapped`.
     covers: names of materialite that this step makes available.
     """

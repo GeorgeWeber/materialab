@@ -18,9 +18,22 @@ import subprocess
 import sys
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
+from materialite import Material
+from materialite.core_sample import ThermalMap
+from materialite.hot_swap import FiniteDifferenceTemperature
+from materialite.models import (
+    Beam,
+    BeamShape,
+    LaserPath,
+    Metal,
+    convolution_checks,
+    keyhole,
+)
 from materialite.shop_floor import checks, files, signatures, units
 from materialite.shop_floor.recipe import Recipe, RecipeError
 from materialite.shop_floor.registry import LEFT_OUT, STEPS, split
@@ -432,16 +445,132 @@ def test_what_belongs_to_a_shape_shows_only_with_it():
     assert step.setting("keyhole").active(settings)
 
 
-def test_a_keyhole_is_told_in_the_words_of_the_form():
-    settings = {"power": 285.0, "beam": 34.0, "beam_depth": 34.0}
+@pytest.mark.parametrize("heat", ["differences", "convolution"])
+def test_hot_swap_passes_on_the_depth_of_the_beam_and_the_keyhole(heat):
+    r = recipe(("block", {}), ("voronoi", {}), ("hot_swap", {"heat": heat}))
+    s = r.steps[-1]
+    s.settings["beam_depth"] = 37.0
+    depth = "beam_depth" if heat == "differences" else "beam_z_radius"
+    assert re.search(rf"\b{depth}=3\.7e-05", r.script())
+    assert "column_share" not in r.script()
+    s.settings["keyhole"] = 60.0
+    assert "column_share=0.6" in r.script()
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        (("part", {}), ("thermal_map", {})),
+        (("block", {"voxel": 10.0}), ("voronoi", {}), ("hot_swap", {})),
+    ],
+)
+def test_a_beam_that_the_models_refuse_is_an_error_of_the_form(steps):
+    r = recipe(*steps)
+    s = r.steps[-1]
+    plain = dict(s.settings)
+    slimmest = 10 if s.step.kind == "thermal_map" else 100
+    for beam, wrong in [
+        ({"form": "gaussian", "beam": 2e5}, []),
+        ({"form": "flat", "beam": 2e5}, ["beam"]),
+        ({"form": "ring", "beam": 80.0, "hole": 80.0}, ["hole"]),
+        ({"form": "ring", "beam": 2e5}, ["beam"]),
+        ({"form": "ellipse", "beam": 1e5, "beam_y": 2e5}, ["beam_y"]),
+        ({"form": "ellipse", "beam": 40.0 * slimmest, "beam_y": 40.0}, []),
+        ({"form": "ellipse", "beam": 40.0, "beam_y": 40.0 * slimmest}, []),
+        ({"form": "ellipse", "beam": 41.0 * slimmest, "beam_y": 40.0}, ["beam_y"]),
+        ({"form": "ellipse", "beam": 40.0, "beam_y": 41.0 * slimmest}, ["beam_y"]),
+    ]:
+        s.settings.clear()
+        s.settings.update({**plain, **beam})
+        assert [p.setting for p in errors(r)] == wrong, beam
+
+
+@pytest.mark.parametrize("beam_y, times", [(40.0, None), (20.0, 16), (8.0, 100)])
+def test_a_slim_ellipse_is_said_to_take_long_before_the_run(beam_y, times):
+    r = recipe(("part", {}), ("thermal_map", {"form": "ellipse", "beam_y": beam_y}))
+    said = [p for p in checks.look(r, GPU) if "roughly" in p.text]
+    if times is None:
+        assert said == []
+    else:
+        (warning,) = said
+        assert warning.level == "warning" and f"roughly {times} times" in warning.text
+        assert warning.setting == "beam_y"
+
+
+def test_a_plate_that_is_liquid_from_the_start_is_an_error():
+    r = recipe(("part", {}), ("thermal_map", {"start_temperature": 1609.0}))
+    assert [p.setting for p in errors(r)] == ["start_temperature"]
+
+
+def say(call):
+    """The warnings of a call, in the words of Hot Swap and of the thermal map."""
+    with pytest.warns(UserWarning) as caught:
+        call()
+    texts = [str(warning.message) for warning in caught]
+    ours = [
+        [_in_our_words(STEPS[k], t, 5.0) for t in texts] for k in ("hot_swap", "thermal_map")
+    ]
+    assert ours[0] == ours[1]
+    for text in ours[0]:
+        assert not re.search("column_share|beam_shape|beam_depth", text), text
+    return ours[0]
+
+
+@pytest.mark.parametrize("shaped", [False, True])
+def test_the_beam_is_told_in_the_words_of_the_form(shaped):
+    tracks = [285.0], [0.96]
+    metal = 34e-6, 25.0, 8190 * 635.0, 1309.0
+    depths = keyhole.get_column_depths
+    (missing,) = say(lambda: depths(*tracks, 0.0, 34e-6, *metal, is_round=not shaped))
+    assert "Depth of the heat source" in missing
+    # The model does not advise a keyhole for a beam for which its depth is not known
+    assert ("Share of the heat down a keyhole" in missing) is not shaped
+    assert ("round beam" in missing) is shaped
+
+
+def test_a_keyhole_with_a_shape_is_told_in_the_words_of_the_form():
+    path = LaserPath.single_line_scan([0, 0, 0], [1e-3, 0, 0], 0.96, 285.0)
+    metal = Metal(25.0, 8190 * 635.0, liquidus_temperature=1609.0)
+    beam = Beam(0.4, shape=BeamShape.ring(39e-6, 40e-6), column_share=0.6)
+    (deep,) = say(lambda: ThermalMap(path, metal=metal, beam=beam))
+    assert "do not trust the depth" in deep and "round beam with a radius of 56 µm" in deep
+    metal = Metal(25.0, 8190 * 635.0, liquidus_temperature=1609.0, heat_of_fusion=0)
+    beam = Beam(0.4, shape=beam.shape)
+    source = FiniteDifferenceTemperature(path, 1e-5, metal=metal, beam=beam)
+    (coarse,) = say(lambda: source._check_spacing(1e-5))
+    assert "too coarse" in coarse and "voxels of" in coarse
+
+
+def test_a_map_that_takes_long_says_so_in_the_words_of_the_form():
+    settings = {"form": "ellipse", "beam_y": 8.0}
     r = recipe(("part", {}), ("thermal_map", settings))
     names = {}
-    script = r.script().split("material = material.run(model)")[0]
+    exec(r.script().split("material = material.run(model)")[0], names)  # noqa: S102
+    model, spacing = names["model"], np.array(names["material"].spacing)
+    source = np.array([model.beam_shape.detail, model.beam_depth / 2])
+    parts = model._divide(source, spacing, 1.0)
+    (long,) = say(lambda: model._check_time(*parts, spacing, 1.0))
+    assert re.search(r"The map takes very roughly \d+ times as long", long)
+
+
+@pytest.mark.parametrize("voxels, more", [(60, False), (20, True)])
+def test_a_shallow_window_for_a_keyhole_is_told_in_the_words_of_the_form(voxels, more):
+    material = Material(dimensions=[4, 4, voxels], spacing=[5e-6] * 3)
+    top = material.sizes[2]
+    laser = SimpleNamespace(z_pos=np.array([top, top]), beam_z_radius=3e-5)
+    depths = np.array([2e-4, 2e-4])
     with pytest.warns(UserWarning) as caught:
-        exec(script + "model.run(material)", names)  # noqa: S102
-    said = [_in_our_words(r.steps[-1].step, str(w.message)) for w in caught]
-    (keyhole,) = [text for text in said if "keyhole" in text]
-    assert "Share of the heat down a keyhole" in keyhole and "column_share" not in keyhole
+        convolution_checks._warn_if_a_column_is_deep(material, laser, 10, 0.0, depths)
+    model = str(caught[0].message)
+    text = _in_our_words(STEPS["hot_swap"], model, 5.0)
+    # The form asks for a length and the model counts voxels, here of 5 um
+    needed = int(re.search(r"z_range >= (\d+)", model)[1])
+    assert f"'Depth in which heat is followed' to {5 * needed} µm or more" in text
+    assert "z_range" not in text and "voxels" not in text
+    assert ("µm higher" in text) is more
+    if more:
+        missing = int(re.search(r"(\d+) more voxels", model)[1])
+        assert f"make the block {5 * missing} µm higher" in text
 
 
 def test_hot_swap_refuses_what_cannot_work():

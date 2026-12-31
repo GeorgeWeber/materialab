@@ -630,6 +630,25 @@ def test_the_device_has_two_names_that_agree():
             make()
 
 
+def test_a_device_that_is_set_later_is_checked_at_the_run():
+    source = rosenthal(5.0e-6)
+    model = SolidificationModel(lambda undercooling: undercooling)
+    source.device = model.device = "cuda"
+    with pytest.raises(ValueError, match="must be 'cpu' or 'gpu'"):
+        next(source.get_temperatures(slab()))
+    with pytest.raises(ValueError, match="must be 'cpu' or 'gpu'"):
+        model(slab())
+
+
+def test_hot_swap_on_a_gpu_needs_cupy(monkeypatch):
+    monkeypatch.setitem(sys.modules, "cupy", None)
+    material = slab()
+    material = material.create_uniform_field("grain", 1)
+    simulate = HotSwap(rosenthal(5.0e-6), LIQUIDUS, device="gpu")
+    with pytest.raises(ImportError, match="needs CuPy, which is not installed"):
+        simulate(material)
+
+
 def test_gpu_is_not_used_unless_asked_for(monkeypatch):
     # With CuPy out of reach, the default must still run
     monkeypatch.setitem(sys.modules, "cupy", None)

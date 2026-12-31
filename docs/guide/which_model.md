@@ -43,7 +43,7 @@ path = LaserPath.single_line_scan(
 
 heat = FiniteDifferenceTemperature(path, 5e-6, metal=metal, beam=beam, cooling_time=5e-4)
 grains = RodgersSolidification(in718.law("dendrite_growth_speed"))
-block = block.run(HotSwap(heat, solidification=grains))
+block = block.run(HotSwap(heat, solidification=grains, record_conditions=True))
 ```
 
 You get a warning here that says where the growth law of the sheet ends. You can also
@@ -241,17 +241,16 @@ in several boxes takes minutes to an hour.
 
 ### Keyholes
 
-`column_share=...` in `FiniteDifferenceTemperature`, in `ThermalMap` and in the convolution
-models
+`Beam(column_share=...)` for `FiniteDifferenceTemperature` and `ThermalMap`, and
+`column_share=...` in the convolution models
 
 Sends part of the heat of the laser down a column, as a keyhole does. It is off unless you
 set it. The first two warn when the laser would make a keyhole and it is off. [This
-example](deep_end.md) compares it with a measured track.
+example](deep_end.md) runs one track with and without it.
 
-*What to know.* It needs two numbers that you fit to measured melt pools: the absorptivity and
-the share. We fitted 0.7 and 0.6 to single tracks with a keyhole on bare plates of alloy 718.
-Fit them again for another alloy or for powder, and use them only where the laser makes a
-keyhole: without one, metal absorbs less. There is a warning when it makes none.
+*What to know.* It needs two numbers, the absorptivity and the share. Fit both to your own melt
+pools, and use them only where the laser makes a keyhole: without one, metal absorbs less.
+There is a warning when it makes none.
 
 ### FrontMorphology
 
@@ -269,8 +268,8 @@ latent heat, which most of the sources leave out, slows the front.
 
 `from materialite.models import GrainCoarseningModel`
 
-Coarsening of the solid by the Potts method, without a laser and without a temperature. See its
-[demo](../_sources/demos/grain_coarsening.ipynb).
+Coarsening of the solid by the Potts method, without a laser. A temperature can act through
+`temperature_mobility_relationship`. See its [demo](../_sources/demos/grain_coarsening.ipynb).
 
 *What to know.* It counts attempts to change a point, not seconds. `in_groups=True` is much faster
 on large grids, and `use_gpu=True` with it faster still.

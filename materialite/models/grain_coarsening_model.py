@@ -44,11 +44,11 @@ class GrainCoarseningModel(Model):
     in_groups : bool, default False
         Let many points that are not neighbors attempt to flip at the same time, on all
         cores or on a GPU. This is much faster on large grids. The number of grains
-        stays within about 1 % of that with single points and differs as little from
-        seed to seed, so ``num_flip_attempts`` means the same. The random numbers are
-        others, so a seed gives other grains. It works with
-        ``only_neighbors`` and a ``neighborhood_distance`` of ``sqrt(3)``. Successful
-        attempts are not counted (None) and no energy is recorded.
+        stays within about 1 % of that with single points (2 % in the first few attempts
+        per point), so ``num_flip_attempts`` means the same. The random numbers are
+        others, so a seed gives other grains. It works with ``only_neighbors`` and a
+        ``neighborhood_distance`` of ``sqrt(3)``. Successful attempts are not counted
+        (None) and no energy is recorded.
     use_gpu : bool, default False
         With ``in_groups``, run on a GPU, which needs CuPy. The grains are those of the
         CPU.
@@ -121,7 +121,9 @@ class GrainCoarseningModel(Model):
                 spin_field.reshape(shape),
                 self.num_flip_attempts / material.num_points,
                 seed=self.seed,
-                mobility=np.reshape(mobility_field, shape),
+                mobility=np.broadcast_to(
+                    mobility_field, material.num_points
+                ).reshape(shape),
                 solid=self.get_solid(material).reshape(shape) > 0,
                 kbTs=self.kbTs,
                 use_gpu=self.use_gpu,

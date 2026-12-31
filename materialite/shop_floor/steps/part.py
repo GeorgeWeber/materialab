@@ -149,7 +149,7 @@ def _look_at_map(s, before):
     if s["form"] == "ellipse" and 3 * radii[0] < radii[1] <= 10.001 * radii[0]:
         # The grids are fine across the ellipse only, but along x and y if it lies between
         longer = radii[1] / radii[0] * (1 + abs(sin(2 * radians(s["beam_turn"]))))
-        yield "warning", "beam_y", f"The map takes very roughly {longer:.0f} times as long as with a round beam."  # fmt: skip
+        yield "warning", "beam_y", f"The map takes very roughly {longer:.0f} times as long as with a round beam of the same size."  # fmt: skip
     if s["start_temperature"] >= s["liquidus"]:
         yield "error", "start_temperature", "The plate would be liquid."
 

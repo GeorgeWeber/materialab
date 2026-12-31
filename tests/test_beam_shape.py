@@ -47,6 +47,18 @@ BEAMS = {
         spread_ellipse(RADIUS, RADIUS / 2, 30.0),
     ),
 }
+
+
+def draw_cross():
+    """A picture with most of the heat in a line along y, and the rest in one along x."""
+    pixels = np.arange(-280, 281) * 1e-6
+    along_y, along_x = [
+        spread_ellipse(15e-6, 110e-6, turn)(pixels, pixels[:, None], 0.0)
+        for turn in (0, 90)
+    ]
+    return BeamShape(0.9 * along_y + 0.1 * along_x, 1e-6)
+
+
 all_beams = pytest.mark.parametrize("name", BEAMS)
 
 
@@ -114,17 +126,18 @@ def test_a_very_thin_ring_is_quick_to_draw_and_keeps_its_heat(inner):
 
 def test_detail_along_each_axis():
     """That of a Gaussian is one over the root of a diagonal number of the inverse of its
-    covariance. The blur makes it a few percent larger."""
+    covariance."""
     for angle in (0.0, 20.0, 45.0, 90.0):
         ellipse = BeamShape.elliptical(120e-6, 40e-6, angle)
         cos, sin = np.cos(np.deg2rad(angle)), np.sin(np.deg2rad(angle))
         across_x = np.sqrt((cos / 60e-6) ** 2 + (sin / 20e-6) ** 2)
         across_y = np.sqrt((sin / 60e-6) ** 2 + (cos / 20e-6) ** 2)
         expected = 1 / np.array([across_x, across_y])
-        assert ellipse.details == pytest.approx(expected, rel=0.04)
+        assert ellipse.details == pytest.approx(expected, rel=1e-4)
         assert min(ellipse.details) >= ellipse.detail
-    for beam in (BeamShape.flat_top(50e-6), BeamShape.ring(45e-6, 50e-6)):
-        assert beam.details == pytest.approx([beam.detail] * 2, rel=1e-9)
+    # In the cross only the weak line is fine along y
+    for beam in (BeamShape.flat_top(50e-6), BeamShape.ring(45e-6, 50e-6), draw_cross()):
+        assert beam.details == (beam.detail, beam.detail)
 
 
 def test_a_narrow_ellipse_is_quick_to_draw_and_has_its_size():
@@ -557,8 +570,10 @@ def test_fine_grids_are_only_fine_where_the_beam_is(monkeypatch):
     for shape, parts in [
         (BeamShape.elliptical(80e-6, 80e-6), (3, 3, 3)),
         (BeamShape.elliptical(44e-6, 80e-6), (5, 3, 3)),
-        (BeamShape.elliptical(220e-6, 44e-6), (1, 5, 3)),
+        (BeamShape.elliptical(220e-6, 44e-6), (3, 5, 3)),
+        (BeamShape.elliptical(220e-6, 220e-6), (1, 1, 3)),
         (BeamShape.elliptical(200e-6, 44e-6, 45), (5, 5, 3)),
+        (draw_cross(), (11, 11, 3)),
     ]:
         found.clear()
         part.run(make_map(path, beam_shape=shape, **settings))

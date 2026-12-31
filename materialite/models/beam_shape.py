@@ -66,11 +66,11 @@ class BeamShape:
         parts of the beam: a little less than half of the thickness of a ring.
     detail : float
         The same, but at least a sixth of the radius. The models choose their time steps by
-        it, and ``ThermalMap`` also its fine grids.
+        it.
     details : tuple of float
-        The detail along x and along y, at least that of the attribute ``detail``. Along the
-        wide side of an ellipse the beam has no fine parts, and ``ThermalMap`` takes a
-        coarser grid that way.
+        The detail along x and along y, by which ``ThermalMap`` chooses its fine grids. Both
+        are ``detail``, but for a beam from ``elliptical``: that has no fine parts along its
+        wide side, and gets a coarser grid that way.
     extent : float
         How far from its middle the beam goes along x or y, in m.
 
@@ -161,14 +161,13 @@ class BeamShape:
                 "beam does end there, add a border of zeros.",
                 stacklevel=2,
             )
-        finest, along_axes = _find_detail(shares, self.pixel_size, self.radius)
+        finest = _find_detail(shares, self.pixel_size, self.radius)
         self.finest = min(finest, float(narrow))
         # Finer parts than this are mostly gone before the metal melts
         self.detail = min(max(self.finest, self.radius / 6), float(narrow))
-        self.details = tuple(
-            float(max(self.detail, min(detail, np.sqrt(width))))
-            for detail, width in zip(along_axes, np.diag(spread))
-        )
+        # A weak part of a picture may be fine along one axis only and hardly show in any
+        # number for the whole beam, so both axes get the finest
+        self.details = self.detail, self.detail
         size = np.array(shares.shape) * self.pixel_size
         self.extent = float(max(middle.max(), (size - middle).max()))
         self._low = -middle
@@ -246,7 +245,11 @@ class BeamShape:
         square = along**2 / (radius_x**2 - pixel**2 / 3)
         square += across**2 / (radius_y**2 - pixel**2 / 3)
         intensity = np.where(square < 2.5**2, np.exp(-2 * square), 0)
-        return cls(intensity[::-1], pixel)
+        beam = cls(intensity[::-1], pixel)
+        # How fast a turned Gaussian falls off along x and along y
+        details = 0.5 / np.hypot([cos / radius_x, sin / radius_x], [sin / radius_y, cos / radius_y])  # fmt: skip
+        beam.details = tuple(float(max(each, beam.detail)) for each in details)
+        return beam
 
     @classmethod
     def from_file(cls, path, pixel_size, background=0.0):
@@ -373,8 +376,6 @@ def _find_detail(shares, pixel, radius):
 
     A sharp edge or noise would have it go to zero, and heat flow wipes both out at once.
     So it is taken after a blur by a quarter of itself.
-
-    Also gives the same along x and along y, after the same blur.
     """
     # Many more pixels than this across the beam only take time
     group = max(int(radius / 100 / pixel), 1)
@@ -400,14 +401,12 @@ def _find_detail(shares, pixel, radius):
         slopes[0, 0] = waves_x**2 @ part.sum(axis=1)
         slopes[1, 1] = part.sum(axis=0) @ waves_y**2
         slopes[0, 1] = slopes[1, 0] = waves_x @ part @ waves_y
-        steepest = np.linalg.eigvalsh(slopes)[-1]
-        found = np.sqrt(part.sum() / (2 * steepest))
+        found = np.sqrt(part.sum() / (2 * np.linalg.eigvalsh(slopes)[-1]))
         if found > detail:
             low = detail
         else:
             high = detail
-    detail = float(low + high) / 2
-    return detail, detail * np.sqrt(steepest / np.diag(slopes))
+    return float(low + high) / 2
 
 
 @njit(cache=True, nogil=True)

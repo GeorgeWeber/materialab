@@ -425,6 +425,8 @@ class ThermalMap(Model):
         y."""
         finest = np.array([*details, source[1]])
         parts = np.ceil(spacing / (self._FINE * finest) - 1e-9).astype(int)
+        # Along the wide side of a beam the melt pool is still finer than the beam
+        parts[:2] = np.maximum(parts[:2], min(parts[:2].max(), 3))
         parts += 1 - parts % 2
         diffusivity = self.conductivity / self.heat_capacity
         step = self._SPREAD * source.min() ** 2 / diffusivity

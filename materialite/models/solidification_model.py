@@ -1013,6 +1013,7 @@ class _LawSoFar:
 
     def __init__(self):
         self._undercoolings, self._speeds = [0.0], [0.0]
+        self._has_warned = False
 
     def add(self, undercooling, speed):
         undercooling, speed = float(undercooling), float(speed)
@@ -1031,8 +1032,23 @@ class _LawSoFar:
                     f"{high[0]:.4g} K. If the law has a peak, let it hold its highest "
                     "speed above that."
                 )
+            if low[1] > 0 and high[1] > 10 * low[1] and high[0] < 1.001 * low[0]:
+                self._warn_of_jump(low, high)
         self._undercoolings.insert(place, undercooling)
         self._speeds.insert(place, speed)
+
+    def _warn_of_jump(self, low, high):
+        # Where a law jumps, the front stays at the jump. Each time step then ends at one
+        # side of it, and is as short as the speed above it asks for
+        if self._has_warned or np.isinf(high[1]):
+            return
+        self._has_warned = True
+        _warn_every_run(
+            f"The tip speed jumps from {low[1]:.3g} m/s at {low[0]:.6g} K to "
+            f"{high[1]:.3g} m/s at {high[0]:.6g} K. If the front gets there, the time "
+            "steps become very short and the run takes long. Let the speed rise over "
+            "some K instead."
+        )
 
     def refuse(self, speed):
         """Refuse a speed for which no time step is short enough."""
@@ -1041,7 +1057,9 @@ class _LawSoFar:
         value = "infinite" if np.isinf(speed) else f"{speed:.4g} m/s"
         raise ValueError(
             f"The tip speed is {value} at {undercooling:.4g} K, which the front reaches, "
-            "and no time step is short enough for that."
+            "and no time step is short enough for that. If that speed is right, the "
+            "liquidus times may be too late for steps so short: count them from the start "
+            "of this melt."
         )
 
     def add_front(self, undercoolings, speeds):

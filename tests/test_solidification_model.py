@@ -1776,6 +1776,21 @@ def test_pairs_of_a_law_are_compared_with_their_neighbors_in_any_order():
     law.add(500, np.inf)
 
 
+@pytest.mark.parametrize("factor, num_warnings", [(1.0, 0), (5.0, 0), (30.0, 1)])
+def test_warns_once_of_a_law_that_jumps(factor, num_warnings):
+    def law(undercooling):
+        speed = tip_speed(undercooling)
+        return np.where(np.asarray(undercooling) > 70.0, factor * speed, speed)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        grow_tracks("melted again", law)
+    messages = [str(each.message) for each in caught if "jumps" in str(each.message)]
+    assert len(messages) == num_warnings
+    if messages:
+        assert "at 70" in messages[0] or "at 69.9" in messages[0]
+
+
 def test_law_that_is_zero_everywhere_is_refused():
     with pytest.raises(ValueError, match="zero, or too low"):
         grow_tracks("melted again", lambda undercooling: 0.0 * undercooling)

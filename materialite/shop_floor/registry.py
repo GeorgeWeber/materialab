@@ -360,6 +360,8 @@ LEFT_OUT = {
     "hot_swap.Rule": "for writing your own",
     "hot_swap.State": "for writing your own",
     "hot_swap.Step": "for writing your own",
+    "hot_swap.KeyholePores": "not yet: pores in the melt pools",
+    "hot_swap.MaterialState": "not yet: the numbers of a field that Hot Swap can write",
     "hot_swap.UniformTemperature": "not yet: a heat treatment",
     # models
     "models.Model": "abstract",

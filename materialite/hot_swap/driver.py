@@ -24,6 +24,13 @@ from materialite.models.solidification_model import SolidificationModel
 from materialite.tensor import Orientation, Scalar
 from numba import njit
 
+from .powder_and_pores import (
+    Bubbles,
+    KeyholePores,
+    get_material_state,
+    read_material_state,
+)
+
 LIQUID, ABSENT = -1, -2
 # Layers of absent points around the grid, so that a look at a neighbor, or at the
 # one behind it, never leaves the arrays
@@ -234,6 +241,13 @@ class HotSwap(Model):
     melt_powder : bool, default False
         Whether points where the field ``solid`` is 0 melt too, and become metal when they
         freeze. See the notes.
+    record_material_state : bool, default False
+        Whether to also say what each point is made of, in the field ``material_state``:
+        the powder layer, unmelted powder, a keyhole pore, the base or melted metal. See the
+        notes. Always on with ``keyhole_pores``.
+    keyhole_pores : KeyholePores, optional
+        Leaves pores in the melt pools of deep keyholes. Needs ``melt_powder=True``, because
+        a pore that melts again is filled as powder is.
 
     Notes
     -----
@@ -267,6 +281,22 @@ class HotSwap(Model):
     they were. This is so for all points with a ``solid`` of 0, also for pores, and metal
     does not shrink or flow. The sources do not know about powder and conduct heat in it
     as in metal.
+
+    **What each point is made of.** With ``record_material_state`` the returned Material has
+    the field ``material_state``, with the numbers of ``MaterialState``. Metal is ``MELTED``
+    if it melted in this run or one before, and else ``BASE``. Powder is
+    ``UNMELTED_POWDER`` if there is melted metal anywhere above it, and else still
+    ``POWDER_LAYER``. The first is the lack of fusion between tracks and layers. It is also
+    the powder below an edge of a track that hangs over it, so leave out the sides of the
+    scanned area when you measure porosity. Its share of the volume is an upper bound for
+    that of the gas: powder fills about half of its room, and is not pressed together here.
+    A later run on the same Material goes on from the field. Where it does not fit the field
+    ``solid``, as after a new layer was added, ``solid`` counts.
+
+    **Keyhole pores** are ``KEYHOLE_PORE`` and have a ``solid`` of 0. Grains grow around
+    them. If a later track melts a point of a pore, it is filled with metal again. A pore
+    keeps a grain number, which means nothing, and has no ``capture_time`` and no freezing
+    conditions but its ``melt_count``. See ``KeyholePores`` for how many there are and where.
 
     Orientations belong to grains: all points of a grain need the same one.
 
@@ -312,6 +342,8 @@ class HotSwap(Model):
         orientation_label="orientation",
         record_conditions=False,
         melt_powder=False,
+        record_material_state=False,
+        keyhole_pores=None,
     ):
         if not callable(getattr(temperature, "get_temperatures", None)):
             raise TypeError(
@@ -336,7 +368,15 @@ class HotSwap(Model):
             raise ValueError(
                 f"Give a liquidus_temperature: this {type(temperature).__name__} has none."
             )
-        for part in (temperature, solidification, coarsening):
+        if keyhole_pores is not None:
+            if not isinstance(keyhole_pores, KeyholePores):
+                raise TypeError(
+                    "keyhole_pores must be a hot_swap.KeyholePores or None, not a "
+                    f"{type(keyhole_pores).__name__}."
+                )
+            if not melt_powder:
+                raise ValueError("keyhole_pores need melt_powder=True.")
+        for part in (temperature, solidification, coarsening, keyhole_pores):
             other = getattr(part, "liquidus_temperature", None)
             if other is not None and not np.isclose(
                 other, liquidus_temperature, rtol=1e-9
@@ -355,10 +395,14 @@ class HotSwap(Model):
         self.orientation_label = orientation_label
         self.record_conditions = record_conditions
         self.melt_powder = melt_powder
+        self.record_material_state = record_material_state or keyhole_pores is not None
+        self.keyhole_pores = keyhole_pores
 
     def run(self, material):
         self.verify_material(material, [self.grain_label])
         self._check_new_fields(material)
+        if self.record_material_state:
+            read_material_state(material)
         xp = get_array_module(self.device)
         parts = [p for p in (self.solidification, self.coarsening) if p is not None]
         numbers, grain = np.unique(
@@ -382,8 +426,9 @@ class HotSwap(Model):
         state.capture_time, state.last_grain = capture_time, last
         history = _History(melted, xp.zeros(0, dtype=int), 0)
         history.powder = inside[powder]
-        if self.melt_powder and len(powder):
-            if "solid" not in material.fields.columns:
+        if self.melt_powder and (len(powder) or self.keyhole_pores is not None):
+            by_point = "solid" in material.fields.columns
+            if "solid" in material.get_fields() and not by_point:
                 raise ValueError(
                     'melt_powder changes the field "solid", which is given by region. '
                     "Give it by point: material.create_fields("
@@ -391,6 +436,9 @@ class HotSwap(Model):
                 )
             history.powder_grain = last.copy()
             history.molten_powder = xp.zeros(0, dtype=int)
+        if self.keyhole_pores is not None:
+            history.bubbles = Bubbles(self.keyhole_pores, state, RIM, ABSENT)
+            history.is_pore = xp.zeros(len(last), dtype=bool)
 
         recorder = None
         if self.record_conditions:
@@ -409,6 +457,9 @@ class HotSwap(Model):
                         "Material."
                     )
                 new = self._add_rim(state, given, spare.pop())
+                if history.bubbles is not None:
+                    cold = history.bubbles.release(state, new)
+                    history.powder = xp.concatenate([history.powder, cold])
                 if history.powder_grain is not None:
                     self._melt_powder(state, history, old, new)
                 if len(history.powder):
@@ -424,6 +475,8 @@ class HotSwap(Model):
                     self._jump(state, history, old, new)
                 if history.powder_grain is not None:
                     self._return_powder(state, history, new)
+                if history.bubbles is not None:
+                    self._leave_pores(state, history, time, new)
                 if recorder is not None:
                     recorder.follow(time, given)
                 if old is not None:
@@ -437,12 +490,20 @@ class HotSwap(Model):
             for part in parts:
                 part.close()
         self._note_captures(state, history, history.liquid, old_time)
+        if history.bubbles is not None:
+            history.bubbles.warn()
         new = self._finish(material, state, history, inside, numbers)
-        return new if recorder is None else new.create_fields(recorder.get_fields())
+        if recorder is None:
+            return new
+        if history.is_pore is not None:
+            recorder.leave_out(np.flatnonzero(to_host(history.is_pore[inside])))
+        return new.create_fields(recorder.get_fields())
 
     def _check_new_fields(self, material):
         """Stop before a long run whose results could not be written."""
         names = ["capture_time"]
+        if self.record_material_state:
+            names.append("material_state")
         if self.record_conditions:
             names += ConditionsRecorder.FIELDS
         for region, table in material._regional_fields.items():
@@ -625,6 +686,18 @@ class HotSwap(Model):
             history.powder = state.xp.concatenate([history.powder, back])
             temperature[back] = np.nan
 
+    def _leave_pores(self, state, history, time, temperature):
+        """Take away the metal and the liquid where bubbles become keyhole pores."""
+        points = history.bubbles.place(state, time, temperature, history.melted)
+        if not len(points):
+            return
+        temperature[points] = np.nan
+        self._update_presence(state, history, temperature)
+        state.capture_time[points] = np.nan
+        history.is_pore[points] = True
+        molten = history.molten_powder
+        history.molten_powder = molten[~state.xp.isin(molten, points)]
+
     def _jump(self, state, history, before, temperature):
         """The temperature changes and no time passes, also at the start."""
         self._update_presence(state, history, temperature)
@@ -648,9 +721,13 @@ class HotSwap(Model):
             points = points[(grain[points] >= 0) | (state.last_grain[points] >= 0)]
             is_new = xp.zeros(len(grain), dtype=bool)
             is_new[points] = True
-            if len(points):
-                solid = np.array(material.extract("solid"))
+            if history.is_pore is not None:
+                history.is_pore &= ~is_new
+            is_pore = self._get_pores(history, inside)
+            if len(points) or self.keyhole_pores is not None:
+                solid = np.array(self._get_solid_field(material))
                 solid[to_host(is_new[inside])] = 1
+                solid[is_pore] = 0
             no_grain = xp.flatnonzero((grain < 0) & (state.last_grain == ABSENT))
             state.last_grain[no_grain] = history.powder_grain[no_grain]
         if history.num_jumped:
@@ -692,11 +769,29 @@ class HotSwap(Model):
         }
         if solid is not None:
             fields["solid"] = solid
+        melted = to_host(history.melted[inside])
+        if self.record_material_state:
+            fields["material_state"] = get_material_state(
+                material,
+                self._get_solid_field(material) if solid is None else solid,
+                melted,
+                self._get_pores(history, inside),
+            )
         if rotations is not None and not belongs_to_grains:
             orientations = Orientation(rotations, "p")
             fields[self.orientation_label] = share_elements(orientations, new)
-        melted = to_host(history.melted[inside])
         return forget(material, melted).create_fields(fields)
+
+    def _get_solid_field(self, material):
+        if "solid" in material.get_fields():
+            return material.extract("solid")
+        return np.ones(material.num_points)
+
+    def _get_pores(self, history, inside):
+        """Whether each point is a keyhole pore of this run."""
+        if history.is_pore is None:
+            return np.zeros(len(inside), dtype=bool)
+        return to_host(history.is_pore[inside])
 
     def _add_numbers(self, material, numbers, how_many):
         """Labels of new grains, after the largest of the points and of the table."""
@@ -726,6 +821,9 @@ class _History:
     # that were powder and have melted
     powder_grain: object = None
     molten_powder: object = None
+    # Only with keyhole pores: those to come, and whether each point is or was in one
+    bubbles: object = None
+    is_pore: object = None
     # Room for the temperatures at the start and the end of a piece of a step
     pieces: list = field(default_factory=list)
 

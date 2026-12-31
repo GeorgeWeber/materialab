@@ -88,6 +88,8 @@ from a few small boxes in which they are simulated.
 | The grains after one track | `SolidificationModel` |
 | The grains after overlapping tracks | `HotSwap` with `AutomatonSolidification` |
 | The grains after a layer of powder melts onto the metal | `HotSwap` with a solidification part and `melt_powder=True`. Points with a `solid` of 0 are powder |
+| Where powder is left unmelted between tracks and layers, together with the grains | The same with `record_material_state=True` |
+| What pores of a deep keyhole do to the grains | `HotSwap` with `KeyholePores` |
 | How much the answer depends on the model | `HotSwap`, with one part exchanged at a time |
 | Whether grains grow further in the hot solid | `HotSwap` with `PottsCoarsening` |
 | How deep the melt pool is when the laser makes a keyhole | [The keyhole option](deep_end.md) of `FiniteDifferenceTemperature`, `ThermalMap` and the convolution models |
@@ -188,6 +190,20 @@ Exchange one part and keep the rest to see what that part does to the answer. It
 a CPU, or on a GPU with `device="gpu"`. `AutomatonSolidification` does its work on the CPU,
 unless its `SolidificationModel` has `device="gpu"` too. With `record_conditions=True` you also get
 how each point froze, in the fields of `SolidificationConditions`.
+
+With `record_material_state=True` the field `material_state` says what each point is made of.
+Its numbers are those of `MaterialState`:
+
+| Number | Name | What it is |
+|---|---|---|
+| 0 | `POWDER_LAYER` | Powder as it was spread |
+| 1 | `UNMELTED_POWDER` | Powder below metal that has melted: lack of fusion |
+| 2 | `KEYHOLE_PORE` | A pore that a keyhole left, only with `keyhole_pores=KeyholePores(...)` |
+| 3 | `BASE` | Metal that has not melted |
+| 4 | `MELTED` | Metal that has melted |
+
+`KeyholePores` places pores at random along the laser path. Its default numbers are for
+stainless steel 316L, so fit them to tracks of your alloy.
 
 *What to know.* No grains grow in from outside of the block, so keep the melt away from its
 sides. Powder turns into metal only with `melt_powder=True`. The Rodgers rule

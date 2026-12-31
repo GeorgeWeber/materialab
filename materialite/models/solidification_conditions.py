@@ -681,6 +681,11 @@ class ConditionsRecorder:
             record.write(freezing, event, *conditions)
         self._time, self._temperature, self._spare = time, new, old
 
+    def leave_out(self, points):
+        """Forget how these points froze, but not how often they melted."""
+        self._record.num_frozen[points] = 0
+        self._record.front_speed[points] = np.nan
+
     def get_fields(self):
         if self._time is None:
             raise ValueError("The source gave no temperatures.")

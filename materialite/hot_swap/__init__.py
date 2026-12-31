@@ -30,6 +30,7 @@ from .automaton import AutomatonSolidification
 from .driver import HotSwap, Rule, State, Step
 from .finite_difference import FiniteDifferenceTemperature
 from .potts import PottsCoarsening
+from .powder_and_pores import KeyholePores, MaterialState
 from .rodgers import RodgersSolidification
 from .temperature import (
     ConvolutionTemperature,

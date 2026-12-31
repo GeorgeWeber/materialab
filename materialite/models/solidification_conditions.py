@@ -20,6 +20,7 @@ say which growth form and length scale to expect.
 """
 
 import numpy as np
+from materialite.models.metal_and_beam import takes_metal_and_beam
 from materialite.models.model import Model
 from materialite.tensor import Scalar, Vector
 
@@ -60,6 +61,11 @@ class RosenthalTemperature:
     use_gpu : bool, default False
         Whether to calculate the temperatures on a GPU, which needs CuPy. They are
         given as NumPy arrays either way.
+    metal : Metal, optional
+        In place of the ``conductivity`` and ``diffusivity``. Latent heat is left out.
+    beam : Beam, optional
+        In place of the ``absorptivity``. The source is a point, so the radius and depth of
+        the beam are left out, and a ``shape`` or ``column_share`` is an error.
 
     Notes
     -----
@@ -90,6 +96,10 @@ class RosenthalTemperature:
        metal treatments", Transactions of the ASME 68, 849-866, 1946.
     """
 
+    @takes_metal_and_beam(
+        metal={"conductivity": "conductivity", "diffusivity": "diffusivity"},
+        beam={"absorptivity": "absorptivity"},
+    )
     def __init__(
         self,
         laser_path,

@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
-from materialite.fit import fit
+from materialite import Scalar, fit
 
 STRAIN = np.linspace(0.002, 0.05, 25)
 TRUE = dict(yield_stress=200.0, extra=150.0, rate=80.0)
@@ -33,7 +33,7 @@ def test_finds_the_numbers_inside_its_ranges(data, guess):
         low, high = found.ranges[name]
         assert low < true < high
         assert_allclose(found.values[name], true, rtol=0.1)
-        assert found.narrowed[name]
+        assert found.determined[name]
     assert 0.5 < found.misfit < 1.5
 
 
@@ -66,8 +66,8 @@ def test_says_what_the_data_cannot_determine(guess):
     found = fit(
         lambda **numbers: curve(**numbers, strain=start), data, guess, error=2.0
     )
-    assert found.narrowed["yield_stress"]
-    assert not found.narrowed["rate"]
+    assert found.determined["yield_stress"]
+    assert not found.determined["rate"]
     assert "not determined" in repr(found)
 
 
@@ -82,24 +82,45 @@ def test_several_tests_are_fitted_together(data, guess):
     assert_allclose(found.values["extra"], TRUE["extra"], rtol=0.1)
 
 
-def test_next_test_prefers_what_tells_more(guess):
-    start = STRAIN[:6] / 20
-    data = curve(**TRUE, strain=start) + np.random.default_rng(1).normal(0, 2, 6)
-    found = fit(
-        lambda **numbers: curve(**numbers, strain=start), data, guess, error=2.0
-    )
-    table = found.next_test(
-        {
-            "same again": lambda **numbers: curve(**numbers, strain=start),
-            "pull further": lambda **numbers: curve(**numbers),
-        }
-    )
-    assert table.index[0] == "pull further"
-    assert table.loc["pull further", "rate"] < table.loc["same again", "rate"]
-    assert table.loc["now", "bits"] == 0
-
-
 def test_samples_fit_the_data(data, guess):
     found = fit(curve, data, guess, error=2.0)
     for numbers in found.sample(5, rng=0):
         assert np.abs(curve(**numbers) - data).mean() < 6
+
+
+def test_samples_spread_like_the_ranges(data, guess):
+    found = fit(grainy_curve, data, guess, materials=range(8), error=2.0)
+    rates = [numbers["rate"] for numbers in found.sample(4000, rng=0)]
+    low, high = found.ranges["rate"]
+    assert_allclose(np.percentile(rates, [2.5, 97.5]), [low, high], rtol=0.05)
+
+
+def test_tensors_can_be_fitted(data, guess):
+    found = fit(
+        lambda **numbers: Scalar(curve(**numbers), "t"),
+        Scalar(data, "t"),
+        guess,
+        error=2.0,
+    )
+    assert_allclose(found.values["extra"], TRUE["extra"], rtol=0.1)
+
+
+def test_a_simulation_that_fails_far_from_the_answer(data, guess):
+    def touchy(**numbers):
+        if numbers["rate"] < 30:
+            raise ValueError("did not converge")
+        return curve(**numbers)
+
+    found = fit(touchy, data, dict(guess, rate=35.0), error=2.0)
+    assert_allclose(found.values["rate"], TRUE["rate"], rtol=0.15)
+
+
+def test_wrong_shape_is_an_error(data, guess):
+    with pytest.raises(ValueError, match="like the measurement"):
+        fit(lambda **numbers: curve(**numbers)[:-1], data, guess, error=2.0)
+
+
+def test_misfit_shows_a_simulation_that_cannot_fit(data, guess):
+    found = fit(curve, data + 40 * np.sin(60 * STRAIN), guess, error=2.0)
+    assert found.misfit > 2
+    assert "cannot reproduce" in repr(found)

@@ -12,7 +12,7 @@
 
 """Fit the unknown numbers of any simulation to measured data.
 
-    found = fit(simulate, data, guess, materials=grains, error=2.0)
+    found = fit(simulate, measured, guess, materials=materials, error=2.0)
     print(found)
 
 `simulate(material, **numbers)` is any function that returns what the measurement
@@ -23,18 +23,19 @@ stated ranges honest:
 1. Every simulation already made teaches the slope of the simulation with respect
    to its numbers (a secant update [1]), so a step costs one simulation instead of
    one per unknown.  The search stops when the next step is far inside the range.
-2. The slope used for the ranges is measured across the ranges: the simulation is
-   run at both ends of every axis of the error ellipsoid.
-3. Random grains make a simulation noisy.  The search uses one material; the best
-   fit is then replayed on the others.  Each one shifts the answer a little, and
-   the spread of the shifts is the part of the ranges that comes from the grains.
+2. Random grains make a simulation noisy.  The search uses one material; the best
+   fit is then replayed on the others.  Each one asks for a small shift of the
+   numbers, and the spread of the shifts is the part of the ranges that comes
+   from the grains.
+3. The slope used for the ranges is measured across the ranges: the simulation is
+   run at both ends of every axis of the error ellipsoid.  How much the two ends
+   disagree with a straight line widens the ranges.
 
 [1] C. G. Broyden, A class of methods for solving nonlinear simultaneous equations,
     Mathematics of Computation 19 (1965) 577-593.
 """
 
 import numpy as np
-import pandas as pd
 from scipy import stats
 
 __all__ = ["fit", "Fit"]
@@ -42,17 +43,19 @@ __all__ = ["fit", "Fit"]
 _Z95 = stats.norm.ppf(0.975)
 
 
-def fit(simulate, data, guess, materials=None, error=None, bounds=None, max_runs=200):
+def fit(
+    simulate, measured, guess, materials=None, error=None, bounds=None, max_runs=200
+):
     """
-    Find the numbers that make a simulation reproduce measured data.
+    Find the numbers that make a simulation reproduce a measurement.
 
     Parameters
     ----------
     simulate : callable
         ``simulate(material, **numbers)``, or ``simulate(**numbers)`` when no
-        materials are given.  Returns an array shaped like `data`, or a dictionary
-        of arrays with the keys of `data`.
-    data : array_like or dict of array_like
+        materials are given.  Returns an array or tensor shaped like `measured`,
+        or a dictionary of them with the keys of `measured`.
+    measured : array_like, tensor or dict
         The measurement.  Use a dictionary to fit several tests together.
     guess : dict
         A starting value for each unknown number.  A positive guess is fitted on a
@@ -60,7 +63,7 @@ def fit(simulate, data, guess, materials=None, error=None, bounds=None, max_runs
     materials : list, optional
         Materials that differ only by chance, for example the same recipe with
         other random grains.  The differences between them become part of the
-        ranges.  Anything can be in the list; it is handed to `simulate` as is.
+        ranges, so give at least five.  Each is handed to `simulate` as it is.
     error : float, array_like or dict, optional
         Standard deviation of the measurement.  If not given it is estimated from
         the misfit, which then also holds whatever the simulation cannot reproduce.
@@ -74,8 +77,34 @@ def fit(simulate, data, guess, materials=None, error=None, bounds=None, max_runs
     -------
     Fit
         Print it.  See `Fit` for what it holds.
+
+    Notes
+    -----
+    The ranges cover the measurement error and the scatter between the materials
+    given.  They do not cover a simulation that is wrong in the same way for all
+    of them: blocks that are too coarse or too small to behave like the specimen
+    shift every number, and no range shows it.  Repeat the fit on finer blocks to
+    see how much.
+
+    Examples
+    --------
+    Two tensile tests at different rates, and the three numbers of a flow rule::
+
+        def simulate(material, strength, hardening, exponent):
+            ...  # run both tests on the material with these numbers
+            return {"slow": slow_stress, "fast": fast_stress}
+
+        found = fit(
+            simulate,
+            measured={"slow": measured_slow, "fast": measured_fast},
+            guess={"strength": 100.0, "hardening": 500.0, "exponent": 10.0},
+            materials=materials,
+            error=2.0,
+        )
+        print(found)
+        found.values["strength"], found.ranges["strength"]
     """
-    problem = _Problem(simulate, data, guess, materials, error, bounds)
+    problem = _Problem(simulate, measured, guess, materials, error, bounds)
     size = len(problem.names)
     z = np.zeros(size)
     r = problem(z)
@@ -88,9 +117,9 @@ def fit(simulate, data, guess, materials=None, error=None, bounds=None, max_runs
     for _ in range(3):
         z, r, J = _descend(problem, z, r, J, max_runs)
         R = np.array([r] + [problem(z, k) for k in range(1, problem.repeats)])
-        spread, axes = np.linalg.eigh(_covariance(J, R)[0])
+        spread, axes = np.linalg.eigh(_parts(J, R, [])[0])
         reach = np.minimum(2 * np.sqrt(spread), 1.0)
-        best = (r @ r - 1.0, None, None)
+        best, bends = (r @ r - 1.0, None, None), []
         for j in range(size):
             ends = [
                 np.clip(z + sign * reach[j] * axes[:, j], problem.low, problem.high)
@@ -102,27 +131,32 @@ def fit(simulate, data, guess, materials=None, error=None, bounds=None, max_runs
                 - J @ axes[:, j],
                 axes[:, j],
             )
+            if np.allclose(
+                ends[0] + ends[1], 2 * z
+            ):  # neither end was held back by a bound
+                bends.append(
+                    (r_ends[0] + r_ends[1] - 2 * r) / 2 * spread[j] / reach[j] ** 2
+                )
             for end, r_end in zip(ends, r_ends):
                 if r_end @ r_end < best[0]:
                     best = (r_end @ r_end, end, r_end)
         if best[1] is None:
             break
         z, r = best[1:]  # an end of a range fits better than the middle: search on
-
-    return Fit(problem, z, J, R)
+    return Fit(problem, z, J, R, bends)
 
 
 class Fit:
     """
-    What `fit` found.
+    What `fit` found.  Print it.
 
     Attributes
     ----------
     values : dict
         The best number for each name.
     ranges : dict
-        ``{name: (low, high)}``, which hold the true number 95 times in 100.
-    narrowed : dict
+        ``{name: (low, high)}``.  Each range holds the true number 95 times in 100.
+    determined : dict
         ``{name: False}`` where the data narrowed the assumed range by less than
         half: that number is not determined by this data.
     from_grains : float
@@ -135,30 +169,30 @@ class Fit:
         Number of simulations used.
     """
 
-    def __init__(self, problem, z_runs, J, R):
-        covariance, self._from_grains, shifts = _covariance(J, R)
-        z = np.clip(z_runs + shifts.mean(axis=0), problem.low, problem.high)
-        self._problem, self._z, self._J, self._R, self.covariance = (
-            problem,
-            z,
-            J,
-            R,
-            covariance,
+    def __init__(self, problem, z_runs, J, R, bends):
+        self._measured, self._grains, shifts = _parts(J, R, bends)
+        self._few = (
+            stats.t.ppf(0.975, len(R) - 1) / _Z95 if len(R) > 1 else 1.0
+        )  # few materials: wider
+        self._problem, self._z = problem, np.clip(
+            z_runs + shifts.mean(axis=0), problem.low, problem.high
         )
-        sd = np.sqrt(np.diag(covariance))
+        variance = np.diag(self._measured) + self._few**2 * np.diag(self._grains)
+        half = _Z95 * np.sqrt(variance)
         names = problem.names
-        self.values = dict(zip(names, problem.numbers(z)))
-        self.ranges = dict(
-            zip(
-                names,
-                zip(problem.numbers(z - _Z95 * sd), problem.numbers(z + _Z95 * sd)),
-            )
+        self.values = dict(zip(names, problem.numbers(self._z).tolist()))
+        low, high = (
+            problem.numbers(self._z - half).tolist(),
+            problem.numbers(self._z + half).tolist(),
         )
-        self.narrowed = dict(zip(names, sd < 0.5 * problem.prior))
+        self.ranges = dict(zip(names, zip(low, high)))
+        self.determined = dict(
+            zip(names, (np.sqrt(variance) < 0.5 * problem.prior).tolist())
+        )
         self.from_grains = float(
-            np.mean(np.diag(self._from_grains) / np.diag(covariance))
+            np.mean(self._few**2 * np.diag(self._grains) / variance)
         )
-        points = len(problem.data)
+        points = len(problem.measured)
         left = (R + shifts @ J.T)[:, :points]  # what each material leaves unexplained
         explained = max(points - len(names), 1) + (
             left.var(axis=0, ddof=1).sum() / len(R) if len(R) > 1 else 0
@@ -167,80 +201,53 @@ class Fit:
         self.runs = problem.count
 
     def sample(self, number, rng=None):
-        """Draw sets of numbers that all fit the data, for honest predictions."""
-        rng = np.random.default_rng(rng)
-        z = rng.multivariate_normal(self._z, self.covariance, size=number)
-        z = np.clip(z, self._problem.low, self._problem.high)
-        return [dict(zip(self._problem.names, self._problem.numbers(row))) for row in z]
-
-    def next_test(self, tests, error=None):
         """
-        Say how much each test that could be done next would narrow the ranges.
+        Draw sets of numbers that all fit the data.
+
+        Simulate anything else with each set, and the spread of the results is
+        the honest range of that prediction.
 
         Parameters
         ----------
-        tests : dict
-            ``{name: simulate}``, each with the same arguments as the function that
-            was fitted, returning what that test would measure.
-        error : float or dict of float, optional
-            Standard deviation of each measurement.  Default: the error of the fit.
+        number : int
+            How many sets.
+        rng : numpy.random.Generator or int, optional
 
         Returns
         -------
-        pandas.DataFrame
-            One row per test, best first, with the row "now" for comparison and
-            the row "twice the materials" for what more simulations would give.
-            "bits" is the information gained.  The other columns are the half
-            width of each range: a fraction of the value for numbers on a
-            logarithmic scale (0.1 is plus or minus 10 %), otherwise the number.
+        list of dict
         """
-        problem, z = self._problem, self._z
-        spread, axes = np.linalg.eigh(self.covariance)
-        reach = np.minimum(np.sqrt(spread), 1.0)
-        measured = self.covariance - self._from_grains
-        options = {
-            "now": self.covariance,
-            "twice the materials": measured + self._from_grains / 2,
-        }
-        for name, simulate in tests.items():
-            sigma = error[name] if isinstance(error, dict) else error
-            sigma = np.mean(problem.error) if sigma is None else sigma
-            run = lambda z, k=0: _flat(problem.call(simulate, z, k)) / sigma
-            runs = np.array([run(z, k) for k in range(problem.repeats)])
-            slope = (
-                np.array(
-                    [
-                        (run(z + reach[j] * axes[:, j]) - runs[0]) / reach[j]
-                        for j in range(len(z))
-                    ]
-                ).T
-                @ axes.T
+        rng = np.random.default_rng(rng)
+        size, materials = len(self._z), self._problem.repeats
+        z = self._z + rng.multivariate_normal(
+            np.zeros(size), self._measured, size=number
+        )
+        if materials > 1:  # a covariance known from few materials: Student's t
+            wide = np.sqrt((materials - 1) / rng.chisquare(materials - 1, size=number))
+            z += wide[:, None] * rng.multivariate_normal(
+                np.zeros(size), self._grains, size=number
             )
-            J = np.vstack([self._J, slope])
-            options[name] = _covariance(J, np.hstack([self._R, runs]))[0]
-        table = {}
-        for name, covariance in options.items():
-            half = _Z95 * np.sqrt(np.diag(covariance))
-            half = np.where(problem.log, np.expm1(half), half * problem.scale)
-            bits = (
-                np.linalg.slogdet(self.covariance)[1] - np.linalg.slogdet(covariance)[1]
-            ) / np.log(4)
-            table[name] = dict(zip(problem.names, half), bits=bits)
-        return pd.DataFrame(table).T.sort_values("bits", ascending=False, kind="stable")
+        z = np.clip(z, self._problem.low, self._problem.high)
+        return [
+            dict(zip(self._problem.names, self._problem.numbers(row).tolist()))
+            for row in z
+        ]
 
     def __repr__(self):
         problem = self._problem
         lines = [
-            f"{len(problem.names)} numbers fitted to {len(problem.data)} measured values with {self.runs} simulations"
+            f"{len(problem.names)} numbers fitted to {len(problem.measured)} measured values with {self.runs} simulations"
         ]
         for name in problem.names:
             low, high = self.ranges[name]
             line = f"  {name:<12} {self.values[name]:<10.4g} {low:.4g} to {high:.4g}"
             lines.append(
-                line + ("" if self.narrowed[name] else "   not determined by this data")
+                line
+                + ("" if self.determined[name] else "   not determined by this data")
             )
-        correlation = self.covariance / np.sqrt(
-            np.outer(np.diag(self.covariance), np.diag(self.covariance))
+        covariance = self._measured + self._few**2 * self._grains
+        correlation = covariance / np.sqrt(
+            np.outer(np.diag(covariance), np.diag(covariance))
         )
         for i, j in zip(*np.triu_indices(len(problem.names), 1)):
             if abs(correlation[i, j]) > 0.9:
@@ -276,20 +283,20 @@ class _Problem:
     """The simulation as a function of scaled numbers z, returning the misfit in
     units of the error, followed by one value per number for the assumed range."""
 
-    def __init__(self, simulate, data, guess, materials, error, bounds):
+    def __init__(self, simulate, measured, guess, materials, error, bounds):
         self.simulate, self.count = simulate, 0
         self.materials = None if materials is None else list(materials)
         self.repeats = 1 if materials is None else len(self.materials)
-        self.keys = list(data) if isinstance(data, dict) else None
-        self.data = _flat(data, self.keys)
+        self.keys = list(measured) if isinstance(measured, dict) else None
+        self.measured = _flat(measured, self.keys)
         self.error_given = error is not None
         if isinstance(error, dict):
             error = {
-                key: np.broadcast_to(error[key], np.shape(data[key]))
+                key: np.broadcast_to(error[key], np.shape(_flat(measured[key])))
                 for key in self.keys
             }
         self.error = np.broadcast_to(
-            _flat(1.0 if error is None else error, self.keys), self.data.shape
+            _flat(1.0 if error is None else error, self.keys), self.measured.shape
         ).copy()
         self.names = list(guess)
         bounds = bounds or {}
@@ -322,22 +329,22 @@ class _Problem:
             self.guess + z * self.scale,
         )
 
-    def call(self, simulate, z, k=0):
-        numbers = dict(zip(self.names, self.numbers(z).tolist()))
-        return (
-            simulate(**numbers)
-            if self.materials is None
-            else simulate(self.materials[k], **numbers)
-        )
-
     def __call__(self, z, k=0):
         self.count += 1
-        simulated = _flat(self.call(self.simulate, z, k), self.keys)
-        return np.concatenate([(simulated - self.data) / self.error, z / self.prior])
+        numbers = dict(zip(self.names, self.numbers(z).tolist()))
+        material = () if self.materials is None else (self.materials[k],)
+        simulated = _flat(self.simulate(*material, **numbers), self.keys)
+        if simulated.shape != self.measured.shape or not np.all(np.isfinite(simulated)):
+            raise ValueError(
+                f"the simulation must return {len(self.measured)} finite values like the measurement, with {numbers}"
+            )
+        return np.concatenate(
+            [(simulated - self.measured) / self.error, z / self.prior]
+        )
 
     def learn_error(self, r, J):
         """Without a given error, the error is the misfit so far."""
-        points = len(self.data)
+        points = len(self.measured)
         factor = np.sqrt(r[:points] @ r[:points] / max(points - len(self.names), 1))
         if not self.error_given and factor > 0:
             self.error *= factor
@@ -347,10 +354,8 @@ class _Problem:
 
 def _flat(values, keys=None):
     if isinstance(values, dict):
-        return np.concatenate(
-            [np.ravel(values[key]) for key in (keys or values)]
-        ).astype(float)
-    return np.ravel(values).astype(float)
+        return np.concatenate([_flat(values[key]) for key in (keys or values)])
+    return np.ravel(getattr(values, "components", values)).astype(float)
 
 
 def _descend(problem, z, r, J, max_runs):
@@ -363,8 +368,11 @@ def _descend(problem, z, r, J, max_runs):
             np.linalg.norm(J @ step) < 0.3
         ):  # the fit would move by under a third of the error
             break
-        r_new = problem(z + step)
-        if not np.all(np.isfinite(r_new)):
+        try:
+            r_new = problem(z + step)
+        except Exception:  # the simulation fails for these numbers: stay closer
+            if radius < 1e-3:
+                raise
             radius = np.linalg.norm(step) / 2
             continue
         J = J + np.outer(r_new - r - J @ step, step) / (step @ step)
@@ -394,13 +402,19 @@ def _step(J, r, radius):
     return step(high)
 
 
-def _covariance(J, R):
-    """Covariance of the numbers: the part from the measurement plus the spread of
-    the shifts that each material asks for, which is the part from the grains."""
+def _parts(J, R, bends):
+    """The two parts of the covariance of the numbers, and the shift each material
+    asks for.  First the part from the measurement, widened by how far the ends of
+    the ranges were from a straight line.  Then the spread of the shifts, which is
+    the part from the grains."""
     solve = np.linalg.pinv(J)
     shifts = -R @ solve.T
-    from_grains = np.zeros((J.shape[1],) * 2)
-    if len(R) > 1:
-        few = stats.t.ppf(0.975, len(R) - 1) / _Z95  # few materials: wider
-        from_grains = np.atleast_2d(np.cov(shifts.T)) / len(R) * few**2
-    return solve @ solve.T + from_grains, from_grains, shifts
+    measured = solve @ solve.T + 3 * sum(
+        np.outer(solve @ bend, solve @ bend) for bend in bends
+    )
+    grains = (
+        np.atleast_2d(np.cov(shifts.T)) / len(R)
+        if len(R) > 1
+        else np.zeros_like(measured)
+    )
+    return measured, grains, shifts

@@ -105,7 +105,7 @@ class Patch:
         self.rise = np.zeros(solid.shape, dtype=np.float32)
         # The bottom of the base plate, if the patch gets that far
         self.is_held = self.corner[2] == 0
-        self._faces = _find_faces(self.solid, np.float32)
+        self._faces = _find_faces(self.solid, np.float32, 1)
         self._factors = {}
         #: The rises at other points, one array for each time that ``follow`` was called
         self.seen = []
@@ -325,7 +325,9 @@ class HeatGrid:
         self.rise = np.zeros((*self.shape[:2], self.top))
         self.rise[:, :, : rise.shape[2]] = rise
         self._present = np.ascontiguousarray(self.solid[:, :, : self.top])
-        self._faces = _find_faces(self._present, float)
+        # The number of threads may change from one time step to the next
+        self._threads = get_num_threads()
+        self._faces = _find_faces(self._present, float, self._threads)
         self._factors, self._work = {}, np.empty((0, 0))
 
     @property
@@ -348,7 +350,7 @@ class HeatGrid:
                 self._faces, self.widths, self.diffusivity * duration, True,
                 get_num_threads(), old,
             )  # fmt: skip
-        *numbers, size = _divide(self.rise.shape, get_num_threads())
+        *numbers, size = _divide(self.rise.shape, self._threads)
         if self._work.shape != (max(numbers), size):
             self._work = np.empty((max(numbers), size))
         _flow(self.rise, *self._factors[duration], *numbers, self._work)
@@ -391,16 +393,38 @@ def _find_mirror_images(metal):
     return np.where(metal[tuple(images)], images, nearest)
 
 
-def _find_faces(solid, kind):
-    """For each axis, with that axis first: where there is metal, and whether heat passes
-    the face below each point (1 or 0)."""
+def _find_faces(solid, kind, threads):
+    """For each axis, with that axis first: where there is metal, whether heat passes the
+    face below each point (1 or 0), and the blocks from ``_find_same_blocks``."""
+    nx, ny, nz = solid.shape
+    number_x, number_y, _ = _divide(solid.shape, threads)
+    rows = np.arange(number_x + 1) * ny // number_x
+    planes = np.arange(number_y + 1) * nx // number_y
     faces = []
-    for order in _ORDERS:
+    for order, starts in zip(_ORDERS, (rows * nz, planes * nz, planes * ny)):
         metal = np.ascontiguousarray(np.transpose(solid, order))
         is_open = np.zeros((len(metal) + 1, *metal.shape[1:]), dtype=kind)
         is_open[1:-1] = metal[1:] & metal[:-1]
-        faces.append((metal, is_open))
+        faces.append((metal, is_open, _find_same_blocks(metal, starts)))
     return faces
+
+
+def _find_same_blocks(metal, starts):
+    """
+    For each block of chains, where the first block with the same metal starts.
+
+    Both have the same factors, and ``_flow`` reads those of the first. Most of a grid is
+    alike, so the factors that are read are few enough to stay close to the processor.
+    Without that, threads that work side by side wait for the memory.
+    """
+    metal = metal.reshape(len(metal), -1)
+    first = {}
+    return np.array(
+        [
+            first.setdefault(metal[:, a:b].tobytes(), a)
+            for a, b in zip(starts, starts[1:])
+        ]
+    )
 
 
 # The axes of the grid with that of the flow first
@@ -418,19 +442,19 @@ def _factorize_all(faces, widths, amount, is_held, threads, old=None):
             part * amount,
             is_held and axis == 2,
             threads,
-            old and old[axis][-2:],
+            old and old[axis][4:6],
         )  # fmt: skip
         for axis, part in enumerate((0.5, 0.5, 1.0))
     )
 
 
-def _factorize(metal, is_open, widths, amount, is_held, threads, old):
+def _factorize(metal, is_open, same, widths, amount, is_held, threads, old):
     """
     Everything about one time step along an axis that does not depend on the
     temperatures. For the face below each point: the flow for a difference of 1 K, and
     how much the change of one of its points counts for the other. For the bottom: the
     flow for 1 K. For each point, with the axis first: whether heat passes the face below
-    it, and the two numbers of the elimination in ``_flow``.
+    it, and the two numbers of the elimination in ``_flow``. And ``same`` as it is.
     """
     n, kind = len(metal), is_open.dtype.type
     widths = widths[:n]
@@ -445,7 +469,8 @@ def _factorize(metal, is_open, widths, amount, is_held, threads, old):
         _eliminate_side_by_side(*rest, threads)
     else:
         _eliminate(*rest, 0, metal.shape[1])
-    return flow.astype(kind), beside.astype(kind), kind(base), is_open, upper, pivot
+    flow, beside, base = flow.astype(kind), beside.astype(kind), kind(base)
+    return flow, beside, base, is_open, upper, pivot, same
 
 
 @njit(cache=True, parallel=True)
@@ -518,7 +543,7 @@ def _divide(shape, threads):
     """
     Into how many blocks to divide the rows along y for the flow along x, and those along
     x for the flow in planes. Chains side by side in memory go through the processor
-    together, about 500 of them in a block. There are as many blocks for each thread.
+    together, about 400 of them in a block. There are as many blocks for each thread.
 
     The last number is how much memory a block needs to work in. It is asked for once and
     not in each step, because threads that ask for memory wait for each other.
@@ -526,7 +551,7 @@ def _divide(shape, threads):
     nx, ny, nz = shape
     numbers = []
     for rows in (ny, nx):
-        number = max(rows * nz // 512, 1)
+        number = max(rows * nz // 384, 1)
         numbers.append(min((number + threads - 1) // threads * threads, rows))
     rows, planes = ny // numbers[0] + 1, nx // numbers[1] + 1
     along_x = (nx + 3) * rows * nz
@@ -540,7 +565,8 @@ def _flow_along_x(rise, factors, block, number, work):
     a = block * rows // number * columns
     b = (block + 1) * rows // number * columns
     # The chains are side by side as they are
-    _flow_block(rise.reshape((len(rise), rows * columns)), a, factors, a, b, work)
+    here, same = rise.reshape((len(rise), rows * columns)), factors[6][block]
+    _flow_block(here, a, factors, same, same + b - a, work)
 
 
 @njit(cache=True, nogil=True)
@@ -553,15 +579,16 @@ def _flow_in_planes(rise, factors_y, factors_z, block, number, work):
     along_y = work[:size].reshape((ny, planes * nz))
     along_z = work[size : 2 * size].reshape((nz, planes * ny))
     work = work[2 * size :]
+    same_y, same_z = factors_y[6][block], factors_z[6][block]
     for i in range(planes):
         for j in range(ny):
             for k in range(nz):
                 along_y[j, i * nz + k] = rise[first + i, j, k]
-    _flow_block(along_y, 0, factors_y, first * nz, last * nz, work)
+    _flow_block(along_y, 0, factors_y, same_y, same_y + planes * nz, work)
     _turn(along_z, along_y, planes)
-    _flow_block(along_z, 0, factors_z, first * ny, last * ny, work)
+    _flow_block(along_z, 0, factors_z, same_z, same_z + planes * ny, work)
     _turn(along_y, along_z, planes)
-    _flow_block(along_y, 0, factors_y, first * nz, last * nz, work)
+    _flow_block(along_y, 0, factors_y, same_y, same_y + planes * nz, work)
     for i in range(planes):
         for j in range(ny):
             for k in range(nz):
@@ -580,7 +607,8 @@ def _turn(new, old, planes):
 
 @njit(cache=True, nogil=True)
 def _flow_block(here, start, factors, a, b, work):
-    """Solve the chains a to b of the grid, which begin at a column of ``here``."""
+    """Solve the chains that begin at a column of ``here``, with the factors of the chains
+    a to b of the grid."""
     flow, beside, base = factors[:3]
     n, columns = len(here), b - a
     number = factors[4][0].size
@@ -597,18 +625,23 @@ def _flow_block(here, start, factors, a, b, work):
     inward[:] = 0
     if base > 0:
         inward[:] = -base * here[0, start:stop]
+    # Each row is taken out only once, because that takes as long as some of the work
+    below, is_open_below, before = here[0, start:stop], is_open[0, a:b], change[0]
     for i in range(n):
-        above = here[min(i + 1, n - 1), start:stop]
-        _get_flow(outward, here[i, start:stop], above, is_open[i + 1, a:b], flow[i + 1])
+        above, is_open_above = here[min(i + 1, n - 1), start:stop], is_open[i + 1, a:b]
+        new = change[i + 1]
+        _get_flow(outward, below, above, is_open_above, flow[i + 1])
         _go_up(
-            change[i + 1], change[i], inward, outward, is_open[i, a:b], beside[i],
-            pivot[i, a:b], tiny,
+            new, before, inward, outward, is_open_below, beside[i], pivot[i, a:b], tiny
         )  # fmt: skip
         inward, outward = outward, inward
-    _add(here[n - 1, start:stop], change[n])
+        below, is_open_below, before = above, is_open_above, new
+    _add(below, before)
+    after = before
     for i in range(n - 2, -1, -1):
-        _go_down(change[i + 1], change[i + 2], upper[i, a:b], tiny)
-        _add(here[i, start:stop], change[i + 1])
+        new = change[i + 1]
+        _go_down(here[i, start:stop], new, after, upper[i, a:b], tiny)
+        after = new
 
 
 @njit(cache=True)
@@ -631,9 +664,11 @@ def _go_up(new, before, inward, outward, is_open, coupling, pivot, tiny):
 
 
 @njit(cache=True)
-def _go_down(new, after, factor, tiny):
+def _go_down(here, new, after, factor, tiny):
     for k in range(len(new)):
-        new[k] = (new[k] - factor[k] * after[k] + tiny) - tiny
+        change = (new[k] - factor[k] * after[k] + tiny) - tiny
+        new[k] = change
+        here[k] += change
 
 
 @njit(cache=True, nogil=True)

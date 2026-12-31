@@ -69,7 +69,9 @@ class GrainEstimates(Model):
     Q, K_0 : float, optional
         Activation energy in J/mol and prefactor in m^2/s of grain growth in the solid,
         ``size**2 = size_0**2 + K_0 * exp(-Q / (R * T)) * time``, as in
-        ``PottsCoarsening``. Without them there is no estimate of coarsening.
+        ``PottsCoarsening``. Without them there is no estimate of coarsening. The size
+        is measured in the way that K_0 is meant for. For the In718 sheet that is the
+        cube root of the mean grain volume.
 
     Notes
     -----

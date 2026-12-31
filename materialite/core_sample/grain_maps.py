@@ -19,10 +19,17 @@ the grains depend on the conditions of freezing, and fills in all points of a pa
 """
 
 import copy
+import multiprocessing
+import pickle
+import sys
 import warnings
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
+from numbers import Integral
 
 import numpy as np
 import pandas as pd
+from numba import get_num_threads, set_num_threads
 from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import minimize
 
@@ -33,6 +40,8 @@ from materialite.models.model import Model
 QUANTITIES = "width", "elongation", "texture"
 #: The ways to describe a quantity, from the simplest on: see ``GrainMaps``
 FORMS = "density", "tilt", "power law", "linear", "smooth"
+# Python allows no more on Windows
+_MOST_PROCESSES = 61 if sys.platform == "win32" else sys.maxsize
 _DENSITY = "log_site_density"
 _COLUMNS = {
     "density": (_DENSITY,),
@@ -44,7 +53,13 @@ _COLUMNS = {
 
 
 def measure_grains(
-    boxes, model, site_densities=None, build="part", first_number=0, seed=0
+    boxes,
+    model,
+    site_densities=None,
+    build="part",
+    first_number=0,
+    seed=0,
+    num_processes=1,
 ):
     """
     Grow the grains in boxes and measure them, twice for each site density.
@@ -72,6 +87,10 @@ def measure_grains(
         Number of the first box. For more boxes of a build, go on where its table ends.
     seed : int, default 0
         Seed of the first of the two. The other has the next one.
+    num_processes : int, default 1
+        How many simulations to run side by side. The table is the same with any number.
+        One simulation uses few cores well, so on a computer with many, several are
+        faster: see the notes.
 
     Returns
     -------
@@ -82,12 +101,36 @@ def measure_grains(
         of the two are at most 15 % apart and the elongations at most 20 %, on average
         over the boxes with that site density, and no more than 50 % in the box itself.
         Join the tables of several calls with ``pandas.concat``.
+
+    Notes
+    -----
+    Each of the ``num_processes`` is a Python of its own, with its share of the threads,
+    at least one each. Eight simulations took 484 s one after the other on a laptop with 24
+    cores, 150 s with 4 processes and 108 s with 8. Each process needs memory for a box of
+    its own.
+
+    With more than one, put everything in a script but the imports and functions below
+    ``if __name__ == "__main__":``. Each new Python runs the script again, and what stands
+    above that line, such as a thermal map, is then done again in each. The growth law must
+    be one that they can find: one from ``materialite.alloy.growth_law`` or a function in a
+    file. A ``lambda`` or a function from a notebook does not work.
+
+    An error in one simulation stops the others. From Python 3.14 on, those that run are
+    ended at once. With older versions they finish first, and so do one or two that were
+    already handed to a process.
     """
     if site_densities is None:
         site_densities = [model.site_density]
     if model.nucleation_undercooling is None:
         raise ValueError("The model needs a nucleation_undercooling for new grains.")
-    rows = []
+    is_whole = isinstance(num_processes, Integral) and not isinstance(
+        num_processes, bool
+    )
+    if not is_whole or num_processes < 1:
+        raise ValueError(
+            f"num_processes should be a whole number of 1 or more, not {num_processes!r}."
+        )
+    rows, runs = [], []
     for number, box in enumerate(boxes, first_number):
         for density in np.atleast_1d(site_densities).astype(float):
             if not 0 < density < np.inf:
@@ -96,18 +139,18 @@ def measure_grains(
             this.site_density = density
             # Near the width that grains of In718 settle at with this density
             width = 14e-6 * (2.65e14 / density) ** 0.25
-            pair = [
-                box.measure(
-                    box.grow(this, seed + n, factor * width),
-                    grain_label=model.grain_label,
-                    orientation_label=model.orientation_label,
-                )
-                for n, factor in enumerate((0.6, 1.7))
-            ]
-            start = {"build": build, "box": number, "site_density": density}
-            start.update(box.conditions, measured_layers=box.measured_layers)
-            rows += [{**start, **values} for values in pair]
-    rows = pd.DataFrame(rows)
+            row = {"build": build, "box": number, "site_density": density}
+            row.update(box.conditions, measured_layers=box.measured_layers)
+            for n, factor in enumerate((0.6, 1.7)):
+                rows.append(row)
+                runs.append((box, this, seed + n, factor * width))
+    if not runs:
+        raise ValueError("There must be at least one box and one site density.")
+    if num_processes == 1:
+        found = [_grow_and_measure(run) for run in runs]
+    else:
+        found = _run_side_by_side(runs, model, num_processes)
+    rows = pd.DataFrame([{**row, **values} for row, values in zip(rows, found)])
     # One box alone scatters too much to tell
     is_settled = True
     for name, limit in (("width", 0.15), ("elongation", 0.2)):
@@ -119,6 +162,64 @@ def measure_grains(
         mean = known.groupby(rows["site_density"]).transform("mean")
         is_settled &= (mean < np.log(1 + limit)) & (apart < np.log(1.5))
     return rows.assign(is_settled=is_settled)
+
+
+def _grow_and_measure(run):
+    box, model, seed, width = run
+    return box.measure(
+        box.grow(model, seed, width),
+        grain_label=model.grain_label,
+        orientation_label=model.orientation_label,
+    )
+
+
+def _run_side_by_side(runs, model, num_processes):
+    """What ``_grow_and_measure`` gives for each of the runs, from several processes."""
+    try:
+        pickle.dumps(model)
+    except Exception as error:
+        raise ValueError(
+            "The model cannot be sent to other processes. Use a growth law from "
+            "materialite.alloy.growth_law or a function in a file, or num_processes=1."
+        ) from error
+    num_processes = max(min(num_processes, len(runs), _MOST_PROCESSES), 1)
+    with ProcessPoolExecutor(
+        num_processes,
+        # The same on all systems. A copy of a process with threads can hang
+        multiprocessing.get_context("spawn"),
+        set_num_threads,
+        (max(get_num_threads() // num_processes, 1),),
+    ) as pool:
+        try:
+            running = [pool.submit(_catch_warnings, run) for run in runs]
+            for each in as_completed(running):
+                for warning in each.result()[1]:
+                    warnings.warn_explicit(*warning)
+        except BaseException as error:
+            # Without this, all that were asked for would still run
+            if hasattr(pool, "terminate_workers"):
+                pool.terminate_workers()
+            else:
+                # Without waiting, the end of the ``with`` block would undo the canceling
+                pool.shutdown(wait=True, cancel_futures=True)
+            if not isinstance(error, BrokenProcessPool):
+                raise
+            raise RuntimeError(
+                "The other processes stopped. Either their messages above say why, or one "
+                "was killed, for example for lack of memory. When num_processes is above "
+                "1, everything in a script but the imports and functions must stand below "
+                'if __name__ == "__main__":, and the growth law cannot be a function from '
+                "a notebook."
+            ) from error
+    return [each.result()[0] for each in running]
+
+
+def _catch_warnings(run):
+    """For another process, whose warnings would not reach the caller."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        values = _grow_and_measure(run)
+    return values, [(str(w.message), w.category, w.filename, w.lineno) for w in caught]
 
 
 class GrainMaps(Model):

@@ -119,6 +119,14 @@ class RosenthalSolidificationModel(Model):
         5 flip attempts per second at the melt temperature (one Monte Carlo sweep
         takes 0.19 s), and fewer where it is colder, so a scan that lasts
         milliseconds changes few voxels. A lower Q or a higher K_0 gives more.
+
+        In the metal, grains grow as size**2 = size_0**2 + K_0 * exp(-Q / (R * T)) *
+        time. K_MC is the same constant for the Potts model, in voxels squared per
+        sweep. It depends on how grain size is measured, so it has to be for the same
+        measure as K_0. The defaults are meant for the cube root of the mean grain
+        volume. That is a choice, because K_0 has no known source. With a K_0 for the
+        mean intercept use a K_MC of 0.21, and with one for the diameter of a sphere
+        of the mean grain volume 0.44.
     time_step_duration : float, default 0.001
         Duration of each time step in seconds.
     time_steps : int, optional

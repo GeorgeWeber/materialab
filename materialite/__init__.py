@@ -32,3 +32,4 @@ from .compare import compare_materials
 from .models import Crop
 from .luck import reroll
 from .properties import load_sheet
+from .fitting import fit

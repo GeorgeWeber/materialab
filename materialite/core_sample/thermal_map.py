@@ -12,6 +12,7 @@
 """The conditions of solidification at every point of a part."""
 
 import warnings
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -22,7 +23,11 @@ from materialite.core_sample.heat import HeatGrid, Patch
 from materialite.core_sample.scan import cut_line, get_solid
 from materialite.models.beam_shape import check_column_of_shape, get_beam_radius
 from materialite.models.keyhole import check_column_share, get_column_depths
-from materialite.models.metal_and_beam import takes_metal_and_beam, warn_of_heat_per_mass
+from materialite.models.metal_and_beam import (
+    BEAM_ARGUMENTS,
+    takes_metal_and_beam,
+    warn_of_heat_per_mass,
+)
 from materialite.models.model import Model
 from materialite.tensor import Vector
 
@@ -127,8 +132,10 @@ class ThermalMap(Model):
     ``SolidificationConditions``, which calculates every temperature of a whole block
     instead. ``FrontMorphology`` takes either.
 
-    A map runs on the threads of Numba. To run two at once in one Python process, Numba
-    needs its threading layer "tbb" or "omp": with "workqueue" it ends Python.
+    A map runs on the threads of Numba, and on as many others beside them. So up to twice
+    the number set with ``numba.set_num_threads`` can be busy. To run two maps at once in
+    one Python process, Numba needs its threading layer "tbb" or "omp": with "workqueue" it
+    ends Python.
 
     What is left out makes the numbers wrong in known ways. There is no latent heat, no
     melt flow and no evaporation: the melt gets far too hot, the front is too fast where
@@ -260,13 +267,7 @@ class ThermalMap(Model):
             "conductivity": "conductivity",
             "volumetric_specific_heat": "heat_capacity",
         },
-        beam={
-            "absorptivity": "absorptivity",
-            "radius": "beam_radius",
-            "depth": "beam_depth",
-            "shape": "beam_shape",
-            "column_share": "column_share",
-        },
+        beam=BEAM_ARGUMENTS,
     )
     def __init__(
         self,
@@ -478,15 +479,18 @@ class ThermalMap(Model):
             return patch, row, values
 
         # What is on a patch does not depend on anything else, so the patches of the next
-        # stretches go side by side, each on one thread. Not all at once, for the memory.
+        # stretches go side by side, each on one thread, while the heat on the grid of the
+        # part flows. Not all at once, for the memory. ``follow`` must never call a function
+        # that Numba runs in parallel: the grid of the part does that at the same time, and
+        # with the threading layer "workqueue" two at once end Python.
         ahead = max(24, 2 * get_num_threads())
-        # The number of the stretch with which each patch starts, and what it gave
+        nexts = deque(n for n, (_, _, given) in enumerate(plan) if given is not None)
+        # The number of the stretch with which each patch starts, and what it gives
         patches = {}
         for number, (time, length, _) in enumerate(plan):
-            if number % ahead == 0:
-                nexts = range(number, min(number + ahead, len(plan)))
-                nexts = [n for n in nexts if plan[n][2] is not None]
-                patches.update(zip(nexts, pool.map(follow, nexts)))
+            while nexts and nexts[0] < number + ahead:
+                start = nexts.popleft()
+                patches[start] = pool.submit(follow, start)
             old = np.empty((self._STEPS + 1, len(ids), 4))
             old[0] = grid.sample(ids)
             for watcher in watchers:
@@ -499,10 +503,9 @@ class ThermalMap(Model):
             # The places of patches that are not there stay empty
             new = [np.empty((count + 1, 0, 4))] * self._STAY
             rows = [np.full(len(ids), -1)] * self._STAY
-            here = [n for n in patches if n <= number]
-            for m, n in enumerate(here):
-                _, rows[m], values = patches[n]
-                new[m] = values[number - n]
+            here = {n: each.result() for n, each in patches.items() if n <= number}
+            for m, (n, (_, row, values)) in enumerate(here.items()):
+                rows[m], new[m] = row, values[number - n]
             old_starts, new_starts = [
                 _find_starts(starts, time, length, steps)
                 for steps in (self._STEPS, count)
@@ -512,10 +515,12 @@ class ThermalMap(Model):
                 new_starts, *limits, 8 * get_num_threads(),
             )  # fmt: skip
             for watcher in watchers:
-                parts = [(patches[n][0], patches[n][0].seen[number - n]) for n in here]
+                parts = [
+                    (each[0], each[0].seen[number - n]) for n, each in here.items()
+                ]
                 watcher.follow(time, length, count, parts)
             if number - self._STAY + 1 in patches:
-                patches.pop(number - self._STAY + 1)[0].give_to(grid)
+                patches.pop(number - self._STAY + 1).result()[0].give_to(grid)
         for watcher in watchers:
             watcher.end_layer()
 

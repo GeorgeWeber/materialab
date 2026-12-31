@@ -24,6 +24,7 @@ from materialite.models.convolution_checks import (
     check_voxels_are_cubic,
     get_column,
     get_columns_of_path,
+    warn_if_laser_is_below,
     warn_if_time_step_is_long,
     warn_if_z_range_is_shallow,
 )
@@ -46,7 +47,7 @@ class ConvolutionMicrostructureGPUModel(Model):
     ``z_range`` sets the depth of the thermal window. Each step, heat conduction
     is solved only in a window that extends ``z_range`` voxels below the current
     layer. This is what keeps the run time down, so the window is normally
-    shallower than the domain.
+    shallower than the domain. The Material doesn't cool while the laser is below it.
 
     - ``z_range`` is in voxels. The physical depth is ``z_range`` times the voxel
       size: the default of 30 is 150 um at a 5 um voxel. If the voxel size
@@ -117,6 +118,16 @@ class ConvolutionMicrostructureGPUModel(Model):
     - The front never moves faster than one voxel per time step, ``dx / dt``
       (1.11 m/s in that example), however large the undercooling. Where the
       front has to keep up with a faster isotherm, use a shorter path step.
+
+    Grains in the solid coarsen as ``size**2 = size_0**2 + K_0 * exp(-Q / (R * T)) *
+    time``, with ``K_0`` in m^2/s. ``K_MC`` is the same constant for the Potts model,
+    in voxels squared per sweep, which is one flip attempt per voxel.
+
+    - ``K_MC`` depends on how grain size is measured, so it has to be for the same
+      measure as ``K_0``. The defaults are meant for the cube root of the mean grain
+      volume. That is a choice, because ``K_0`` has no known source.
+    - With a ``K_0`` for the mean intercept use a ``K_MC`` of 0.21, and with one for
+      the diameter of a sphere of the mean grain volume 0.44.
 
     Nucleation is off unless ``nucleation_density`` [sites per m^3] is above
     zero. Each voxel is then a nucleation site with probability
@@ -233,8 +244,10 @@ class ConvolutionMicrostructureGPUModel(Model):
                 # Check and update the z-domain details
                 self._check_and_update_layer(laser)
                 self._take_enthalpy_time_step(laser)
-                self._update_liquid_and_mushy_sites()
-                self._take_microstructure_time_step()
+                # A laser below the Material leaves no layer to work on
+                if self._temperature.sub_set.size > 0:
+                    self._update_liquid_and_mushy_sites()
+                    self._take_microstructure_time_step()
                 self._update_time(laser)
                 self._save_fields()
         else:
@@ -242,8 +255,10 @@ class ConvolutionMicrostructureGPUModel(Model):
                 # Check and update the z-domain details
                 self._check_and_update_layer(laser)
                 self._take_temperature_time_step(laser)
-                self._update_liquid_and_mushy_sites()
-                self._take_microstructure_time_step()
+                # A laser below the Material leaves no layer to work on
+                if self._temperature.sub_set.size > 0:
+                    self._update_liquid_and_mushy_sites()
+                    self._take_microstructure_time_step()
                 self._update_time(laser)
                 self._save_fields()
 
@@ -1053,6 +1068,7 @@ class ConvolutionMicrostructureGPUModel(Model):
         self.num_steps = min(self.time_steps, laser.x_pos.size - 2)
         if self.num_steps < self.time_steps:
             print("Too many steps. Adjusting total time steps to ", self.num_steps)
+        warn_if_laser_is_below(laser, self.origin[2], self.dx, self.num_steps)
 
         # Empty when save_history is off, so nothing from an earlier run is left
         self.temperature_history = {}
@@ -1572,6 +1588,11 @@ class Domain:
 
         if z_upper > self.super_dimensions[2]:
             z_upper = self.super_dimensions[2]
+
+        # A laser below the Material reaches none of it. A negative end of the
+        # range would count from the top instead
+        if z_upper < 0:
+            z_upper = 0
 
         # Note - this is different than how adjustment is defined
         self.z_sub_adjustment = [z_lower, z_upper]

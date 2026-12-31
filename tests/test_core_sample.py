@@ -18,7 +18,7 @@ import pyvista as pv
 from process_theory import moving_gaussian_rise
 
 from materialite import Box, Material
-from materialite.core_sample import ThermalMap, read_shape, scan_layers
+from materialite.core_sample import ThermalMap, heat, read_shape, scan_layers
 from materialite.core_sample.heat import HeatGrid, Patch
 from materialite.models import FrontMorphology, LaserPath
 
@@ -276,6 +276,61 @@ def test_heat_grid_keeps_heat_inside_of_the_metal():
         grid.spread(1e-3)
     np.testing.assert_allclose(grid.heat, before, rtol=1e-9)
     assert np.all(grid.rise[~grid.solid] == 0)
+
+
+def make_walls():
+    """Walls, a hole and a step: some blocks of points are alike and others are not."""
+    solid = np.ones((40, 36, 20), dtype=bool)
+    solid[:, 9:12] = solid[25:28, 20:] = solid[:12, 12:, 8:] = False
+    solid[33, 5, 4:15] = False
+    return solid
+
+
+def test_blocks_with_the_same_metal_share_their_factors(monkeypatch):
+    scans = np.array([[0.0, 1.2e-3, 3e-4, 4e-4, 1.0, 0.2, 150.0]])
+    shared, results = [], []
+    find = heat._find_same_blocks
+
+    def find_same_blocks(metal, starts):
+        shared.append((len(starts) - 1, len(set(find(metal, starts)))))
+        return find(metal, starts)
+
+    for each in (find_same_blocks, lambda metal, starts: np.array(starts[:-1])):
+        monkeypatch.setattr(heat, "_find_same_blocks", each)
+        grid = make_grid(make_walls())
+        rng = np.random.default_rng(2)
+        grid.rise = np.where(grid.solid, rng.uniform(0, 1e3, grid.solid.shape), 0.0)
+        patch = Patch(grid, scans, (4e-5, 3e-5), 2.0, 2.5e-4, np.array([3, 3, 3]))
+        patch.follow(0.0, 5e-4, 6, np.zeros((0, 3), dtype=int))
+        for duration in (1e-4, 3e-4):
+            grid.spread(duration)
+        results.append((grid.rise, patch.rise))
+    # Four points of metal in each block, but only the last is like the first
+    metal = np.array([[1, 1, 0, 0, 1, 1, 1, 1, 0], [1, 1, 0, 1, 1, 0, 1, 1, 0]]) > 0
+    np.testing.assert_array_equal(find(metal, [0, 3, 6, 9]), [0, 3, 0])
+    # Of the blocks of each grid, some are like another one and some are not
+    assert any(1 < few < number for number, few in shared)
+    for found, expected in zip(*results):
+        np.testing.assert_array_equal(found, expected)
+
+
+def test_number_of_threads_can_change_between_two_steps():
+    before = numba.get_num_threads()
+    results = []
+    try:
+        for first, second in ((1, 1), (1, before), (before, 1)):
+            numba.set_num_threads(first)
+            grid = make_grid(make_walls())
+            grid.rise[grid.solid] = np.random.default_rng(2).random(grid.solid.sum())
+            grid.spread(1e-4)
+            numba.set_num_threads(second)
+            grid.spread(1e-4)
+            grid.spread(3e-4)
+            results.append(grid.rise)
+    finally:
+        numba.set_num_threads(before)
+    for other in results[1:]:
+        np.testing.assert_array_equal(other, results[0])
 
 
 def test_heat_grid_goes_back_to_an_earlier_time_step():

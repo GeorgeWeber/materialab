@@ -14,6 +14,7 @@ import random
 
 import numpy as np
 from materialite.models import Model
+from materialite.models.device import RunsOnDevice, check_device
 from materialite.models.potts_groups import coarsen_in_groups
 from materialite.tensor import Scalar
 from numba import jit
@@ -32,7 +33,7 @@ def _one_value_per_point(values, label):
     return values.components
 
 
-class GrainCoarseningModel(Model):
+class GrainCoarseningModel(RunsOnDevice, Model):
     """
     Grain coarsening with the Potts model.
 
@@ -50,8 +51,11 @@ class GrainCoarseningModel(Model):
         ``neighborhood_distance`` of ``sqrt(3)``. Successful attempts are not counted
         (None) and no energy is recorded.
     use_gpu : bool, default False
-        With ``in_groups``, run on a GPU, which needs CuPy. The grains are those of the
-        CPU.
+        The older name for the device: True stands for ``device="gpu"``, whatever
+        ``device`` says.
+    device : {"cpu", "gpu"}, default "cpu"
+        "gpu" runs on a CUDA GPU, which needs CuPy and ``in_groups``. The grains are
+        those of the CPU.
     """
 
     def __init__(
@@ -67,9 +71,11 @@ class GrainCoarseningModel(Model):
         kbTs=0.00000001,
         in_groups=False,
         use_gpu=False,
+        device="cpu",
     ):
-        if use_gpu and not in_groups:
-            raise ValueError("use_gpu=True needs in_groups=True.")
+        self.in_groups = in_groups
+        self.device = check_device(device, use_gpu)
+        self._check_device_and_groups()
         if in_groups and not only_neighbors:
             raise ValueError("in_groups=True needs only_neighbors=True.")
         if in_groups and not np.isclose(neighborhood_distance, np.sqrt(3)):
@@ -86,8 +92,10 @@ class GrainCoarseningModel(Model):
         self.kbTs = kbTs
         self.temperature_mobility_relationship = temperature_mobility_relationship
         self.auto_assign_fields = auto_assign_fields
-        self.in_groups = in_groups
-        self.use_gpu = use_gpu
+
+    def _check_device_and_groups(self):
+        if check_device(self.device) == "gpu" and not self.in_groups:
+            raise ValueError('device="gpu" (or use_gpu=True) needs in_groups=True.')
 
     def run(
         self,
@@ -96,6 +104,7 @@ class GrainCoarseningModel(Model):
         mobility_label="mobility",
         temperature_label="temperature",
     ):
+        self._check_device_and_groups()  # they may have changed
         try:
             spin_field = material.extract(grain_label).astype(int)
         except KeyError:

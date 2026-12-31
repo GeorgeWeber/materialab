@@ -19,14 +19,20 @@ gradient there. These are the inputs of a solidification model, and by themselve
 say which growth form and length scale to expect.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 from materialite.models.device import RunsOnDevice, check_device, get_array_module
 from materialite.models.metal_and_beam import takes_metal_and_beam
 from materialite.models.model import Model
+from materialite.models.shared_elements import share_elements
 from materialite.tensor import Scalar, Vector
+from numba import get_num_threads, njit
 
 # Points that are worked out at a time, few enough for their arrays to stay in cache
 _BLOCK = 2**14
+# The same, for a thread that has fewer arrays
+_BLOCK_PER_THREAD = 2**16
 
 
 class RosenthalTemperature(RunsOnDevice):
@@ -136,6 +142,11 @@ class RosenthalTemperature(RunsOnDevice):
         point that freezes needs. The others get the initial temperature. This saves
         most of the time where the melt pool is small beside the Material.
         """
+        # It starts no thread before it gets work
+        with ThreadPoolExecutor(get_num_threads()) as pool:
+            yield from self._follow_laser(material, liquidus_temperature, pool)
+
+    def _follow_laser(self, material, liquidus_temperature, pool):
         path = self.laser_path
         xp = get_array_module(self.device)
         points = np.ascontiguousarray(material.extract(["x", "y", "z"]).astype(float).T)
@@ -154,7 +165,9 @@ class RosenthalTemperature(RunsOnDevice):
                 near = self._get_near(points, scan, liquidus_temperature, margin)
             scan_points = device_points if near is None else xp.asarray(points[:, near])
             for time in self._get_times(scan):
-                temperature = self._get_temperature(scan_points, scan, time, tolerance)
+                temperature = self._get_temperature(
+                    scan_points, scan, time, tolerance, pool
+                )
                 temperature = temperature.get() if self.use_gpu else temperature
                 if near is not None:
                     of_near, temperature = temperature, off.copy()
@@ -288,17 +301,49 @@ class RosenthalTemperature(RunsOnDevice):
         near = np.flatnonzero(near)
         return near if len(near) < points.shape[1] / 2 else None
 
-    def _get_temperature(self, points, scan, time, tolerance):
-        """Temperature of each point at one time, or at a time for each point."""
-        num_points = points.shape[1]
-        if self.use_gpu or np.ndim(time) or num_points <= _BLOCK:
+    def _get_temperature(self, points, scan, time, tolerance, pool=None):
+        """
+        Temperature of each point at one time, or at a time for each point.
+
+        On the CPU, those at one time come from the threads of the ``pool``, if given.
+        """
+        if self.use_gpu or np.ndim(time):
             return self._work_out_temperature(points, scan, time, tolerance)
-        temperature = np.empty(num_points)
-        for i in range(0, num_points, _BLOCK):
-            block = slice(i, i + _BLOCK)
-            temperature[block] = self._work_out_temperature(
-                points[:, block], scan, time, tolerance
+        path = self.laser_path
+        start, end = path.start_positions[scan], path.end_positions[scan]
+        duration = path.end_times[scan] - path.start_times[scan]
+        part = (time - path.start_times[scan]) / duration
+        position = start + part * (end - start)
+        way = (end - start) / np.linalg.norm(end - start)
+        rate = np.linalg.norm(end - start) / duration
+        temperature = np.empty(points.shape[1])
+
+        def work_out(first):
+            block = slice(first, first + _BLOCK_PER_THREAD)
+            here, out = points[:, block], temperature[block]
+            distance = np.empty(len(out))
+            _get_distances(here, position, way, distance, out)
+            out *= -rate
+            out /= 2 * self.diffusivity
+            # That of Numba rounds differently
+            np.exp(out, out=out)
+            _finish_temperature(
+                distance,
+                2 * np.pi * self.conductivity,
+                self.absorptivity * path.powers[scan],
+                float(self.initial_temperature),
+                here[2],
+                position[2],
+                tolerance,
+                out,
             )
+
+        blocks = range(0, len(temperature), _BLOCK_PER_THREAD)
+        if pool is None or len(blocks) == 1:
+            for first in blocks:
+                work_out(first)
+        else:
+            list(pool.map(work_out, blocks))
         return temperature
 
     def _work_out_temperature(self, points, scan, time, tolerance):
@@ -334,6 +379,28 @@ class RosenthalTemperature(RunsOnDevice):
         temperature += self.initial_temperature
         temperature[is_above] = np.nan
         return temperature
+
+
+# The formula of ``RosenthalTemperature._work_out_temperature``, step for step, so that the
+# numbers are the same to the last bit. Other threads go on while one of these works
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def _get_distances(points, position, way, distance, out):
+    """The distance of each point from the laser, and that plus its way ahead of it."""
+    x, y, z = points[0], points[1], points[2]
+    for i in range(len(out)):
+        dx, dy, dz = x[i] - position[0], y[i] - position[1], z[i] - position[2]
+        distance[i] = max(np.sqrt(dx * dx + dy * dy + dz * dz), 1.0e-12)
+        out[i] = dx * way[0] + dy * way[1] + dz * way[2] + distance[i]
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def _finish_temperature(distance, factor, power, initial, z, height, tolerance, out):
+    """From the exponential to the temperature, which is NaN above the laser."""
+    for i in range(len(out)):
+        temperature = out[i] * (power / (distance[i] * factor)) + initial
+        out[i] = np.nan if z[i] - height > tolerance else temperature
 
 
 class FieldTemperature:
@@ -558,29 +625,43 @@ class ConditionsRecorder:
         self.material = material
         self.liquidus_temperature = liquidus_temperature
         self.is_metal = is_metal
-        self._record = _Record(material.num_points)
-        self._liquid = np.zeros(material.num_points, dtype=bool)
-        self._time, self._temperature = None, None
+        num_points = material.num_points
+        can_melt = np.asarray(True if is_metal is None else is_metal, dtype=bool)
+        self._can_melt = np.broadcast_to(can_melt, num_points).copy()
+        self._record = _Record(num_points)
+        self._liquid = np.zeros(num_points, dtype=bool)
+        self._time = None
+        # The last two temperatures take turns in these arrays
+        self._temperature, self._spare = np.empty(num_points), np.empty(num_points)
+        # Room for the numbers of the points that melt or freeze in a step
+        self._changed = np.empty(num_points, dtype=np.intp)
 
     def follow(self, time, temperature):
         """Go on to a time and the temperature of every point then."""
         old_time, old, record = self._time, self._temperature, self._record
         # A source on a GPU gives CuPy arrays, which NumPy will not take as they are
         new = temperature.get() if hasattr(temperature, "get") else temperature
-        # A copy, because a source may write its next temperatures over these
-        new = np.array(new, dtype=float)
+        new = np.ascontiguousarray(new, dtype=float)
         if new.shape != self._liquid.shape:
             raise ValueError(
                 "The source must give one temperature for each point of the Material."
             )
         if old_time is not None and time < old_time:
             raise ValueError("The times of the source must not decrease.")
-        is_liquid = new >= self.liquidus_temperature
-        if self.is_metal is not None:
-            is_liquid &= self.is_metal
-        record.melt(np.flatnonzero(~self._liquid & is_liquid))
-        freezing = np.flatnonzero(self._liquid & ~is_liquid)
-        self._liquid = is_liquid
+        # A copy, because a source may write its next temperatures over these
+        new, given = self._spare, new
+        num_changed = _copy_and_find_changes(
+            given,
+            new,
+            np.asarray(self.liquidus_temperature, dtype=float).item(),
+            self._can_melt,
+            self._liquid,
+            self._changed,
+        )
+        changed = self._changed[:num_changed]
+        melts = self._liquid[changed]
+        record.melt(changed[melts])
+        freezing = changed[~melts]
 
         if len(freezing):
             event = record.freeze(freezing)
@@ -598,12 +679,37 @@ class ConditionsRecorder:
                 new.__getitem__,
             )
             record.write(freezing, event, *conditions)
-        self._time, self._temperature = time, new
+        self._time, self._temperature, self._spare = time, new, old
 
     def get_fields(self):
         if self._time is None:
             raise ValueError("The source gave no temperatures.")
         return self._record.get_fields()
+
+
+@njit(cache=True)
+def _copy_and_find_changes(given, copy, liquidus, can_melt, liquid, changed):
+    """
+    Copy the temperatures, and find the points that melt or freeze with them.
+
+    Brings ``liquid`` up to date, writes the numbers of these points in ``changed``, and
+    returns how many they are.
+    """
+    num_changed = 0
+    # In blocks, because in most of them nothing changes
+    for start in range(0, len(given), 4096):
+        block = slice(start, min(start + 4096, len(given)))
+        values, can, was = given[block], can_melt[block], liquid[block]
+        copy[block] = values
+        num_here = 0
+        for i in range(len(values)):
+            num_here += ((values[i] >= liquidus) & can[i]) != was[i]
+        for i in range(len(values) if num_here else 0):
+            if ((values[i] >= liquidus) & can[i]) != was[i]:
+                was[i] = not was[i]
+                changed[num_changed] = start + i
+                num_changed += 1
+    return num_changed
 
 
 class _Record:
@@ -643,10 +749,19 @@ class _Record:
         self.front_speed[points] = speed
 
     def get_fields(self):
+        # The first row is for all points that never froze, which have NaN everywhere
+        froze = np.flatnonzero(self.num_frozen)
+        rows = np.zeros(len(self.num_frozen), dtype=np.intp)
+        rows[froze] = np.arange(1, len(froze) + 1)
+
+        def share(kind, values, dims):
+            nothing = np.full((1, values.shape[1]), np.nan)
+            return share_elements(kind(np.vstack([nothing, values[froze]]), dims), rows)
+
         return {
-            "liquidus_time": Scalar(self.liquidus_time, "pe"),
-            "cooling_rate": Scalar(self.cooling_rate, "pe"),
-            "thermal_gradient": Vector(self.thermal_gradient, "p"),
+            "liquidus_time": share(Scalar, self.liquidus_time, "pe"),
+            "cooling_rate": share(Scalar, self.cooling_rate, "pe"),
+            "thermal_gradient": share(Vector, self.thermal_gradient, "p"),
             "front_speed": self.front_speed,
             "melt_count": self.melt_count,
         }

@@ -25,6 +25,7 @@ from materialite.models.convolution_checks import (
     check_voxels_are_cubic,
     get_column,
     get_columns_of_path,
+    warn_if_laser_is_below,
     warn_if_time_step_is_long,
     warn_if_z_range_is_shallow,
 )
@@ -42,7 +43,7 @@ class ConvolutionGPUModel(Model):
     ``z_range`` sets the depth of the thermal window. Each step, heat conduction
     is solved only in a window that extends ``z_range`` voxels below the current
     layer. This is what keeps the run time down, so the window is normally
-    shallower than the domain.
+    shallower than the domain. The Material doesn't cool while the laser is below it.
 
     - ``z_range`` is in voxels. The physical depth is ``z_range`` times the voxel
       size: the default of 30 is 150 um at a 5 um voxel. If the voxel size
@@ -274,6 +275,7 @@ class ConvolutionGPUModel(Model):
         self.num_steps = min(self.time_steps, laser.x_pos.size - 2)
         if self.num_steps < self.time_steps:
             print("Too many steps. Adjusting total time steps to ", self.num_steps)
+        warn_if_laser_is_below(laser, self.origin[2], self.dx, self.num_steps)
 
         # Empty when save_history is off, so nothing from an earlier run is left
         self.temperature_history = {}
@@ -592,6 +594,11 @@ class Domain:
 
         if z_upper > self.super_dimensions[2]:
             z_upper = self.super_dimensions[2]
+
+        # A laser below the Material reaches none of it. A negative end of the
+        # range would count from the top instead
+        if z_upper < 0:
+            z_upper = 0
 
         # Note - this is different than how adjustment is defined
         self.z_sub_adjustment = [z_lower, z_upper]

@@ -35,10 +35,14 @@ class PottsCoarsening(Rule):
         Activation energy of grain growth in J/mol.
     K_0 : float
         Prefactor of grain growth in m^2/s, for a grain size that grows as
-        size**2 = size_0**2 + K_0 * exp(-Q / (R * T)) * time.
+        size**2 = size_0**2 + K_0 * exp(-Q / (R * T)) * time. It depends on how grain
+        size is measured.
     K_MC : float
         The same constant for the Potts model itself, in grid spacings squared per try
-        of each point.
+        of each point. It has to be for the same measure of grain size as K_0. In 3D,
+        use 0.21 for the mean intercept and 0.44 for the diameter of a sphere of the
+        mean grain volume. The 0.27695 of the In718 sheet is meant for the cube root of
+        the mean grain volume.
 
     Notes
     -----

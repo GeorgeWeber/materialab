@@ -5,9 +5,11 @@ import sys
 import numpy as np
 import pytest
 from materialite import Material
+from materialite.hot_swap import DirectionalTemperature
 from materialite.model_laws import check_model
 from materialite.models import LaserPath, solidification_conditions
 from materialite.models.solidification_conditions import (
+    ConditionsRecorder,
     FieldTemperature,
     RosenthalTemperature,
     SolidificationConditions,
@@ -899,3 +901,24 @@ def test_the_conditions_leave_out_the_points_that_stay_cold(monkeypatch):
     numbers.clear()
     SolidificationConditions(EveryPoint(source), LIQUIDUS)(material)
     assert min(numbers) == material.num_points
+
+
+def test_a_source_may_write_its_temperatures_into_one_array():
+    class Refilling:
+        def __init__(self, source):
+            self.source = source
+
+        def get_temperatures(self, material):
+            array = np.empty(material.num_points)
+            for time, temperature in self.source.get_temperatures(material):
+                array[:] = temperature
+                yield time, array
+
+    material = Material([4, 3, 5], spacing=[5e-6] * 3)
+    source = DirectionalTemperature(1e6, 0.1, 1600.0)
+    expected = SolidificationConditions(source, 1600.0)(material)
+    conditions = SolidificationConditions(Refilling(source), 1600.0)(material)
+    assert np.isfinite(expected.extract("front_speed")).any()
+    for name in ConditionsRecorder.FIELDS:
+        values = [m.extract(name) for m in (conditions, expected)]
+        np.testing.assert_array_equal(*[getattr(v, "components", v) for v in values])

@@ -1,6 +1,8 @@
 """SolidificationConditions against the Rosenthal solution and cases with known answers."""
 
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -937,6 +939,53 @@ def test_the_conditions_leave_out_the_points_that_stay_cold(monkeypatch):
     numbers.clear()
     SolidificationConditions(EveryPoint(source), LIQUIDUS)(material)
     assert min(numbers) == material.num_points
+
+
+@pytest.mark.parametrize("num_threads", [None, 1, 3])
+def test_temperatures_at_one_time_are_those_of_the_formula(monkeypatch, num_threads):
+    # Compiled and in blocks, but not a bit different
+    monkeypatch.setattr(solidification_conditions, "_BLOCK_PER_THREAD", 700)
+    rng = np.random.default_rng(0)
+    points = rng.uniform(-3e-4, 3e-4, (3, 5000))
+    for speed, power in [(0.01, 20), (0.8, 150.0), (20.0, 500.0)]:
+        start, end = rng.uniform(-3e-4, 3e-4, (2, 3))
+        end[2] = start[2]
+        path = LaserPath.single_line_scan(start, end, velocity=speed, power=power)
+        source = RosenthalTemperature(path, 1e-6, 26.7, 5.4e-6, 0.37, 353)
+        for part in (0.0, 0.3, 1.0):
+            time = part * path.end_times[0]
+            expected = source._work_out_temperature(points, 0, time, 1e-12)
+            assert np.any(np.isnan(expected)) and np.nanmax(expected) > 354
+            if num_threads is None:
+                found = source._get_temperature(points, 0, time, 1e-12)
+            else:
+                with ThreadPoolExecutor(num_threads) as pool:
+                    found = source._get_temperature(points, 0, time, 1e-12, pool)
+            assert_array_equal(found, expected)
+
+
+def test_temperatures_come_from_several_threads(monkeypatch):
+    # Without this the results are the same, and only the time tells
+    monkeypatch.setattr(solidification_conditions, "_BLOCK_PER_THREAD", 50)
+    names = set()
+    finish = solidification_conditions._finish_temperature
+
+    def note_thread(*args):
+        names.add(threading.current_thread().name)
+        finish(*args)
+
+    monkeypatch.setattr(solidification_conditions, "_finish_temperature", note_thread)
+    list(scan_block("along x").get_temperatures(block()))
+    assert names and threading.current_thread().name not in names
+
+
+def test_no_conductivity_gives_no_error():
+    source = scan_block("along x")
+    points = np.random.default_rng(0).uniform(0, 1e-4, (3, 100))
+    source.conductivity = 0.0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        expected = source._work_out_temperature(points, 0, 1e-5, 1e-12)
+    assert_array_equal(source._get_temperature(points, 0, 1e-5, 1e-12), expected)
 
 
 def test_a_source_may_write_its_temperatures_into_one_array():

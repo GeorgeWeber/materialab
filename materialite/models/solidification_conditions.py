@@ -19,16 +19,20 @@ gradient there. These are the inputs of a solidification model, and by themselve
 say which growth form and length scale to expect.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 from materialite.models.device import RunsOnDevice, check_device, get_array_module
 from materialite.models.metal_and_beam import takes_metal_and_beam
 from materialite.models.model import Model
 from materialite.models.shared_elements import share_elements
 from materialite.tensor import Scalar, Vector
-from numba import njit
+from numba import get_num_threads, njit
 
 # Points that are worked out at a time, few enough for their arrays to stay in cache
 _BLOCK = 2**14
+# The same, for a thread that has fewer arrays
+_BLOCK_PER_THREAD = 2**16
 
 
 class RosenthalTemperature(RunsOnDevice):
@@ -138,6 +142,11 @@ class RosenthalTemperature(RunsOnDevice):
         point that freezes needs. The others get the initial temperature. This saves
         most of the time where the melt pool is small beside the Material.
         """
+        # It starts no thread before it gets work
+        with ThreadPoolExecutor(get_num_threads()) as pool:
+            yield from self._follow_laser(material, liquidus_temperature, pool)
+
+    def _follow_laser(self, material, liquidus_temperature, pool):
         path = self.laser_path
         xp = get_array_module(self.device)
         points = np.ascontiguousarray(material.extract(["x", "y", "z"]).astype(float).T)
@@ -156,7 +165,9 @@ class RosenthalTemperature(RunsOnDevice):
                 near = self._get_near(points, scan, liquidus_temperature, margin)
             scan_points = device_points if near is None else xp.asarray(points[:, near])
             for time in self._get_times(scan):
-                temperature = self._get_temperature(scan_points, scan, time, tolerance)
+                temperature = self._get_temperature(
+                    scan_points, scan, time, tolerance, pool
+                )
                 temperature = temperature.get() if self.use_gpu else temperature
                 if near is not None:
                     of_near, temperature = temperature, off.copy()
@@ -290,17 +301,49 @@ class RosenthalTemperature(RunsOnDevice):
         near = np.flatnonzero(near)
         return near if len(near) < points.shape[1] / 2 else None
 
-    def _get_temperature(self, points, scan, time, tolerance):
-        """Temperature of each point at one time, or at a time for each point."""
-        num_points = points.shape[1]
-        if self.use_gpu or np.ndim(time) or num_points <= _BLOCK:
+    def _get_temperature(self, points, scan, time, tolerance, pool=None):
+        """
+        Temperature of each point at one time, or at a time for each point.
+
+        On the CPU, those at one time come from the threads of the ``pool``, if given.
+        """
+        if self.use_gpu or np.ndim(time):
             return self._work_out_temperature(points, scan, time, tolerance)
-        temperature = np.empty(num_points)
-        for i in range(0, num_points, _BLOCK):
-            block = slice(i, i + _BLOCK)
-            temperature[block] = self._work_out_temperature(
-                points[:, block], scan, time, tolerance
+        path = self.laser_path
+        start, end = path.start_positions[scan], path.end_positions[scan]
+        duration = path.end_times[scan] - path.start_times[scan]
+        part = (time - path.start_times[scan]) / duration
+        position = start + part * (end - start)
+        way = (end - start) / np.linalg.norm(end - start)
+        rate = np.linalg.norm(end - start) / duration
+        temperature = np.empty(points.shape[1])
+
+        def work_out(first):
+            block = slice(first, first + _BLOCK_PER_THREAD)
+            here, out = points[:, block], temperature[block]
+            distance = np.empty(len(out))
+            _get_distances(here, position, way, distance, out)
+            out *= -rate
+            out /= 2 * self.diffusivity
+            # That of Numba rounds differently
+            np.exp(out, out=out)
+            _finish_temperature(
+                distance,
+                2 * np.pi * self.conductivity,
+                self.absorptivity * path.powers[scan],
+                float(self.initial_temperature),
+                here[2],
+                position[2],
+                tolerance,
+                out,
             )
+
+        blocks = range(0, len(temperature), _BLOCK_PER_THREAD)
+        if pool is None or len(blocks) == 1:
+            for first in blocks:
+                work_out(first)
+        else:
+            list(pool.map(work_out, blocks))
         return temperature
 
     def _work_out_temperature(self, points, scan, time, tolerance):
@@ -336,6 +379,28 @@ class RosenthalTemperature(RunsOnDevice):
         temperature += self.initial_temperature
         temperature[is_above] = np.nan
         return temperature
+
+
+# The formula of ``RosenthalTemperature._work_out_temperature``, step for step, so that the
+# numbers are the same to the last bit. Other threads go on while one of these works
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def _get_distances(points, position, way, distance, out):
+    """The distance of each point from the laser, and that plus its way ahead of it."""
+    x, y, z = points[0], points[1], points[2]
+    for i in range(len(out)):
+        dx, dy, dz = x[i] - position[0], y[i] - position[1], z[i] - position[2]
+        distance[i] = max(np.sqrt(dx * dx + dy * dy + dz * dz), 1.0e-12)
+        out[i] = dx * way[0] + dy * way[1] + dz * way[2] + distance[i]
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def _finish_temperature(distance, factor, power, initial, z, height, tolerance, out):
+    """From the exponential to the temperature, which is NaN above the laser."""
+    for i in range(len(out)):
+        temperature = out[i] * (power / (distance[i] * factor)) + initial
+        out[i] = np.nan if z[i] - height > tolerance else temperature
 
 
 class FieldTemperature:

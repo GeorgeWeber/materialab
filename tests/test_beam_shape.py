@@ -28,7 +28,7 @@ from test_core_sample import get_length, make_grid, make_map, make_part
 from test_hot_swap_finite_difference import LATENT_HEAT, get_all, watch_body
 
 from materialite import Material
-from materialite.core_sample import scan_layers
+from materialite.core_sample import scan_layers, thermal_map
 from materialite.core_sample.heat import Patch
 from materialite.hot_swap import FiniteDifferenceTemperature
 from materialite.models import BeamShape, LaserPath
@@ -110,6 +110,21 @@ def test_a_very_thin_ring_is_quick_to_draw_and_keeps_its_heat(inner):
     share = 2 * np.arccos(0.7) / (2 * np.pi)
     shares = ring.get_shares(edges, edges)
     assert shares[0].sum() == pytest.approx(share, rel=0.01) and shares[1, 1] < 1e-6
+
+
+def test_detail_along_each_axis():
+    """That of a Gaussian is one over the root of a diagonal number of the inverse of its
+    covariance. The blur makes it a few percent larger."""
+    for angle in (0.0, 20.0, 45.0, 90.0):
+        ellipse = BeamShape.elliptical(120e-6, 40e-6, angle)
+        cos, sin = np.cos(np.deg2rad(angle)), np.sin(np.deg2rad(angle))
+        across_x = np.sqrt((cos / 60e-6) ** 2 + (sin / 20e-6) ** 2)
+        across_y = np.sqrt((sin / 60e-6) ** 2 + (cos / 20e-6) ** 2)
+        expected = 1 / np.array([across_x, across_y])
+        assert ellipse.details == pytest.approx(expected, rel=0.04)
+        assert min(ellipse.details) >= ellipse.detail
+    for beam in (BeamShape.flat_top(50e-6), BeamShape.ring(45e-6, 50e-6)):
+        assert beam.details == pytest.approx([beam.detail] * 2, rel=1e-9)
 
 
 def test_a_narrow_ellipse_is_quick_to_draw_and_has_its_size():
@@ -488,8 +503,10 @@ def test_patch_keeps_the_heat_of_a_shape_in_the_metal(name, column):
         (BeamShape.flat_top(80e-6), spread_disc(80e-6)),
         (BeamShape.ring(48e-6, 80e-6), spread_ring(48e-6, 80e-6)),
         (BeamShape.elliptical(80e-6, 40e-6, 30), spread_ellipse(80e-6, 40e-6, 30)),
+        (BeamShape.elliptical(30e-6, 160e-6), spread_ellipse(30e-6, 160e-6, 0)),
+        (BeamShape.elliptical(160e-6, 30e-6), spread_ellipse(160e-6, 30e-6, 0)),
     ],
-    ids=BEAMS,
+    ids=[*BEAMS, "wide across the track", "wide along the track"],
 )
 def test_map_of_a_track_matches_the_exact_temperature(shape, spread):
     part = make_part([22, 20, 1])
@@ -521,6 +538,31 @@ def test_map_of_a_track_matches_the_exact_temperature(shape, spread):
         shifts = 1e-7 * np.eye(3)
         exact = [(get_rise(place + d) - get_rise(place - d)) / 2e-7 for d in shifts]
         np.testing.assert_allclose(found, exact, atol=0.01 * np.linalg.norm(exact))
+
+
+def test_fine_grids_are_only_fine_where_the_beam_is(monkeypatch):
+    # Without this the results are as good, and only the time tells
+    found = []
+
+    class Noting(Patch):
+        def __init__(self, *args):
+            super().__init__(*args)
+            found.append(tuple(self.parts))
+
+    monkeypatch.setattr(thermal_map, "Patch", Noting)
+    part = make_part([6, 6, 1])
+    middle = [1.5e-4, 1.5e-4, 4e-5]
+    path = LaserPath([middle], [middle], [0.0], [1e-6], [100.0])
+    settings = dict(beam_radius=None, beam_depth=60e-6)
+    for shape, parts in [
+        (BeamShape.elliptical(80e-6, 80e-6), (3, 3, 3)),
+        (BeamShape.elliptical(44e-6, 80e-6), (5, 3, 3)),
+        (BeamShape.elliptical(220e-6, 44e-6), (1, 5, 3)),
+        (BeamShape.elliptical(200e-6, 44e-6, 45), (5, 5, 3)),
+    ]:
+        found.clear()
+        part.run(make_map(path, beam_shape=shape, **settings))
+        assert set(found) == {parts}
 
 
 def test_map_warns_when_a_beam_takes_much_longer():

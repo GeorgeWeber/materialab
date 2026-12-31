@@ -75,12 +75,17 @@ problem.score(solved)
 | FFT, 4 across | 16³ | 3.3 |
 | Finite elements, 2 across | 8³ bricks | 2.4 |
 | FFT, 8 across | 32³ | 1.6 |
-| FFT, 4 across, rotated scheme | 16³ | 0.49 |
-| FFT, 4 across, rotated scheme, a third of the time steps | 16³ | 0.49 |
-| FFT, 8 across, rotated scheme | 32³ | 0.10 |
+| FFT, 4 across, rotated scheme † | 16³ | 0.33 |
+| FFT, 4 across, rotated scheme, a third of the time steps † | 16³ | 0.33 |
+| FFT, 8 across, rotated scheme † | 32³ | 0.09 |
 
 The FFT rows are materialite's solver, with its default scheme or its rotated
 one. On this problem the choice of scheme matters more than doubling the grid.
+
+† These rows need the materialite fix that keeps the Nyquist frequencies in the
+rotated scheme. Without it they are 0.49, 0.49 and 0.10. The reference's own FFT
+run was made without it: the fix moves the answers on average by 0.31 on 16³ and
+by 0.07 on 32³.
 
 ![Stress carried by each grain](sixty_four.png)
 

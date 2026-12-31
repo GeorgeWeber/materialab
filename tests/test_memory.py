@@ -22,6 +22,7 @@ from materialite.models.convolution_model import ConvolutionModel, LaserBeam
 from materialite.models.small_strain_fft import (
     Elastic,
     ElasticViscoplastic,
+    FlowModel,
     IsotropicElasticPlastic,
     LoadSchedule,
     Multiphase,
@@ -63,6 +64,22 @@ def isotropic():
         yield_stress=300.0,
         hardening_function=linear,
         hardening_properties={"hardening_rate": 5000.0},
+    )
+
+
+def flow_model():
+    def rule(stress, state):
+        effective = stress.dev - state["backstress"]
+        mises = np.sqrt(1.5) * effective.norm
+        rate = (mises / state["resistance"]) ** 10
+        flow = 1.5 * rate / mises * effective
+        backstress_rate = 2000.0 * flow - 100.0 * rate * state["backstress"]
+        return flow, {"backstress": backstress_rate, "resistance": 2000.0 * rate}
+
+    return FlowModel(
+        STIFFNESS,
+        rule,
+        state={"backstress": Order2SymmetricTensor.zero(), "resistance": 200.0},
     )
 
 
@@ -118,6 +135,8 @@ def material():
         ),
         lambda m: two_phases(m, crystal(), isotropic()),
         lambda m: two_phases(m, Elastic(STIFFNESS), crystal()),
+        lambda m: flow_model(),
+        lambda m: two_phases(m, flow_model(), crystal()),
     ],
 )
 def test_two_runs_equal_one_run(material, make_model):

@@ -412,3 +412,23 @@ def test_hot_swap_refuses_what_cannot_work():
         assert found == [setting]
         s.settings[setting] = before
     assert not [p for p in checks.look(r) if p.level == "error"]
+
+
+@pytest.mark.parametrize(
+    "value, as_text, as_short",
+    [
+        (9999.4, "9999 MPa", "9999"),
+        (9999.5, "10 000 MPa", "10000"),
+        (9999.7, "10 000 MPa", "10000"),
+        (-9999.7, "-10 000 MPa", "-10000"),
+        (10000.2, "10 000 MPa", "10000"),
+        (999.96, "1000 MPa", "1000"),
+        (1234.5678, "1235 MPa", "1235"),
+        (0.0012345, "0.001234 MPa", "0.001234"),
+    ],
+)
+def test_a_number_that_rounds_to_ten_thousand_is_shown_without_an_exponent(
+    value, as_text, as_short
+):
+    assert units.text(value, "MPa") == as_text
+    assert units.short(value) == as_short

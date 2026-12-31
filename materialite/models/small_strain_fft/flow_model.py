@@ -351,6 +351,23 @@ class FlowModel:
                 ) from None
         return np.broadcast_to(flow.components, stresses.shape), arrays
 
+    def get_memory(self):
+        """What a time step starts from, as arrays with a row for each point."""
+        plastic_strains = self.state_variables["_old_plastic_strains"]
+        state = self.state_variables["_old_state"].values()
+        num_points = len(plastic_strains)
+        return [plastic_strains, *[v.reshape(num_points, -1) for v in state]]
+
+    def set_memory(self, memory):
+        """Start from the arrays of get_memory, side by side."""
+        state, end = dict(), 6
+        for k, v in self.state_variables["_old_state"].items():
+            start, end = end, end + v[0].size
+            state[k] = memory[:, start:end].reshape(v.shape).astype(float)
+        self.state_variables["_state"] = state
+        self.state_variables["_plastic_strains"] = memory[:, :6].astype(float)
+        self.update_state_variables()
+
     def update_state_variables(self):
         self.state_variables["_old_state"] = self.state_variables["_state"]
         self.state_variables["_old_plastic_strains"] = self.state_variables[

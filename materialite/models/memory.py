@@ -34,7 +34,8 @@ change in the next run. Changing the fields ``strain`` and ``stress`` has no eff
 
 A constitutive model needs one line to be remembered: ``memory = [...]``, with the names of the
 state variables that a time step starts from. ``update_state_variables`` must set all others that
-change, such as old values.
+change, such as old values. A model that keeps its state elsewhere, as ``FlowModel`` does, has the
+methods ``get_memory`` and ``set_memory`` instead.
 """
 
 import warnings
@@ -174,7 +175,7 @@ def _get_parts(constitutive_model, num_points):
     models = getattr(constitutive_model, "models", [constitutive_model])
     indices = getattr(constitutive_model, "indices", [np.arange(num_points)])
     for model, points in zip(models, indices):
-        if not hasattr(model, "memory"):
+        if not (hasattr(model, "memory") or hasattr(model, "get_memory")):
             raise ValueError(
                 f"{type(model).__name__} can't be remembered: it has no list 'memory' of state variables."
             )
@@ -189,6 +190,8 @@ def _get_variables(model, num_points):
 
 def _get_values(model, num_points):
     """What a constitutive model remembers, as an array (points, components) for each variable."""
+    if hasattr(model, "get_memory"):
+        return model.get_memory()
     variables = _get_variables(model, num_points)
     return [v.components.reshape(num_points, -1) for v in variables]
 
@@ -198,6 +201,9 @@ def _get_state(model, num_points):
 
 
 def _set_state(model, state):
+    if hasattr(model, "set_memory"):
+        model.set_memory(state)
+        return
     end = 0
     for name, variable in zip(model.memory, _get_variables(model, len(state))):
         start, end = end, end + variable.components[0].size

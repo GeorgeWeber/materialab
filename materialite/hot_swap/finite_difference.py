@@ -15,8 +15,8 @@ import warnings
 
 import numba as nb
 import numpy as np
-from materialite.hot_swap.driver import get_array_module
 from materialite.models.beam_shape import check_column_of_shape, get_beam_radius
+from materialite.models.device import check_device, get_array_module
 from materialite.models.keyhole import check_column_share, get_column_depths
 from materialite.models.metal_and_beam import takes_metal_and_beam, warn_of_heat_per_mass
 from scipy.special import ndtr
@@ -318,7 +318,7 @@ class FiniteDifferenceTemperature:
         self.liquidus_temperature = liquidus_temperature
         self.cooling_time = cooling_time
         self.margin = margin
-        self.device = device
+        self.device = check_device(device)
         self.column_share = column_share
         self.beam_shape = beam_shape
 

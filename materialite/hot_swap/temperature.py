@@ -15,6 +15,7 @@ import copy
 import functools
 
 import numpy as np
+from materialite.models.device import check_device
 from materialite.models.metal_and_beam import (
     Beam,
     Metal,
@@ -291,14 +292,12 @@ class ConvolutionTemperature:
             raise ValueError("z_range must be 1 or more.")
         if not 0 < time_step < np.inf:
             raise ValueError("time_step must be a number above zero.")
-        if device not in ("cpu", "gpu"):
-            raise ValueError("The device must be 'cpu' or 'gpu'.")
         heights = laser_path.start_positions[:, 2]
         if np.any(heights != laser_path.end_positions[:, 2]):
             raise ValueError("The laser must stay at one height during a scan.")
         if np.any(np.diff(heights) < 0):
             raise ValueError("The laser must not move down from one scan to the next.")
-        if device == "gpu":
+        if check_device(device) == "gpu":
             from materialite.models import convolution_gpu_model as module
 
             make_model = module.ConvolutionGPUModel

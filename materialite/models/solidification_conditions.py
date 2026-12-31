@@ -20,6 +20,7 @@ say which growth form and length scale to expect.
 """
 
 import numpy as np
+from materialite.models.device import RunsOnDevice, check_device, get_array_module
 from materialite.models.metal_and_beam import takes_metal_and_beam
 from materialite.models.model import Model
 from materialite.tensor import Scalar, Vector
@@ -28,7 +29,7 @@ from materialite.tensor import Scalar, Vector
 _BLOCK = 2**14
 
 
-class RosenthalTemperature:
+class RosenthalTemperature(RunsOnDevice):
     """
     Temperature around a moving point source on the surface of a thick plate.
 
@@ -59,8 +60,11 @@ class RosenthalTemperature:
     initial_temperature : float, default 300.0
         Temperature far from the laser, in K.
     use_gpu : bool, default False
-        Whether to calculate the temperatures on a GPU, which needs CuPy. They are
-        given as NumPy arrays either way.
+        The older name for the device: True stands for ``device="gpu"``, whatever
+        ``device`` says.
+    device : {"cpu", "gpu"}, default "cpu"
+        Where the temperatures are worked out. "gpu" needs CuPy. They are given as NumPy
+        arrays either way.
     metal : Metal, optional
         In place of the ``conductivity`` and ``diffusivity``. Latent heat is left out.
     beam : Beam, optional
@@ -109,6 +113,7 @@ class RosenthalTemperature:
         absorptivity=0.5,
         initial_temperature=300.0,
         use_gpu=False,
+        device="cpu",
     ):
         self.laser_path = laser_path
         self.time_step = time_step
@@ -116,7 +121,7 @@ class RosenthalTemperature:
         self.diffusivity = diffusivity
         self.absorptivity = absorptivity
         self.initial_temperature = initial_temperature
-        self.use_gpu = use_gpu
+        self.device = check_device(device, use_gpu)
 
     def get_temperatures(self, material, liquidus_temperature=None):
         """
@@ -132,7 +137,7 @@ class RosenthalTemperature:
         most of the time where the melt pool is small beside the Material.
         """
         path = self.laser_path
-        xp = _get_array_module(self.use_gpu)
+        xp = get_array_module(self.device)
         points = np.ascontiguousarray(material.extract(["x", "y", "z"]).astype(float).T)
         device_points = xp.asarray(points)
         tolerance = 1.0e-6 * np.min(material.spacing)
@@ -178,7 +183,7 @@ class RosenthalTemperature:
 
     def _get_temperature_at(self, points, scan, times, tolerance):
         """The temperature of each point at a time of its own, as NumPy arrays."""
-        xp = _get_array_module(self.use_gpu)
+        xp = get_array_module(self.device)
         temperature = self._get_temperature(xp.asarray(points), scan, times, tolerance)
         return temperature.get() if self.use_gpu else temperature
 
@@ -297,7 +302,7 @@ class RosenthalTemperature:
         return temperature
 
     def _work_out_temperature(self, points, scan, time, tolerance):
-        xp = _get_array_module(self.use_gpu)
+        xp = get_array_module(self.device)
         path = self.laser_path
         start, end = path.start_positions[scan], path.end_positions[scan]
         duration = path.end_times[scan] - path.start_times[scan]
@@ -329,18 +334,6 @@ class RosenthalTemperature:
         temperature += self.initial_temperature
         temperature[is_above] = np.nan
         return temperature
-
-
-def _get_array_module(use_gpu):
-    if not use_gpu:
-        return np
-    try:
-        import cupy
-    except ImportError as error:
-        raise ImportError("use_gpu=True needs CuPy and a GPU.") from error
-    if not cupy.is_available():
-        raise RuntimeError("use_gpu=True needs CuPy and a GPU. No GPU was found.")
-    return cupy
 
 
 class FieldTemperature:

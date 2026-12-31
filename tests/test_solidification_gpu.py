@@ -340,7 +340,7 @@ def test_full_gpu_says_how_much_memory_the_growth_needs(monkeypatch):
 
 def test_gpu_without_cupy_says_what_to_install(monkeypatch):
     monkeypatch.setitem(sys.modules, "cupy", None)  # an import of it fails
-    with pytest.raises(ImportError, match="use_gpu=True needs CuPy"):
+    with pytest.raises(ImportError, match="needs CuPy, which is not installed"):
         SolidificationModel(tip_speed, use_gpu=True)
 
 

@@ -37,6 +37,7 @@ from typing import NamedTuple
 import numpy as np
 from materialite.luck import reroll
 from materialite.material import Material
+from materialite.models.device import RunsOnDevice, check_device, get_cupy
 from materialite.models.memory import forget
 from materialite.models.model import Model
 from materialite.tensor import Orientation
@@ -98,7 +99,7 @@ def _compile(**options):
     return wrap
 
 
-class SolidificationModel(Model):
+class SolidificationModel(RunsOnDevice, Model):
     """
     Grow grains into the melted part of a Material as it solidifies.
 
@@ -154,8 +155,8 @@ class SolidificationModel(Model):
         and still count as level with them. With the default, the grain that leads
         takes every point that both can reach. This is a parameter to calibrate, and
         there is no recommended value: see the notes.
-    use_gpu : bool, default False
-        Run the time steps on a CUDA GPU, which needs CuPy. The grains, capture
+    device : {"cpu", "gpu"}, default "cpu"
+        "gpu" runs the time steps on a CUDA GPU, which needs CuPy. The grains, capture
         times and undercoolings are the same as on the CPU, point for point. It
         pays for fine grids and long fronts only: with fronts below about 20,000
         points the CPU is the faster, and the model says so. On one laser track
@@ -167,6 +168,9 @@ class SolidificationModel(Model):
         CPU, and so is what the model does before its first time step. The
         device holds about 260 bytes for each point of the Material. A
         ``sharing_distance`` works on the GPU too.
+    use_gpu : bool, default False
+        The older name for the same: True stands for ``device="gpu"``, whatever
+        ``device`` says.
 
     Notes
     -----
@@ -413,6 +417,7 @@ class SolidificationModel(Model):
         seed=None,
         sharing_distance=0.0,
         use_gpu=False,
+        device="cpu",
     ):
         # Written so that NaN is refused too
         if not (0 <= site_density < np.inf and 0 <= nucleation_spread < np.inf):
@@ -437,14 +442,13 @@ class SolidificationModel(Model):
         self.nucleation_spread = nucleation_spread
         self.seed = seed
         self.sharing_distance = sharing_distance
-        self.use_gpu = bool(use_gpu)
+        self.device = check_device(device, use_gpu)
         if self.use_gpu:
             # Say now what is missing, and not after the conditions are worked out
-            from materialite.models import solidification_gpu
-
-            solidification_gpu.get_cupy()
+            get_cupy()
 
     def run(self, material):
+        check_device(self.device)
         read = _ReadOnce(material)
         labels = [self.grain_label, self.orientation_label]
         self.verify_material(read, labels + ["liquidus_time", "cooling_rate"])

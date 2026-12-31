@@ -111,6 +111,19 @@ def test_block_of_the_melt_breaks_ties_as_the_whole_material_does(origin):
     np.testing.assert_array_equal(new.extract("grain"), expected.extract("grain"))
 
 
+def test_the_model_can_be_given_by_itself():
+    material = grains([24, 20, 12], 30)
+    # With nucleation, so that the random numbers count too
+    model = SolidificationModel(tip_speed, site_density=1e14, nucleation_undercooling=5.0)
+    # The liquidus is that of the source
+    direct = HotSwap(finite_difference(), solidification=model, seed=3)
+    wrapped = HotSwap(finite_difference(), LIQUIDUS, AutomatonSolidification(model), seed=3)
+    direct, wrapped = direct(material), wrapped(material)
+    assert np.isfinite(direct.extract("capture_time")).sum() > 300
+    for label in ("grain", "capture_time"):
+        np.testing.assert_array_equal(direct.extract(label), wrapped.extract(label))
+
+
 @pytest.mark.parametrize("source", ALL_SOURCES)
 def test_works_with_every_source_and_with_coarsening(source, recwarn):
     material = grains([24, 20, 12], 30)

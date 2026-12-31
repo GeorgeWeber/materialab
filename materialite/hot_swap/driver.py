@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from materialite.models.memory import forget
 from materialite.models.model import Model
+from materialite.models.solidification_model import SolidificationModel
 from materialite.tensor import Orientation, Scalar
 from numba import njit
 
@@ -200,11 +201,12 @@ class HotSwap(Model):
         ``FiniteDifferenceTemperature``, a ``DirectionalTemperature``, a
         ``FieldTemperature`` with a recorded history, or your own. NaN marks a point
         that is not there yet. A time given twice marks a jump, in which no time passes.
-    liquidus_temperature : float
-        Temperature in K from which on a point is liquid.
-    solidification : Rule, optional
-        ``RodgersSolidification``, ``AutomatonSolidification`` or your own. Without it
-        nothing may melt.
+    liquidus_temperature : float, optional
+        Temperature in K from which on a point is liquid. By default that of the
+        temperature part, if it has one.
+    solidification : Rule or SolidificationModel, optional
+        ``RodgersSolidification``, a ``SolidificationModel`` or your own. Without it
+        nothing may melt. ``AutomatonSolidification`` says how the model runs here.
     coarsening : Rule, optional
         Such as ``PottsCoarsening``. Without it the solid keeps its grains.
     seed : int, default 0
@@ -244,8 +246,13 @@ class HotSwap(Model):
     data.
 
     >>> from materialite import Material
-    >>> from materialite.hot_swap import HotSwap, PottsCoarsening, RodgersSolidification
-    >>> from materialite.models import LaserPath, RosenthalTemperature
+    >>> from materialite.hot_swap import (
+    ...     HotSwap,
+    ...     LaserPath,
+    ...     PottsCoarsening,
+    ...     RodgersSolidification,
+    ...     RosenthalTemperature,
+    ... )
     >>> material = Material(dimensions=[40, 40, 20], spacing=[5e-6, 5e-6, 5e-6])
     >>> material = material.create_voronoi(num_regions=60, label="grain")
     >>> material = material.assign_random_orientations(region_label="grain")
@@ -265,7 +272,7 @@ class HotSwap(Model):
     def __init__(
         self,
         temperature,
-        liquidus_temperature,
+        liquidus_temperature=None,
         solidification=None,
         coarsening=None,
         seed=0,
@@ -277,6 +284,10 @@ class HotSwap(Model):
             raise TypeError(
                 "The temperature part needs a method get_temperatures(material)."
             )
+        if isinstance(solidification, SolidificationModel):
+            from materialite.hot_swap.automaton import AutomatonSolidification
+
+            solidification = AutomatonSolidification(solidification)
         for slot, part in [
             ("solidification", solidification),
             ("coarsening", coarsening),
@@ -286,6 +297,12 @@ class HotSwap(Model):
                     f"The {slot} part must be a hot_swap.Rule or None, not a "
                     f"{type(part).__name__}."
                 )
+        if liquidus_temperature is None:
+            liquidus_temperature = getattr(temperature, "liquidus_temperature", None)
+        if liquidus_temperature is None:
+            raise ValueError(
+                f"Give a liquidus_temperature: this {type(temperature).__name__} has none."
+            )
         for part in (temperature, solidification, coarsening):
             other = getattr(part, "liquidus_temperature", None)
             if other is not None and not np.isclose(

@@ -747,3 +747,17 @@ def test_convolution_on_the_gpu_gives_the_temperature_of_the_cpu():
     rule = RodgersSolidification(tip_speed)
     new = HotSwap(source, LIQUIDUS, rule, device="gpu")(material)
     assert np.isfinite(new.extract("capture_time")).sum() > 300
+
+
+def test_a_liquidus_that_nobody_gives_is_an_error():
+    with pytest.raises(ValueError, match="this RosenthalTemperature has none"):
+        HotSwap(rosenthal())
+    assert HotSwap(DirectionalTemperature(1e6, 0.1, 1500.0)).liquidus_temperature == 1500
+
+
+def test_what_a_simulation_needs_can_be_imported_from_one_place():
+    from materialite import hot_swap, models
+
+    for name in ("BeamShape", "FieldTemperature", "LaserPath", "RosenthalTemperature"):
+        assert getattr(hot_swap, name) is getattr(models, name)
+    assert hot_swap.SolidificationModel is models.SolidificationModel

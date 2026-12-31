@@ -237,6 +237,16 @@ def test_laser_follows_a_block_that_was_cropped_or_moved(kind, settings):
     assert np.mean(cropped != before) > 0.04
 
 
+def test_a_warning_of_the_model_gives_lengths_as_the_form_does(worker, tmp_path):
+    settings = {"heat": "convolution", "power": 285.0, "keyhole": 60.0, "window": 100.0}
+    block = ("block", {"size": [40, 24, 30], "voxel": 10.0})
+    r = recipe(block, PLATE, ("hot_swap", settings))
+    result, _ = calculate(worker, Runs(tmp_path), r)
+    said = [t for t in result["steps"][-1]["warnings"] if "heat is followed" in t]
+    # The model asks for 21 voxels
+    assert len(said) == 1 and "to 210 µm or more" in said[0]
+
+
 def test_failing_model_is_explained(worker, tmp_path):
     (tmp_path / "wrong.txt").write_text("this is no table\n")
     r = recipe(("evpfft", {"file": str(tmp_path / "wrong.txt")}))

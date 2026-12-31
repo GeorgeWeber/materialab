@@ -435,71 +435,22 @@ def _get_kernels(cp):
     return _compiled
 
 
-def _blocks(count):
-    return ((int(count) + _THREADS - 1) // _THREADS,)
-
-
-def grow_front(
-    dimensions,
-    spacing,
-    origin,
-    state,
-    crystal,
-    liquidus_time,
-    cooling_rate,
-    slopes,
-    slowness,
-    rotations,
-    kinds,
-    starters,
-    parents,
-    start_times,
-    start_undercoolings,
-    tip_speed,
-    trial_speed,
-    step_fraction,
-    soon,
-    sharing_distance=0.0,
-):
+def grow_front(state, **setup):
     """
     The time steps of ``grow_grains`` on a GPU, from what it has set up.
 
-    The arguments are the arrays of ``grow_grains`` before its first time step, with
-    the points that start to grow in the order of their start times. Returns what
-    ``grow_grains`` returns, with the same numbers.
+    The arguments are those of ``_grow_front``: the arrays of ``grow_grains`` before
+    its first time step, with the points that start to grow in the order of their
+    start times. Returns what ``grow_grains`` returns, with the same numbers.
     """
     from materialite.models import solidification_model as cpu
 
     assert (cpu._SOLID, cpu._LIQUID, cpu._FRONT) == (0, 1, 2)
     cp = get_cupy()
-    num_points = len(state)
-    num_melted = int(np.sum(state == cpu._LIQUID))
     try:
-        return _grow_front(
-            cp,
-            cpu,
-            dimensions,
-            spacing,
-            origin,
-            state,
-            crystal,
-            liquidus_time,
-            cooling_rate,
-            slopes,
-            slowness,
-            rotations,
-            kinds,
-            starters,
-            parents,
-            start_times,
-            start_undercoolings,
-            tip_speed,
-            trial_speed,
-            step_fraction,
-            soon,
-            sharing_distance,
-        )
+        return _grow_front(cp, cpu, state, **setup)
     except cp.cuda.memory.OutOfMemoryError as error:
+        num_points, num_melted = len(state), int(np.sum(state == cpu._LIQUID))
         needed = num_points * _BYTES_PER_POINT + num_melted * _BYTES_PER_MELTED
         free = cp.cuda.Device().mem_info[0]
         raise MemoryError(
@@ -513,10 +464,10 @@ def grow_front(
 def _grow_front(
     cp,
     cpu,
+    state,
     dimensions,
     spacing,
     origin,
-    state,
     crystal,
     liquidus_time,
     cooling_rate,
@@ -532,7 +483,7 @@ def _grow_front(
     trial_speed,
     step_fraction,
     soon,
-    sharing_distance=0.0,
+    sharing_distance,
 ):
     kernels = _get_kernels(cp)
     num_points = len(state)
@@ -590,14 +541,15 @@ def _grow_front(
     front = cp.zeros(0, dtype=cp.int64)
     room = 0
 
-    def run(name, count, *arguments):
-        kernels[name](_blocks(count), (_THREADS,), arguments)
+    def run(name, points, count, *arguments):
+        blocks = -(-count // _THREADS)
+        kernels[name]((blocks,), (_THREADS,), (points, np.int64(count), *arguments))
 
     def join(front):
         new = int(num_fresh[0])
         if new == 0:
             return front
-        run("join", new, fresh, np.int64(new), state)
+        run("join", fresh, new, state)
         return cp.concatenate([front, fresh[:new]])
 
     time = np.nanmin(liquidus_time) if np.any(np.isfinite(liquidus_time)) else 0.0
@@ -611,12 +563,10 @@ def _grow_front(
         if end > num_started:
             token += 1
             num_fresh[0] = 0
-            count = np.int64(end - num_started)
             run(
                 "start",
-                count,
                 starters[num_started:end],
-                count,
+                end - num_started,
                 state,
                 crystal,
                 centers,
@@ -643,16 +593,14 @@ def _grow_front(
                 break
             time = start_times[num_started]
             continue
-        count = np.int64(num_front)
         if num_front > room:
             room = int(1.5 * num_front)
             grows, stays = cp.zeros(room, dtype=cp.int8), cp.zeros(room, dtype=cp.int8)
             corner_time, corner_rate = cp.zeros(room), cp.zeros(room)
         run(
             "prepare",
-            count,
             front,
-            count,
+            num_front,
             crystal,
             centers,
             sizes,
@@ -723,16 +671,15 @@ def _grow_front(
             if num_growing:
                 growth = np.zeros(num_front)
                 growth[rows] = speed * step
-                run("grow", count, front, count, grows, cp.asarray(growth), sizes)
+                run("grow", front, num_front, grows, cp.asarray(growth), sizes)
             time = time + step
 
         token += 1
         num_film[0] = 0
         run(
             "tips",
-            count,
             front,
-            count,
+            num_front,
             state,
             crystal,
             centers,
@@ -758,13 +705,12 @@ def _grow_front(
         sum_of_fronts += num_front
         front = front[cp.nonzero(stays[:num_front])[0]]
         next_liquidus = np.inf
-        count = np.int64(int(num_film[0]))
+        count = int(num_film[0])
         if count == 0:
             continue
         num_fresh[0] = 0
         run(
             "capture",
-            count,
             film,
             count,
             state,
@@ -793,7 +739,7 @@ def _grow_front(
             np.float64(cpu._TIE),
             np.float64(sharing_distance),
         )
-        next_liquidus = float(cp.min(film_liquidus[: int(count)]))
+        next_liquidus = float(cp.min(film_liquidus[:count]))
         front = join(front)
 
     if num_steps and sum_of_fronts / num_steps < _SMALL_FRONT:

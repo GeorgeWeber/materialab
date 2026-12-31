@@ -271,9 +271,10 @@ class Calculator:
             names = calls.run_section(n, material, self._watch(s))
         seconds = time.perf_counter() - begun
         material = names["material"]
+        voxel = float(material.spacing[0]) * 1e6
         said = []
         for w in heard:
-            text = _in_our_words(s.step, " ".join(str(w.message).split()))
+            text = _in_our_words(s.step, " ".join(str(w.message).split()), voxel)
             if not issubclass(w.category, QUIET) and "NumbaPerformance" not in w.category.__name__ and text not in said:  # fmt: skip
                 said.append(text)
         row = dict(id=s.id, kind=s.kind, title=s.step.title, seconds=seconds, kept=False, warnings=said[:8])  # fmt: skip
@@ -299,11 +300,11 @@ def _texture(s, material):
     return out and dict(out, of="the metal that melted" if froze else "the whole block")
 
 
-def _in_our_words(step, text):
+def _in_our_words(step, text, voxel):
     for pattern, ours in step.hears:
         found = re.search(pattern, text)
         if found:
-            return ours.format(*found.groups())
+            return ours(voxel, *found.groups()) if callable(ours) else ours.format(*found.groups())  # fmt: skip
     return text
 
 

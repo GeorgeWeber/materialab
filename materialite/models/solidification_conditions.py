@@ -60,7 +60,8 @@ class RosenthalTemperature(RunsOnDevice):
     initial_temperature : float, default 300.0
         Temperature far from the laser, in K.
     use_gpu : bool, default False
-        The older name for the device: True stands for ``device="gpu"``.
+        The older name for the device: True stands for ``device="gpu"``, whatever
+        ``device`` says.
     device : {"cpu", "gpu"}, default "cpu"
         Where the temperatures are worked out. "gpu" needs CuPy. They are given as NumPy
         arrays either way.

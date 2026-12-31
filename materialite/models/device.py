@@ -33,7 +33,11 @@ class RunsOnDevice:
 
 
 def check_device(device, use_gpu=False):
-    """The device that a model was given, by either of the two names of the setting."""
+    """
+    The device that a model was given, by either of the two names of the setting.
+
+    ``use_gpu=True`` wins: a ``device`` of "cpu" may be the default, not a choice.
+    """
     if device not in ("cpu", "gpu"):
         raise ValueError("The device must be 'cpu' or 'gpu'.")
     return "gpu" if use_gpu else device

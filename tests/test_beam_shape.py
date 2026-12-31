@@ -556,3 +556,13 @@ def test_map_of_a_part_with_an_elliptical_beam_that_is_round():
         get_length(each.extract("thermal_gradient"))[melts] for each in (found, default)
     ]
     np.testing.assert_allclose(first, second, rtol=0.01)
+
+
+@pytest.mark.parametrize("narrow", [1e-6, 3e-6, 7e-6, 1e-5])
+def test_radii_exactly_100_times_apart_are_allowed(narrow):
+    # 100 * 1e-6 is 9.999999999999999e-05 in floating point, below 100e-6
+    for radii in [(narrow, 100 * narrow), (narrow, float(f"{narrow * 100:.3g}"))]:
+        BeamShape.elliptical(*radii)
+        BeamShape.elliptical(*radii[::-1])
+    with pytest.raises(ValueError, match="100 times"):
+        BeamShape.elliptical(narrow, 100.001 * narrow)

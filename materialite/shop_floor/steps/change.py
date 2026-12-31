@@ -126,7 +126,7 @@ register(
         kind="spins",
         title="Metal before the laser",
         group="Make",
-        purpose="Gives every voxel an orientation from a random list, which the laser models need. The spin is the place in that list.",
+        purpose="Gives every voxel an orientation from a random list, which the convolution model for grains needs. The spin is the place in that list.",
         covers=("Material.create_random_integer_field", "Material.create_regional_fields", "Orientation"),  # fmt: skip
         targets={"random": MATERIAL + ".create_random_integer_field", "voronoi": MATERIAL + ".create_voronoi"},  # fmt: skip
         note="A spin is an orientation, not a grain number: two grains far apart can have the same spin. Spin 0 means liquid.",

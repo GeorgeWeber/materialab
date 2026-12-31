@@ -222,7 +222,7 @@ def _resources(s, shape, machine):
         fixes = ()
         if any(c.name == "device" for c in s.step.settings):
             fixes = (Fix("Calculate on the processor", s.id, change=(("device", "cpu"),)),)  # fmt: skip
-        other = " 'Laser melting to grains, simple heat model' does without." if s.kind == "laser_grains" else ""  # fmt: skip
+        other = " 'Hot Swap: laser tracks to grains' does without." if s.kind == "laser_grains" else ""  # fmt: skip
         yield Problem("error", f"This step needs an NVIDIA graphics card and none can be used here ({machine.gpu_problem or 'none found'}).{other}", s.id, fixes=fixes)  # fmt: skip
     if s.step.memory is None or shape is None:
         return

@@ -25,6 +25,7 @@ from materialite.shop_floor import checks, files, signatures, units
 from materialite.shop_floor.recipe import Recipe, RecipeError
 from materialite.shop_floor.registry import LEFT_OUT, STEPS, split
 from materialite.shop_floor.templates import TEMPLATES
+from materialite.shop_floor.worker import _in_our_words
 
 GPU = checks.Machine(gpu=True, gpu_free=8 * 2**30, memory_free=16 * 2**30)
 NO_GPU = checks.Machine(gpu=False, memory_free=16 * 2**30)
@@ -400,6 +401,47 @@ def test_hot_swap_offers_every_part():
     assert "PottsCoarsening(" in r.script() and "RodgersSolidification(" in r.script()
     s.settings.update(growing="automaton", coarsening="none")
     assert "AutomatonSolidification(" in r.script() and "Potts" not in r.script()
+
+
+def test_the_beam_has_a_shape_and_a_keyhole():
+    r = recipe(("part", {}), ("thermal_map", {}))
+    s = r.steps[-1]
+    plain = r.script()
+    assert "BeamShape" not in plain and "column_share" not in plain
+    for form, call in {
+        "flat": r"flat_top\(\s*8e-05",
+        "ring": r"ring\(\s*4e-05,.*\n\s*8e-05",
+        "ellipse": r"elliptical\(\s*8e-05,.*\n\s*4e-05,.*\n\s*angle=0",
+    }.items():
+        s.settings["form"] = form
+        assert re.search(call, r.script()) and "beam_radius" not in r.script()
+    s.settings.update(form="ring", hole=80.0, keyhole=60.0)
+    assert "column_share=0.6" in r.script()
+    assert [p.setting for p in errors(r)] == ["hole"]
+
+
+def test_what_belongs_to_a_shape_shows_only_with_it():
+    step = STEPS["hot_swap"]
+    settings = {**step.defaults(), "form": "ring"}
+    assert step.setting("hole").active(settings)
+    assert not step.setting("beam_y").active(settings)
+    # The convolution model has round beams only, whatever was chosen before
+    settings["heat"] = "convolution"
+    assert not step.setting("form").active(settings)
+    assert not step.setting("hole").active(settings)
+    assert step.setting("keyhole").active(settings)
+
+
+def test_a_keyhole_is_told_in_the_words_of_the_form():
+    settings = {"power": 285.0, "beam": 34.0, "beam_depth": 34.0}
+    r = recipe(("part", {}), ("thermal_map", settings))
+    names = {}
+    script = r.script().split("material = material.run(model)")[0]
+    with pytest.warns(UserWarning) as caught:
+        exec(script + "model.run(material)", names)  # noqa: S102
+    said = [_in_our_words(r.steps[-1].step, str(w.message)) for w in caught]
+    (keyhole,) = [text for text in said if "keyhole" in text]
+    assert "Share of the heat down a keyhole" in keyhole and "column_share" not in keyhole
 
 
 def test_hot_swap_refuses_what_cannot_work():

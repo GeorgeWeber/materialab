@@ -17,9 +17,16 @@ import math
 from ..registry import Field, Need, Number, Setting, Step, register
 from .change import SEED
 from .make import GRAIN, orientation
-from .process import DEVICES
+from .process import DEVICES, KEYHOLES
 from .process import HEAT as CONVOLUTION
-from .process import only_cubes, write_layers
+from .process import (
+    beam_settings,
+    look_at_beam,
+    only_cubes,
+    write_beam,
+    write_keyhole,
+    write_layers,
+)
 
 SHEET = "Value for IN718 from its property sheet."
 NOT_ALLOY = "A round number, not a measured one. Usually fitted to a melt pool."
@@ -59,17 +66,16 @@ def _differences(w, s):
         melting = dict(
             heat_of_fusion=s.fusion * s.density,
             solidus_temperature=s.solidus,
-            liquidus_temperature=s.liquidus,
         )
     return source(
         _path(w, s),
         time_step=s.travel * w.material.spacing[0] / s.speed,
-        beam_radius=s.beam,
-        beam_depth=s.beam_depth,
+        **write_beam(w, s),
         conductivity=s.conductivity,
         volumetric_specific_heat=s.density * s.heat_capacity,
         absorptivity=s.absorbed,
         initial_temperature=s.start_temperature,
+        liquidus_temperature=s.liquidus,
         cooling_time=s.pause,
         device=s.device,
         **melting,
@@ -129,6 +135,7 @@ def _convolution(w, s):
         thermophysical_props=properties,
         initial_temperature=s.start_temperature,
         z_range=np.ceil(np.round(s.window / voxel, 6)),
+        **write_keyhole(s),
     )
     model = w.let("convolution", model)
     return w.use("materialite.hot_swap", "ConvolutionTemperature")(model, laser)
@@ -236,6 +243,8 @@ def _look(s, before):
             "start_temperature",
             "The block would be melting from the start.",
         )
+    if s["heat"] == "differences":
+        yield from look_at_beam(s)
     if before is None:
         return
     yield from only_cubes(before)
@@ -290,8 +299,7 @@ SETTINGS = (
     Setting("device", "Calculate on", "The automaton always runs on the processor, and so does the Rosenthal formula.", kind="choice", default="cpu", choices=DEVICES, group="Parts", advanced=True),
     Setting("power", "Laser power", unit="W", default=150.0, low=0.0, usual=(20, 1000), group="Laser", when=WITH_LASER),
     Setting("speed", "Scan speed", unit="mm/s", default=1000.0, low=1e-3, usual=(50, 5000), group="Laser", when=WITH_LASER),
-    Setting("beam", "Beam radius", "Distance from the centre at which the intensity is 1/e² of its peak.", unit="um", default=40.0, low=1e-3, usual=(10, 500), group="Laser", when=CONDUCTING),
-    Setting("beam_depth", "Depth of the heat source", "The same for the depth below the surface. Usually fitted to a measured melt pool.", unit="um", default=40.0, low=1e-3, group="Laser", when=CONDUCTING),
+    *beam_settings(40.0, 40.0, CONDUCTING, ("heat", "differences")),
     Setting("hatch", "Distance between lines", unit="um", default=80.0, low=1e-3, group="Scan path", when=WITH_LASER),
     Setting("edge", "Lines keep away from the sides by", "Grains do not grow in from outside of the block, so the melt should stay away from its sides.", unit="um", default=60.0, low=0.0, group="Scan path", when=WITH_LASER),
     Setting("angle", "Direction of the lines", "0° is along x, 90° along y.", unit="deg", into="rad", default=0.0, group="Scan path", when=WITH_LASER),
@@ -328,7 +336,7 @@ SETTINGS = (
 register(
     Step(
         kind="hot_swap",
-        title="Hot Swap: melting to grains",
+        title="Hot Swap: laser tracks to grains",
         group="Process models",
         purpose="A laser melts lines into the block, and the melt freezes into new grains. Heat, solidification and coarsening can be exchanged one by one.",
         covers=(
@@ -339,6 +347,7 @@ register(
             "hot_swap.RodgersSolidification",
             "hot_swap.AutomatonSolidification",
             "hot_swap.PottsCoarsening",
+            "models.BeamShape",
             "models.RosenthalTemperature",
             "models.SolidificationModel",
             "load_sheet",
@@ -361,6 +370,7 @@ register(
         ),
         look=_look,
         hears=(
+            *KEYHOLES,
             (
                 r"dendrite_growth_speed of \S+ was asked at .* outside \S+ to (\S+) K",
                 "The melt was undercooled by more than {0} K, where the growth law of the sheet ends. Its last speed was used there.",

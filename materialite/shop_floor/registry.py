@@ -27,8 +27,11 @@ GROUPS = (
     "Import",
     "Change",
     "Process models",
+    "Older laser models",
     "Property models",
 )
+# These are at the top of their group in the menu
+FIRST = ("hot_swap", "thermal_map")
 
 
 @dataclass(frozen=True)
@@ -41,7 +44,7 @@ class Setting:
     arg: "target.argument" or "target.argument.key" that takes the value as it is; target is a name in
         `Step.targets`. Several may be given. feeds: the same, for a value that is worked on first.
     low, high: outside of these it cannot work. usual: outside of these a note is shown.
-    when: (setting, values): only there if the other setting has one of the values.
+    when: (setting, values): only there if the other setting has one of the values. Several of these pairs may be given.
     example: the value stands for no particular material and is said to be an example.
     """
 
@@ -82,8 +85,11 @@ class Setting:
     def active(self, settings):
         if self.when is None:
             return True
-        name, wanted = self.when
-        return settings.get(name) in (wanted if isinstance(wanted, tuple) else (wanted,))  # fmt: skip
+        pairs = self.when if isinstance(self.when[0], tuple) else (self.when,)
+        return all(
+            settings.get(name) in (wanted if isinstance(wanted, tuple) else (wanted,))
+            for name, wanted in pairs
+        )
 
 
 @dataclass(frozen=True)

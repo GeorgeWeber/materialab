@@ -71,8 +71,11 @@ ON_ANY_COMPUTER = {
     "hot swap": (FLAT, PLATE, ("hot_swap", {"layers": 2})),
     "hot swap, automaton": (FLAT, PLATE, ("hot_swap", {"growing": "automaton", "sites": 1e5, "coarsening": "none", "law": "power"})),
     "hot swap, convolution": (FLAT, PLATE, ("hot_swap", {"heat": "convolution", "layers": 2})),
+    "hot swap, ring and keyhole": (FLAT, PLATE, ("hot_swap", {"form": "ring", "keyhole": 60.0})),
+    "hot swap, convolution and keyhole": (FLAT, PLATE, ("hot_swap", {"heat": "convolution", "form": "ring", "keyhole": 60.0})),
     "hot swap, Rosenthal": (FLAT, PLATE, ("hot_swap", {"heat": "rosenthal", "layers": 2})),
     "thermal map": (("part", {"width": 1.0, "depth": 0.5, "height": 0.08, "wall": 0.5}), ("thermal_map", {})),
+    "thermal map, ellipse and keyhole": (("part", {"shape": "block", "width": 0.4, "depth": 0.4, "height": 0.08}), ("thermal_map", {"form": "ellipse", "keyhole": 60.0, "beam_turn": 30.0})),
     "thermal map, shelf": (("part", {"shape": "shelf", "width": 0.6, "depth": 0.4, "height": 0.08, "wall": 0.3}), ("thermal_map", {"above": 1})),
     "hot swap, no laser": (SMALL, GRAINS, ("hot_swap", {"heat": "directional"})),
 }  # fmt: skip
@@ -399,6 +402,12 @@ def test_no_attribute_is_dropped(app):
         known |= {"raw_attrs", "__properties", "__events", "trame_server", "children", "ctx_name"}  # fmt: skip
         dropped |= {(element, k) for k in given - known}
     assert {d for d in dropped if d[0] != "vtk-remote-view"} == set()
+
+
+def test_the_menu_starts_with_the_main_models():
+    groups = {group["name"]: [r["kind"] for r in group["rows"]] for group in App._catalogue()}
+    assert groups["Process models"] == ["hot_swap", "thermal_map", "coarsening"]
+    assert groups["Older laser models"] == ["laser_grains", "laser_heat", "rosenthal"]
 
 
 def test_page_loads_nothing_from_elsewhere(app):

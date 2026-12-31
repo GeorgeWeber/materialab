@@ -235,8 +235,8 @@ GROWTH = (
 register(
     Step(
         kind="laser_grains",
-        title="Laser melting to grains",
-        group="Process models",
+        title="Laser melting to grains, convolution model",
+        group="Older laser models",
         purpose="A laser melts lines into the block; the melt freezes into new grains. Heat by the convolution method, grains by a Potts model.",
         covers=("models.ConvolutionMicrostructureGPUModel", "models.LaserBeam"),
         targets={"model": MICRO + ":ConvolutionMicrostructureGPUModel", "laser": MICRO + ":LaserBeam"},  # fmt: skip
@@ -267,6 +267,60 @@ register(
 
 HEAT = {"cpu": "materialite.models.convolution_model", "gpu": "materialite.models.convolution_gpu_model"}  # fmt: skip
 DEVICES = (("cpu", "processor"), ("gpu", "graphics card"))
+FORMS = (
+    ("gaussian", "round, Gaussian"),
+    ("flat", "round, flat top"),
+    ("ring", "ring"),
+    ("ellipse", "ellipse, Gaussian"),
+)
+
+
+def beam_settings(radius, depth, conducting=None, shaped=None):
+    """The beam and the keyhole, for the heat sources of our own. The last two say when they are there."""
+    also = (shaped,) if shaped else ()
+    return (
+        Setting("form", "Shape of the beam", kind="choice", default="gaussian", choices=FORMS, group="Laser", advanced=True, when=shaped),
+        Setting("beam", "Beam radius", "Distance from the centre at which the intensity is 1/e² of its peak. For a flat top and a ring the outer edge, for an ellipse the radius along x.", unit="um", default=radius, low=1e-3, usual=(10, 500), group="Laser", when=conducting),
+        Setting("hole", "Inner radius of the ring", unit="um", default=radius / 2, low=1e-3, group="Laser", advanced=True, when=(*also, ("form", "ring"))),
+        Setting("beam_y", "Radius of the ellipse along y", unit="um", default=radius / 2, low=1e-3, usual=(10, 500), group="Laser", advanced=True, when=(*also, ("form", "ellipse"))),
+        Setting("beam_turn", "Turn of the ellipse", "Counterclockwise, seen from above. It does not turn with the lines.", unit="deg", default=0.0, group="Laser", advanced=True, when=(*also, ("form", "ellipse"))),
+        Setting("beam_depth", "Depth of the heat source", "The same for the depth below the surface. Usually fitted to a measured melt pool.", unit="um", default=depth, low=1e-3, group="Laser", when=conducting),
+        Setting("keyhole", "Share of the heat down a keyhole", "A strong, narrow or slow laser boils a hole into the metal, and a part of its heat arrives far below the surface. How deep comes from power, speed and beam. 0 for none. Fit it together with the absorbed share to a measured melt pool: near 60 % and 70 % for tracks on bare IN718.", unit="%", default=0.0, low=0.0, high=100.0, group="Laser", when=conducting),
+    )  # fmt: skip
+
+
+def write_beam(w, s):
+    """Keyword arguments for the beam and the keyhole."""
+    if s.form == "gaussian":
+        given = {"beam_radius": s.beam}
+    else:
+        BeamShape = w.use("materialite.models", "BeamShape")
+        if s.form == "flat":
+            shape = BeamShape.flat_top(s.beam)
+        elif s.form == "ring":
+            shape = BeamShape.ring(s.hole, s.beam)
+        else:
+            shape = BeamShape.elliptical(s.beam, s.beam_y, angle=s.beam_turn)
+        given = {"beam_shape": w.let("beam", shape)}
+    return {**given, "beam_depth": s.beam_depth, **write_keyhole(s)}
+
+
+def write_keyhole(s):
+    return {"column_share": s.keyhole} if s.keyhole > 0 else {}
+
+
+def look_at_beam(s):
+    if s["form"] == "ring" and s["hole"] >= s["beam"]:
+        yield "error", "hole", "The ring has to be smaller inside than outside."
+
+
+# Warnings of the models about keyholes, which name arguments that a form does not have
+KEYHOLES = (
+    (
+        r"the laser digs a keyhole in (\d+) of (\d+) scans \(keyhole number up to ([\d.]+)",
+        "The laser digs a keyhole in {0} of {1} lines (keyhole number up to {2}), but its heat stays near the surface, so the melt pool will be too shallow. Set 'Share of the heat down a keyhole', or a larger 'Depth of the heat source'.",
+    ),
+)
 
 
 def _heat(w, s):
@@ -285,8 +339,8 @@ def _heat(w, s):
 register(
     Step(
         kind="laser_heat",
-        title="Laser heating",
-        group="Process models",
+        title="Laser heating, convolution model",
+        group="Older laser models",
         purpose="Temperature of the block at one moment of the scan. No grains: for a quick look at the melt pool.",
         covers=("models.ConvolutionModel", "models.ConvolutionGPUModel"),
         targets={"model": HEAT["cpu"] + ":ConvolutionModel", "laser": HEAT["cpu"] + ":LaserBeam"},  # fmt: skip
@@ -366,8 +420,8 @@ def _rosenthal(w, s):
 register(
     Step(
         kind="rosenthal",
-        title="Laser melting to grains, simple heat model",
-        group="Process models",
+        title="Laser melting to grains, Rosenthal model",
+        group="Older laser models",
         purpose="As above without a graphics card: heat from the Rosenthal formula for a point source, grains by a Potts model.",
         covers=("models.RosenthalSolidificationModel", "models.LaserPath"),
         targets={"model": ROSENTHAL, "path": PATH},

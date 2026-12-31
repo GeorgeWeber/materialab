@@ -18,10 +18,13 @@ def share_elements(tensor, rows):
     """
     A field that gives each point one of the elements of a tensor or an ``Orientation``.
 
-    A Material keeps a tensor field as one small object for each point. To make a million
-    of them takes about a second and a few hundred MB. Where many points have the same value,
-    such as those of a grain, one object is enough for all of them. ``Material`` does the
-    same with the fields that belong to regions.
+    A Material keeps a tensor field as one small object for each point. To make a
+    million of them takes about a second and a few hundred MB. Where many points have the
+    same value, such as those of a grain, one object is enough for all of them.
+    ``Material`` does the same with the fields that belong to regions.
+
+    The objects are read-only, because to write into one would change all points that
+    share it. To change values, ``extract`` the field and create it again.
 
     Parameters
     ----------
@@ -38,5 +41,8 @@ def share_elements(tensor, rows):
     elements = np.empty(tensor.shape[0], dtype=object)
     # One by one, because NumPy would look for numbers inside of them
     for row, element in enumerate(tensor):
+        for values in vars(element).values():
+            if isinstance(values, np.ndarray):
+                values.flags.writeable = False
         elements[row] = element
     return elements[rows]

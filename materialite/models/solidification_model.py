@@ -468,7 +468,7 @@ class SolidificationModel(RunsOnDevice, Model):
         sites, site_undercoolings, site_rotations = self._get_sites(
             luck, melted, np.prod(material.spacing)
         )
-        rotations = np.array(rotations)
+        old_rotations, rotations = rotations, np.array(rotations)
         rotations[sites] = site_rotations
 
         crystal, capture_time, capture_undercooling = grow_grains(
@@ -508,7 +508,7 @@ class SolidificationModel(RunsOnDevice, Model):
         # numbered on from the largest grain number, in the order of their points
         nucleated = sites[crystal[sites] == sites]
         new_grains = self._get_new_grain_numbers(material, grains, len(nucleated))
-        grains = grains.copy()
+        old_grains, grains = grains, grains.copy()
         grains[nucleated] = new_grains
         fields = {
             self.grain_label: grains[source],
@@ -539,12 +539,9 @@ class SolidificationModel(RunsOnDevice, Model):
                 rows[self.orientation_label] = new_orientations
             material = material.update_regional_field(self.grain_label, rows)
         if not has_orientations_of_grains:
-            # The same objects as before, and one more for each new grain
-            orientations = read.get_fields()[self.orientation_label].to_numpy(copy=True)
-            rows = np.arange(len(nucleated))
-            new_orientations = Orientation(rotations[nucleated], "p")
-            orientations[nucleated] = share_elements(new_orientations, rows)
-            fields[self.orientation_label] = orientations[source]
+            fields[self.orientation_label] = _share_orientations(
+                old_grains, old_rotations, nucleated, rotations[nucleated], source
+            )
         if "memory" in read.get_fields():
             material = forget(material, melted)
         return material.create_fields(fields)
@@ -680,6 +677,26 @@ class SolidificationModel(RunsOnDevice, Model):
                 f"the longest side of the Material, {longest:.3g} m, so all grains "
                 "count as level. It is a length in m: 1 micrometre is 1.0e-6."
             )
+
+
+def _share_orientations(grains, rotations, nucleated, new_rotations, source):
+    """
+    The orientation of each point, which is that of its source, in one object per grain.
+
+    ``grains`` and ``rotations`` are those of the points before, and ``new_rotations``
+    those of the new grains at the points ``nucleated``.
+    """
+    _, first, rows = np.unique(grains, return_index=True, return_inverse=True)
+    rows = rows.reshape(-1)
+    of_grains = rotations[first]
+    if not np.array_equal(of_grains[rows], rotations):
+        # Points of one grain differ, so each has its own
+        rotations = np.array(rotations)
+        rotations[nucleated] = new_rotations
+        return Orientation(rotations[source], "p")
+    rows[nucleated] = len(first) + np.arange(len(nucleated))
+    orientations = Orientation(np.concatenate([of_grains, new_rotations]), "p")
+    return share_elements(orientations, rows[source])
 
 
 class _ReadOnce:

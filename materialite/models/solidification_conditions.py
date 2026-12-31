@@ -561,10 +561,8 @@ class ConditionsRecorder:
         self.liquidus_temperature = liquidus_temperature
         self.is_metal = is_metal
         num_points = material.num_points
-        if is_metal is None:
-            self._can_melt = np.ones(num_points, dtype=bool)
-        else:
-            self._can_melt = np.array(is_metal, dtype=bool)
+        can_melt = np.asarray(True if is_metal is None else is_metal, dtype=bool)
+        self._can_melt = np.broadcast_to(can_melt, num_points).copy()
         self._record = _Record(num_points)
         self._liquid = np.zeros(num_points, dtype=bool)
         self._time = None
@@ -590,7 +588,7 @@ class ConditionsRecorder:
         num_changed = _copy_and_find_changes(
             given,
             new,
-            float(self.liquidus_temperature),
+            np.asarray(self.liquidus_temperature, dtype=float).item(),
             self._can_melt,
             self._liquid,
             self._changed,

@@ -17,24 +17,18 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from gpu_check import has_gpu, needs_gpu
 
 from materialite import Material, Orientation
 
-try:
+if has_gpu:
     import cupy
-
     from materialite.models.convolution_microstructure_model import (
         ConvolutionMicrostructureGPUModel,
         LaserBeam,
     )
 
-    cupy_available = cupy.is_available()
-except Exception:
-    cupy_available = False
-
-pytestmark = pytest.mark.skipif(
-    not cupy_available, reason="cupy not installed or compatible device not available"
-)
+pytestmark = needs_gpu
 
 
 @pytest.fixture

@@ -18,20 +18,12 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 import pytest
+from gpu_check import needs_gpu
 from materialite import Material
 from materialite.models.convolution_checks import warn_if_laser_is_below
 from materialite.tensor import Orientation
 from numpy.testing import assert_array_equal
 
-try:
-    import cupy
-
-    # should return False but actually raises an error if there is no device available
-    cupy_available = cupy.is_available()
-except Exception:
-    cupy_available = False
-
-needs_gpu = pytest.mark.skipif(not cupy_available, reason="cupy is not available")
 MODELS = [
     pytest.param(("convolution_model", "ConvolutionModel"), id="cpu"),
     pytest.param(

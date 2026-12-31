@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
+from gpu_check import needs_gpu
 from materialite import Material
 from materialite.hot_swap import (
     DirectionalTemperature,
@@ -549,13 +550,6 @@ def test_gradient_of_no_points_is_empty():
     assert gradient.shape == (0, 3)
 
 
-def need_gpu():
-    cupy = pytest.importorskip("cupy")
-    if not cupy.is_available():
-        pytest.skip("No GPU")
-    return cupy
-
-
 def gradient_on_whole_grid(material, temperature):
     """The gradient as it was found before it was found at chosen points only."""
     dimensions = np.asarray(material.dimensions).astype(int)
@@ -677,8 +671,8 @@ def test_gpu_is_used_when_asked_for(monkeypatch, setting):
     assert asked and set(asked) == {"gpu"}
 
 
+@needs_gpu
 def test_temperatures_on_the_gpu_are_those_of_the_cpu():
-    need_gpu()
     material = slab()
     on_cpu = list(rosenthal(5.0e-6).get_temperatures(material))
     source = rosenthal(5.0e-6)
@@ -691,8 +685,8 @@ def test_temperatures_on_the_gpu_are_those_of_the_cpu():
         assert_allclose(temperature, expected, rtol=1.0e-12, atol=0.0)
 
 
+@needs_gpu
 def test_conditions_from_the_gpu_are_those_of_the_cpu():
-    need_gpu()
     material = slab()
     source = rosenthal(5.0e-6)
     on_cpu = SolidificationConditions(source, LIQUIDUS)(material)
@@ -789,11 +783,9 @@ def test_points_that_cannot_melt_are_left_out_and_no_others(scans, initial):
     assert initial > INITIAL or num_left_out > 0
 
 
-@pytest.mark.parametrize("use_gpu", [False, True])
+@pytest.mark.parametrize("use_gpu", [False, pytest.param(True, marks=needs_gpu)])
 @pytest.mark.parametrize("scans", SCANS)
 def test_conditions_are_the_same_without_the_points_that_stay_cold(scans, use_gpu):
-    if use_gpu:
-        need_gpu()
     material, source = block(), scan_block(scans, use_gpu=use_gpu)
     expected = SolidificationConditions(EveryPoint(source), LIQUIDUS)(material)
     found = SolidificationConditions(source, LIQUIDUS)(material)

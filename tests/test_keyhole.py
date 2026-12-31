@@ -15,9 +15,9 @@ import warnings
 
 import numpy as np
 import pytest
+from gpu_check import needs_gpu
 from process_theory import moving_gaussian_rise
 from test_core_sample import get_exact, make_grid, make_map, make_part
-from test_hot_swap import needs_gpu
 from test_hot_swap_finite_difference import LATENT_HEAT, get_all, watch_body
 
 from materialite import Material

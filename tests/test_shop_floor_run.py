@@ -24,6 +24,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from gpu_check import needs_gpu
 
 from materialite import Material, Orientation, Scalar
 from materialite.shop_floor import bridge, checks, view
@@ -33,14 +34,6 @@ from materialite.shop_floor.recipe import Recipe
 from materialite.shop_floor.registry import STEPS
 from materialite.shop_floor.worker import _count_times, machine
 
-try:
-    import cupy
-
-    gpu = bool(cupy.is_available())
-except Exception:
-    gpu = False
-
-needs_gpu = pytest.mark.skipif(not gpu, reason="needs a GPU")
 HERE = Path(__file__).resolve().parent
 DREAM3D = "DataContainers/SyntheticVolumeDataContainer/"
 SMALL = ("block", {"size": [8, 8, 8]})

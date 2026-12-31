@@ -16,6 +16,7 @@ import warnings
 
 import numpy as np
 import pytest
+from gpu_check import needs_gpu
 from materialite.hot_swap import (
     AutomatonSolidification,
     ConvolutionTemperature,
@@ -37,7 +38,6 @@ from test_hot_swap import (
     SPACING,
     grains,
     laser_and_wait,
-    needs_gpu,
     recorded,
 )
 from test_hot_swap import tip_speed

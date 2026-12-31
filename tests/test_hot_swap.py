@@ -12,6 +12,7 @@
 import numpy as np
 import pytest
 from cupy_stand_in import load_gpu_model
+from gpu_check import needs_gpu
 from materialite.hot_swap import driver, neighbors, potts, rodgers
 from materialite.hot_swap import (
     ConvolutionTemperature,
@@ -27,13 +28,6 @@ from materialite.models import FieldTemperature, LaserPath, RosenthalTemperature
 from materialite.models.convolution_model import ConvolutionModel, LaserBeam
 
 from materialite import Material, Orientation, Scalar
-
-try:
-    import cupy
-
-    has_gpu = cupy.is_available()
-except Exception:  # CuPy is not there, or finds no driver
-    has_gpu = False
 
 LIQUIDUS = 1609.0
 SPACING = 5e-6
@@ -748,9 +742,6 @@ def test_same_grain_statistics_as_the_convolution_microstructure_model():
         found.append(row)
     old, new = np.mean(found, axis=0)
     np.testing.assert_allclose(new, old, rtol=0.05)
-
-
-needs_gpu = pytest.mark.skipif(not has_gpu, reason="needs CuPy and a GPU")
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=needs_gpu)])

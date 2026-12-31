@@ -2,19 +2,12 @@
 
 import numpy as np
 import pytest
+from gpu_check import needs_gpu
 from materialite.models import GrainCoarseningModel, grain_coarsening_model
 from materialite.models.potts_groups import coarsen_in_groups
 from numpy.testing import assert_allclose, assert_array_equal
 
 from materialite import Material
-
-try:
-    import cupy
-
-    has_gpu = cupy.is_available()
-except Exception:
-    has_gpu = False
-needs_gpu = pytest.mark.skipif(not has_gpu, reason="needs CuPy and a GPU")
 
 
 def one_grain_per_point(*shape):

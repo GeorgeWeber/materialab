@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from gpu_check import needs_gpu
 from materialite.hot_swap import AutomatonSolidification, HotSwap
 from materialite.models import solidification_gpu
 from materialite.models.solidification_model import (
@@ -27,7 +28,7 @@ from materialite.models.solidification_model import (
 from numpy.testing import assert_array_equal
 from scipy.spatial.transform import Rotation
 import test_solidification_model
-from test_hot_swap import LIQUIDUS, SOURCES, grains, needs_gpu
+from test_hot_swap import LIQUIDUS, SOURCES, grains
 from test_solidification_model import (
     grow_tracks,
     melted_bar,

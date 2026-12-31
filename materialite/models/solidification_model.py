@@ -169,7 +169,8 @@ class SolidificationModel(RunsOnDevice, Model):
         device holds about 260 bytes for each point of the Material. A
         ``sharing_distance`` works on the GPU too.
     use_gpu : bool, default False
-        The older name for the same: True stands for ``device="gpu"``.
+        The older name for the same: True stands for ``device="gpu"``, whatever
+        ``device`` says.
 
     Notes
     -----
@@ -447,6 +448,7 @@ class SolidificationModel(RunsOnDevice, Model):
             get_cupy()
 
     def run(self, material):
+        check_device(self.device)
         read = _ReadOnce(material)
         labels = [self.grain_label, self.orientation_label]
         self.verify_material(read, labels + ["liquidus_time", "cooling_rate"])

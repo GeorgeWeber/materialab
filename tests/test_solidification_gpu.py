@@ -9,10 +9,11 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
-import builtins
+import sys
 import warnings
 from pathlib import Path
 from time import monotonic
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -183,33 +184,30 @@ def on_gpu(run):
         return run()
 
 
+def grow_on_both(case):
+    """The grains of the CPU, which every number of the GPU has to equal."""
+    on_cpu = grow_grains(**case)
+    on_device = on_gpu(lambda: grow_grains(**case, use_gpu=True))
+    for cpu, device in zip(on_cpu, on_device):
+        assert_array_equal(device, cpu)
+    return on_cpu[0]
+
+
 @needs_gpu
 @pytest.mark.parametrize("case", CASES)
 def test_gpu_gives_every_number_of_the_cpu(case):
     case = CASES[case]()
-
-    on_cpu = grow_grains(**case)
-    on_device = on_gpu(lambda: grow_grains(**case, use_gpu=True))
-
-    melted = case["melted"]
+    crystal = grow_on_both(case)[case["melted"]]
     # Enough happens for the comparison to mean something
-    assert len(np.unique(on_cpu[0][melted])) > 3
-    assert np.mean(on_cpu[0][melted] >= 0) > 0.9
-    for cpu, device in zip(on_cpu, on_device):
-        assert_array_equal(device, cpu)
+    assert len(np.unique(crystal)) > 3
+    assert np.mean(crystal >= 0) > 0.9
 
 
 @needs_gpu
 def test_corner_without_a_sign_is_held_back_as_on_the_cpu():
     # A corner on a crystal axis that is perpendicular to the liquidus slope has
     # no sign, and counts as the side of its envelope, which can be held back
-    case = stored("zero_corner")
-
-    on_cpu = grow_grains(**case)
-    on_device = on_gpu(lambda: grow_grains(**case, use_gpu=True))
-
-    for cpu, device in zip(on_cpu, on_device):
-        assert_array_equal(device, cpu)
+    grow_on_both(stored("zero_corner"))
 
 
 @needs_gpu
@@ -217,13 +215,7 @@ def test_sums_of_products_are_rounded_as_on_the_cpu():
     # Of 400 cases with crystals near a symmetric orientation, the one whose grains
     # change if the device fuses a product with a sum
     case = stored("rounding")
-
-    on_cpu = grow_grains(**case)
-    on_device = on_gpu(lambda: grow_grains(**case, use_gpu=True))
-
-    assert len(np.unique(on_cpu[0][case["melted"]])) > 3
-    for cpu, device in zip(on_cpu, on_device):
-        assert_array_equal(device, cpu)
+    assert len(np.unique(grow_on_both(case)[case["melted"]])) > 3
 
 
 @needs_gpu
@@ -269,42 +261,19 @@ def test_sharing_distance_is_not_left_out_on_the_gpu():
     assert np.mean(shared[0] != plain[0]) > 0.01
 
 
-def refusal(case, use_gpu):
-    with pytest.raises(ValueError) as refused:
-        grow_grains(**case, use_gpu=use_gpu)
-    return str(refused.value)
-
-
-def decreasing(undercooling):
-    undercooling = np.asarray(undercooling)
-    return np.where(undercooling > 3.0, 0.0, tip_speed(undercooling))
-
-
-def not_a_number(undercooling):
-    undercooling = np.asarray(undercooling)
-    return np.where(undercooling > 3.0, np.nan, tip_speed(undercooling))
-
-
 @needs_gpu
 @pytest.mark.parametrize(
-    "law, words",
-    [(decreasing, "must not decrease"), (not_a_number, "not a number")],
+    "value, words",
+    [
+        (0.0, "must not decrease"),
+        (np.nan, "not a number"),
+        (np.inf, "is infinite at"),
+        (1e300, "1e+300"),
+    ],
 )
-def test_law_that_the_cpu_refuses_is_refused_with_the_same_words(law, words):
-    case = {**pool(), "tip_speed": law}
-    on_cpu = refusal(case, use_gpu=False)
-    assert words in on_cpu
-    assert refusal(case, use_gpu=True) == on_cpu
-
-
-@needs_gpu
-@pytest.mark.parametrize(
-    "value, words", [(np.inf, "is infinite at"), (1e300, "1e+300")]
-)
-def test_law_that_is_too_fast_for_any_time_step_ends_with_the_words_of_the_cpu(
-    value, words
-):
-    # The time once stood still here, so the law stops a run that does not end
+def test_law_that_the_cpu_refuses_is_refused_with_the_same_words(value, words):
+    # The time once stood still with the last two, so the law stops a run that does
+    # not end
     end = monotonic() + 60
 
     def law(undercooling):
@@ -312,10 +281,14 @@ def test_law_that_is_too_fast_for_any_time_step_ends_with_the_words_of_the_cpu(
             pytest.fail("the model did not stop within 60 s")
         return np.where(np.asarray(undercooling) > 3.0, value, tip_speed(undercooling))
 
-    case = {**pool(), "tip_speed": law}
-    on_cpu = refusal(case, use_gpu=False)
+    def refusal(use_gpu):
+        with pytest.raises(ValueError) as refused:
+            grow_grains(**{**pool(), "tip_speed": law}, use_gpu=use_gpu)
+        return str(refused.value)
+
+    on_cpu = refusal(use_gpu=False)
     assert words in on_cpu
-    assert refusal(case, use_gpu=True) == on_cpu
+    assert refusal(use_gpu=True) == on_cpu
 
 
 def with_dip(undercooling):
@@ -357,7 +330,7 @@ def test_small_front_gets_the_hint_that_the_cpu_is_faster():
 def test_full_gpu_says_how_much_memory_the_growth_needs(monkeypatch):
     import cupy
 
-    def fill(*arguments):
+    def fill(*arguments, **options):
         raise cupy.cuda.memory.OutOfMemoryError(2**30, 2**30)
 
     monkeypatch.setattr(solidification_gpu, "_grow_front", fill)
@@ -366,14 +339,7 @@ def test_full_gpu_says_how_much_memory_the_growth_needs(monkeypatch):
 
 
 def test_gpu_without_cupy_says_what_to_install(monkeypatch):
-    load = builtins.__import__
-
-    def without_cupy(name, *arguments, **options):
-        if name == "cupy":
-            raise ImportError("No module named 'cupy'")
-        return load(name, *arguments, **options)
-
-    monkeypatch.setattr(builtins, "__import__", without_cupy)
+    monkeypatch.setitem(sys.modules, "cupy", None)  # an import of it fails
     with pytest.raises(ImportError, match="use_gpu=True needs CuPy"):
         SolidificationModel(tip_speed, use_gpu=True)
 
@@ -383,17 +349,8 @@ def test_gpu_without_a_device_says_so(monkeypatch):
         def use(self):
             raise RuntimeError("no CUDA-capable device is detected")
 
-    class Stand_in:
-        class cuda:
-            pass
-
-    Stand_in.cuda.Device = Device
-    load = builtins.__import__
-
-    def with_stand_in(name, *arguments, **options):
-        return Stand_in if name == "cupy" else load(name, *arguments, **options)
-
-    monkeypatch.setattr(builtins, "__import__", with_stand_in)
+    stand_in = SimpleNamespace(cuda=SimpleNamespace(Device=Device))
+    monkeypatch.setitem(sys.modules, "cupy", stand_in)
     with pytest.raises(RuntimeError, match="needs a CUDA GPU.*no CUDA-capable"):
         SolidificationModel(tip_speed, use_gpu=True)
 

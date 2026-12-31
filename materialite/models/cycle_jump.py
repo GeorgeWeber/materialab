@@ -37,9 +37,8 @@ from materialite.tensor import Scalar
 _FIRST = 8  # cycles solved before the first jump
 _SETTLE = 2  # cycles solved after a landing before the patterns are fitted again
 _WINDOW = 5  # changes per cycle that the patterns are fitted to; also the shortest jump
-_SHORTEST_JUMPABLE = (
-    _FIRST + _SETTLE + 2 * _WINDOW
-)  # fewer cycles than this are all solved
+# Fewer cycles than this are all solved
+_SHORTEST_JUMPABLE = _FIRST + _SETTLE + 2 * _WINDOW
 _SOLVER_TOLERANCE = 1.0e-5  # global_tolerance of the solved cycles, unless given
 
 

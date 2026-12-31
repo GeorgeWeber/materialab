@@ -10,7 +10,6 @@
 # specific language governing permissions and limitations under the License.
 
 import numpy as np
-import numpy as np
 import pytest
 from materialite.hot_swap import (
     HotSwap,
@@ -70,17 +69,15 @@ def grains(dimensions, number=30, powder_from=None):
 # What each point is made of
 
 
-def melt_columns(material, *lowest, start=0.0, highest=None):
+def melt_columns(material, *lowest, start=0.0, record=True):
     """Melt each column along x from this layer up (None for not at all), and freeze it."""
     x, z = material.extract("x_id"), material.extract("z_id")
     first = np.array([1000 if low is None else low for low in lowest])
     is_hot = z >= first[x]
-    if highest is not None:
-        is_hot &= z <= highest
     hot = np.where(is_hot, 1700.0, 1000.0)
     source = Recorded(start + 1e-3 * np.arange(4), [1000.0, hot, 1000.0, 1000.0])
     return HotSwap(
-        source, LIQUIDUS, freeze_at_once(), melt_powder=True, record_material_state=True
+        source, LIQUIDUS, freeze_at_once(), melt_powder=True, record_material_state=record
     ).run(material)
 
 
@@ -112,6 +109,31 @@ def test_a_later_run_goes_on_from_the_states_and_can_melt_what_was_missed():
     np.testing.assert_array_equal(state[0], [BASE] + 5 * [MELTED])
     np.testing.assert_array_equal(state[1], [BASE, BASE, UNMELTED] + 3 * [MELTED])
     np.testing.assert_array_equal(state[2], [BASE, BASE] + 4 * [LAYER])
+
+
+def test_metal_that_melted_in_a_run_that_did_not_record_it_has_melted():
+    first = melt_columns(slice_of_powder(), 1, 4, None, record=False)
+    assert "material_state" not in first.get_fields()
+    new = melt_columns(first, None, None, None, start=1.0)
+    recorded = melt_columns(slice_of_powder(), 1, 4, None)
+    assert UNMELTED in recorded.extract("material_state")
+    np.testing.assert_array_equal(
+        new.extract("material_state"), recorded.extract("material_state")
+    )
+
+
+def test_a_run_that_does_not_ask_for_the_states_keeps_them_up_to_date():
+    first = melt_columns(slice_of_powder(), 1, 4, None)
+    new = melt_columns(first, None, 3, None, start=1.0, record=False)
+    expected = melt_columns(first, None, 3, None, start=1.0)
+    np.testing.assert_array_equal(
+        new.extract("material_state"), expected.extract("material_state")
+    )
+    assert np.any(new.extract("material_state") != first.extract("material_state"))
+    # But not a field of this name with values of its own
+    other = slice_of_powder().create_uniform_field("material_state", 7)
+    new = melt_columns(other, 1, 4, None, record=False)
+    np.testing.assert_array_equal(new.extract("material_state"), 7)
 
 
 def test_solid_counts_where_the_states_do_not_fit_it():
@@ -341,6 +363,42 @@ def test_two_pores_in_one_place_are_one_hole(monkeypatch):
     assert np.all(two[one]) and one.sum() < two.sum() < 2 * one.sum()
 
 
+def test_a_pore_waits_until_the_pool_is_at_its_deepest(monkeypatch):
+    depths = [-9, 8.2, 12.2, 12.2, 14.2] + SECOND
+    new = melt_pools(make_pores([BALL], monkeypatch), depths)
+    assert new.extract("z_id")[new.extract("material_state") == PORE].min() == 6
+
+
+def test_a_pore_does_not_go_into_metal_that_an_earlier_pool_left(monkeypatch):
+    # Beside the middle of the second pool, which is too shallow there. All around it is
+    # metal of the first pool
+    birth = (len(POOL) - 0.5) * 1e-5
+    ball = [birth, MIDDLE + 3 * SPACING, MIDDLE, 4 * SPACING]
+    depths = POOL + [5.2, 4.2, 3.2] + 4 * [-9]
+    with pytest.warns(UserWarning, match="1 of 1 keyhole pores were left out"):
+        new = melt_pools(make_pores([ball], monkeypatch), depths)
+    assert np.all(new.extract("solid") == 1)
+
+
+def test_pores_whose_pool_is_still_liquid_at_the_end_are_counted(monkeypatch):
+    with pytest.warns(UserWarning) as told:
+        melt_pools(make_pores([BALL], monkeypatch), [-9, 8.2, 12.2])
+    assert any("1 of 1 keyhole pores were left out" in str(w.message) for w in told)
+
+
+def test_a_pore_in_metal_from_powder_is_as_empty_as_any(monkeypatch):
+    # The lowest layer of the pool is of metal, from which all of it freezes
+    material = grains([SIDE] * 3, 200, powder_from=9)
+    pores = make_pores([BALL], monkeypatch)
+    depths = POOL + 12 * [-9]
+    new = melt_pools(pores, depths, material=material)
+    expected = melt_pools(pores, depths).extract("material_state") == PORE
+    is_pore = new.extract("material_state") == PORE
+    np.testing.assert_array_equal(is_pore, expected)
+    assert np.all(new.extract("solid")[is_pore] == 0)
+    assert np.all(new.extract("solid")[new.extract("material_state") == MELTED] == 1)
+
+
 def test_a_later_pool_fills_the_part_of_a_pore_that_it_melts(monkeypatch):
     # The second pool reaches down to layer 20 - 9 = 11, the third one again to 8
     pores = make_pores([BALL], monkeypatch)
@@ -360,7 +418,7 @@ def test_a_later_pool_fills_the_part_of_a_pore_that_it_melts(monkeypatch):
     np.testing.assert_array_equal(again.extract("material_state"), state)
 
 
-def test_without_any_pores_the_grains_are_those_without_the_option(monkeypatch):
+def test_without_any_pores_the_grains_are_those_without_the_option():
     material = grains([24, 20, 12], powder_from=10)
     path = LaserPath.single_line_scan([0, 5e-5, 5.5e-5], [9e-4, 5e-5, 5.5e-5], 0.5, 40)
     simulate = {
@@ -374,9 +432,15 @@ def test_without_any_pores_the_grains_are_those_without_the_option(monkeypatch):
         rule = RodgersSolidification(lambda dT: 1.09e-10 * dT**5.23)
         return HotSwap(solidification=rule, **simulate, **more).run(material)
 
-    plain, new = run(), run(keyhole_pores=make_pores(rate=0.0))
-    for field in ("grain", "solid", "capture_time"):
-        np.testing.assert_array_equal(new.extract(field), plain.extract(field))
+    # All of the second ones are beside the Material, but they take random numbers too
+    beside = LaserPath.single_line_scan([0, 1.0, 1e-4], [1e-2, 1.0, 1e-4], 0.2, 300)
+    beside = KeyholePores(beside, METAL, beam_radius=50e-6, onset=3.0)
+    assert beside.get_expected_number()[0] > 20
+    plain = run()
+    for pores in (make_pores(rate=0.0), beside):
+        new = run(keyhole_pores=pores)
+        for field in ("grain", "solid", "capture_time"):
+            np.testing.assert_array_equal(new.extract(field), plain.extract(field))
 
 
 def test_keyhole_pores_need_powder_that_melts_and_the_same_liquidus():
@@ -402,5 +466,5 @@ def test_the_gpu_leaves_the_pores_of_the_cpu(monkeypatch):
     pores = make_pores([BALL], monkeypatch)
     on_cpu, on_gpu = (melt_pools(pores, POOL + SECOND, name) for name in ("cpu", "gpu"))
     assert PORE in on_cpu.extract("material_state")
-    for field in ("material_state", "solid"):
+    for field in ("material_state", "solid", "grain", "capture_time"):
         np.testing.assert_array_equal(on_gpu.extract(field), on_cpu.extract(field))

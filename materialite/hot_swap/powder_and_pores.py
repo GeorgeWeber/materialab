@@ -120,18 +120,21 @@ class KeyholePores:
     pore, the pore stays there as a ball, as low as it fits between metal that is liquid or
     has just frozen, with at least one point of metal above it. If it fits nowhere it is
     left out, and a warning says how many were: the simulated melt pool is then too shallow
-    or too narrow for a keyhole, or the temperatures are too far apart in time. A
-    ``column_share`` in the source makes pools of keyholes deeper.
+    or too narrow for a keyhole, or the temperatures are too far apart in time or end too
+    early. A ``column_share`` in the source makes pools of keyholes deeper.
+
+    A later pool fills the points of a pore that it melts. That holds from when all of the
+    pore has been below the liquidus once: a pool that gets deeper again before that flows
+    around the pore.
 
     A ball gets as many points as it has volume, so a pore of less than half a point is left
-    out. Bubbles do not move, rise or join, and those at the ends of a scan, where the laser
-    turns or stops, are not more frequent, as they are in truth. A laser that stands still
-    leaves none.
+    out. Bubbles do not move, rise or join. In truth there are more of them where the laser
+    turns or stops, and here there are not. A laser that stands still leaves none.
 
     J.-B. Forien, N. P. Calta, P. J. DePond, G. M. Guss, T. T. Roehling and M. J. Matthews,
-    Detecting keyhole pore defects and monitoring process signatures during laser powder bed
-    fusion: a correlation between in situ pyrometry and ex situ X-ray radiography, Additive
-    Manufacturing 35, 101336 (2020). Read as LLNL-JRNL-782115.
+    Detecting keyhole porosity and monitoring process signatures in additive manufacturing:
+    an in situ pyrometry and ex situ X-ray radiography correlation, Additive Manufacturing
+    35, 101336 (2020). Read as LLNL-JRNL-782115.
 
     S. Shrestha and Y. K. Chou, A numerical study on the keyhole formation during laser powder
     bed fusion process, Journal of Manufacturing Science and Engineering 141, 101002 (2019).
@@ -251,7 +254,8 @@ class Bubbles:
     """
 
     def __init__(self, pores, state, rim, absent):
-        rng = state.rng.spawn(1)[0]
+        # Far ahead in the random numbers of the run, which stay as they are for the grains
+        rng = np.random.default_rng(state.rng.bit_generator.jumped())
         self._times, x, y, diameters = pores.draw(rng)
         # In points, from the first point of the Material
         self._x = (x - state.origin[0]) / state.spacing
@@ -365,12 +369,15 @@ class Bubbles:
         return None
 
     def warn(self):
-        if self.num_lost:
+        # Those that still wait have come, but the temperatures ended before the pool rose
+        num_lost = self.num_lost + len(self._waiting)
+        if num_lost:
             warnings.warn(
-                f"{self.num_lost} of {self.num_lost + self.num_placed} keyhole pores were "
-                "left out, because the melt pool had no place for them, or they are smaller "
-                "than half a point. If it is the pool, the source may need a column_share, "
-                "or temperatures that follow each other faster.",
+                f"{num_lost} of {num_lost + self.num_placed} keyhole pores were left out, "
+                "because the melt pool had no place for them, the temperatures ended before "
+                "it froze, or they are smaller than half a point. If it is the pool, the "
+                "source may need a column_share, or temperatures that follow each other "
+                "faster.",
                 stacklevel=4,
             )
 
@@ -383,7 +390,8 @@ def get_material_state(material, solid, melted, is_pore):
     ----------
     material : Material
         As it was before the run. If it has the field already, metal that had melted and
-        pores stay what they were, unless they changed now.
+        pores stay what they were, unless they changed now. Metal with a ``capture_time``
+        has melted too, in a run that did not record the field.
     solid : array
         The field ``solid`` after the run.
     melted : array of bool
@@ -396,6 +404,8 @@ def get_material_state(material, solid, melted, is_pore):
     old = read_material_state(material)
     if old is not None:
         had_melted, was_pore = old == MaterialState.MELTED, old == MaterialState.KEYHOLE_PORE
+    if "capture_time" in material.get_fields():
+        had_melted = had_melted | np.isfinite(material.extract("capture_time"))
     state = np.full(len(is_metal), int(MaterialState.BASE))
     state[is_metal & (melted | had_melted)] = MaterialState.MELTED
     # Powder is covered if there is melted metal anywhere above it
@@ -408,12 +418,23 @@ def get_material_state(material, solid, melted, is_pore):
     return state
 
 
+def has_material_state(material):
+    """Whether a Material has a field ``material_state`` that Hot Swap can have written."""
+    if "material_state" not in material.fields.columns:
+        return False
+    return _are_states(material.extract("material_state"))
+
+
+def _are_states(values):
+    return bool(np.all(np.isin(values, [int(state) for state in MaterialState])))
+
+
 def read_material_state(material):
     """The field ``material_state`` of a Material, or None if it has none."""
     if "material_state" not in material.get_fields():
         return None
     old = np.asarray(material.extract("material_state"))
-    if not np.all(np.isin(old, [int(state) for state in MaterialState])):
+    if not _are_states(old):
         raise ValueError(
             'The field "material_state" has values that are none of those of '
             f"hot_swap.MaterialState, which go from 0 to {max(MaterialState):d}."

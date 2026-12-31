@@ -28,6 +28,7 @@ from .powder_and_pores import (
     Bubbles,
     KeyholePores,
     get_material_state,
+    has_material_state,
     read_material_state,
 )
 
@@ -244,7 +245,7 @@ class HotSwap(Model):
     record_material_state : bool, default False
         Whether to also say what each point is made of, in the field ``material_state``:
         the powder layer, unmelted powder, a keyhole pore, the base or melted metal. See the
-        notes. Always on with ``keyhole_pores``.
+        notes. Always on with ``keyhole_pores``, and for a Material that has the field.
     keyhole_pores : KeyholePores, optional
         Leaves pores in the melt pools of deep keyholes. Needs ``melt_powder=True``, because
         a pore that melts again is filled as powder is.
@@ -284,14 +285,16 @@ class HotSwap(Model):
 
     **What each point is made of.** With ``record_material_state`` the returned Material has
     the field ``material_state``, with the numbers of ``MaterialState``. Metal is ``MELTED``
-    if it melted in this run or one before, and else ``BASE``. Powder is
+    if it melted in this run or has a ``capture_time`` from one before, and else ``BASE``.
+    Powder is
     ``UNMELTED_POWDER`` if there is melted metal anywhere above it, and else still
     ``POWDER_LAYER``. The first is the lack of fusion between tracks and layers. It is also
     the powder below an edge of a track that hangs over it, so leave out the sides of the
     scanned area when you measure porosity. Its share of the volume is an upper bound for
     that of the gas: powder fills about half of its room, and is not pressed together here.
-    A later run on the same Material goes on from the field. Where it does not fit the field
-    ``solid``, as after a new layer was added, ``solid`` counts.
+    A later run on the same Material goes on from the field and brings it up to date, also
+    if it does not ask for it. Where the field does not fit the field ``solid``, as after a
+    new layer was added, ``solid`` counts.
 
     **Keyhole pores** are ``KEYHOLE_PORE`` and have a ``solid`` of 0. Grains grow around
     them. If a later track melts a point of a pore, it is filled with metal again. A pore
@@ -770,7 +773,8 @@ class HotSwap(Model):
         if solid is not None:
             fields["solid"] = solid
         melted = to_host(history.melted[inside])
-        if self.record_material_state:
+        # An old field would be wrong where something changed
+        if self.record_material_state or has_material_state(material):
             fields["material_state"] = get_material_state(
                 material,
                 self._get_solid_field(material) if solid is None else solid,

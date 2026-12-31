@@ -339,7 +339,7 @@ class GrainBox:
             for warning in caught:
                 kind = str(warning.message).split(" ", 1)[-1][:40]
                 messages.setdefault(kind, []).append(str(warning.message))
-            local = np.asarray(piece.extract(model.grain_label)).reshape(melted.shape)
+            local = piece.fields[model.grain_label].to_numpy().reshape(melted.shape)
             table = piece.extract_regional_field(model.grain_label)
             new = table[model.orientation_label].to_numpy()[len(used) :]
             numbers = np.append(used, len(rotations) + np.arange(len(new)))

@@ -107,8 +107,7 @@ class UniformTemperature:
     Notes
     -----
     With ``PottsCoarsening`` the time to simulate a hold grows with its length: an hour
-    takes 60 times as long as a minute. Cold metal is faster, but not by as much as its
-    grains grow slower.
+    takes 60 times as long as a minute. Cold metal is faster, as its grains grow slower.
 
     Examples
     --------

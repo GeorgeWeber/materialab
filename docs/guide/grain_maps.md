@@ -28,7 +28,7 @@ from materialite.core_sample import (
     scan_layers,
     simulate_heat,
 )
-from materialite.models import SolidificationModel
+from materialite.models import Beam, SolidificationModel
 
 part = Material(
     dimensions=[34, 16, 13],
@@ -40,17 +40,9 @@ gap = Box([1.1e-3, None, None], [1.4e-3, None, None])
 part = part.insert_feature(gap, {"solid": 0})
 path = scan_layers(part, power=285.0, speed=1.0, hatch_spacing=100e-6)
 
-in718 = load_sheet("IN718")
-near_melting = 1350.0  # K
-thermal_map = ThermalMap(
-    path,
-    liquidus_temperature=in718["liquidus_temperature"],
-    conductivity=in718.at("thermal_conductivity", near_melting),
-    heat_capacity=in718["density"] * in718.at("specific_heat", near_melting),
-    absorptivity=0.6,  # assumed, as are the size and the depth of the beam
-    beam_radius=80e-6,
-    beam_depth=100e-6,
-)
+metal = load_sheet("IN718").metal(at=1350)
+beam = Beam(absorptivity=0.6, radius=80e-6, depth=100e-6)  # assumed
+thermal_map = ThermalMap(path, metal=metal, beam=beam)
 part = part.run(thermal_map)
 ```
 

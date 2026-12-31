@@ -1,11 +1,11 @@
-# Deep End: when the laser digs a keyhole
+# Keyholes: when the laser boils a hole into the metal
 
 A strong, narrow or slow laser boils a hole into the metal, the keyhole, and its heat
-arrives far below the surface. Deep End is an option that sends part of the heat down a
+arrives far below the surface. An option of the heat sources sends part of the heat down a
 column under the laser, so that the melt pool gets deep as well.
 
-It is the setting `column_share` of `FiniteDifferenceTemperature` (Hot Swap), of
-`ThermalMap` (Core Sample) and of the convolution models. It is off unless you set it. This
+It is the `column_share` of a `Beam`, for `FiniteDifferenceTemperature` (Hot Swap) and
+`ThermalMap` (Core Sample), and a setting of the convolution models. It is off unless you set it. This
 page runs one track with and without it, next to a measurement. It needs no GPU and takes well
 under a minute.
 
@@ -28,15 +28,24 @@ import matplotlib.pyplot as plt
 
 from materialite import Material, load_sheet
 from materialite.hot_swap import FiniteDifferenceTemperature
-from materialite.models import LaserPath, SolidificationConditions
+from materialite.models import Beam, LaserPath, Metal, SolidificationConditions
 from materialite.models.keyhole import get_keyhole_number
 
 power, speed, beam_radius = 285.0, 0.96, 33.5e-6
-liquidus = load_sheet("IN718")["liquidus_temperature"]
-conductivity, heat_capacity = 25.0, 8190.0 * 635.0  # W/(m K) and J/(m^3 K)
+metal = Metal(
+    conductivity=25.0,  # W/(m K)
+    volumetric_specific_heat=8190.0 * 635.0,  # J/(m^3 K)
+    liquidus_temperature=load_sheet("IN718")["liquidus_temperature"],
+    heat_of_fusion=0,  # without latent heat
+)
 
 number = get_keyhole_number(
-    0.4 * power, speed, beam_radius, conductivity, heat_capacity, liquidus - 300.0
+    0.4 * power,
+    speed,
+    beam_radius,
+    metal.conductivity,
+    metal.volumetric_specific_heat,
+    metal.liquidus_temperature - 300.0,
 )
 print(f"keyhole number {number:.0f} if the metal absorbs 40 % of the power")
 ```
@@ -59,18 +68,11 @@ path = LaserPath.single_line_scan(
 
 
 def melt(absorptivity, column_share):
+    beam = Beam(absorptivity, radius=beam_radius, column_share=column_share)
     laser = FiniteDifferenceTemperature(
-        path,
-        time_step=5e-6,
-        beam_radius=beam_radius,
-        conductivity=conductivity,
-        volumetric_specific_heat=heat_capacity,
-        absorptivity=absorptivity,
-        column_share=column_share,
-        liquidus_temperature=liquidus,
-        cooling_time=1.5e-3,
+        path, time_step=5e-6, metal=metal, beam=beam, cooling_time=1.5e-3
     )
-    model = SolidificationConditions(laser, liquidus_temperature=liquidus)
+    model = SolidificationConditions(laser, metal.liquidus_temperature)
     melted = block.run(model).extract("melt_count") > 0
     return melted.reshape(block.dimensions)[15]  # a cut across the track
 

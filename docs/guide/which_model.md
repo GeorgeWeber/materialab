@@ -4,11 +4,71 @@ This page is about going from a laser to grains. If you have not run anything ye
 with [Getting started](getting_started.md), or with [Shop Floor](shop_floor.md), which runs
 most of these models from the browser without code.
 
+## Two ways in
+
+| You have | Start with | You get |
+|---|---|---|
+| A few laser tracks on a small block | [Hot Swap](#hot-swap) | The grains, and how each point froze |
+| A whole part and its scan path | [Core Sample](#core-sample) | How each place in the part froze, and from there estimates or maps of the grains |
+
+Both take the same two descriptions, one of the metal and one of the laser beam:
+
+```python
+import numpy as np
+
+from materialite import Material, load_sheet
+from materialite.hot_swap import (
+    Beam,
+    FiniteDifferenceTemperature,
+    HotSwap,
+    LaserPath,
+    RodgersSolidification,
+)
+
+in718 = load_sheet("IN718")
+metal = in718.metal(at=1350)  # one value for each property: here those at 1350 K
+beam = Beam(absorptivity=0.4, radius=40e-6)  # assumed: calibrate them for your machine
+```
+
+**A few tracks.** Make a block with grains, choose where the temperature comes from and how the
+grains solidify, and run it:
+
+```python
+block = Material(dimensions=[60, 40, 20], spacing=[5e-6, 5e-6, 5e-6])
+block = block.create_voronoi(400, "grain", rng=np.random.default_rng(1))
+block = block.assign_random_orientations("grain", rng=np.random.default_rng(2))
+path = LaserPath.single_line_scan(
+    start=[6e-5, 1e-4, 95e-6], end=[2.4e-4, 1e-4, 95e-6], velocity=1.0, power=150.0
+)
+
+heat = FiniteDifferenceTemperature(path, 5e-6, metal=metal, beam=beam, cooling_time=5e-4)
+grains = RodgersSolidification(in718.law("dendrite_growth_speed"))
+block = block.run(HotSwap(heat, solidification=grains))
+```
+
+You get a warning here that says where the growth law of the sheet ends. You can also
+[work one out](#growth-law-from-composition) from a composition.
+
+**A whole part.** Read or make its shape, fill its layers with laser lines, and map it:
+
+```python
+from materialite.core_sample import ThermalMap, scan_layers
+
+part = Material(dimensions=[20, 12, 4], spacing=[50e-6, 50e-6, 40e-6])
+path = scan_layers(part, power=250.0, speed=1.0, hatch_spacing=100e-6)
+part = part.run(ThermalMap(path, metal=metal, beam=Beam(absorptivity=0.4, radius=80e-6)))
+```
+
+[Getting started](getting_started.md) and [the Core Sample page](core_sample.md) go through
+these step by step.
+
+## What is behind them
+
 The models form a chain. Each step reads what the one before it left in the `Material`:
 
 ```mermaid
 flowchart LR
-    A[Alloy data<br>Heat Sheet, growth law] --> B[Temperature<br>a laser source]
+    A[Alloy data<br>property sheet, growth law] --> B[Temperature<br>a laser source]
     B --> C[How each point froze<br>SolidificationConditions]
     C --> D[Grains<br>SolidificationModel]
     D --> E[Numbers<br>materialite.structure]
@@ -30,19 +90,20 @@ from a few small boxes in which they are simulated.
 | The grains after a layer of powder melts onto the metal | `HotSwap` with a solidification part and `melt_powder=True`. Points with a `solid` of 0 are powder |
 | How much the answer depends on the model | `HotSwap`, with one part exchanged at a time |
 | Whether grains grow further in the hot solid | `HotSwap` with `PottsCoarsening` |
-| How deep the melt pool is when the laser makes a keyhole | [Deep End](deep_end.md), an option of `FiniteDifferenceTemperature`, `ThermalMap` and the convolution models |
+| How deep the melt pool is when the laser makes a keyhole | [The keyhole option](deep_end.md) of `FiniteDifferenceTemperature`, `ThermalMap` and the convolution models |
 | Which places in a part freeze differently | Core Sample: `ThermalMap` |
 | Where a part may have columnar or equiaxed grains, and how fine the dendrites are | Core Sample's grain estimates: `GrainEstimates` |
 | Width, shape and texture of the grains all over a part | Core Sample's [grain boxes and maps](grain_maps.md): `simulate_heat`, `measure_grains` and `GrainMaps` |
 | What a flat-top, ring-shaped or measured beam changes | [`BeamShape`](#beam-shapes) with `FiniteDifferenceTemperature` or `ThermalMap` |
 | Where the front may not be dendritic | `FrontMorphology` |
-| How a grain structure coarsens in the solid, without a laser | `GrainCoarseningModel` |
+| How grains coarsen in a furnace, over a time and a temperature | `HotSwap` with `UniformTemperature` and `PottsCoarsening` |
+| How a grain structure coarsens in general | [`GrainCoarseningModel`](#graincoarseningmodel) |
 | How fast dendrites grow in my alloy | `growth_law` in `materialite.alloy` |
-| Where a material property came from | Heat Sheet: `load_sheet` |
+| Where a material property came from | The [property sheet](#property-sheets): `load_sheet` |
 | Grain size, shape and texture as numbers | `materialite.structure` |
 | Stress and strain in the grains I have | `SmallStrainFFT`, see its [demos](../_sources/demos) |
 
-## The named pieces
+## The pieces
 
 `help(...)` on the names in this section gives their settings and, for the models, the details
 of where they apply. Most have a short example too.
@@ -51,19 +112,20 @@ What you get depends on the values you give the models. Several of them, such as
 absorptivity, the growth law and the coarsening constants, have to be calibrated for your
 alloy and your machine. Check the results against your own measurements.
 
-### Heat Sheet
+### Property sheets
 
 `from materialite import load_sheet`
 
 A table of properties for one alloy in which every value says how it was obtained:
 measured, from a handbook, calculated or assumed. Most name a source, and some a valid
 range. `print(sheet.report())` lists what your run used. Alloy 718 comes with the package,
-and you can load a sheet of your own.
+and you can load a sheet of your own. `sheet.metal(at=1350)` gives what the heat sources need as
+one `Metal`.
 
 *What to know.* The three constants for grain coarsening of 718 are marked as assumed.
 Calibrate them if coarsening matters for you.
 
-### Growth law from composition, also called Tipster
+### Growth law from composition
 
 `from materialite.alloy import ALLOYS, growth_law`
 
@@ -124,7 +186,8 @@ One simulation with exchangeable parts:
 
 Exchange one part and keep the rest to see what that part does to the answer. It runs on
 a CPU, or on a GPU with `device="gpu"`. `AutomatonSolidification` does its work on the CPU,
-unless its `SolidificationModel` has `device="gpu"` too.
+unless its `SolidificationModel` has `device="gpu"` too. With `record_conditions=True` you also get
+how each point froze, in the fields of `SolidificationConditions`.
 
 *What to know.* No grains grow in from outside of the block, so keep the melt away from its
 sides. Powder turns into metal only with `melt_powder=True`. The Rodgers rule
@@ -141,7 +204,7 @@ Use it to find the places in a part that differ, such as a thin wall and a solid
 [This example](core_sample.md) compares the two.
 
 *What to know.* `ThermalMap` makes no grains, and it has no latent heat and no melt flow. For
-a keyhole, turn on [Deep End](#deep-end). It works best for comparing places within a part.
+a keyhole, turn on [the option for it](#keyholes). It works best for comparing places within a part.
 Blocks and walls are the easiest case. For metal that hangs over loose powder, use a finer
 spacing.
 `help(ThermalMap)` says how it was checked against a finer simulation.
@@ -176,7 +239,7 @@ finds the one that fits a grain width that you measured. The maps are for condit
 those in the boxes, and the field `is_like_boxes` marks where that is so. Growing the grains
 in several boxes takes minutes to an hour.
 
-### Deep End
+### Keyholes
 
 `column_share=...` in `FiniteDifferenceTemperature`, in `ThermalMap` and in the convolution
 models
@@ -202,6 +265,16 @@ models does not hold.
 `help(FrontMorphology)` gives them for Ni-5Nb. Read the shares for fast fronts as upper ends:
 latent heat, which most of the sources leave out, slows the front.
 
+### GrainCoarseningModel
+
+`from materialite.models import GrainCoarseningModel`
+
+Coarsening of the solid by the Potts method, without a laser and without a temperature. See its
+[demo](../_sources/demos/grain_coarsening.ipynb).
+
+*What to know.* It counts attempts to change a point, not seconds. `in_groups=True` is much faster
+on large grids, and `use_gpu=True` with it faster still.
+
 ### Grain and texture numbers
 
 `from materialite.structure import describe_grains, mean_intercepts, fiber_fraction`
@@ -220,29 +293,50 @@ which finds the conditions on the CPU even when the source runs on a GPU.
 | Source | Good for | Leaves out |
 |---|---|---|
 | `RosenthalTemperature` | Quick first look at one track | Beam size, latent heat, cooling after a scan, heat from earlier tracks |
-| `FiniteDifferenceTemperature` | Several tracks, a beam with a size and a [shape](#beam-shapes), latent heat, a keyhole with [Deep End](deep_end.md) | Properties that change with temperature, heat lost from the surface |
+| `FiniteDifferenceTemperature` | Several tracks, a beam with a size and a [shape](#beam-shapes), latent heat, a [keyhole](deep_end.md) | Properties that change with temperature, heat lost from the surface |
 | `ConvolutionTemperature` | The same physics as the convolution models | Heat that leaves through the bottom of its window, which reflects it |
 | `DirectionalTemperature` | Testing a growth rule against theory: a fixed gradient at a fixed speed | The laser |
+| `UniformTemperature` | A heat treatment: the same temperature everywhere, that changes over time | Differences within the block |
 | `FieldTemperature` | A temperature history from another program | |
 
-Give `ConvolutionTemperature` a deeper window (`z_range`) for long runs. Its run ends with the
-laser path, so the path needs a wait at its end with the laser off, in which the metal can
+The first two take `metal=` and `beam=`, and so does `ConvolutionTemperature.from_path`. `Metal`
+and `Beam` are described once and work for all of them, with the same units:
+
+```python
+from materialite.hot_swap import ConvolutionTemperature, Metal
+
+my_alloy = Metal(
+    conductivity=26.0,  # W/(m K)
+    volumetric_specific_heat=8000.0 * 650.0,  # density times specific heat, in J/(m^3 K)
+    liquidus_temperature=1650.0,  # K
+    solidus_temperature=1580.0,
+    heat_of_fusion=0,  # J/m^3. 0 leaves latent heat out
+)
+heat = ConvolutionTemperature.from_path(path, 5e-6, my_alloy, beam, cooling_time=5e-4)
+```
+
+Each source uses what it has a use for. `RosenthalTemperature` leaves out the latent heat and the
+radius of the beam. The other two need a `heat_of_fusion`, and stop if the `Metal` has none.
+
+You can also make a `ConvolutionTemperature` from a convolution model and its `LaserBeam`. Then
+give the model a deeper window (`z_range`) for long runs. The run ends with the path of the
+`LaserBeam`, so that path needs a wait at its end with the laser off, in which the metal can
 freeze.
 
-`RosenthalTemperature` and `FieldTemperature` are in `materialite.models`, the others in
-`materialite.hot_swap`.
+All of them can be imported from `materialite.hot_swap`.
 
 ### Beam shapes
 
 The laser is a round Gaussian by default. `FiniteDifferenceTemperature` and Core Sample's
-`ThermalMap` also take a `beam_shape` in place of the `beam_radius`:
+`ThermalMap` also take a beam with a `shape` in place of a `radius`:
 
 ```python
-from materialite.models import BeamShape
+from materialite.hot_swap import BeamShape
 
 flat = BeamShape.flat_top(50e-6)
 ring = BeamShape.ring(inner_radius=30e-6, outer_radius=50e-6)
 ellipse = BeamShape.elliptical(radius_x=60e-6, radius_y=30e-6, angle=45)
+beam = Beam(absorptivity=0.4, shape=ring)
 ```
 
 `BeamShape.from_file("beam.csv", pixel_size=2e-6)` takes a measured beam, from a table or a
@@ -252,19 +346,17 @@ camera shows without the beam with `background`.
 `RosenthalTemperature` has a laser without a size, so it cannot have a shape. The beams of
 the convolution models are Gaussian.
 
-## Models that do it all in one
+## All-in-one laser models
 
-These were in the package before the pieces above, and they still work. The best
-way in is their demos.
+These do heat and grains in one, or the heat alone. The best way in is their demos.
 
 | Model | What it does | How it differs |
 |---|---|---|
 | `RosenthalSolidificationModel` | Laser, solidification and coarsening in one call, on a CPU. See its [demo](../_sources/demos/rosenthal_solidification_demo.ipynb) | Needs only grain numbers, not orientations, so it shows grain shapes and not how texture forms. Set its coarsening constants for your alloy. It shortens depths by its `z_scale_factor` (0.6), so its melt pool differs from that of `RosenthalTemperature` |
 | `ConvolutionModel`, `ConvolutionGPUModel` | The temperature alone, with latent heat if you give `enthalpy_props`. See the [demo](../_sources/demos/convolution.ipynb) | Hot Swap can use them as a source |
 | `ConvolutionMicrostructureGPUModel` | Laser and grains in one call. See its [demo](../_sources/demos/convolution_microstructure.ipynb) | Needs an NVIDIA GPU and CuPy |
-| `GrainCoarseningModel` | Coarsening of the solid, no laser. See its [demo](../_sources/demos/grain_coarsening.ipynb) | Counts attempts to change a point, not seconds. `in_groups=True` is much faster on large grids, and `use_gpu=True` with it faster still |
 
-`RosenthalSolidificationModel` and `GrainCoarseningModel` are in `materialite.models`. Each
+`RosenthalSolidificationModel` is in `materialite.models`. Each
 convolution model has a file of its own, with the `LaserBeam` that belongs to it:
 
 ```python
@@ -277,5 +369,5 @@ The other two are in `materialite.models.convolution_gpu_model` and
 ## What is not included
 
 - No melt flow and no vapor. Where the laser makes a keyhole, turn on
-  [Deep End](deep_end.md).
+  [the option for it](deep_end.md).
 - The grains do not change the temperature.

@@ -9,6 +9,9 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+import copy
+import pickle
+import re
 import warnings
 
 import numpy as np
@@ -281,6 +284,46 @@ def test_each_warning_of_the_model_shows_once_with_its_largest_numbers():
     assert len(messages) == 1 and len(set(sizes)) > 3
     assert messages[0].startswith(f"{max(sizes)} points")
     assert f"{len(sizes)} times" in messages[0]
+
+
+def test_the_warning_of_a_coarse_grid_shows_the_smallest_distance(monkeypatch):
+    material = grains([16, 8, 16], 20)
+    x, z = material.extract("x_id"), material.extract("z_id")
+    # The second melt cools ten times as fast from the same temperatures
+    hot = [
+        np.where((x >= low) & (x < low + 6), 1700.0 + 5 * z, 1400.0) for low in (0, 9)
+    ]
+    source = recorded([0, 1e-3, 2e-3, 2.1e-3], hot[0], 1400.0, hot[1], 1400.0)
+    alone = []
+    warn = warnings.warn
+
+    def watch(message, *more, **settings):
+        alone.append(str(message))
+        warn(message, *more, **settings)
+
+    monkeypatch.setattr(warnings, "warn", watch)
+    with pytest.warns(UserWarning, match="A grain tilted") as caught:
+        HotSwap(source, LIQUIDUS, automaton())(material)
+    distances = [
+        float(re.search(r"one by (\S+) m", text)[1]) for text in alone if "tilted" in text
+    ]
+    assert len(set(distances)) == 2
+    (shown,) = [str(w.message) for w in caught if "tilted" in str(w.message)]
+    assert f"one by {min(distances):.3g} m" in shown
+    assert "2 times. This is the one with the smallest numbers" in shown
+
+
+@pytest.mark.parametrize(
+    "duplicate", [copy.deepcopy, lambda model: pickle.loads(pickle.dumps(model))]
+)
+def test_a_simulation_can_be_copied_after_a_run(duplicate):
+    material = grains([8, 8, 8], 10)
+    hot = np.where(material.extract("x_id") < 4, 1700.0, 1400.0)
+    model = SolidificationModel(tip_speed)
+    simulate = HotSwap(recorded([0, 1e-3], hot, 1400.0), LIQUIDUS, model)
+    new = simulate(material)
+    again = duplicate(simulate)(material)
+    np.testing.assert_array_equal(new.extract("grain"), again.extract("grain"))
 
 
 class Failing:

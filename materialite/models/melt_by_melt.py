@@ -37,9 +37,9 @@ def grow_melt(
     model : SolidificationModel
         Its labels and its ``seed`` are not used, and it is not changed.
     grains : ndarray of int, shape (nx, ny, nz)
-        Which row of ``rotations`` each solid point has. Below 0 where there is nothing to
-        grow from, such as powder and metal that is still liquid. That of a melted point is
-        not used.
+        Which row of ``rotations`` each solid point has. Below 0 where there is nothing
+        to grow from, such as powder and metal that is still liquid. That of a melted
+        point is not used.
     rotations : ndarray, shape (n, 3, 3)
         The rotation matrices of all grains, also of those outside of the block.
     liquidus_time, cooling_rate : ndarray, shape (nx, ny, nz)
@@ -65,8 +65,11 @@ def grow_melt(
     melted = np.isfinite(liquidus_time)
     is_metal = grains >= 0
     # A table of the grains in the block is faster than an orientation for each point
-    used, local = np.unique(np.where(is_metal & ~melted, grains, 0), return_inverse=True)
-    material = Material(dimensions=list(melted.shape), spacing=[spacing] * 3, origin=origin)
+    around = np.where(is_metal & ~melted, grains, 0)
+    used, local = np.unique(around, return_inverse=True)
+    material = Material(
+        dimensions=list(melted.shape), spacing=[spacing] * 3, origin=origin
+    )
     material = material.create_fields(
         {
             "grain": local.ravel(),
@@ -100,8 +103,8 @@ class GatheredWarnings:
     """
     The warnings of many runs of a model, to show each kind of them once.
 
-    The runs often say the same with other numbers. Run the model in a ``with`` block, as
-    often as needed, and call ``show`` at the end.
+    The runs often say the same with other numbers. Run the model in a ``with`` block,
+    as often as needed, and call ``show`` at the end.
     """
 
     def __init__(self):
@@ -117,17 +120,25 @@ class GatheredWarnings:
         for warning in self._caught:
             kind = warning.category, _NUMBER.sub("", str(warning.message))
             self._kinds.setdefault(kind, []).append(warning)
+        # They hold a module, which would keep the model from being copied or pickled
+        del self._catcher, self._caught
 
     def show(self):
-        """Give the warnings that have the largest numbers, and forget them all."""
+        """
+        Give the worst warning of each kind, and forget them all.
+
+        That is the one with the largest numbers, or with the smallest ones if the
+        warning says that something is less than it should be.
+        """
         gathered, self._kinds = self._kinds, {}
         for alike in gathered.values():
-            worst = max(alike, key=_get_numbers)
+            is_low = "less than" in str(alike[0].message)
+            worst = (min if is_low else max)(alike, key=_get_numbers)
             message = str(worst.message)
             if len(alike) > 1:
                 message += (
                     f" (The model said this {len(alike)} times. This is the one with "
-                    "the largest numbers.)"
+                    f"the {'smallest' if is_low else 'largest'} numbers.)"
                 )
             # An empty registry, so that a second simulation says it again
             warnings.warn_explicit(

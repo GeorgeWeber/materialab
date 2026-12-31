@@ -138,9 +138,10 @@ def test_less_than_one_group_or_a_few_make_the_right_number_of_tries(sweeps):
     assert_allclose(changed, sweeps, rtol=0.1)
 
 
-def test_mobility_outside_0_to_1_and_grains_below_0_act_as_in_the_model():
+def test_values_out_of_range_act_as_in_the_model():
     start = one_grain_per_point(14, 15, 16)
     plain = coarsen_in_groups(start, 6.3, seed=1)
+    assert_array_equal(coarsen_in_groups(start, 6.3, seed=1, kbTs=-1), plain)
     assert_array_equal(coarsen_in_groups(start - 9, 6.3, seed=1), plain - 9)
     high = coarsen_in_groups(start, 6.3, seed=1, mobility=np.full(start.shape, 1.5))
     assert_array_equal(high, plain)
@@ -182,7 +183,7 @@ def test_seed_and_input():
         ({"grains": np.arange(27).reshape(3, 3, 3) * 2**28}, "numbers of the grains"),
         ({"sweeps": -1}, "sweeps"),
         ({"sweeps": np.inf}, "sweeps"),
-        ({"kbTs": -1}, "kbTs"),
+        ({"kbTs": np.nan}, "kbTs"),
         ({"mobility": np.full((3, 3, 3), np.nan)}, "mobility must not be NaN"),
         ({"mobility": np.ones(27)}, "mobility has the shape"),
         ({"solid": np.ones((3, 3, 1))}, "solid has the shape"),
@@ -249,6 +250,20 @@ def test_model_in_groups_hands_all_fields_on(use_gpu):
     assert last.state["successful_flip_attempts"] is None
     assert again.state["successful_flip_attempts"] == again.successful_flip_attempts
 
+
+def test_model_in_groups_takes_one_mobility_for_all_points():
+    material = Material([10, 11, 12]).create_fields({"grain": np.arange(1320)})
+    runs = [
+        GrainCoarseningModel(
+            num_flip_attempts=5000,
+            seed=0,
+            in_groups=True,
+            temperature_mobility_relationship=relationship,
+        )(material)
+        for relationship in (lambda t: 0.5, lambda t: np.full(len(t), 0.5))
+    ]
+    assert_array_equal(*[run.extract("grain") for run in runs])
+    assert_array_equal(runs[0].extract("mobility"), 0.5)
 
 
 def test_model_in_groups_grows_grains_like_one_by_one():

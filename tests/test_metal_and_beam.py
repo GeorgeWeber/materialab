@@ -309,14 +309,17 @@ def find_edge(values):
     return inside + (values[inside] - METAL.liquidus_temperature) / drop
 
 
-@pytest.mark.parametrize("fusion, share", [(0.0, 0.0), (1.7e9, 0.0), (0.0, 0.6)])
-def test_convolution_from_a_path_melts_as_the_finite_differences(fusion, share):
+@pytest.mark.parametrize(
+    "fusion, share, depth",
+    [(0.0, 0.0, None), (1.7e9, 0.0, None), (0.0, 0.6, None), (0.0, 0.0, 6e-5)],
+)
+def test_convolution_from_a_path_melts_as_the_finite_differences(fusion, share, depth):
     metal = replace(METAL, heat_of_fusion=fusion)
     # Slow enough for a keyhole where there is a column
     material = Material(dimensions=[50, 21, 40], spacing=[5e-6] * 3)
     top = 39 * 5e-6
     path = LaserPath.single_line_scan([4e-5, 5e-5, top], [2.1e-4, 5e-5, top], 1.0, 150.0)
-    beam = Beam(0.4, 30e-6, column_share=share)
+    beam = Beam(0.4, 30e-6, depth, column_share=share)
     convolution = ConvolutionTemperature.from_path(
         path, 4e-6, metal, beam, cooling_time=1e-4
     )
@@ -324,6 +327,7 @@ def test_convolution_from_a_path_melts_as_the_finite_differences(fusion, share):
         path,
         4e-6,
         30e-6,
+        depth,
         conductivity=metal.conductivity,
         volumetric_specific_heat=metal.volumetric_specific_heat,
         absorptivity=0.4,
@@ -354,12 +358,51 @@ def test_convolution_from_a_path_keeps_its_clock_and_its_layers():
     times, there = np.array(times), np.array(there)
     assert times[0] == 0.5 and times[-1] == pytest.approx(path.end_times[-1] + 2e-4)
     assert np.all(np.diff(times) > 0) and np.diff(times).max() <= 1.001e-5
+    # At 1 m/s, steps of half a point
+    is_on = (times > 0.5) & (times < path.end_times[0] + 1e-12)
+    np.testing.assert_allclose(np.diff(times[: is_on.sum() + 1]), 2.5e-6, rtol=1e-6)
     for time in (*path.start_times, *path.end_times):
         assert np.abs(times - time).min() < 1e-12
     # As in the other sources, the points at the height of the laser are there
     np.testing.assert_array_equal(
         there, np.where(times > path.start_times[1] + 1e-12, 20, 16)
     )
+
+
+@pytest.mark.parametrize("radius, depth", [(1e-5, 2e-5), (2e-5, 1e-5)])
+def test_convolution_from_a_path_takes_short_steps_for_a_small_beam(radius, depth):
+    """Slow enough that the way of the laser does not limit the steps."""
+    path = LaserPath.single_line_scan(
+        [1e-4, 5e-5, 95e-6], [1.05e-4, 5e-5, 95e-6], 0.05, 5.0
+    )
+    beam = Beam(0.4, radius, depth)
+    source = ConvolutionTemperature.from_path(path, 1e-4, METAL, beam)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        times = [time for time, _ in source.get_temperatures(Material(**SLAB))]
+    # Heat spreads by a third of the smaller size in a step
+    spread = np.sqrt(2 * METAL.diffusivity * np.diff(times))
+    assert 0.9 * 1e-5 / 3 < spread.min() and spread.max() < 1e-5 / 3
+
+
+@pytest.mark.parametrize("points_above", [5, 30])
+def test_convolution_from_a_path_above_the_material_heats_its_top(points_above):
+    material = Material(**SLAB)
+    hottest = [
+        get_hottest(
+            ConvolutionTemperature.from_path(make_slab_path([z]), 1e-5, METAL, SMALL),
+            material,
+        )
+        for z in (95e-6, 95e-6 + points_above * 5e-6)
+    ]
+    np.testing.assert_array_equal(*hottest)
+
+
+@pytest.mark.parametrize("heights", [[-1e-5], [-1e-5, 95e-6]])
+def test_convolution_from_a_path_below_the_material_is_an_error(heights):
+    source = ConvolutionTemperature.from_path(make_slab_path(heights), 1e-5, METAL, SMALL)
+    with pytest.raises(ValueError, match="below the Material"):
+        next(source.get_temperatures(Material(**SLAB)))
 
 
 def test_convolution_from_a_path_runs_in_hot_swap_and_can_be_used_again():
@@ -407,6 +450,8 @@ def test_convolution_from_a_path_on_a_gpu_is_that_of_the_cpu(monkeypatch):
         ({"beam": Beam(0.4, shape=SHAPE)}, "cannot use the shape"),
         ({"time_step": 0.0}, "time_step"),
         ({"margin": -1.0}, "margin"),
+        ({"z_range": 0}, "z_range"),
+        ({"z_range": -3}, "z_range"),
         ({"device": "tpu"}, "device"),
         ({"laser_path": make_slab_path([95e-6, 75e-6])}, "must not move down"),
     ],

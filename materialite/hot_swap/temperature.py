@@ -141,6 +141,8 @@ class ConvolutionTemperature:
         laser_path : LaserPath
             Position and power of the laser. The points up to its height are there, as in
             the other sources, and the surface is half a point above the highest of them.
+            A laser above the Material heats its top. The metal is made wide enough for all
+            of the path, so one that goes on far beside the Material is slow.
         time_step : float
             Longest time between two temperatures, in s. With the laser on it is shorter
             where the laser would move by more than half a point, or the heat would spread
@@ -213,6 +215,8 @@ class ConvolutionTemperature:
         }.items():
             if not 0 <= value < np.inf:
                 raise ValueError(f"{name} must be a number of zero or above.")
+        if z_range is not None and not z_range >= 1:
+            raise ValueError("z_range must be 1 or more.")
         if not 0 < time_step < np.inf:
             raise ValueError("time_step must be a number above zero.")
         if device not in ("cpu", "gpu"):
@@ -270,16 +274,23 @@ class ConvolutionTemperature:
         if self._path is None:
             return model, self.laser._with_time_steps(material), 0.0
         path, time_step, cooling_time, margin, z_range = self._path
-        radius = self._make_laser.keywords["beam_x_radius"]
+        beam = self._make_laser.keywords
+        finest = min(beam["beam_x_radius"], beam["beam_z_radius"])
         spacing = float(material.spacing[0])
         model.z_range = int(material.dimensions[2] if z_range is None else z_range)
         model.adjust_xy_radii_multiple = 0
         model.adjust_xy_extra_voxels = int(np.ceil(margin / spacing))
         # Longer ones make the metal under the beam read too hot
-        longest = min(time_step, radius**2 / (18.1 * model.thermal_diffusivity))
+        longest = min(time_step, finest**2 / (18.1 * model.thermal_diffusivity))
         # The model counts the points below the surface, which is between two points
         height = (path.start_positions[:, 2] - material.origin[2]) / spacing
-        height = np.floor(height + 1e-6) + 0.5 + 1e-6
+        height = np.floor(height + 1e-6)
+        if height.min() < 0:
+            raise ValueError(
+                "A scan of the laser is below the Material. Leave it out of the path, or "
+                "take a deeper Material."
+            )
+        height = np.minimum(height, material.dimensions[2] - 1) + 0.5 + 1e-6
         height = material.origin[2] + height * spacing
         layers = np.unique(height, return_inverse=True)[1].reshape(-1)
 

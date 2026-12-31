@@ -19,7 +19,6 @@ the grains depend on the conditions of freezing, and fills in all points of a pa
 """
 
 import copy
-import itertools
 import multiprocessing
 import pickle
 import sys
@@ -105,9 +104,10 @@ def measure_grains(
 
     Notes
     -----
-    Each of the ``num_processes`` is a Python of its own, with its share of the threads.
-    Eight simulations took 484 s one after the other on a laptop with 24 cores, 150 s with
-    4 processes and 108 s with 8. Each process needs memory for a box of its own.
+    Each of the ``num_processes`` is a Python of its own, with its share of the threads,
+    at least one each. Eight simulations took 484 s one after the other on a laptop with 24
+    cores, 150 s with 4 processes and 108 s with 8. Each process needs memory for a box of
+    its own.
 
     With more than one, put everything in a script but the imports and functions below
     ``if __name__ == "__main__":``. Each new Python runs the script again, and what stands
@@ -115,8 +115,9 @@ def measure_grains(
     be one that they can find: one from ``materialite.alloy.growth_law`` or a function in a
     file. A ``lambda`` or a function from a notebook does not work.
 
-    After an error in one simulation no other one starts. Those that run are ended at once
-    from Python 3.14 on, and finish first with older versions.
+    An error in one simulation stops the others. From Python 3.14 on, those that run are
+    ended at once. With older versions they finish first, and so do one or two that were
+    already handed to a process.
     """
     if site_densities is None:
         site_densities = [model.site_density]
@@ -143,6 +144,8 @@ def measure_grains(
             for n, factor in enumerate((0.6, 1.7)):
                 rows.append(row)
                 runs.append((box, this, seed + n, factor * width))
+    if not runs:
+        raise ValueError("There must be at least one box and one site density.")
     if num_processes == 1:
         found = [_grow_and_measure(run) for run in runs]
     else:
@@ -190,13 +193,15 @@ def _run_side_by_side(runs, model, num_processes):
         try:
             running = [pool.submit(_catch_warnings, run) for run in runs]
             for each in as_completed(running):
-                each.result()
+                for warning in each.result()[1]:
+                    warnings.warn_explicit(*warning)
         except BaseException as error:
             # Without this, all that were asked for would still run
             if hasattr(pool, "terminate_workers"):
                 pool.terminate_workers()
             else:
-                pool.shutdown(wait=False, cancel_futures=True)
+                # Without waiting, the end of the ``with`` block would undo the canceling
+                pool.shutdown(wait=True, cancel_futures=True)
             if not isinstance(error, BrokenProcessPool):
                 raise
             raise RuntimeError(
@@ -206,10 +211,7 @@ def _run_side_by_side(runs, model, num_processes):
                 'if __name__ == "__main__":, and the growth law cannot be a function from '
                 "a notebook."
             ) from error
-    found, caught = zip(*[each.result() for each in running])
-    for warning in itertools.chain(*caught):
-        warnings.warn_explicit(*warning)
-    return found
+    return [each.result()[0] for each in running]
 
 
 def _catch_warnings(run):

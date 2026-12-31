@@ -465,10 +465,10 @@ class Recorder:
     def grow(self, model, seed, start_width):
         if self.folder is not None:
             (self.folder / f"{model.site_density:.0f}_{seed}").touch()
-            if seed != self.bad_seed:
-                time.sleep(0.5)
+            time.sleep(1.5 if seed == self.bad_seed else 0.3)
         if seed == self.bad_seed:
             raise ArithmeticError("a bad seed")
+        warnings.warn(f"seed {seed} is done")
         return seed, start_width
 
     def measure(self, grown, **labels):
@@ -481,7 +481,11 @@ class Recorder:
 def test_each_simulation_has_its_seed_and_width_and_share_of_the_threads(num_processes):
     model = SolidificationModel(growth_law, nucleation_undercooling=5.0)
     boxes, densities = [Recorder()] * 2, [2.65e14, 16 * 2.65e14]
-    table = measure_grains(boxes, model, densities, seed=5, num_processes=num_processes)
+    with pytest.warns(UserWarning, match="seed [56] is done") as caught:
+        table = measure_grains(
+            boxes, model, densities, seed=5, num_processes=num_processes
+        )
+    assert len(caught) == 8
     np.testing.assert_array_equal(table["seed"], [5, 6] * 4)
     widths = 14e-6 * np.array([0.6, 1.7, 0.3, 0.85] * 2)
     np.testing.assert_allclose(table["start_width"], widths)
@@ -489,13 +493,18 @@ def test_each_simulation_has_its_seed_and_width_and_share_of_the_threads(num_pro
     np.testing.assert_array_equal(table["num_threads"], share)
 
 
-def test_no_simulation_starts_after_an_error(tmp_path):
+def test_an_error_stops_the_other_simulations(tmp_path):
     model = SolidificationModel(growth_law, nucleation_undercooling=5.0)
-    boxes, densities = [Recorder(tmp_path, bad_seed=0)], np.arange(1, 21) * 1e14
-    with pytest.raises(ArithmeticError, match="a bad seed"):
-        measure_grains(boxes, model, densities, num_processes=2)
-    # Two run, and one or two more were already handed over
-    assert 1 <= len(list(tmp_path.iterdir())) < 10
+    boxes, densities = [Recorder(tmp_path, bad_seed=1)], np.arange(1, 21) * 1e14
+    # What was said by those that were done before is not lost
+    with pytest.warns(UserWarning, match="seed 0 is done"):
+        with pytest.raises(ArithmeticError, match="a bad seed"):
+            measure_grains(boxes, model, densities, num_processes=2)
+    # Of the 40, some were done before the error. None goes on behind the back of the user
+    num_started = len(list(tmp_path.iterdir()))
+    assert 2 <= num_started < 20
+    time.sleep(2)
+    assert len(list(tmp_path.iterdir())) == num_started
 
 
 def test_measure_grains_makes_the_table():
@@ -548,6 +557,9 @@ def test_measure_grains_makes_the_table():
     for wrong in (0, 2.0, True):
         with pytest.raises(ValueError, match="a whole number of 1 or more"):
             measure_grains([box], model, num_processes=wrong)
+    for boxes, densities in (([], [1e15]), ([box], [])):
+        with pytest.raises(ValueError, match="at least one box"):
+            measure_grains(boxes, model, densities, num_processes=2)
     model.tip_speed = lambda undercooling: growth_law(undercooling)
     with pytest.raises(ValueError, match="cannot be sent to other processes"):
         measure_grains([box], model, num_processes=2)

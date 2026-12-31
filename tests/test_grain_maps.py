@@ -14,6 +14,7 @@ import warnings
 import numpy as np
 import pandas as pd
 import pytest
+from test_grain_boxes import freeze_upwards, growth_law, make_box
 
 from materialite import Material
 from materialite.core_sample import (
@@ -24,7 +25,7 @@ from materialite.core_sample import (
     pick_spots,
 )
 from materialite.core_sample.boxes import CONDITIONS
-from materialite.core_sample.grain_maps import FORMS
+from materialite.core_sample.grain_maps import FORMS, QUANTITIES
 from materialite.models import SolidificationModel
 from materialite.tensor import Vector
 
@@ -32,6 +33,8 @@ SPACING = np.array([50e-6, 50e-6, 40e-6])
 DENSITIES = 1e14, 3e14, 1e15
 LOW = np.array([6.6, -1.5, 10.0, 500.0])
 HIGH = np.array([7.1, -1.0, 40.0, 1200.0])
+LINEAR = dict.fromkeys(QUANTITIES, "linear")
+DENSITY_ONLY = dict.fromkeys(QUANTITIES, "density")
 
 
 def get_truth(conditions, density, curved=False):
@@ -65,7 +68,7 @@ def make_table(
                 truth = np.array(get_truth(conditions, density, curved))
                 errors = shift + row_error * random.normal(size=3)
                 truth = np.append(truth[:2] * np.exp(errors[:2]), truth[2] + errors[2])
-                values = dict(zip(("width", "elongation", "texture"), truth))
+                values = dict(zip(QUANTITIES, truth))
                 rows.append(
                     {
                         "build": str(build),
@@ -175,8 +178,7 @@ def test_errors_are_larger_where_builds_differ(builds):
     factors, ratios = [], []
     for seed in range(6):
         table = make_table(builds, boxes=8, seed=seed, build_error=0.15)
-        forms = dict.fromkeys(("width", "elongation", "texture"), "linear")
-        maps = GrainMaps(table, 3e14, forms)
+        maps = GrainMaps(table, 3e14, LINEAR)
         new = make_table(20, boxes=2, seed=50 + seed, build_error=0.15)
         new = new[new["site_density"] == 3e14]
         values = new[list(CONDITIONS)].to_numpy()
@@ -201,12 +203,8 @@ def test_boxes_with_the_same_number_are_refused():
         GrainMaps(pd.concat([table, more]), 3e14)
     # The same boxes with another density are fine, and so are other numbers
     more["box"] += 6
-    forms = dict.fromkeys(("width", "elongation", "texture"), "linear")
-    maps = GrainMaps(pd.concat([table, more]), 3e14, forms)
+    maps = GrainMaps(pd.concat([table, more]), 3e14, LINEAR)
     assert len(np.unique(maps._boxes)) == 48
-
-
-DENSITY_ONLY = dict.fromkeys(("width", "elongation", "texture"), "density")
 
 
 @pytest.mark.parametrize("boxes", [4, 5, 6, 12, 20])
@@ -407,7 +405,7 @@ def test_next_spots_are_where_boxes_are_missing():
 def test_a_box_at_the_next_spot_helps_more_than_most():
     table = make_table(builds=3, boxes=3)
     part = make_part()
-    maps = GrainMaps(table, 3e14, forms=dict.fromkeys(("width", "elongation", "texture"), "linear"))  # fmt: skip
+    maps = GrainMaps(table, 3e14, LINEAR)
     conditions, positions = read_conditions(part), part.extract(["x", "y", "z"])
 
     def get_error(spot):
@@ -454,18 +452,12 @@ def test_tables_are_checked():
 
 
 def test_measure_grains_makes_the_table():
-    shape, spacing = (16, 16, 24), 2e-6
-    box = GrainBox(
-        np.zeros(3), spacing, np.full(3, spacing / 2), np.ones(shape, dtype=bool),
-        (24e-6, 48e-6), 16e-6,
-    )  # fmt: skip
-    points = np.arange(np.prod(shape)).reshape(shape)[:, :, 8:].ravel()
-    times = (np.unravel_index(points, shape)[2] - 8) * spacing / 0.1
-    empty = np.zeros(0, dtype=int)
-    box.passes.append((0, points, times, np.full(len(points), 1e6), empty))
+    box = make_box((16, 16, 24))
+    box.measured = 24e-6, 48e-6
+    freeze_upwards(box, 0, 8, 24)
     box.conditions = dict(zip(CONDITIONS, LOW))
     model = SolidificationModel(
-        lambda undercooling: 2e-6 * np.maximum(undercooling, 0) ** 2,
+        growth_law,
         site_density=1e15,
         nucleation_undercooling=5.0,
         nucleation_spread=1.0,

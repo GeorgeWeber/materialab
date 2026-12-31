@@ -12,6 +12,7 @@
 import numba as nb
 import numpy as np
 import pytest
+from gpu_check import needs_gpu
 from materialite.hot_swap import finite_difference
 from materialite.hot_swap import (
     FiniteDifferenceTemperature,
@@ -23,7 +24,7 @@ from materialite.models import LaserPath
 from process_theory import moving_gaussian_rise
 from scipy.optimize import brentq
 from scipy.special import erf, erfc
-from test_hot_swap import LIQUIDUS, SPACING, grains, needs_gpu, tip_speed
+from test_hot_swap import LIQUIDUS, SPACING, grains, tip_speed
 
 from materialite import Material
 

@@ -530,8 +530,8 @@ class _Body:
         number = int(np.sum(self._nodes[2] <= height + tolerance))
         if number <= self._inside[2].start:
             raise ValueError(
-                "A scan of the laser is below the Material. Leave it out of the path, or "
-                "take a deeper Material."
+                "A scan of the laser is below the Material. Take a deeper Material, or "
+                "leave the scan out of the path, and then the metal above misses its heat."
             )
         if number <= self.num_layers:
             return

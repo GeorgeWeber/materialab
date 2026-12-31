@@ -17,6 +17,10 @@ import numpy as np
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Vector
 
 
+class _StepTooLarge(Exception):
+    """A Newton matrix of the local solve was lost to overflow or rounding."""
+
+
 class ElasticViscoplastic:
     memory = [
         "_plastic_strains",
@@ -103,6 +107,14 @@ class ElasticViscoplastic:
         return self.stiffness.rotate(orientations)
 
     def calculate_stress_and_tangent(self, strains, guess_stresses, time_increment):
+        try:
+            return self._solve_local_problem(strains, guess_stresses, time_increment)
+        except _StepTooLarge:
+            # Report no convergence so that the solver halves the time step
+            self._logger.info("Singular matrix in material loop")
+            return None, None, False
+
+    def _solve_local_problem(self, strains, guess_stresses, time_increment):
         TOLERANCE = 2.0e-5
         MAX_ITERATIONS = 60
         orientations = self.state_variables["orientations"]
@@ -135,7 +147,7 @@ class ElasticViscoplastic:
                     slip_resistances[not_converged],
                     plastic_strains[not_converged],
                     slip_increments[not_converged],
-                    jacobians_inv[not_converged],
+                    jacobians[not_converged],
                 ) = self._run_iteration(
                     stiffnesses,
                     slip_resistances[not_converged],
@@ -150,14 +162,14 @@ class ElasticViscoplastic:
                 )
             else:
                 if iteration > 1:
-                    del stress_diff, plastic_strains, slip_increments, jacobians_inv
+                    del stress_diff, plastic_strains, slip_increments, jacobians
                 (
                     stresses,
                     stress_diff,
                     slip_resistances,
                     plastic_strains,
                     slip_increments,
-                    jacobians_inv,
+                    jacobians,
                 ) = self._run_iteration(
                     stiffnesses,
                     slip_resistances,
@@ -183,7 +195,21 @@ class ElasticViscoplastic:
                 self._logger.info("Too many iterations in material loop")
                 return None, None, converged
 
-        d_sigma_d_epsilon = jacobians_inv @ stiffnesses
+        # The state kept is exactly what the reported slip gives
+        slip_resistances = self.hardening_function(
+            self.hardening_properties,
+            old_accumulated_slip,
+            old_slip_resistances,
+            slip_increments / time_increment,
+            time_increment,
+        )
+        d_sigma_d_epsilon = Order4SymmetricTensor(
+            self._solve_jacobians(
+                jacobians,
+                np.broadcast_to(stiffnesses.components, jacobians.shape + (6, 6)),
+            ),
+            "p",
+        )
         self._logger.debug(f"material iterations: {iteration}")
 
         self.state_variables["_plastic_strains"] = plastic_strains
@@ -230,28 +256,47 @@ class ElasticViscoplastic:
         plastic_slip_rates = prefactor * resolved_shear_stresses
 
         # Plastic strain rate
-        plastic_strains = (
-            old_plastic_strains
-            + (plastic_slip_rates * schmid_tensors).sum("s") * time_increment
+        plastic_strains = old_plastic_strains + Order2SymmetricTensor(
+            plastic_slip_rates.components @ schmid_tensors.components * time_increment,
+            "p",
         )
 
         # Derivative for N-R Jacobian
-        jacobians_inv = (
+        derivatives = self.rate_exponent * prefactor
+        jacobians = (
             Order4SymmetricTensor.identity()
             + time_increment
             * stiffnesses
-            @ (self.rate_exponent * prefactor * schmid_outer_schmid).sum("s")
-        ).inv
+            @ Order4SymmetricTensor(
+                (
+                    derivatives.components
+                    @ schmid_outer_schmid.components.reshape(-1, 36)
+                ).reshape(-1, 6, 6),
+                "p",
+            )
+        )
 
         # Stress update
-        stresses = prev_stresses - jacobians_inv @ (
-            stresses - stiffnesses @ (strains - plastic_strains)
+        residuals = stresses - stiffnesses @ (strains - plastic_strains)
+        stresses = prev_stresses - Order2SymmetricTensor(
+            self._solve_jacobians(jacobians, residuals.components[:, :, None])[:, :, 0],
+            "p",
         )
+
+        # Harden with the slip rates expected at the new stress, not the old one
+        stress_changes = (stresses - prev_stresses) * schmid_tensors
+        expected_slip_rates = (
+            plastic_slip_rates.components
+            + derivatives.components * stress_changes.components
+        )
+        expected_slip_rates[
+            expected_slip_rates * plastic_slip_rates.components < 0.0
+        ] = 0.0
         slip_resistances = self.hardening_function(
             self.hardening_properties,
             old_accumulated_slip,
             old_slip_resistances,
-            plastic_slip_rates,
+            Scalar(expected_slip_rates, "ps"),
             time_increment,
         )
         stress_diff = (stresses - prev_stresses).norm
@@ -263,8 +308,19 @@ class ElasticViscoplastic:
             slip_resistances,
             plastic_strains,
             slip_increments,
-            jacobians_inv,
+            jacobians,
         )
+
+    def _solve_jacobians(self, jacobians, right_hand_sides):
+        try:
+            return np.linalg.solve(jacobians.components, right_hand_sides)
+        except np.linalg.LinAlgError as error:
+            # For a positive definite stiffness these matrices are invertible in
+            # exact arithmetic. They only come out singular when the entries are
+            # so large that the identity is lost to rounding, or overflow.
+            if np.all(np.abs(jacobians.components) < 1 / np.finfo(float).eps):
+                raise
+            raise _StepTooLarge from error
 
     def update_state_variables(self):
         reference_plastic_strains = self.state_variables["_plastic_strains"]

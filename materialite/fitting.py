@@ -101,6 +101,11 @@ def fit(
     Each range is for its own number.  Nothing is claimed about all numbers at
     once; for a prediction that depends on several, use `Fit.sample`.
 
+    A number that the data does not determine gets a wide range and is marked in
+    `Fit.determined`.  A prediction that depends on such a number is less
+    reliable than its samples suggest: measure something that determines the
+    number before trusting it.
+
     If the simulation fails for some numbers, give bounds that keep the search
     away from them.
 

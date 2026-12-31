@@ -525,6 +525,11 @@ class Domain:
         if z_upper > self.super_dimensions[2]:
             z_upper = self.super_dimensions[2]
 
+        # A laser below the Material reaches none of it. A negative end of the
+        # range would count from the top instead
+        if z_upper < 0:
+            z_upper = 0
+
         # Note - this is different than how adjustment is defined
         self.z_sub_adjustment = [z_lower, z_upper]
         self.sub_dimensions[2] = z_upper - z_lower

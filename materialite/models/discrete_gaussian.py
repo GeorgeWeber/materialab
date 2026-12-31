@@ -89,6 +89,9 @@ def smooth_window(values, weights, outside, out=None):
     values = np.ascontiguousarray(values, dtype=float)
     outside = float(outside)
     nx, ny, nz = values.shape
+    if values.size == 0:
+        # Nothing to smooth, as for a laser below the Material
+        return np.empty_like(values) if out is None else out
     radius = len(weights) // 2
     x, y, z = (np.arange(-radius, n + radius) for n in values.shape)
     # The point that each place along an axis stands for, or -1 for the outside

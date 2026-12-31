@@ -1,6 +1,9 @@
 import numpy as np
 import pytest
-from materialite.models.discrete_gaussian import discrete_gaussian_weights
+from materialite.models.discrete_gaussian import (
+    discrete_gaussian_weights,
+    smooth_window,
+)
 
 
 def variance_of(weights):
@@ -64,3 +67,13 @@ def test_the_same_weights_are_not_changed_by_their_user():
 def test_a_variance_too_large_for_the_weights_raises():
     with pytest.raises(ValueError, match="too large"):
         discrete_gaussian_weights(1e12)
+
+
+@pytest.mark.parametrize("shape", [(4, 3, 0), (0, 3, 2), (4, 0, 2)])
+def test_an_empty_window_is_smoothed_without_a_warning(shape, recwarn):
+    weights = discrete_gaussian_weights(1.0)
+    out = np.empty(shape)
+
+    assert smooth_window(np.empty(shape), weights, 300.0).shape == shape
+    assert smooth_window(np.empty(shape), weights, 300.0, out=out) is out
+    assert len(recwarn) == 0

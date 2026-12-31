@@ -108,7 +108,8 @@ plt.show()
 
 ![The melt pool without and with the column](images/deep_end.png)
 
-The column makes the pool deeper. The absorptivity and the share are example values here.
+The column makes the pool deeper, and the higher absorptivity adds to it. Both numbers are
+example values here.
 
 If the laser makes a keyhole and the column is off, the source warns you. The example hides
 that warning because it leaves the column off on purpose.

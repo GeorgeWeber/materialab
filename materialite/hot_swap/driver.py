@@ -112,7 +112,8 @@ class State:
     last_grain : array of int
         The grain that each liquid or absent point had when it was last solid. A point
         that never freezes gets it back. The driver writes it when solid melts. A rule
-        that freezes a point and melts it again in one ``advance`` does so itself.
+        that freezes a point and melts it again in one ``advance`` does so itself. It is
+        ABSENT for powder that has melted and not frozen yet.
     """
 
     xp: object
@@ -220,6 +221,9 @@ class HotSwap(Model):
         Fields with the grain number and the crystal orientation of each point.
     record_conditions : bool, default False
         Whether to also find how each point froze. See the notes.
+    melt_powder : bool, default False
+        Whether points where the field ``solid`` is 0 melt too, and become metal when they
+        freeze. See the notes.
 
     Notes
     -----
@@ -231,7 +235,7 @@ class HotSwap(Model):
     With ``record_conditions`` it has the fields of ``SolidificationConditions`` too, with
     the same values: ``liquidus_time``, ``cooling_rate``, ``thermal_gradient``,
     ``front_speed`` and ``melt_count``. They come from the temperatures alone, so they do
-    not depend on the solidification part. Powder has none, because it does not melt here.
+    not depend on the solidification part. Powder has none, unless it can melt.
     They are those of this run, also where an earlier run left others. The conditions are
     found on the CPU.
 
@@ -247,7 +251,14 @@ class HotSwap(Model):
     adds metal at the sides if the laser comes near them, so there the two differ.
 
     Points where the field ``solid`` is 0 are not there, and no grain grows through
-    them. Orientations belong to grains: all points of a grain need the same one.
+    them. With ``melt_powder`` they are not there until the temperature reaches the
+    liquidus. Then they are liquid as any other, and where a grain takes them their
+    ``solid`` becomes 1, as in ``SolidificationModel``. Those that never freeze stay as
+    they were. This is so for all points with a ``solid`` of 0, also for pores, and metal
+    does not shrink or flow. The sources do not know about powder and conduct heat in it
+    as in metal.
+
+    Orientations belong to grains: all points of a grain need the same one.
 
     Examples
     --------
@@ -290,6 +301,7 @@ class HotSwap(Model):
         grain_label="grain",
         orientation_label="orientation",
         record_conditions=False,
+        melt_powder=False,
     ):
         if not callable(getattr(temperature, "get_temperatures", None)):
             raise TypeError(
@@ -334,6 +346,7 @@ class HotSwap(Model):
         self.grain_label = grain_label
         self.orientation_label = orientation_label
         self.record_conditions = record_conditions
+        self.melt_powder = melt_powder
 
     def run(self, material):
         self.verify_material(material, [self.grain_label])
@@ -355,14 +368,25 @@ class HotSwap(Model):
         capture_time = xp.full(len(last), np.nan)
         if "capture_time" in material.get_fields():
             capture_time[inside] = xp.asarray(material.extract("capture_time"))
-        no_metal = xp.flatnonzero(~has_metal)
+        powder = xp.flatnonzero(~has_metal[inside])
         melted = xp.zeros(len(last), dtype=bool)
         state.capture_time, state.last_grain = capture_time, last
         history = _History(melted, xp.zeros(0, dtype=int), 0)
+        history.powder = inside[powder]
+        if self.melt_powder and len(powder):
+            if "solid" not in material.fields.columns:
+                raise ValueError(
+                    'melt_powder changes the field "solid", which is given by region. '
+                    "Give it by point: material.create_fields("
+                    '{"solid": material.extract("solid")}).'
+                )
+            history.powder_grain = last.copy()
+            history.molten_powder = xp.zeros(0, dtype=int)
 
         recorder = None
         if self.record_conditions:
-            recorder = ConditionsRecorder(material, self.liquidus_temperature, is_metal)
+            can_melt = None if self.melt_powder else is_metal
+            recorder = ConditionsRecorder(material, self.liquidus_temperature, can_melt)
         old_time, old = None, None
         # The temperatures with the rim take turns in two arrays
         spare = [xp.full(len(last), np.nan) for _ in range(2)]
@@ -376,8 +400,10 @@ class HotSwap(Model):
                         "Material."
                     )
                 new = self._add_rim(state, given, spare.pop())
-                if len(no_metal):
-                    new[no_metal] = np.nan
+                if history.powder_grain is not None:
+                    self._melt_powder(state, history, old, new)
+                if len(history.powder):
+                    new[history.powder] = np.nan
                 if old is None:
                     for part in parts:
                         part.start(state)
@@ -387,6 +413,8 @@ class HotSwap(Model):
                     self._cross(state, history, Step(old_time, time, old, new), parts)
                 else:
                     self._jump(state, history, old, new)
+                if history.powder_grain is not None:
+                    self._return_powder(state, history, new)
                 if recorder is not None:
                     recorder.follow(time, given)
                 if old is not None:
@@ -400,7 +428,7 @@ class HotSwap(Model):
             for part in parts:
                 part.close()
         self._note_captures(state, history, history.liquid, old_time)
-        new = self._finish(material, state, history, inside, numbers)
+        new = self._finish(material, state, history, inside, numbers, is_metal)
         return new if recorder is None else new.create_fields(recorder.get_fields())
 
     def _get_rotations(self, material, grain, num_grains, parts):
@@ -541,6 +569,39 @@ class HotSwap(Model):
             grain[melting] = LIQUID
             history.liquid = xp.sort(xp.concatenate([history.liquid, melting]))
 
+    def _melt_powder(self, state, history, before, temperature):
+        """Make liquid of the powder that is at or above the liquidus."""
+        xp, powder = state.xp, history.powder
+        is_hot = temperature[powder] >= self.liquidus_temperature
+        melting = powder[is_hot]
+        if not len(melting):
+            return
+        if self.solidification is None:
+            raise ValueError(
+                f"{len(melting)} points of powder melted, and there is no solidification "
+                "part to freeze them."
+            )
+        history.powder = powder[~is_hot]
+        history.molten_powder = xp.concatenate([history.molten_powder, melting])
+        history.melted[melting] = True
+        history.liquid = xp.sort(xp.concatenate([history.liquid, melting]))
+        state.grain[melting] = LIQUID
+        # It had no grain. What does not freeze is powder again
+        state.last_grain[melting] = ABSENT
+        state.capture_time[melting] = np.nan
+        if before is not None:
+            before[melting] = temperature[melting]
+
+    def _return_powder(self, state, history, temperature):
+        """Molten powder that went away or froze in a jump is powder again."""
+        points = history.molten_powder
+        is_back = (state.grain[points] == ABSENT) & (state.last_grain[points] == ABSENT)
+        back = points[is_back]
+        if len(back):
+            history.molten_powder = points[~is_back]
+            history.powder = state.xp.concatenate([history.powder, back])
+            temperature[back] = np.nan
+
     def _jump(self, state, history, before, temperature):
         """The temperature changes and no time passes, also at the start."""
         self._update_presence(state, history, temperature)
@@ -554,8 +615,16 @@ class HotSwap(Model):
         history.liquid = history.liquid[state.grain[history.liquid] == LIQUID]
         history.num_jumped += len(frozen)
 
-    def _finish(self, material, state, history, inside, numbers):
+    def _finish(self, material, state, history, inside, numbers, was_metal):
         xp, grain = state.xp, state.grain
+        solid = None
+        if history.powder_grain is not None:
+            is_solid = to_host(grain[inside] >= 0)
+            if np.any(is_solid & ~was_metal):
+                solid = np.array(material.extract("solid"))
+                solid[is_solid & ~was_metal] = 1
+            no_grain = xp.flatnonzero((grain < 0) & (state.last_grain == ABSENT))
+            state.last_grain[no_grain] = history.powder_grain[no_grain]
         if history.num_jumped:
             warnings.warn(
                 f"{history.num_jumped} points fell from the liquidus or above to below "
@@ -593,6 +662,8 @@ class HotSwap(Model):
             self.grain_label: numbers[new],
             "capture_time": to_host(state.capture_time[inside]),
         }
+        if solid is not None:
+            fields["solid"] = solid
         if rotations is not None and not belongs_to_grains:
             fields[self.orientation_label] = Orientation(rotations[new], "p")
         melted = to_host(history.melted[inside])
@@ -620,6 +691,12 @@ class _History:
     liquid: object
     # How many points went from liquid to undercooled in a jump
     num_jumped: int
+    # The points without metal
+    powder: object = None
+    # Only if powder can melt: the grains that points had at the start, and the points
+    # that were powder and have melted
+    powder_grain: object = None
+    molten_powder: object = None
     # Room for the temperatures at the start and the end of a piece of a step
     pieces: list = field(default_factory=list)
 

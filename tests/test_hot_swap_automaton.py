@@ -488,3 +488,33 @@ def test_gpu_gives_the_grains_of_the_cpu():
     on_cpu, on_gpu = run("cpu"), run("gpu")
     for field in ("grain", "capture_time"):
         np.testing.assert_array_equal(on_gpu.extract(field), on_cpu.extract(field))
+
+
+def with_powder(material):
+    """The two highest layers are powder, with grains of their own numbers."""
+    powder = material.extract("z_id") >= 10
+    return material.create_fields({"solid": np.where(powder, 0.0, 1.0)}), powder
+
+
+@pytest.mark.parametrize("source", ["rosenthal", "convolution", "finite difference"])
+def test_powder_melts_as_in_the_model_by_itself(source):
+    material, powder = with_powder(grains([24, 20, 12], 30))
+    conditions = SolidificationConditions(ALL_SOURCES[source](), LIQUIDUS)
+    expected = SolidificationModel(tip_speed)(conditions(material))
+    new = HotSwap(
+        ALL_SOURCES[source](), LIQUIDUS, automaton(), record_conditions=True, melt_powder=True
+    )(material)
+    solid = new.extract("solid")
+    assert solid[powder].sum() > 200 and np.all(solid[~powder] == 1)
+    for field in ("grain", "solid", "capture_time", "melt_count", "cooling_rate"):
+        values = [m.extract(field) for m in (new, expected)]
+        np.testing.assert_array_equal(*[getattr(v, "components", v) for v in values])
+
+
+def test_powder_does_not_melt_unasked():
+    material, powder = with_powder(grains([24, 20, 12], 30))
+    new = HotSwap(finite_difference(), solidification=automaton())(material)
+    np.testing.assert_array_equal(new.extract("solid"), material.extract("solid"))
+    np.testing.assert_array_equal(
+        new.extract("grain")[powder], material.extract("grain")[powder]
+    )

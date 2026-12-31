@@ -12,11 +12,14 @@
 """A laser scan that lies below the Material, in the three convolution models."""
 
 import importlib
+import warnings
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 import pytest
 from materialite import Material
+from materialite.models.convolution_checks import warn_if_laser_is_below
 from materialite.tensor import Orientation
 from numpy.testing import assert_array_equal
 
@@ -165,3 +168,42 @@ def test_the_grains_are_left_alone_while_the_laser_is_below(enthalpy):
         # the steps of the second scan, and none of the first
         assert 0 < len(seen) < 59, name
         assert min(seen) > 0, name
+
+
+BELOW = "at or below the lowest points of the Material"
+
+
+@pytest.mark.parametrize("names", MODELS)
+def test_a_run_with_a_scan_below_the_material_says_so_once(names):
+    with pytest.warns(UserWarning, match=BELOW) as caught:
+        temperature_after_two_scans(names, -4, 120.0)
+
+    said = [str(w.message) for w in caught if BELOW in str(w.message)]
+    assert len(said) == 1
+    assert "1 of the 2 layers" in said[0]
+    assert "first at point 0 of the path, where z is -2e-05 m" in said[0]
+
+
+@pytest.mark.parametrize("names", MODELS)
+def test_a_run_with_its_scans_in_the_material_does_not_warn_of_one_below(names):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        temperature_after_two_scans(names, 6, 120.0)
+
+    assert not [w for w in caught if BELOW in str(w.message)]
+
+
+def test_only_the_starts_of_the_layers_of_the_run_count():
+    # heights in points, for a Material that starts at z = 1 mm
+    heights = np.array([5, 5, -3, 5, 0, 0, 5, 5, -2, -2])
+    layers = np.array([0, 0, 0, 1, 2, 2, 3, 3, 4, 4])
+    laser = SimpleNamespace(z_pos=1e-3 + heights * SPACING, layer_number=layers)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        # a dip inside a layer does not move the window, so it is not named
+        warn_if_laser_is_below(laser, 1e-3, SPACING, 4)
+    with pytest.warns(UserWarning, match="1 of the 3 layers.*first at point 4"):
+        warn_if_laser_is_below(laser, 1e-3, SPACING, 6)
+    with pytest.warns(UserWarning, match="2 of the 5 layers.*first at point 4"):
+        warn_if_laser_is_below(laser, 1e-3, SPACING, 10)

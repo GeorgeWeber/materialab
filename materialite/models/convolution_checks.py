@@ -213,6 +213,31 @@ def warn_if_time_step_is_long(laser, thermal_diffusivity):
         )
 
 
+def warn_if_laser_is_below(laser, lowest_z, spacing, num_steps):
+    """Warn once if a layer of this run starts with the laser at or below the Material.
+
+    The models choose the layers they work on where the path starts and where its
+    layer number changes. With the laser at the lowest points or below them, there are
+    none, and nothing is heated until the next layer.
+    """
+    z = _on_cpu(laser.z_pos)[:num_steps]
+    layers = _on_cpu(laser.layer_number)[:num_steps]
+    if z.size == 0:
+        return
+    starts = np.flatnonzero(np.r_[True, layers[1:] != layers[:-1]])
+    below = starts[np.round((z[starts] - lowest_z) / spacing) <= 0]
+    if below.size > 0:
+        warnings.warn(
+            f"The laser is at or below the lowest points of the Material at the start "
+            f"of {below.size} of the {starts.size} layers of this run, first at point "
+            f"{below[0]} of the path, where z is {float(z[below[0]]):.6g} m and the "
+            f"Material starts at {float(lowest_z):.6g} m. The laser heats nothing in "
+            "these layers, and the Material doesn't cool during them. Check the z of "
+            "the path and the origin of the Material.",
+            stacklevel=2,
+        )
+
+
 def get_scan_speed(laser):
     """The speed of the beam along its path while it is on [m/s].
 

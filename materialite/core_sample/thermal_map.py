@@ -132,8 +132,10 @@ class ThermalMap(Model):
     ``SolidificationConditions``, which calculates every temperature of a whole block
     instead. ``FrontMorphology`` takes either.
 
-    A map runs on the threads of Numba. To run two at once in one Python process, Numba
-    needs its threading layer "tbb" or "omp": with "workqueue" it ends Python.
+    A map runs on the threads of Numba, and on as many others beside them. So up to twice
+    the number set with ``numba.set_num_threads`` can be busy. To run two maps at once in
+    one Python process, Numba needs its threading layer "tbb" or "omp": with "workqueue" it
+    ends Python.
 
     What is left out makes the numbers wrong in known ways. There is no latent heat, no
     melt flow and no evaporation: the melt gets far too hot, the front is too fast where
@@ -478,7 +480,9 @@ class ThermalMap(Model):
 
         # What is on a patch does not depend on anything else, so the patches of the next
         # stretches go side by side, each on one thread, while the heat on the grid of the
-        # part flows. Not all at once, for the memory.
+        # part flows. Not all at once, for the memory. ``follow`` must never call a function
+        # that Numba runs in parallel: the grid of the part does that at the same time, and
+        # with the threading layer "workqueue" two at once end Python.
         ahead = max(24, 2 * get_num_threads())
         nexts = deque(n for n, (_, _, given) in enumerate(plan) if given is not None)
         # The number of the stretch with which each patch starts, and what it gives

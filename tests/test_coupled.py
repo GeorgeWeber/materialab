@@ -325,6 +325,28 @@ def test_a_pore_stores_nothing_and_does_not_disturb_the_rest():
     )
 
 
+def test_no_crack_where_the_toughness_is_zero():
+    x, y = np.indices((16, 8)).reshape(2, -1)
+    empty = (x == 8) & (y < 3)
+    toughness = np.where(empty, 0.0, np.where(x == 8, 0.2, 2.0))
+    material = weak_plane_material((16, 8, 1)).create_fields(
+        {"toughness": Scalar(toughness, "p")}
+    )
+    model = cracking(
+        PULL,
+        Elastic(STIFFNESS),
+        "toughness",
+        0.125,
+        end_time=0.012,
+        initial_time_increment=0.0005,
+    )
+
+    damage = material.run(model).extract("damage").components
+
+    assert damage[(x == 8) & (y >= 3)].max() > 0.9
+    assert np.all(damage[empty] == 0.0)
+
+
 def test_each_phase_can_have_its_own_threshold():
     material = uniform_material([8, 4, 1]).create_fields(
         {"threshold": Scalar(np.repeat([0.0, 1.0e9], 16), "p")}

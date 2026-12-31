@@ -88,7 +88,9 @@ class Damage:
             )
         except RuntimeError:
             return None
-        self._damage = Scalar(np.clip(damage, self._kept.components, 1.0), "p")
+        # exactly none in empty points, where the solver's remainder would show
+        damage = np.where(empty, 0.0, np.clip(damage, self._kept.components, 1.0))
+        self._damage = Scalar(damage, "p")
         return {"damage": self._damage}, True
 
     def accept(self):

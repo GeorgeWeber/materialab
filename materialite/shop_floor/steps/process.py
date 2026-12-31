@@ -236,7 +236,7 @@ register(
     Step(
         kind="laser_grains",
         title="Laser melting to grains, convolution model",
-        group="Older laser models",
+        group="All-in-one laser models",
         purpose="A laser melts lines into the block; the melt freezes into new grains. Heat by the convolution method, grains by a Potts model.",
         covers=("models.ConvolutionMicrostructureGPUModel", "models.LaserBeam"),
         targets={"model": MICRO + ":ConvolutionMicrostructureGPUModel", "laser": MICRO + ":LaserBeam"},  # fmt: skip
@@ -340,7 +340,7 @@ register(
     Step(
         kind="laser_heat",
         title="Laser heating, convolution model",
-        group="Older laser models",
+        group="All-in-one laser models",
         purpose="Temperature of the block at one moment of the scan. No grains: for a quick look at the melt pool.",
         covers=("models.ConvolutionModel", "models.ConvolutionGPUModel"),
         targets={"model": HEAT["cpu"] + ":ConvolutionModel", "laser": HEAT["cpu"] + ":LaserBeam"},  # fmt: skip
@@ -421,7 +421,7 @@ register(
     Step(
         kind="rosenthal",
         title="Laser melting to grains, Rosenthal model",
-        group="Older laser models",
+        group="All-in-one laser models",
         purpose="As above without a graphics card: heat from the Rosenthal formula for a point source, grains by a Potts model.",
         covers=("models.RosenthalSolidificationModel", "models.LaserPath"),
         targets={"model": ROSENTHAL, "path": PATH},

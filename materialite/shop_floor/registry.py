@@ -27,7 +27,7 @@ GROUPS = (
     "Import",
     "Change",
     "Process models",
-    "Older laser models",
+    "All-in-one laser models",
     "Property models",
 )
 # These are at the top of their group in the menu

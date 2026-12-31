@@ -407,7 +407,7 @@ def test_no_attribute_is_dropped(app):
 def test_the_menu_starts_with_the_main_models():
     groups = {group["name"]: [r["kind"] for r in group["rows"]] for group in App._catalogue()}
     assert groups["Process models"] == ["hot_swap", "thermal_map", "coarsening"]
-    assert groups["Older laser models"] == ["laser_grains", "laser_heat", "rosenthal"]
+    assert groups["All-in-one laser models"] == ["laser_grains", "laser_heat", "rosenthal"]
 
 
 def test_page_loads_nothing_from_elsewhere(app):

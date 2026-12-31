@@ -39,7 +39,7 @@ GROUP_WORDS = {
     "Import": "Open a file",
     "Change": "Change the material",
     "Process models": "Process models: from a process to grains",
-    "Older laser models": "Older laser models: each with one way to work out heat and grains",
+    "All-in-one laser models": "All-in-one laser models: heat and grains in one, or the heat alone",
     "Property models": "Property models: from grains to stress and strain",
 }
 

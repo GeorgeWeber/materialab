@@ -40,6 +40,7 @@ from materialite.material import Material
 from materialite.models.device import RunsOnDevice, check_device, get_cupy
 from materialite.models.memory import forget
 from materialite.models.model import Model
+from materialite.models.shared_elements import share_elements
 from materialite.tensor import Orientation
 from numba import get_num_threads, njit, prange, set_num_threads
 
@@ -538,7 +539,12 @@ class SolidificationModel(RunsOnDevice, Model):
                 rows[self.orientation_label] = new_orientations
             material = material.update_regional_field(self.grain_label, rows)
         if not has_orientations_of_grains:
-            fields[self.orientation_label] = Orientation(rotations[source], "p")
+            # The same objects as before, and one more for each new grain
+            orientations = read.get_fields()[self.orientation_label].to_numpy(copy=True)
+            rows = np.arange(len(nucleated))
+            new_orientations = Orientation(rotations[nucleated], "p")
+            orientations[nucleated] = share_elements(new_orientations, rows)
+            fields[self.orientation_label] = orientations[source]
         if "memory" in read.get_fields():
             material = forget(material, melted)
         return material.create_fields(fields)

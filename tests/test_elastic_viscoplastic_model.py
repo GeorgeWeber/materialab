@@ -233,3 +233,53 @@ def test_strain_bcs(material_no_defect, evp_pp):
     assert_allclose(S33, expected_S33)
     mean_strain = material.extract("strain").mean().components
     assert_allclose(mean_strain, velocity_gradient.components * 0.004, atol=1e-14)
+
+
+class FailsOnce(Elastic):
+    """Report a failed local solve on the second call, and record the strains."""
+
+    def __init__(self, stiffness):
+        super().__init__(stiffness)
+        self.strains = []
+
+    def calculate_stress_and_tangent(self, strain, guess_stress, time_increment):
+        self.strains.append(strain.components.copy())
+        if len(self.strains) == 2:
+            return None, None, False
+        return super().calculate_stress_and_tangent(
+            strain, guess_stress, time_increment
+        )
+
+
+def test_retried_step_drops_failed_corrections(
+    material_no_defect, stiffness_tensor, load_schedule
+):
+    constitutive_model = FailsOnce(stiffness_tensor)
+    model = SmallStrainFFT(
+        load_schedule=load_schedule,
+        end_time=1.0e-3,
+        constitutive_model=constitutive_model,
+    )
+    model(material_no_defect)
+    # the first two calls belong to the failed step, the third starts the retry
+    first_guess, _, retry_guess = constitutive_model.strains[:3]
+    assert_allclose(retry_guess, first_guess / 2)
+
+
+def test_large_increment_recovers_by_halving(material_no_defect, load_schedule):
+    constitutive_model = ElasticViscoplastic(
+        stiffness=Order4SymmetricTensor.from_cubic_constants(168e3, 121e3, 75e3),
+        slip_systems=SlipSystem.octahedral(),
+        reference_slip_rate=1.0,
+        rate_exponent=30.0,
+        slip_resistance=100.0,
+        hardening_function=perfect_plasticity,
+        hardening_properties=None,
+    )
+    model = SmallStrainFFT(
+        load_schedule=load_schedule,
+        end_time=4.0e-3,
+        constitutive_model=constitutive_model,
+    )
+    material = model(material_no_defect)
+    assert_allclose(material.extract("strain").mean().components[2], 4.0e-3)

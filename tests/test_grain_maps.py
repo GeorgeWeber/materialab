@@ -10,7 +10,9 @@
 # specific language governing permissions and limitations under the License.
 
 import warnings
+from functools import partial
 
+import numba
 import numpy as np
 import pandas as pd
 import pytest
@@ -462,11 +464,21 @@ def test_measure_grains_makes_the_table():
         nucleation_undercooling=5.0,
         nucleation_spread=1.0,
     )
-    box.measure = lambda grown, **labels: GrainBox.measure(box, grown, 4e-6, **labels)
+    box.measure = partial(GrainBox.measure, box, edge=4e-6)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         table = measure_grains([box, box], model, [1e15, 1e16], build="block")
         own = measure_grains([box], model)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        threads = numba.get_num_threads()
+        same = measure_grains(
+            [box, box], model, [1e15, 1e16], build="block", num_processes=2
+        )
+        assert numba.get_num_threads() == threads
+    pd.testing.assert_frame_equal(same, table, check_exact=True)
+    # The warnings of the other processes come from here
+    assert any("trails an aligned one" in str(each.message) for each in caught)
 
     assert len(table) == 8 and len(own) == 2
     assert set(table["build"]) == {"block"}
@@ -488,3 +500,8 @@ def test_measure_grains_makes_the_table():
         measure_grains([box], model, [0.0])
     with pytest.raises(ValueError, match="needs a nucleation_undercooling"):
         measure_grains([box], SolidificationModel(model.tip_speed), [1e15])
+    with pytest.raises(ValueError, match="num_processes should be 1 or more"):
+        measure_grains([box], model, num_processes=0)
+    model.tip_speed = lambda undercooling: growth_law(undercooling)
+    with pytest.raises(ValueError, match="cannot be sent to other processes"):
+        measure_grains([box], model, num_processes=2)

@@ -19,10 +19,16 @@ the grains depend on the conditions of freezing, and fills in all points of a pa
 """
 
 import copy
+import multiprocessing
+import pickle
 import warnings
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from numbers import Integral
 
 import numpy as np
 import pandas as pd
+from numba import get_num_threads, set_num_threads
 from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import minimize
 
@@ -44,7 +50,13 @@ _COLUMNS = {
 
 
 def measure_grains(
-    boxes, model, site_densities=None, build="part", first_number=0, seed=0
+    boxes,
+    model,
+    site_densities=None,
+    build="part",
+    first_number=0,
+    seed=0,
+    num_processes=1,
 ):
     """
     Grow the grains in boxes and measure them, twice for each site density.
@@ -72,6 +84,10 @@ def measure_grains(
         Number of the first box. For more boxes of a build, go on where its table ends.
     seed : int, default 0
         Seed of the first of the two. The other has the next one.
+    num_processes : int, default 1
+        How many simulations to run side by side. The table is the same with any number.
+        One simulation uses few cores well, so on a computer with many, several are
+        faster: see the notes.
 
     Returns
     -------
@@ -82,12 +98,25 @@ def measure_grains(
         of the two are at most 15 % apart and the elongations at most 20 %, on average
         over the boxes with that site density, and no more than 50 % in the box itself.
         Join the tables of several calls with ``pandas.concat``.
+
+    Notes
+    -----
+    Each of the ``num_processes`` is a Python of its own, with its share of the threads.
+    Eight simulations took 484 s one after the other on a laptop with 24 cores, 150 s with
+    4 processes and 108 s with 8. Each process needs memory for a box of its own.
+
+    With more than one, the call in a script must stand below
+    ``if __name__ == "__main__":``, because each new Python reads the script again. The
+    growth law must be one that they can find: one from ``materialite.alloy.growth_law``
+    or a function in a file. A ``lambda`` or a function from a notebook does not work.
     """
     if site_densities is None:
         site_densities = [model.site_density]
     if model.nucleation_undercooling is None:
         raise ValueError("The model needs a nucleation_undercooling for new grains.")
-    rows = []
+    if not isinstance(num_processes, Integral) or num_processes < 1:
+        raise ValueError(f"num_processes should be 1 or more, not {num_processes}.")
+    rows, runs = [], []
     for number, box in enumerate(boxes, first_number):
         for density in np.atleast_1d(site_densities).astype(float):
             if not 0 < density < np.inf:
@@ -96,18 +125,16 @@ def measure_grains(
             this.site_density = density
             # Near the width that grains of In718 settle at with this density
             width = 14e-6 * (2.65e14 / density) ** 0.25
-            pair = [
-                box.measure(
-                    box.grow(this, seed + n, factor * width),
-                    grain_label=model.grain_label,
-                    orientation_label=model.orientation_label,
-                )
-                for n, factor in enumerate((0.6, 1.7))
-            ]
-            start = {"build": build, "box": number, "site_density": density}
-            start.update(box.conditions, measured_layers=box.measured_layers)
-            rows += [{**start, **values} for values in pair]
-    rows = pd.DataFrame(rows)
+            row = {"build": build, "box": number, "site_density": density}
+            row.update(box.conditions, measured_layers=box.measured_layers)
+            for n, factor in enumerate((0.6, 1.7)):
+                rows.append(row)
+                runs.append((box, this, seed + n, factor * width))
+    if num_processes == 1:
+        found = [_grow_and_measure(run) for run in runs]
+    else:
+        found = _run_side_by_side(runs, model, num_processes)
+    rows = pd.DataFrame([{**row, **values} for row, values in zip(rows, found)])
     # One box alone scatters too much to tell
     is_settled = True
     for name, limit in (("width", 0.15), ("elongation", 0.2)):
@@ -119,6 +146,56 @@ def measure_grains(
         mean = known.groupby(rows["site_density"]).transform("mean")
         is_settled &= (mean < np.log(1 + limit)) & (apart < np.log(1.5))
     return rows.assign(is_settled=is_settled)
+
+
+def _grow_and_measure(run):
+    box, model, seed, width = run
+    return box.measure(
+        box.grow(model, seed, width),
+        grain_label=model.grain_label,
+        orientation_label=model.orientation_label,
+    )
+
+
+def _run_side_by_side(runs, model, num_processes):
+    """What ``_grow_and_measure`` gives for each of the runs, from several processes."""
+    try:
+        pickle.dumps(model)
+    except Exception as error:
+        raise ValueError(
+            "The model cannot be sent to other processes. Use a growth law from "
+            "materialite.alloy.growth_law or a function in a file, or num_processes=1."
+        ) from error
+    num_processes = max(min(num_processes, len(runs)), 1)
+    found = []
+    with ProcessPoolExecutor(
+        num_processes,
+        # The same on all systems. A copy of a process with threads can hang
+        multiprocessing.get_context("spawn"),
+        set_num_threads,
+        (max(get_num_threads() // num_processes, 1),),
+    ) as pool:
+        try:
+            for values, caught in pool.map(_catch_warnings, runs):
+                found.append(values)
+                for warning in caught:
+                    warnings.warn_explicit(*warning)
+        except BrokenProcessPool as error:
+            raise RuntimeError(
+                "The other processes stopped, and their messages above say why. In a "
+                'script, measure_grains must stand below if __name__ == "__main__": when '
+                "num_processes is above 1. The growth law cannot be a function from a "
+                "notebook."
+            ) from error
+    return found
+
+
+def _catch_warnings(run):
+    """For another process, whose warnings would not reach the caller."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        values = _grow_and_measure(run)
+    return values, [(str(w.message), w.category, w.filename, w.lineno) for w in caught]
 
 
 class GrainMaps(Model):

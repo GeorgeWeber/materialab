@@ -124,7 +124,7 @@ One simulation with exchangeable parts:
 
 Exchange one part and keep the rest to see what that part does to the answer. It runs on
 a CPU, or on a GPU with `device="gpu"`. `AutomatonSolidification` does its work on the CPU,
-unless its `SolidificationModel` has `use_gpu=True`.
+unless its `SolidificationModel` has `device="gpu"` too.
 
 *What to know.* No grains grow in from outside of the block, so keep the melt away from its
 sides. Powder turns into metal only with `melt_powder=True`. The Rodgers rule

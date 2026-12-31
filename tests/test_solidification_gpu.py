@@ -374,7 +374,7 @@ def test_gpu_without_cupy_says_what_to_install(monkeypatch):
         return load(name, *arguments, **options)
 
     monkeypatch.setattr(builtins, "__import__", without_cupy)
-    with pytest.raises(ImportError, match="use_gpu=True needs CuPy"):
+    with pytest.raises(ImportError, match="needs CuPy, which is not installed"):
         SolidificationModel(tip_speed, use_gpu=True)
 
 

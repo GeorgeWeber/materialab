@@ -36,6 +36,7 @@ may differ from NumPy in the last digit.
 import warnings
 
 import numpy as np
+from materialite.models.device import get_cupy
 
 # Mean number of points in the front below which the CPU code is likely the faster
 _SMALL_FRONT = 20000
@@ -415,25 +416,6 @@ _GRID = np.dtype(
 _compiled = {}
 
 
-def get_cupy():
-    """CuPy with a device to run on, or an error that says what is missing."""
-    try:
-        import cupy
-    except ImportError as error:
-        raise ImportError(
-            "use_gpu=True needs CuPy, which is not installed. Install the build of "
-            "CuPy for your version of CUDA, or leave use_gpu off to run on the CPU."
-        ) from error
-    try:
-        cupy.cuda.Device().use()
-    except Exception as error:
-        raise RuntimeError(
-            "use_gpu=True needs a CUDA GPU, and CuPy found none that it can use "
-            f"({error}). Leave use_gpu off to run on the CPU."
-        ) from error
-    return cupy
-
-
 def _get_kernels(cp):
     if not _compiled:
         # Without fused multiply-add, which would round sums of products in another
@@ -521,10 +503,10 @@ def grow_front(
         needed = num_points * _BYTES_PER_POINT + num_melted * _BYTES_PER_MELTED
         free = cp.cuda.Device().mem_info[0]
         raise MemoryError(
-            f"The GPU ran out of memory. Grain growth with use_gpu=True needs about "
+            "The GPU ran out of memory. Grain growth on it needs about "
             f"{needed / 2**30:.1f} GiB on the device for {num_points} points, of "
             f"which {num_melted} melted, and {free / 2**30:.1f} GiB are free. Use "
-            "a smaller Material, free memory on the GPU, or leave use_gpu off."
+            'a smaller Material, free memory on the GPU, or take device="cpu".'
         ) from error
 
 
@@ -818,7 +800,7 @@ def _grow_front(
         warnings.warn(
             f"The front had {sum_of_fronts / num_steps:.0f} points on average. Below "
             f"about {_SMALL_FRONT} points the CPU is likely faster than the GPU for "
-            "grain growth: consider use_gpu=False for this Material. The grains are "
+            'grain growth: consider device="cpu" for this Material. The grains are '
             "the same either way."
         )
     return (

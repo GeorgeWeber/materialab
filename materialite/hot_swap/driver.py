@@ -15,6 +15,7 @@ import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
+from materialite.models.device import check_device, get_array_module
 from materialite.models.memory import forget
 from materialite.models.model import Model
 from materialite.models.solidification_conditions import ConditionsRecorder
@@ -343,14 +344,12 @@ class HotSwap(Model):
                     f"{type(part).__name__} has a liquidus temperature of {other} K, "
                     f"but the simulation has {liquidus_temperature} K."
                 )
-        if device not in ("cpu", "gpu"):
-            raise ValueError("The device must be 'cpu' or 'gpu'.")
         self.temperature = temperature
         self.liquidus_temperature = float(liquidus_temperature)
         self.solidification = solidification
         self.coarsening = coarsening
         self.seed = seed
-        self.device = device
+        self.device = check_device(device)
         self.grain_label = grain_label
         self.orientation_label = orientation_label
         self.record_conditions = record_conditions
@@ -791,14 +790,6 @@ def _go_part_of_the_way(start, end, share, out):
 def _go_part_of_the_way_on_cpu(start, end, share, out):
     for i in range(len(out)):
         out[i] = share * (end[i] - start[i]) + start[i]
-
-
-def get_array_module(device):
-    if device == "cpu":
-        return np
-    import cupy
-
-    return cupy
 
 
 def _to_device(xp, values):

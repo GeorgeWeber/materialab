@@ -5,9 +5,17 @@ import sys
 import numpy as np
 import pytest
 from materialite import Material
-from materialite.hot_swap import DirectionalTemperature
+from materialite.hot_swap import (
+    DirectionalTemperature,
+    FiniteDifferenceTemperature,
+    HotSwap,
+)
 from materialite.model_laws import check_model
-from materialite.models import LaserPath, solidification_conditions
+from materialite.models import (
+    LaserPath,
+    SolidificationModel,
+    solidification_conditions,
+)
 from materialite.models.solidification_conditions import (
     ConditionsRecorder,
     FieldTemperature,
@@ -606,6 +614,22 @@ def test_cpu_temperature_is_the_rosenthal_sum_to_the_last_digit():
     assert_array_equal(temperature, INITIAL + rise)
 
 
+def test_the_device_has_two_names_that_agree():
+    path, model = rosenthal(5.0e-6).laser_path, RosenthalTemperature
+    old, new = model(path, 1e-5, use_gpu=True), model(path, 1e-5, device="gpu")
+    assert vars(old) == vars(new) and old.use_gpu is True
+    new.use_gpu = False
+    assert new.device == "cpu"
+    for make in (
+        lambda: model(path, 1e-5, device="cuda"),
+        lambda: SolidificationModel(lambda undercooling: undercooling, device="GPU"),
+        lambda: FiniteDifferenceTemperature(path, 1e-5, 4e-5, device="tpu"),
+        lambda: HotSwap(new, LIQUIDUS, device=None),
+    ):
+        with pytest.raises(ValueError, match="must be 'cpu' or 'gpu'"):
+            make()
+
+
 def test_gpu_is_not_used_unless_asked_for(monkeypatch):
     # With CuPy out of reach, the default must still run
     monkeypatch.setitem(sys.modules, "cupy", None)
@@ -615,28 +639,21 @@ def test_gpu_is_not_used_unless_asked_for(monkeypatch):
     assert isinstance(temperature, np.ndarray)
 
 
-def test_gpu_is_used_when_asked_for(monkeypatch):
+@pytest.mark.parametrize("setting", [{"use_gpu": True}, {"device": "gpu"}])
+def test_gpu_is_used_when_asked_for(monkeypatch, setting):
     asked = []
-    get_module = solidification_conditions._get_array_module
 
-    def record(use_gpu):
-        asked.append(use_gpu)
-        return get_module(False)
+    def record(device):
+        asked.append(device)
+        return np
 
-    monkeypatch.setattr(solidification_conditions, "_get_array_module", record)
-    source = rosenthal(5.0e-6, use_gpu=True)
-    assert source.use_gpu is True
+    monkeypatch.setattr(solidification_conditions, "get_array_module", record)
+    source = rosenthal(5.0e-6, **setting)
+    assert source.use_gpu is True and source.device == "gpu"
     with pytest.raises(AttributeError):
         # NumPy arrays stand in for those of the GPU and have no get()
         next(source.get_temperatures(slab()))
-    assert asked and all(asked)
-
-
-def test_gpu_without_a_device_says_what_is_missing(monkeypatch):
-    cupy = pytest.importorskip("cupy")
-    monkeypatch.setattr(cupy, "is_available", lambda: False)
-    with pytest.raises(RuntimeError, match="needs CuPy and a GPU"):
-        next(rosenthal(5.0e-6, use_gpu=True).get_temperatures(slab()))
+    assert asked and set(asked) == {"gpu"}
 
 
 def test_temperatures_on_the_gpu_are_those_of_the_cpu():

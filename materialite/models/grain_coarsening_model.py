@@ -14,8 +14,21 @@ import random
 
 import numpy as np
 from materialite.models import Model
+from materialite.tensor import Scalar
 from numba import jit
 from scipy import spatial
+
+
+def _one_value_per_point(values, label):
+    """The values of a field as an array, also when the field holds a Scalar."""
+    if not isinstance(values, Scalar):
+        return values
+    if values.dims != "p":
+        raise ValueError(
+            f"the field '{label}' holds a Scalar with dimensions '{values.dims}', "
+            "and GrainCoarseningModel needs one value per point"
+        )
+    return values.components
 
 
 class GrainCoarseningModel(Model):
@@ -58,7 +71,9 @@ class GrainCoarseningModel(Model):
         except KeyError:
             mobility_field = np.ones(material.num_points, dtype=np.float32)
         try:
-            temperature_field = material.extract(temperature_label).astype(np.float32)
+            temperature_field = _one_value_per_point(
+                material.extract(temperature_label), temperature_label
+            ).astype(np.float32)
         except KeyError:
             temperature_field = np.ones(material.num_points, dtype=np.float32)
 

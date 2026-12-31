@@ -185,7 +185,7 @@ def takes_metal_and_beam(metal, beam):
                 arguments = signature.bind_partial(self, *args, **kwargs).arguments
                 for name, (kind, names) in parts.items():
                     if given[name] is not None:
-                        values = _read(type(self), name, given[name], kind, names)
+                        values = read_part(type(self), given[name], kind, names)
                         both = [n for n in names.values() if n in arguments]
                         if both:
                             raise ValueError(
@@ -206,8 +206,9 @@ def takes_metal_and_beam(metal, beam):
     return decorate
 
 
-def _read(model, name, part, kind, names):
-    """The arguments that a model gets from a metal or a beam."""
+def read_part(model, part, kind, names):
+    """The arguments that a model gets from its ``Metal`` or ``Beam``, the kind."""
+    name = kind.__name__.lower()
     if not isinstance(part, kind):
         raise ValueError(f"The {name} must be a {kind.__name__}.")
     for setting in ("shape", "column_share"):

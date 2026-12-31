@@ -9,8 +9,10 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+import numba as nb
 import numpy as np
 import pytest
+from materialite.hot_swap import finite_difference
 from materialite.hot_swap import (
     FiniteDifferenceTemperature,
     HotSwap,
@@ -361,3 +363,33 @@ def test_the_compiled_temperature_gives_the_numbers_of_the_array_one(num_layers)
     partly = (taken_up > 0) & (taken_up < latent)
     assert partly.any() and (taken_up == 0).any() and (taken_up == latent).any()
     assert np.all(body._temperature[:, :, num_layers:] == 0)
+
+
+@pytest.mark.parametrize("latent", [{}, LATENT_HEAT])
+def test_threads_do_not_change_the_heat(latent, monkeypatch):
+    material = Material([30, 20, 6], spacing=[5e-6] * 3)
+    source = FiniteDifferenceTemperature(
+        line([0, 0, 0], [3e-5, 0, 0]), 1e-6, 2e-5, margin=0.0, **latent
+    )
+    used, set_threads = [], nb.set_num_threads
+    monkeypatch.setattr(
+        nb, "set_num_threads", lambda number: used.append(number) or set_threads(number)
+    )
+    most, heats = nb.get_num_threads(), []
+    for points_per_thread in (10**9, 1):
+        monkeypatch.setattr(finite_difference, "_POINTS_PER_THREAD", points_per_thread)
+        body = source._make_body(material)
+        body.add_layers_up_to(25e-6)
+        rng = np.random.default_rng(0)
+        body.heat[:] = rng.uniform(1e9, 5.2e9, body.heat.shape)
+        temperature = body._update_temperature().copy()
+        if not latent:
+            expected = body.heat / source.volumetric_specific_heat
+            np.testing.assert_array_equal(temperature, expected)
+        for _ in range(3):
+            body.take_step(0.7 * body.longest_step)
+        heats.append(body.heat)
+        assert used[0] == (1 if points_per_thread == 10**9 else most)
+        assert nb.get_num_threads() == most
+        used.clear()
+    np.testing.assert_array_equal(*heats)

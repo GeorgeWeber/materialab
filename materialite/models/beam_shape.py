@@ -224,7 +224,8 @@ class BeamShape:
             raise ValueError("The radii must be numbers above zero, and the angle finite.")
         _check_size(max(radius_x, radius_y))
         narrow, wide = sorted([radius_x, radius_y])
-        if wide > 100 * narrow:
+        # 100 * 1e-6 is a little less than 100e-6, so the limit itself needs some room
+        if wide > 100 * narrow * (1 + 1e-12):
             raise ValueError("One radius must not be more than 100 times the other.")
         turn = np.deg2rad(angle)
         cos, sin = np.cos(turn), np.sin(turn)

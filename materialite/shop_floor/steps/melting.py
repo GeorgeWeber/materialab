@@ -17,14 +17,12 @@ import math
 from ..registry import Field, Need, Number, Setting, Step, register
 from .change import SEED
 from .make import GRAIN, orientation
-from .process import only_cubes
+from .process import DEVICES
+from .process import HEAT as CONVOLUTION
+from .process import only_cubes, write_layers
 
 SHEET = "Value for IN718 from its property sheet."
 NOT_ALLOY = "A round number, not a measured one. Usually fitted to a melt pool."
-CONVOLUTION = {
-    "cpu": "materialite.models.convolution_model",
-    "gpu": "materialite.models.convolution_gpu_model",
-}
 LASERS = ("differences", "convolution", "rosenthal")
 WITH_LASER = ("heat", LASERS)
 CONDUCTING = ("heat", ("differences", "convolution"))
@@ -34,8 +32,7 @@ GRADIENT = ("heat", "directional")
 
 
 def _path(w, s):
-    """A LaserPath over all layers, the last one at the top of the block."""
-    LaserPath = w.use("materialite.models", "LaserPath")
+    """A LaserPath over all layers, inside of the block."""
     # A block that was cropped or moved does not start at 0
     low = w.let("low", w.material.origin)
     high = w.let("high", low + w.material.sizes)
@@ -52,20 +49,7 @@ def _path(w, s):
     if after:
         scan["end_offset"] = after
     scan = w.let("scan", scan, "The same for every layer")
-    layers = []
-    for n in range(s.layers):
-        below = (s.layers - 1 - n) * s.thickness
-        later = {"start_time": layers[-1].total_time + s.pause} if layers else {}
-        path = LaserPath.angled_raster_scan(
-            angle=s.shown("angle") + n * s.shown("turn"),
-            z_height=high[2] - below if below else high[2],
-            **later,
-            **{"**": scan},
-        )
-        layers.append(w.let(f"layer_{n + 1}" if s.layers > 1 else "path", path))
-    if s.layers == 1:
-        return layers[0]
-    return w.let("path", LaserPath.from_list(layers))
+    return write_layers(w, s, scan, high[2], s.shown("angle"), s.shown("turn"))
 
 
 def _differences(w, s):
@@ -293,7 +277,6 @@ GROWTHS = (
     ("automaton", "cellular automaton"),
 )
 COARSENINGS = (("none", "none"), ("potts", "Potts"))
-DEVICES = (("cpu", "processor"), ("gpu", "graphics card"))
 LAWS = (("sheet", "IN718 sheet"), ("power", "a · ΔT^b"))
 POWER_LAW = ("law", "power")
 AUTOMATON = ("growing", "automaton")

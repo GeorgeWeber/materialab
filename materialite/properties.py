@@ -337,30 +337,44 @@ class Sheet:
         def read(name):
             return self[name] if self.record(name).kind == "constant" else self.at(name, at)
 
-        density = read("density")
-        heat_of_fusion = None
+        def read_all(names):
+            """The values, and words for the report about how they were worked out."""
+            curves = [self._curve(self.record(name)) for name in names]
+            marks = {_mark(curve, at) for curve in curves if curve.record.kind != "constant"}
+            varies = any(curve.record.kind != "constant" for curve in curves)
+            how = f"at {at:g} K{max(marks, default='')}, " if varies else ""
+            return [read(name) for name in names], how
+
+        (heat, density), how = read_all(["specific_heat", "density"])
+        heat = self._derive(
+            "volumetric_specific_heat",
+            heat * density,
+            how + "specific_heat times density",
+            "J/(m3 K)",
+        )
+        fusion = None
         if "heat_of_fusion" in self:
-            heat_of_fusion = self._derive(
-                "heat_of_fusion", read("heat_of_fusion") * density, "times density", "J/m3"
+            (fusion, density), how = read_all(["heat_of_fusion", "density"])
+            fusion = self._derive(
+                "volumetric_heat_of_fusion",
+                fusion * density,
+                how + "heat_of_fusion times density",
+                "J/m3",
             )
         metal = Metal(
             conductivity=read("thermal_conductivity"),
-            volumetric_specific_heat=self._derive(
-                "specific_heat",
-                read("specific_heat") * density,
-                f"at {at:g} K, times density",
-                "J/(m3 K)",
-            ),
+            volumetric_specific_heat=heat,
             liquidus_temperature=read("liquidus_temperature"),
             solidus_temperature=(
                 read("solidus_temperature") if "solidus_temperature" in self else None
             ),
-            heat_of_fusion=heat_of_fusion,
+            heat_of_fusion=fusion,
         )
+        _, how = read_all(["thermal_conductivity", "specific_heat", "density"])
         self._derive(
-            "thermal_conductivity",
+            "thermal_diffusivity",
             metal.diffusivity,
-            f"at {at:g} K, over specific heat and density",
+            how + "thermal_conductivity over specific_heat and density",
             "m2/s",
         )
         return metal
@@ -441,7 +455,7 @@ class Sheet:
         return value
 
     def _derive(self, name, value, how, units):
-        """Keep a value that was worked out from a record, for the report."""
+        """Keep a value that was worked out from records, for the report."""
         self._products[name, value, how] = units
         return value
 
@@ -468,9 +482,7 @@ class Report:
         matches = {}
         self.rows = []
         self.notes = []
-        reads = [(*read[:3], None) for read in sheet._reads.values()]
-        reads += [(*product, units) for product, units in sheet._products.items()]
-        for name, value, how, units in reads:
+        for name, value, how, _ in sheet._reads.values():
             record = sheet.record(name)
             is_law = isinstance(value, Curve)
             places = [
@@ -485,7 +497,7 @@ class Report:
                     "name": name,
                     "value": record.kind if is_law else value,
                     "how": how,
-                    "units": units or record.units,
+                    "units": record.units,
                     "origin": record.origin,
                     "valid": record.range,
                     "uncertainty": _describe_uncertainty(record),
@@ -512,6 +524,15 @@ class Report:
                     f"{name} was asked at {curve.num_outside} of {curve.num_asked} "
                     f"values outside {low:g} to {high:g} {record.argument_units}."
                 )
+        for (name, value, how), units in sheet._products.items():
+            # The records it comes from have rows of their own, with their sources
+            places = [i for i, (_, own) in enumerate(settings) if _equals(own, value)]
+            for i in places:
+                matches.setdefault(i, []).append(name)
+            row = dict.fromkeys(["valid", "uncertainty", "source"])
+            row |= {"name": name, "value": value, "how": how, "units": units}
+            row |= {"origin": "worked out", "source_key": "none"}
+            self.rows.append(row | {"equal_to": [settings[i][0] for i in places]})
         for name, (count, low, high) in sheet._more.items():
             units = sheet.record(name).argument_units
             self.notes.append(

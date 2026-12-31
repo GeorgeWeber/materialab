@@ -187,7 +187,7 @@
       "units": "m2/s",
       "origin": "assumed",
       "applies_to": ["RosenthalSolidificationModel", "ConvolutionMicrostructureModel"],
-      "note": "The default K_0 of both models. No source or record of a calibration is known. The units follow from how the models use it.",
+      "note": "The default K_0 of both models. No source or record of a calibration is known. The units follow from how the models use it. It is taken to be for grain size as the cube root of the mean grain volume. That is a choice made for this sheet, since no source says which measure it is for.",
       "sha256": "8158277051c9425fb107dd800d656279d30b063ab6fc4a710f9c844aa591cc73"
     },
     "coarsening_K_MC": {
@@ -195,7 +195,7 @@
       "units": "-",
       "origin": "assumed",
       "applies_to": ["RosenthalSolidificationModel", "ConvolutionMicrostructureModel"],
-      "note": "The default K_MC of both models. No source or record of a calibration is known.",
+      "note": "The default K_MC of both models. No source or record of a calibration is known. It has to be for the same measure of grain size as K_0, here the cube root of the mean grain volume. Runs of the Potts model in 3D with 26 neighbors and periodic edges (256 and 384 points along each side, 100 to 2560 tries per point) gave 0.288 for that measure, 0.21 for the mean intercept and 0.44 for the diameter of a sphere of the mean grain volume. With a K_0 for another measure, use the value for that measure.",
       "sha256": "b80474273b6f2e113223f8ae2cf3597720ea4ade3c5a2db7cf73bc4732a7b7b2"
     }
   }

@@ -14,6 +14,7 @@ import random
 
 import numpy as np
 from materialite.models import Model
+from materialite.models.potts_groups import coarsen_in_groups
 from materialite.tensor import Scalar
 from numba import jit
 from scipy import spatial
@@ -32,6 +33,26 @@ def _one_value_per_point(values, label):
 
 
 class GrainCoarseningModel(Model):
+    """
+    Grain coarsening with the Potts model.
+
+    In one flip attempt a random point may take the grain of a neighbor, if that adds
+    no boundary. By default the attempts follow one another on one core of the CPU.
+
+    Parameters
+    ----------
+    in_groups : bool, default False
+        Let many points that are not neighbors attempt to flip at the same time, on all
+        cores or on a GPU. This is much faster on large grids. Grains grow as fast as
+        with single points, to about 1 %, so ``num_flip_attempts`` means the same. The
+        random numbers are others, so a seed gives other grains. It works with
+        ``only_neighbors`` and a ``neighborhood_distance`` of ``sqrt(3)``. Successful
+        attempts are not counted (None) and no energy is recorded.
+    use_gpu : bool, default False
+        With ``in_groups``, run on a GPU, which needs CuPy. The grains are those of the
+        CPU.
+    """
+
     def __init__(
         self,
         max_grain_id=20,
@@ -43,7 +64,18 @@ class GrainCoarseningModel(Model):
         temperature_mobility_relationship=None,
         record_frequency=100000,
         kbTs=0.00000001,
+        in_groups=False,
+        use_gpu=False,
     ):
+        if use_gpu and not in_groups:
+            raise ValueError("use_gpu=True needs in_groups=True.")
+        if in_groups and not only_neighbors:
+            raise ValueError("in_groups=True needs only_neighbors=True.")
+        if in_groups and not np.isclose(neighborhood_distance, np.sqrt(3)):
+            raise ValueError(
+                "in_groups=True needs a neighborhood_distance of sqrt(3), not "
+                f"{neighborhood_distance}."
+            )
         self.max_grain_id = max_grain_id
         self.num_flip_attempts = num_flip_attempts
         self.neighborhood_distance = neighborhood_distance
@@ -53,6 +85,8 @@ class GrainCoarseningModel(Model):
         self.kbTs = kbTs
         self.temperature_mobility_relationship = temperature_mobility_relationship
         self.auto_assign_fields = auto_assign_fields
+        self.in_groups = in_groups
+        self.use_gpu = use_gpu
 
     def run(
         self,
@@ -77,12 +111,34 @@ class GrainCoarseningModel(Model):
         except KeyError:
             temperature_field = np.ones(material.num_points, dtype=np.float32)
 
+        if callable(self.temperature_mobility_relationship):
+            mobility_field = self.temperature_mobility_relationship(temperature_field)
+
+        if self.in_groups:
+            shape = tuple(material.dimensions)
+            new_spin_field = coarsen_in_groups(
+                spin_field.reshape(shape),
+                self.num_flip_attempts / material.num_points,
+                seed=self.seed,
+                mobility=np.reshape(mobility_field, shape),
+                solid=self.get_solid(material).reshape(shape) > 0,
+                kbTs=self.kbTs,
+                use_gpu=self.use_gpu,
+            )
+            new_material = material.create_fields(
+                {
+                    grain_label: new_spin_field.ravel(),
+                    mobility_label: mobility_field,
+                    temperature_label: temperature_field,
+                }
+            )
+            new_material.recorded_energy = []
+            new_material.successful_flip_attempts = None
+            return new_material
+
         neighbors, num_neighbors = _reuse_or_get_neighbors(
             material, self.neighborhood_distance
         )
-
-        if callable(self.temperature_mobility_relationship):
-            mobility_field = self.temperature_mobility_relationship(temperature_field)
 
         solid_neighbors, num_solid_neighbors = _drop_empty_neighbors(
             neighbors, num_neighbors, self.get_solid(material) > 0

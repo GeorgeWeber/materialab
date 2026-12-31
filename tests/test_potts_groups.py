@@ -175,3 +175,64 @@ def test_gpu_gives_the_same_grains(shape, all_fields):
     on_gpu = coarsen_in_groups(start, 30.7, seed=2, use_gpu=True, **fields)
     assert np.any(on_cpu != start)
     assert_array_equal(on_gpu, on_cpu)
+
+
+@pytest.mark.parametrize("use_gpu", [False, pytest.param(True, marks=needs_gpu)])
+def test_model_in_groups_hands_all_fields_on(use_gpu):
+    shape = (12, 13, 14)
+    rng = np.random.default_rng(0)
+    start = one_grain_per_point(*shape)
+    temperature, solid = rng.random(shape), rng.random(shape) > 0.2
+    material = Material(shape).create_fields(
+        {
+            "spin": start.ravel(),
+            "heat": temperature.ravel(),
+            "solid": solid.ravel().astype(float),
+        }
+    )
+    model = GrainCoarseningModel(
+        num_flip_attempts=20000,
+        seed=4,
+        kbTs=0.7,
+        temperature_mobility_relationship=lambda t: t**2,
+        in_groups=True,
+        use_gpu=use_gpu,
+    )
+    new = model(material, grain_label="spin", temperature_label="heat")
+
+    mobility = temperature.astype(np.float32) ** 2
+    expected = coarsen_in_groups(
+        start, 20000 / start.size, seed=4, mobility=mobility, solid=solid, kbTs=0.7
+    )
+    assert np.any(expected != start)
+    assert_array_equal(new.extract("spin"), expected.ravel())
+    assert_array_equal(new.extract("mobility"), mobility.ravel())
+    assert_array_equal(material.extract("spin"), start.ravel())
+    # A run one by one after it does not take these for its own
+    assert new.successful_flip_attempts is None
+    again = GrainCoarseningModel(num_flip_attempts=10, seed=0)(new, grain_label="spin")
+    assert again.successful_flip_attempts is not None
+
+
+def test_model_in_groups_grows_grains_like_one_by_one():
+    material = Material([36, 36, 36])
+    material = material.create_fields({"grain": np.arange(material.num_points)})
+    counts = []
+    for in_groups in (True, False):
+        settings = {"num_flip_attempts": 40 * 36**3, "in_groups": in_groups}
+        runs = [GrainCoarseningModel(seed=i, **settings)(material) for i in range(6)]
+        counts.append(np.mean([count_grains(run.extract("grain")) for run in runs]))
+    assert_allclose(*counts, rtol=0.08)
+
+
+@pytest.mark.parametrize(
+    "settings, message",
+    [
+        ({"use_gpu": True}, "needs in_groups"),
+        ({"in_groups": True, "only_neighbors": False}, "needs only_neighbors"),
+        ({"in_groups": True, "neighborhood_distance": 1}, "neighborhood_distance"),
+    ],
+)
+def test_model_refuses_settings_that_do_not_fit(settings, message):
+    with pytest.raises(ValueError, match=message):
+        GrainCoarseningModel(**settings)

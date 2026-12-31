@@ -68,7 +68,9 @@ def test_says_what_the_data_cannot_determine(guess):
     )
     assert found.determined["yield_stress"]
     assert not found.determined["rate"]
-    assert "not determined" in repr(found)
+    assert found.ranges["rate"] == (0.0, np.inf)
+    (line,) = [line for line in repr(found).splitlines() if line.startswith("  rate")]
+    assert line.endswith("not fixed by this data")
 
 
 def test_bounds_are_kept(data, guess):
@@ -226,3 +228,26 @@ def test_wrong_input_is_an_error(data, guess, bad):
             guess,
             **{"error": 2.0, **bad},
         )
+
+
+def test_a_range_that_reaches_a_bound_is_open_on_that_side():
+    points = np.linspace(1, 2, 6)
+    found = fit(
+        lambda slope: slope * points,
+        9.0 * points,
+        dict(slope=8.0),
+        error=4.0,
+        bounds=dict(slope=(0.0, 10.0)),
+    )
+    low, high = found.ranges["slope"]
+    assert 6.0 < low < 9.0
+    assert_allclose(high, 10.0)
+    assert not found.determined["slope"]
+    assert f"not fixed by this data: at least {low:.4g}" in repr(found)
+
+
+def test_a_number_fixed_by_the_data_has_a_closed_range(data, guess):
+    found = fit(curve, data, guess, error=2.0)
+    assert all(found.determined.values())
+    assert "not fixed" not in repr(found)
+    assert all(0 < low < high < np.inf for low, high in found.ranges.values())

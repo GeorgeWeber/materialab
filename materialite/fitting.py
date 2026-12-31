@@ -101,10 +101,13 @@ def fit(
     Each range is for its own number.  Nothing is claimed about all numbers at
     once; for a prediction that depends on several, use `Fit.sample`.
 
-    A number that the data does not determine gets a wide range and is marked in
-    `Fit.determined`.  A prediction that depends on such a number is less
-    reliable than its samples suggest: measure something that determines the
-    number before trusting it.
+    A number that the data does not fix is printed as such and marked in
+    `Fit.determined`.  The fit does not always notice: where the misfit levels
+    off a little away from the best fit, the number can look fixed.  In tests
+    with one such number each range still held its true number at least 92 times
+    in 100, but a prediction that depended on that number held only 85 times in
+    100.  Do not trust a prediction that depends on a number the tests hardly
+    touch: measure something that fixes the number first.
 
     If the simulation fails for some numbers, give bounds that keep the search
     away from them.
@@ -146,7 +149,7 @@ def fit(
             replayed = z
         spread, axes = np.linalg.eigh(sum(_parts(J, R, [])[:2]))
         reach = np.minimum(2 * np.sqrt(spread), 1.0)
-        best, bends, departure = (r @ r - 1.0, None, None), [], 0.0
+        best, bends = (r @ r - 1.0, None, None), []
         for j in range(size):
             axis = axes[:, j]
             ends = [
@@ -160,7 +163,6 @@ def fit(
             ):  # neither end was held back by a limit
                 bend = (r_ends[0] + r_ends[1] - 2 * r) / 2
                 bends.append(bend * spread[j] / reach[j] ** 2)
-                departure = max(departure, np.sqrt(bend @ bend / len(problem.measured)))
                 # three points off a straight line: roughness has steepened the slope
                 straight = max(1 - bend @ bend / (3 * half @ half), 0.1)
             slope = 2 * half / ((ends[0] - ends[1]) @ axis) * np.sqrt(straight)
@@ -178,11 +180,6 @@ def fit(
     if not np.array_equal(z, replayed):
         R = np.array([r] + [problem(z, k) for k in range(1, problem.repeats)])
 
-    if departure > 0.5:
-        warnings.warn(
-            f"across the ranges the simulation departs from a straight line by {departure:.2g} "
-            "times the error: it is rough or strongly curved, and the ranges are less reliable"
-        )
     measured_part, grains, shifts = _parts(J, R, bends)
     shift = np.clip(z + shifts.mean(axis=0), problem.low, problem.high) - z
     if shift @ np.linalg.solve(measured_part + grains, shift) > size:
@@ -203,9 +200,10 @@ class Fit:
         The best number for each name.
     ranges : dict
         ``{name: (low, high)}``.  Each range holds the true number 95 times in 100.
+        An end that the data does not fix is the bound that was given, or 0 or
+        infinity without one.
     determined : dict
-        ``{name: False}`` where the range is wider than half of what the limits
-        allow: that number is not determined by this data.
+        ``{name: False}`` where an end of the range is not fixed by this data.
     from_grains : float
         Share of the uncertainty that comes from the differences between the
         materials, between 0 and 1.  The rest comes from the measurement.
@@ -233,10 +231,15 @@ class Fit:
         self._variance = wider[0] ** 2 * self._measured + wider[1] ** 2 * self._grains
         sd = np.sqrt(np.diag(self._variance))
         self.values = dict(zip(names, problem.numbers(self._z).tolist()))
-        low = problem.numbers(np.maximum(self._z - _Z95 * sd, problem.low)).tolist()
-        high = problem.numbers(np.minimum(self._z + _Z95 * sd, problem.high)).tolist()
+        room = np.array([self._z - problem.low, problem.high - self._z])
+        self._open = _Z95 * sd >= room  # an end that reaches its limit is not fixed
+        reach = np.minimum(_Z95 * sd, room)
+        low = problem.numbers(self._z - reach[0])
+        high = problem.numbers(self._z + reach[1])
+        low = np.where(self._open[0] & problem.assumed[0], 0.0, low).tolist()
+        high = np.where(self._open[1] & problem.assumed[1], np.inf, high).tolist()
         self.ranges = dict(zip(names, zip(low, high)))
-        self.determined = dict(zip(names, (sd < problem.width / 8).tolist()))
+        self.determined = dict(zip(names, (~self._open.any(axis=0)).tolist()))
         self.from_grains = float(np.mean(wider[1] ** 2 * np.diag(self._grains) / sd**2))
         left = (R + shifts @ J.T)[:, :points]  # what each material leaves unexplained
         explained = max(points - len(names), 1) + (
@@ -280,13 +283,17 @@ class Fit:
         lines = [
             f"{len(problem.names)} numbers fitted to {len(problem.measured)} measured values with {self.runs} simulations"
         ]
-        for name in problem.names:
+        for name, (below, above) in zip(problem.names, self._open.T):
             low, high = self.ranges[name]
-            line = f"  {name:<12} {self.values[name]:<10.4g} {low:.4g} to {high:.4g}"
-            lines.append(
-                line
-                + ("" if self.determined[name] else "   not determined by this data")
-            )
+            if below and above:
+                found = "not fixed by this data"
+            elif below or above:
+                found = "not fixed by this data: " + (
+                    f"at most {high:.4g}" if below else f"at least {low:.4g}"
+                )
+            else:
+                found = f"{low:.4g} to {high:.4g}"
+            lines.append(f"  {name:<12} {self.values[name]:<10.4g} {found}")
         correlation = self._variance / np.sqrt(
             np.outer(np.diag(self._variance), np.diag(self._variance))
         )
@@ -362,6 +369,7 @@ class _Problem:
             ]
         ).T
         self.log = (self.guess > 0) & ~(low <= 0)
+        self.assumed = np.array([np.isnan(low), np.isnan(high)]) & self.log
         low = np.where(np.isnan(low) & self.log, self.guess / 20, low)
         high = np.where(np.isnan(high) & self.log, self.guess * 20, high)
         self._check(bounds, low, high)

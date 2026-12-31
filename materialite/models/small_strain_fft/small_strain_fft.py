@@ -73,6 +73,12 @@ class SmallStrainFFT(Model):
         postprocessor=None,
         G_type="staggered",
     ):
+        """Solve the Material under the load schedule.
+
+        G_type sets how derivatives are taken on the grid. "staggered", the default,
+        is often closer on the mean stress, most of all in shear. "rotated" gives
+        the stress and strain point by point more accurately, at about the same cost.
+        """
         self._G_type = G_type
         self._sizes = material.sizes
         self._dimensions = material.dimensions

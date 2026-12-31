@@ -511,17 +511,19 @@ def test_patch_keeps_the_heat_of_a_shape_in_the_metal(name, column):
 
 
 @pytest.mark.parametrize(
-    "shape, spread",
+    "shape, spread, limit",
     [
-        (BeamShape.flat_top(80e-6), spread_disc(80e-6)),
-        (BeamShape.ring(48e-6, 80e-6), spread_ring(48e-6, 80e-6)),
-        (BeamShape.elliptical(80e-6, 40e-6, 30), spread_ellipse(80e-6, 40e-6, 30)),
-        (BeamShape.elliptical(30e-6, 160e-6), spread_ellipse(30e-6, 160e-6, 0)),
-        (BeamShape.elliptical(160e-6, 30e-6), spread_ellipse(160e-6, 30e-6, 0)),
+        (BeamShape.flat_top(80e-6), spread_disc(80e-6), 0.01),
+        (BeamShape.ring(48e-6, 80e-6), spread_ring(48e-6, 80e-6), 0.01),
+        (BeamShape.elliptical(80e-6, 40e-6, 30), spread_ellipse(80e-6, 40e-6, 30), 0.01),
+        # With one point of the fine grid for each of the part along the wide side, the
+        # errors would be above these
+        (BeamShape.elliptical(30e-6, 200e-6), spread_ellipse(30e-6, 200e-6, 0), 0.0042),
+        (BeamShape.elliptical(200e-6, 30e-6), spread_ellipse(200e-6, 30e-6, 0), 0.002),
     ],
     ids=[*BEAMS, "wide across the track", "wide along the track"],
 )
-def test_map_of_a_track_matches_the_exact_temperature(shape, spread):
+def test_map_of_a_track_matches_the_exact_temperature(shape, spread, limit):
     part = make_part([22, 20, 1])
     top = part.spacing[2]
     start, end = np.array([2.5e-4, 5e-4, top]), np.array([8.5e-4, 5e-4, top])
@@ -550,7 +552,7 @@ def test_map_of_a_track_matches_the_exact_temperature(shape, spread):
         assert abs(300 + get_rise(place) - 1609) < 1.5
         shifts = 1e-7 * np.eye(3)
         exact = [(get_rise(place + d) - get_rise(place - d)) / 2e-7 for d in shifts]
-        np.testing.assert_allclose(found, exact, atol=0.01 * np.linalg.norm(exact))
+        np.testing.assert_allclose(found, exact, atol=limit * np.linalg.norm(exact))
 
 
 def test_fine_grids_are_only_fine_where_the_beam_is(monkeypatch):
@@ -563,17 +565,21 @@ def test_fine_grids_are_only_fine_where_the_beam_is(monkeypatch):
             found.append(tuple(self.parts))
 
     monkeypatch.setattr(thermal_map, "Patch", Noting)
-    part = make_part([6, 6, 1])
+    even, uneven = make_part([6, 6, 1]), make_part([15, 5, 1], [20e-6, 60e-6, 40e-6])
     middle = [1.5e-4, 1.5e-4, 4e-5]
     path = LaserPath([middle], [middle], [0.0], [1e-6], [100.0])
     settings = dict(beam_radius=None, beam_depth=60e-6)
-    for shape, parts in [
-        (BeamShape.elliptical(80e-6, 80e-6), (3, 3, 3)),
-        (BeamShape.elliptical(44e-6, 80e-6), (5, 3, 3)),
-        (BeamShape.elliptical(220e-6, 44e-6), (3, 5, 3)),
-        (BeamShape.elliptical(220e-6, 220e-6), (1, 1, 3)),
-        (BeamShape.elliptical(200e-6, 44e-6, 45), (5, 5, 3)),
-        (draw_cross(), (11, 11, 3)),
+    for part, shape, parts in [
+        (even, BeamShape.elliptical(80e-6, 80e-6), (3, 3, 3)),
+        (even, BeamShape.elliptical(44e-6, 80e-6), (5, 3, 3)),
+        (even, BeamShape.elliptical(220e-6, 44e-6), (3, 5, 3)),
+        (even, BeamShape.elliptical(220e-6, 220e-6), (1, 1, 3)),
+        (even, BeamShape.elliptical(200e-6, 44e-6, 45), (5, 5, 3)),
+        (even, draw_cross(), (11, 11, 3)),
+        # With other spacings along x and y a round beam has other parts there too
+        (uneven, BeamShape.elliptical(80e-6, 80e-6), (1, 3, 3)),
+        (uneven, BeamShape.flat_top(160e-6), (1, 3, 3)),
+        (uneven, BeamShape.elliptical(220e-6, 44e-6), (3, 7, 3)),
     ]:
         found.clear()
         part.run(make_map(path, beam_shape=shape, **settings))

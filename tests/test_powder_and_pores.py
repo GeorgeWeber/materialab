@@ -11,6 +11,7 @@
 
 import numpy as np
 import pytest
+from gpu_check import needs_gpu
 from materialite.hot_swap import (
     HotSwap,
     KeyholePores,
@@ -23,13 +24,6 @@ from materialite.hot_swap import (
 )
 
 from materialite import Material, Orientation
-
-try:
-    import cupy
-
-    has_gpu = cupy.is_available()
-except Exception:  # CuPy is not there, or finds no driver
-    has_gpu = False
 
 LAYER, UNMELTED, PORE, BASE, MELTED = MaterialState
 LIQUIDUS = 1609.0
@@ -443,6 +437,25 @@ def test_without_any_pores_the_grains_are_those_without_the_option():
             np.testing.assert_array_equal(new.extract(field), plain.extract(field))
 
 
+@pytest.mark.parametrize("kind", ["PCG64", "MT19937", "Philox", "SFC64"])
+def test_pores_leave_any_generator_as_it_is_and_follow_its_seed(kind, monkeypatch):
+    def draw(self, rng):
+        drawn.append(rng.random())
+        return (np.zeros(0),) * 4
+
+    monkeypatch.setattr(KeyholePores, "draw", draw)
+
+    def run(seed, pores):
+        rng = np.random.Generator(getattr(np.random, kind)(seed))
+        melt_pools(pores, POOL, seed=rng)
+        return rng.random()
+
+    drawn = []
+    after = [run(seed, make_pores()) for seed in (1, 1, 2)]
+    assert drawn[0] == drawn[1] != drawn[2]
+    assert after[0] == run(1, None)
+
+
 def test_keyhole_pores_need_powder_that_melts_and_the_same_liquidus():
     source = Recorded([], [])
     with pytest.raises(ValueError, match="melt_powder=True"):
@@ -461,7 +474,7 @@ def test_keyhole_pores_need_powder_that_melts_and_the_same_liquidus():
         make_pores(initial_temperature=2000.0)
 
 
-@pytest.mark.skipif(not has_gpu, reason="needs CuPy and a GPU")
+@needs_gpu
 def test_the_gpu_leaves_the_pores_of_the_cpu(monkeypatch):
     pores = make_pores([BALL], monkeypatch)
     on_cpu, on_gpu = (melt_pools(pores, POOL + SECOND, name) for name in ("cpu", "gpu"))

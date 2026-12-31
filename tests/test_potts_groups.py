@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from materialite.models import GrainCoarseningModel
+from materialite.models import GrainCoarseningModel, grain_coarsening_model
 from materialite.models.potts_groups import coarsen_in_groups
 from numpy.testing import assert_allclose, assert_array_equal
 
@@ -211,8 +211,8 @@ def test_gpu_gives_the_same_grains(shape, all_fields):
     assert_array_equal(on_gpu, on_cpu)
 
 
-@pytest.mark.parametrize("use_gpu", [False, pytest.param(True, marks=needs_gpu)])
-def test_model_in_groups_hands_all_fields_on(use_gpu):
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=needs_gpu)])
+def test_model_in_groups_hands_all_fields_on(device):
     shape = (12, 13, 14)
     rng = np.random.default_rng(0)
     start = one_grain_per_point(*shape)
@@ -230,7 +230,7 @@ def test_model_in_groups_hands_all_fields_on(use_gpu):
         kbTs=0.7,
         temperature_mobility_relationship=lambda t: t**2,
         in_groups=True,
-        use_gpu=use_gpu,
+        device=device,
     )
     new = model(material, grain_label="spin", temperature_label="heat")
 
@@ -249,6 +249,44 @@ def test_model_in_groups_hands_all_fields_on(use_gpu):
     last = model(again, grain_label="spin")
     assert last.state["successful_flip_attempts"] is None
     assert again.state["successful_flip_attempts"] == again.successful_flip_attempts
+
+
+def test_both_names_of_the_device_mean_the_same():
+    old = GrainCoarseningModel(in_groups=True, use_gpu=True)
+    new = GrainCoarseningModel(in_groups=True, device="gpu")
+    assert vars(old) == vars(new) and new.use_gpu is True
+    both = GrainCoarseningModel(in_groups=True, use_gpu=True, device="cpu")
+    assert both.device == "gpu"
+    new.use_gpu = False
+    assert new.device == "cpu"
+    assert GrainCoarseningModel().device == "cpu"
+
+
+@pytest.mark.parametrize("setting", [{"use_gpu": True}, {"device": "gpu"}])
+def test_model_hands_the_device_on(monkeypatch, setting):
+    asked = []
+
+    def coarsen(grains, *arguments, use_gpu, **options):
+        asked.append(use_gpu)
+        return grains
+
+    monkeypatch.setattr(grain_coarsening_model, "coarsen_in_groups", coarsen)
+    material = Material([3, 3, 3])
+    GrainCoarseningModel(in_groups=True, **setting)(material)
+    GrainCoarseningModel(in_groups=True)(material)
+    assert asked == [True, False]
+
+
+def test_device_is_checked_again_at_the_run():
+    material = Material([3, 3, 3])
+    model = GrainCoarseningModel(in_groups=True)
+    model.device = "cuda"
+    with pytest.raises(ValueError, match="must be 'cpu' or 'gpu'"):
+        model(material)
+    model = GrainCoarseningModel()
+    model.use_gpu = True
+    with pytest.raises(ValueError, match="needs in_groups"):
+        model(material)
 
 
 def test_model_in_groups_takes_one_mobility_for_all_points():
@@ -281,6 +319,9 @@ def test_model_in_groups_grows_grains_like_one_by_one():
     "settings, message",
     [
         ({"use_gpu": True}, "needs in_groups"),
+        ({"device": "gpu"}, "needs in_groups"),
+        ({"in_groups": True, "device": "cuda"}, "must be 'cpu' or 'gpu'"),
+        ({"device": "GPU"}, "must be 'cpu' or 'gpu'"),
         ({"in_groups": True, "only_neighbors": False}, "needs only_neighbors"),
         ({"in_groups": True, "neighborhood_distance": 1}, "neighborhood_distance"),
     ],

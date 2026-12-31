@@ -272,7 +272,7 @@ Coarsening of the solid by the Potts method, without a laser. A temperature can 
 `temperature_mobility_relationship`. See its [demo](../_sources/demos/grain_coarsening.ipynb).
 
 *What to know.* It counts attempts to change a point, not seconds. `in_groups=True` is much faster
-on large grids, and `use_gpu=True` with it faster still.
+on large grids, and `device="gpu"` with it faster still.
 
 ### Grain and texture numbers
 

@@ -233,8 +233,10 @@ class ConvolutionMicrostructureGPUModel(Model):
                 # Check and update the z-domain details
                 self._check_and_update_layer(laser)
                 self._take_enthalpy_time_step(laser)
-                self._update_liquid_and_mushy_sites()
-                self._take_microstructure_time_step()
+                # A laser below the Material leaves no layer to work on
+                if self._temperature.sub_set.size > 0:
+                    self._update_liquid_and_mushy_sites()
+                    self._take_microstructure_time_step()
                 self._update_time(laser)
                 self._save_fields()
         else:
@@ -242,8 +244,10 @@ class ConvolutionMicrostructureGPUModel(Model):
                 # Check and update the z-domain details
                 self._check_and_update_layer(laser)
                 self._take_temperature_time_step(laser)
-                self._update_liquid_and_mushy_sites()
-                self._take_microstructure_time_step()
+                # A laser below the Material leaves no layer to work on
+                if self._temperature.sub_set.size > 0:
+                    self._update_liquid_and_mushy_sites()
+                    self._take_microstructure_time_step()
                 self._update_time(laser)
                 self._save_fields()
 
@@ -1572,6 +1576,11 @@ class Domain:
 
         if z_upper > self.super_dimensions[2]:
             z_upper = self.super_dimensions[2]
+
+        # A laser below the Material reaches none of it. A negative end of the
+        # range would count from the top instead
+        if z_upper < 0:
+            z_upper = 0
 
         # Note - this is different than how adjustment is defined
         self.z_sub_adjustment = [z_lower, z_upper]

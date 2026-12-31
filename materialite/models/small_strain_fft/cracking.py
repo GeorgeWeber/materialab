@@ -75,7 +75,7 @@ class Cracking:
         Share of the plastic work that drives the crack.
     threshold : float, default 0.0
         Stored energy per volume (in units of stress) below which nothing is damaged.
-    max_damage_increment : float, default 0.05
+    max_damage_increment : float, default 0.025
         Largest growth of the damage at any point in one load step.
     residual_stiffness : float, default 1.0e-3
         Share of the stiffness left in a crack, so that it can be solved.
@@ -96,7 +96,7 @@ class Cracking:
         length,
         plastic_fraction=0.0,
         threshold=0.0,
-        max_damage_increment=0.05,
+        max_damage_increment=0.025,
         residual_stiffness=1.0e-3,
     ):
         self.model = model

@@ -112,17 +112,13 @@ class SmallStrainFFT(Model):
         if hasattr(model, "set_material"):
             model.set_material(material)
         has_fields = hasattr(model, "update_fields")
-        if has_fields:
-            # A load step is not shortened below this for the growth of the fields,
-            # which can be sudden however short the step is
-            shortest_for_growth = (
-                min(
-                    self.initial_time_increment,
-                    self.max_time_increment,
-                    (self.end_time - self.start_time) / 100,
-                )
-                / 16
-            )
+        # A load step is not shortened below this for the growth of fields, which can
+        # be sudden however short the step is. Shorter steps make it worse for a model
+        # that depends on the rate of strain
+        shortest_for_growth = (
+            min(self.initial_time_increment, (self.end_time - self.start_time) / 50)
+            / 16
+        )
         preconditioned_solver = None
 
         # Values that stay constant
@@ -248,7 +244,7 @@ class SmallStrainFFT(Model):
                 # Around a crack, a correction can be more than the constitutive model
                 # can follow. Half of it serves better than a shorter load step
                 halvings = 0
-                while has_fields and not constit_iters and halvings < 30:
+                while has_fields and not constit_iters and halvings < 5:
                     halvings += 1
                     fluctuation_strain = fluctuation_strain * 0.5
                     strain = strain - fluctuation_strain

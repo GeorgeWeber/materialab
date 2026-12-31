@@ -139,11 +139,10 @@ class App:
             if not setting.active(s.settings):
                 continue
             line = self._setting_row(s, setting, before, found)
-            groups = more if setting.advanced else None
-            if groups is None:
-                basic.append(line)
+            if setting.advanced:
+                more.setdefault(setting.group or "Other", []).append(line)
             else:
-                groups.setdefault(setting.group or "Other", []).append(line)
+                basic.append(line)
         last = None
         for line in basic:
             line["head"], last = line["group"] if line["group"] != last else "", line["group"]  # fmt: skip

@@ -56,7 +56,9 @@ def block():
     )
 
 
-def temperature_after_two_scans(names, first_height, first_power):
+def temperature_after_two_scans(
+    names, first_height, first_power, enthalpy=False, watch=None
+):
     """
     Two scans along x, with a change of layer between them. The first is at the given
     height in points, the second on the top of the block with 120 W.
@@ -74,6 +76,14 @@ def temperature_after_two_scans(names, first_height, first_power):
     laser.import_beam_path(x, y, z, time, power, 1 * late, 1 * late)
     laser.dt_step = np.diff(time, prepend=0.0)
     options = dict(time_steps=time.size - 2, z_range=POINTS[2])
+    if enthalpy:
+        options["enthalpy_props"] = {
+            "vapor_temperature": 3000.0,
+            "heat_of_fusion": 1.5e9,
+            "heat_of_vapor": 4.0e10,
+            "melt_range": 25.0,
+            "vapor_range": 10.0,
+        }
     labels = dict(temperature_label="temperature")
     if "microstructure" in module_name:
         options["orientations"] = Orientation.random(
@@ -82,18 +92,21 @@ def temperature_after_two_scans(names, first_height, first_power):
         options["seed"] = 0
         labels["spin_label"] = "spin"
     model = getattr(module, class_name)(**options)
+    if watch is not None:
+        watch(model)
     ran = material.run(model, laser=laser, **labels)
     return np.asarray(ran.extract("temperature")).reshape(POINTS)
 
 
+@pytest.mark.parametrize("enthalpy", [False, True], ids=["plain", "enthalpy"])
 @pytest.mark.parametrize("names", MODELS)
-def test_a_scan_below_the_material_does_not_heat_it(names):
-    with_scan_below = temperature_after_two_scans(names, -4, 120.0)
-    without_its_power = temperature_after_two_scans(names, -4, 0.0)
+def test_a_scan_below_the_material_does_not_heat_it(names, enthalpy):
+    with_scan_below = temperature_after_two_scans(names, -4, 120.0, enthalpy)
+    without_its_power = temperature_after_two_scans(names, -4, 0.0, enthalpy)
 
     assert_array_equal(with_scan_below, without_its_power)
     # the second scan, on the top, has heated the block as usual
-    assert with_scan_below[:, :, -1].max() > 3000.0
+    assert with_scan_below[:, :, -1].max() > 2500.0
     assert with_scan_below[:, :, -1].max() > with_scan_below[:, :, 0].max()
 
 
@@ -129,3 +142,26 @@ def test_range_of_layers_that_the_laser_reaches(names, z_lower, z_upper, expecte
     assert domain.z_sub_adjustment == expected
     assert domain.sub_dimensions[2] == expected[1] - expected[0]
     assert np.zeros(20)[expected[0] : expected[1]].size == max(domain.sub_dimensions[2], 0)
+
+
+@needs_gpu
+@pytest.mark.parametrize("enthalpy", [False, True], ids=["plain", "enthalpy"])
+def test_the_grains_are_left_alone_while_the_laser_is_below(enthalpy):
+    sizes = {"_update_liquid_and_mushy_sites": [], "_take_microstructure_time_step": []}
+
+    def watch(model):
+        for name, seen in sizes.items():
+
+            def step(inner=getattr(model, name), seen=seen):
+                seen.append(model._temperature.sub_set.size)
+                return inner()
+
+            setattr(model, name, step)
+
+    names = ("convolution_microstructure_model", "ConvolutionMicrostructureGPUModel")
+    temperature_after_two_scans(names, -4, 120.0, enthalpy, watch)
+
+    for name, seen in sizes.items():
+        # the steps of the second scan, and none of the first
+        assert 0 < len(seen) < 59, name
+        assert min(seen) > 0, name

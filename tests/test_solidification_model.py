@@ -7,6 +7,7 @@ from time import monotonic
 import numpy as np
 import pytest
 from materialite import Material
+from materialite.alloy import ALLOYS, growth_law
 from materialite.model_laws import TURN, check_model
 from materialite.models import solidification_model
 from materialite.models.solidification_model import (
@@ -1776,19 +1777,53 @@ def test_pairs_of_a_law_are_compared_with_their_neighbors_in_any_order():
     law.add(500, np.inf)
 
 
-@pytest.mark.parametrize("factor, num_warnings", [(1.0, 0), (5.0, 0), (30.0, 1)])
-def test_warns_once_of_a_law_that_jumps(factor, num_warnings):
-    def law(undercooling):
-        speed = tip_speed(undercooling)
-        return np.where(np.asarray(undercooling) > 70.0, factor * speed, speed)
-
+def get_jump_warnings(run):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        grow_tracks("melted again", law)
-    messages = [str(each.message) for each in caught if "jumps" in str(each.message)]
+        run()
+    messages = [str(each.message) for each in caught]
+    return [message for message in messages if "speed jumps" in message]
+
+
+# At 70 K the law gives 0.49 m/s, and 0.0058 m/s at 30 K. The last case takes 7 times as many
+# steps as the law without a jump
+@pytest.mark.parametrize(
+    "place, speed, num_warnings",
+    [(70.0, 0.0, 0), (70.0, 2.4, 0), (70.0, 15.0, 1), (30.0, 3.0, 1)],
+)
+def test_warns_once_of_a_law_that_jumps(place, speed, num_warnings):
+    def law(undercooling):
+        slow = tip_speed(undercooling)
+        return np.where(np.asarray(undercooling) > place, np.maximum(slow, speed), slow)
+
+    messages = get_jump_warnings(lambda: grow_tracks("melted again", law))
     assert len(messages) == num_warnings
-    if messages:
-        assert "at 70" in messages[0] or "at 69.9" in messages[0]
+    for message in messages:
+        assert f"to {speed:.3g} m/s" in message
+
+
+@pytest.mark.parametrize("step_fraction", [0.05, 0.02])
+def test_start_of_a_growth_law_from_an_alloy_is_no_jump(monkeypatch, step_fraction):
+    # In a steep gradient the speed rises more than 10 times within 0.1% of the undercooling
+    # there, but is still slow above that, so the run is no longer
+    law = growth_law(ALLOYS["Ni-5Nb"], 1.0e7)
+    speed, dimensions = 2.0e-4, [3, 3, 30]
+    z = get_ids(dimensions)[:, 2]
+
+    def run():
+        grow_upright(
+            dimensions,
+            z >= 1,
+            z * SPACING / speed,
+            1.0e7 * speed,
+            tip_speed=law,
+            step_fraction=step_fraction,
+        )
+
+    assert not get_jump_warnings(run)
+    # The front does reach that place
+    monkeypatch.setattr(solidification_model, "_FAST", 0.0)
+    assert len(get_jump_warnings(run)) == 1
 
 
 def test_law_that_is_zero_everywhere_is_refused():

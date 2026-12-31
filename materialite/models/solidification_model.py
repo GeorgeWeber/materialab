@@ -79,6 +79,9 @@ _BLOCK = 256
 _POINTS_PER_THREAD = 512
 # Part of a growth speed within which rounding may let a law decrease
 _LAW_ROUNDING = 1.0e-6
+# Speed in m/s that a jump of the growth law must pass for a warning. In a steep gradient the laws
+# of ``growth_law`` start with a jump too, but to 0.02 m/s at most, which costs no time
+_FAST = 1.0
 
 
 def _compile(**options):
@@ -1032,7 +1035,8 @@ class _LawSoFar:
                     f"{high[0]:.4g} K. If the law has a peak, let it hold its highest "
                     "speed above that."
                 )
-            if low[1] > 0 and high[1] > 10 * low[1] and high[0] < 1.001 * low[0]:
+            is_much_faster = low[1] > 0 and high[1] > max(10 * low[1], _FAST)
+            if is_much_faster and high[0] < 1.001 * low[0]:
                 self._warn_of_jump(low, high)
         self._undercoolings.insert(place, undercooling)
         self._speeds.insert(place, speed)

@@ -309,16 +309,43 @@ def write_keyhole(s):
     return {"column_share": s.keyhole} if s.keyhole > 0 else {}
 
 
-def look_at_beam(s):
+def look_at_beam(s, slimmest=100):
+    """What the shapes refuse, and ellipses with one radius more than ``slimmest`` times the other."""
+    if s["form"] == "gaussian":
+        return
+    if s["beam"] > 1e5:
+        yield "error", "beam", "A beam with this shape can't have a radius above 0.1 m."
     if s["form"] == "ring" and s["hole"] >= s["beam"]:
         yield "error", "hole", "The ring has to be smaller inside than outside."
+    if s["form"] == "ellipse":
+        if s["beam_y"] > 1e5:
+            yield "error", "beam_y", "A beam with this shape can't have a radius above 0.1 m."  # fmt: skip
+        narrow, wide = sorted([s["beam"], s["beam_y"]])
+        if wide > slimmest * narrow * (1 + 1e-9):
+            yield "error", "beam_y", f"The ellipse is too slim: here one radius can be up to {slimmest} times the other."  # fmt: skip
 
 
-# Warnings of the models about keyholes, which name arguments that a form does not have
+# Warnings of the models about the beam, which name arguments that a form does not have
 KEYHOLES = (
+    (
+        r"the laser digs a keyhole in (\d+) of (\d+) scans \(keyhole number up to ([\d.]+).* for this beam_shape only",
+        "The laser digs a keyhole in {0} of {1} lines (keyhole number up to {2}), but its heat stays near the surface, so the melt pool will be too shallow. The number is that of a round beam of the same size, a rough guide only. Set 'Depth of the heat source' from a measurement of this beam.",
+    ),
     (
         r"the laser digs a keyhole in (\d+) of (\d+) scans \(keyhole number up to ([\d.]+)",
         "The laser digs a keyhole in {0} of {1} lines (keyhole number up to {2}), but its heat stays near the surface, so the melt pool will be too shallow. Set 'Share of the heat down a keyhole', or a larger 'Depth of the heat source'.",
+    ),
+    (
+        r"^The depth of the column .* For this beam_shape .* radius of (\S+) um",
+        "The depth of the keyhole comes from a law for round beams. Here it is that of a round beam with a radius of {0} µm, so do not trust the depth of the melt pool. To set the depth from a measurement of this beam, set 'Share of the heat down a keyhole' to 0 and change 'Depth of the heat source'.",
+    ),
+    (
+        r"^The points are too far apart for the finest parts .* spacing of (\S+) um or less",
+        "The voxels are too coarse for the finest parts of this beam, such as the walls of a ring, so do not trust the temperature near the laser. Use voxels of {0} µm or less.",
+    ),
+    (
+        r"^This beam_shape has fine parts.* very roughly (\d+) times",
+        "This beam has fine parts. The map takes very roughly {0} times as long as with a round beam of the same size.",
     ),
 )
 
@@ -422,7 +449,7 @@ register(
         kind="rosenthal",
         title="Laser melting to grains, Rosenthal model",
         group="All-in-one laser models",
-        purpose="As above without a graphics card: heat from the Rosenthal formula for a point source, grains by a Potts model.",
+        purpose="A laser melts lines into the block, and the melt freezes into new grains. Heat by the Rosenthal formula for a point source, grains by a Potts model. Needs no graphics card.",
         covers=("models.RosenthalSolidificationModel", "models.LaserPath"),
         targets={"model": ROSENTHAL, "path": PATH},
         settings=(

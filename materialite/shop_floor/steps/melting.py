@@ -372,6 +372,14 @@ register(
         hears=(
             *KEYHOLES,
             (
+                r"^The thermal window is (\S+) um deep .* column of heat goes (\S+) um deep .* z_range >= (\d+) and a Material with (\d+) more voxels",
+                "Heat is followed {0} µm deep, but the keyhole goes {1} µm deep, so the melt pool will be too hot and too deep. Set 'Depth in which heat is followed' to {2} voxels or more, and make the block {3} voxels higher.",
+            ),
+            (
+                r"^The thermal window is (\S+) um deep .* column of heat goes (\S+) um deep .* z_range >= (\d+)",
+                "Heat is followed {0} µm deep, but the keyhole goes {1} µm deep, so the melt pool will be too hot and too deep. Set 'Depth in which heat is followed' to {2} voxels or more.",
+            ),
+            (
                 r"dendrite_growth_speed of \S+ was asked at .* outside \S+ to (\S+) K",
                 "The melt was undercooled by more than {0} K, where the growth law of the sheet ends. Its last speed was used there.",
             ),

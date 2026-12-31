@@ -141,7 +141,8 @@ def _thermal_map(w, s):
 
 
 def _look_at_map(s, before):
-    yield from look_at_beam(s)
+    # Slim ellipses need such fine grids that the map takes hours or runs out of memory
+    yield from look_at_beam(s, slimmest=10)
     if s["start_temperature"] >= s["liquidus"]:
         yield "error", "start_temperature", "The plate would be liquid."
 

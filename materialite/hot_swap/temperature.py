@@ -359,8 +359,8 @@ class ConvolutionTemperature:
         height = np.floor(height + 1e-6)
         if height.min() < 0:
             raise ValueError(
-                "A scan of the laser is below the Material. Leave it out of the path, or "
-                "take a deeper Material."
+                "A scan of the laser is below the Material. Take a deeper Material, or "
+                "leave the scan out of the path, and then the metal above misses its heat."
             )
         height = np.minimum(height, material.dimensions[2] - 1) + 0.5 + 1e-6
         height = material.origin[2] + height * spacing

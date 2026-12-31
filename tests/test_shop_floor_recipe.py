@@ -414,6 +414,22 @@ def test_hot_swap_refuses_what_cannot_work():
     assert not [p for p in checks.look(r) if p.level == "error"]
 
 
+@pytest.mark.parametrize("thickness, fits", [(32.5, False), (95 / 3, True)])
+def test_the_first_layer_of_hot_swap_has_to_reach_the_lowest_points(thickness, fits):
+    """They are 95 um below the top of a block that is 20 points of 5 um high."""
+    r = recipe(("block", {"size": [50, 40, 20], "voxel": 5.0}), ("voronoi", {}))
+    r.add("hot_swap").settings.update(layers=4, thickness=thickness)
+    found = [p.setting for p in checks.look(r) if p.level == "error"]
+    assert found == ([] if fits else ["layers"])
+    # As the check says, so it is in the run
+    names = {}
+    script = r.script().split("material = material.run(")[0]
+    exec(script, names)  # noqa: S102
+    heights = names["path"].start_positions[:, 2]
+    lowest = names["material"].extract("z").min()
+    assert (heights.min() >= lowest - 1e-12) == fits
+
+
 @pytest.mark.parametrize(
     "value, as_text, as_short",
     [

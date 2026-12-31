@@ -173,7 +173,7 @@ def fit(
     if not np.array_equal(z, replayed):
         R = np.array([r] + [problem(z, k) for k in range(1, problem.repeats)])
 
-    if departure > 0.25:
+    if departure > 0.5:
         warnings.warn(
             f"across the ranges the simulation departs from a straight line by {departure:.2g} "
             "times the error: it is rough or strongly curved, and the ranges are less reliable"

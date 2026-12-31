@@ -354,6 +354,7 @@ LEFT_OUT = {
     "hot_swap.Rule": "for writing your own",
     "hot_swap.State": "for writing your own",
     "hot_swap.Step": "for writing your own",
+    "hot_swap.UniformTemperature": "not yet: a heat treatment",
     # models
     "models.Model": "abstract",
     "models.FieldTemperature": "not yet: needs a recorded history",

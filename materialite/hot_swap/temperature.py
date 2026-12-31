@@ -80,6 +80,79 @@ class DirectionalTemperature:
             yield time, np.maximum(self.liquidus_temperature + rise, self._LOWEST)
 
 
+class UniformTemperature:
+    """
+    The same temperature at every point, that changes over time, as in a furnace.
+
+    Parameters
+    ----------
+    times : array_like
+        In s, not decreasing. A time given twice is a jump to the second temperature.
+    temperatures : array_like
+        Temperature in K at each time. It changes linearly from one to the next.
+    largest_change : float, default 2.0
+        Largest change in K between two temperatures that are given to the simulation.
+        ``PottsCoarsening`` takes the temperature at the end of each step for all of it,
+        so in heating and cooling it is off by up to this much. Near 1400 K, 2 K change
+        the rate at which the grains of In718 grow by about 4 %.
+
+    Notes
+    -----
+    ``PottsCoarsening`` does as much work per second of the treatment as at the liquidus,
+    also when the metal is colder and little happens. So a hold of an hour takes 60 times
+    as long to simulate as one of a minute, at any temperature.
+
+    Examples
+    --------
+    Heat to 1400 K in 10 s, hold for a minute and quench. The coarsening constants are
+    those of In718.
+
+    >>> from materialite import Material
+    >>> from materialite.hot_swap import HotSwap, PottsCoarsening, UniformTemperature
+    >>> material = Material(dimensions=[20, 20, 20], spacing=[5e-6, 5e-6, 5e-6])
+    >>> material = material.create_voronoi(num_regions=400, label="grain")
+    >>> simulate = HotSwap(
+    ...     UniformTemperature([0, 10, 70, 70], [300, 1400, 1400, 300]),
+    ...     liquidus_temperature=1609.0,
+    ...     coarsening=PottsCoarsening(Q=285000.0, K_0=0.2994, K_MC=0.27695),
+    ... )
+    >>> new = material.run(simulate)
+    >>> len(set(new.extract("grain"))) < len(set(material.extract("grain")))
+    True
+    """
+
+    def __init__(self, times, temperatures, largest_change=2.0):
+        times = np.array(times, dtype=float)
+        temperatures = np.array(temperatures, dtype=float)
+        if times.ndim != 1 or times.shape != temperatures.shape or len(times) < 2:
+            raise ValueError("Give two or more times, and one temperature for each.")
+        if not np.all(np.isfinite(times)) or np.any(np.diff(times) < 0):
+            raise ValueError("The times must be numbers that do not decrease.")
+        if not np.all((temperatures > 0) & (temperatures < np.inf)):
+            raise ValueError("The temperatures are in K, so they must be above zero.")
+        if not largest_change > 0:
+            raise ValueError("The largest_change must be above zero.")
+        self.times = times
+        self.temperatures = temperatures
+        self.largest_change = largest_change
+
+    def get_temperatures(self, material):
+        """Give each time and the temperature of every point at that time, in turn."""
+        times, temperatures = self.times, self.temperatures
+        yield times[0], np.full(material.num_points, temperatures[0])
+        for i in range(1, len(times)):
+            number = 1
+            if times[i] > times[i - 1]:
+                change = abs(temperatures[i] - temperatures[i - 1])
+                number = max(int(np.ceil(change / self.largest_change - 1e-9)), 1)
+            steps = zip(
+                np.linspace(times[i - 1], times[i], number + 1)[1:],
+                np.linspace(temperatures[i - 1], temperatures[i], number + 1)[1:],
+            )
+            for time, temperature in steps:
+                yield time, np.full(material.num_points, temperature)
+
+
 class ConvolutionTemperature:
     """
     The temperature of a convolution model, on a CPU or a GPU.

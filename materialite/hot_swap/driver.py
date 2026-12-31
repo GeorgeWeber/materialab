@@ -200,7 +200,7 @@ class HotSwap(Model):
         and the temperature in K of every point, in the order of time: a
         ``ConvolutionTemperature`` on a CPU or a GPU, a ``RosenthalTemperature``, a
         ``FiniteDifferenceTemperature``, a ``DirectionalTemperature``, a
-        ``FieldTemperature`` with a recorded history, or your own. NaN marks a point
+        ``UniformTemperature`` for a heat treatment, a ``FieldTemperature`` with a recorded history, or your own. NaN marks a point
         that is not there yet. A time given twice marks a jump, in which no time passes.
     liquidus_temperature : float, optional
         Temperature in K from which on a point is liquid. By default that of the

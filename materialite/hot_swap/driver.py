@@ -580,41 +580,37 @@ class HotSwap(Model):
 
     def _melt(self, state, history, temperature):
         """Take the grain of the points that are at or above the liquidus."""
-        xp, grain = state.xp, state.grain
-        melting = _find_melting(xp, temperature, self.liquidus_temperature, grain)
+        grain = state.grain
+        melting = _find_melting(state.xp, temperature, self.liquidus_temperature, grain)
         if len(melting):
-            if self.solidification is None:
-                raise ValueError(
-                    f"{len(melting)} points melted, and there is no solidification part "
-                    "to freeze them. Pick one, or use a source that stays below the "
-                    f"liquidus of {self.liquidus_temperature} K."
-                )
             state.last_grain[melting] = grain[melting]
-            state.capture_time[melting] = np.nan
-            history.melted[melting] = True
-            grain[melting] = LIQUID
-            history.liquid = xp.sort(xp.concatenate([history.liquid, melting]))
+            self._make_liquid(state, history, melting)
+
+    def _make_liquid(self, state, history, points, what="points"):
+        if self.solidification is None:
+            raise ValueError(
+                f"{len(points)} {what} melted, and there is no solidification part to "
+                "freeze them. Pick one, or use a source that stays below the liquidus of "
+                f"{self.liquidus_temperature} K."
+            )
+        state.grain[points] = LIQUID
+        state.capture_time[points] = np.nan
+        history.melted[points] = True
+        liquid = state.xp.concatenate([history.liquid, points])
+        history.liquid = state.xp.sort(liquid)
 
     def _melt_powder(self, state, history, before, temperature):
         """Make liquid of the powder that is at or above the liquidus."""
-        xp, powder = state.xp, history.powder
+        powder = history.powder
         is_hot = temperature[powder] >= self.liquidus_temperature
         melting = powder[is_hot]
         if not len(melting):
             return
-        if self.solidification is None:
-            raise ValueError(
-                f"{len(melting)} points of powder melted, and there is no solidification "
-                "part to freeze them."
-            )
+        self._make_liquid(state, history, melting, "points of powder")
         history.powder = powder[~is_hot]
-        history.molten_powder = xp.concatenate([history.molten_powder, melting])
-        history.melted[melting] = True
-        history.liquid = xp.sort(xp.concatenate([history.liquid, melting]))
-        state.grain[melting] = LIQUID
+        history.molten_powder = state.xp.concatenate([history.molten_powder, melting])
         # It had no grain. What does not freeze is powder again
         state.last_grain[melting] = ABSENT
-        state.capture_time[melting] = np.nan
         if before is not None:
             before[melting] = temperature[melting]
 

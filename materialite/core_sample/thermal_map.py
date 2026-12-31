@@ -22,7 +22,11 @@ from materialite.core_sample.heat import HeatGrid, Patch
 from materialite.core_sample.scan import cut_line, get_solid
 from materialite.models.beam_shape import check_column_of_shape, get_beam_radius
 from materialite.models.keyhole import check_column_share, get_column_depths
-from materialite.models.metal_and_beam import takes_metal_and_beam, warn_of_heat_per_mass
+from materialite.models.metal_and_beam import (
+    BEAM_ARGUMENTS,
+    takes_metal_and_beam,
+    warn_of_heat_per_mass,
+)
 from materialite.models.model import Model
 from materialite.tensor import Vector
 
@@ -260,13 +264,7 @@ class ThermalMap(Model):
             "conductivity": "conductivity",
             "volumetric_specific_heat": "heat_capacity",
         },
-        beam={
-            "absorptivity": "absorptivity",
-            "radius": "beam_radius",
-            "depth": "beam_depth",
-            "shape": "beam_shape",
-            "column_share": "column_share",
-        },
+        beam=BEAM_ARGUMENTS,
     )
     def __init__(
         self,

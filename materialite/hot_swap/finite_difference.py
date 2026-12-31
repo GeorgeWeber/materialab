@@ -18,7 +18,11 @@ import numpy as np
 from materialite.models.beam_shape import check_column_of_shape, get_beam_radius
 from materialite.models.device import check_device, get_array_module
 from materialite.models.keyhole import check_column_share, get_column_depths
-from materialite.models.metal_and_beam import takes_metal_and_beam, warn_of_heat_per_mass
+from materialite.models.metal_and_beam import (
+    BEAM_ARGUMENTS,
+    takes_metal_and_beam,
+    warn_of_heat_per_mass,
+)
 from scipy.special import ndtr
 
 # Outside of the Material each gap between two points is this much longer than the last
@@ -237,13 +241,7 @@ class FiniteDifferenceTemperature:
                 "liquidus_temperature",
             )
         },
-        beam={
-            "absorptivity": "absorptivity",
-            "radius": "beam_radius",
-            "depth": "beam_depth",
-            "shape": "beam_shape",
-            "column_share": "column_share",
-        },
+        beam=BEAM_ARGUMENTS,
     )
     def __init__(
         self,

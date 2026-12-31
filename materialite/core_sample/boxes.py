@@ -714,12 +714,8 @@ def _look_up(values, first, weights, m, places, total):
         for i in range(len(places)):
             total[places[i]] += values[m, i]
         return
-    a, b, c, d = (
-        values[first[m]],
-        values[first[m] + 1],
-        values[first[m] + 2],
-        values[first[m] + 3],
-    )
+    n = first[m]
+    a, b, c, d = values[n], values[n + 1], values[n + 2], values[n + 3]
     w0, w1, w2, w3 = weights[m]
     for i in range(len(places)):
         total[places[i]] += w0 * a[i] + w1 * b[i] + w2 * c[i] + w3 * d[i]

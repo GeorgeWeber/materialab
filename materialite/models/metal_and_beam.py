@@ -28,6 +28,15 @@ from materialite.models.keyhole import check_column_share
 _LEAST_HEAT_CAPACITY = 1e5
 _LEAST_HEAT_OF_FUSION = 1e7
 
+#: What the models that use all of a ``Beam`` call its properties
+BEAM_ARGUMENTS = {
+    "absorptivity": "absorptivity",
+    "radius": "beam_radius",
+    "depth": "beam_depth",
+    "shape": "beam_shape",
+    "column_share": "column_share",
+}
+
 
 @dataclass(frozen=True)
 class Metal:

@@ -32,7 +32,7 @@ grains after 10 sweeps differs by 7 % from seed to seed.
 """
 
 import numpy as np
-from materialite.models.solidification_gpu import get_cupy
+from materialite.models.device import get_cupy
 from numba import int64, njit, prange, uint32, uint64
 
 # Points from the start of one cube to the start of the next. A cube is one point

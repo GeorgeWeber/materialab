@@ -20,7 +20,6 @@ and freezes, layer by layer and pass by pass, and ``GrainBox.grow`` grows the gr
 """
 
 import copy
-import warnings
 
 import numpy as np
 from numba import njit, prange
@@ -29,6 +28,7 @@ from scipy.spatial import cKDTree
 
 from materialite.core_sample.thermal_map import _get_curve
 from materialite.material import Material
+from materialite.models.melt_by_melt import GatheredWarnings, grow_melt
 from materialite.tensor import Orientation, Vector
 
 #: What ``get_conditions`` gives for the surroundings of each point
@@ -294,7 +294,7 @@ class GrainBox:
         layer = np.full(shape, -1)
         rate = np.full(shape, np.nan)
         gradient = np.full((*shape, 3), np.nan)
-        messages = {}
+        messages = GatheredWarnings()
         for number, points, times, rates, liquid in self.passes:
             places = np.unravel_index(points, shape)
             # The melt with two points around it
@@ -311,52 +311,25 @@ class GrainBox:
             melted = np.isfinite(time)
             # No grain grows from what is still liquid, or from powder
             is_there = solid[window] & ~is_liquid[window]
-            used, local = np.unique(grains[window], return_inverse=True)
-            piece = Material(
-                dimensions=list(melted.shape),
-                spacing=[size] * 3,
-                origin=[o + part.start * size for o, part in zip(self.origin, window)],
-            )
-            piece = piece.create_fields(
-                {
-                    model.grain_label: local.ravel(),
-                    "liquidus_time": (time - np.nanmin(time)).ravel(),
-                    "cooling_rate": cooling.ravel(),
-                    "solid": (is_there | melted).ravel().astype(int),
-                }
-            ).create_regional_fields(
-                model.grain_label,
-                {
-                    model.grain_label: np.arange(len(used)),
-                    model.orientation_label: Orientation(rotations[used], "p"),
-                },
-            )
-            this = copy.copy(model)
-            this.seed = int(random.integers(2**31))
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                piece = this.run(piece)
-            for warning in caught:
-                kind = str(warning.message).split(" ", 1)[-1][:40]
-                messages.setdefault(kind, []).append(str(warning.message))
-            local = piece.fields[model.grain_label].to_numpy().reshape(melted.shape)
-            table = piece.extract_regional_field(model.grain_label)
-            new = table[model.orientation_label].to_numpy()[len(used) :]
-            numbers = np.append(used, len(rotations) + np.arange(len(new)))
-            if len(new):
-                new = np.array([orientation.rotation_matrix for orientation in new])
-                rotations = np.concatenate([rotations, new])
-            grains[window] = numbers[local]
+            with messages:
+                froze, grown, _, new_rotations = grow_melt(
+                    model,
+                    np.where(is_there, grains[window], -1),
+                    rotations,
+                    time - np.nanmin(time),
+                    cooling,
+                    size,
+                    [o + part.start * size for o, part in zip(self.origin, window)],
+                    int(random.integers(2**31)),
+                )
+            grains[window][froze] = grown
+            rotations = np.concatenate([rotations, new_rotations])
             solid[window] |= melted
             layer[window][melted] = number
             rate[window][melted] = cooling[melted]
             slopes = np.stack(np.gradient(time, size), axis=-1)
             gradient[window][melted] = (slopes * cooling[..., None])[melted]
-        for texts in messages.values():
-            warnings.warn(
-                f"In {len(texts)} of {len(self.passes)} passes: {texts[0]}",
-                stacklevel=2,
-            )
+        messages.show()
         return self._make_material(model, grains, rotations, solid, layer, rate, gradient)  # fmt: skip
 
     def _make_material(self, model, grains, rotations, solid, layer, rate, gradient):

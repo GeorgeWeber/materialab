@@ -11,16 +11,9 @@
 
 """The cellular automaton of ``SolidificationModel`` as a rule of Hot Swap."""
 
-import copy
-import re
-import warnings
-
 import numpy as np
 from materialite.hot_swap.driver import LIQUID, RIM, Rule, to_host
-from materialite.material import Material
-from materialite.tensor import Orientation
-
-_NUMBER = re.compile(r"\d+(?:\.\d+)?(?:e[+-]?\d+)?")
+from materialite.models.melt_by_melt import GatheredWarnings, grow_melt
 
 
 class AutomatonSolidification(Rule):
@@ -89,7 +82,7 @@ class AutomatonSolidification(Rule):
 
     def __init__(self, model):
         self.model = model
-        self._warnings = {}
+        self._warnings = GatheredWarnings()
 
     def start(self, state):
         xp = state.xp
@@ -134,24 +127,8 @@ class AutomatonSolidification(Rule):
             self._grow(state)
 
     def close(self):
-        """
-        Show the warnings of the model, each kind once.
-
-        The runs of the model often say the same with other numbers.
-        """
-        gathered, self._warnings = self._warnings, {}
-        for alike in gathered.values():
-            worst = max(alike, key=_get_numbers)
-            message = str(worst.message)
-            if len(alike) > 1:
-                message += (
-                    f" (The model said this {len(alike)} times. This is the one with "
-                    "the largest numbers.)"
-                )
-            # An empty registry, so that a second simulation says it again
-            warnings.warn_explicit(
-                message, worst.category, worst.filename, worst.lineno, registry={}
-            )
+        """Show the warnings of the model, each kind once."""
+        self._warnings.show()
 
     def _grow(self, state):
         """Run the model on the metal that has cooled, and on what is around it."""
@@ -171,58 +148,34 @@ class AutomatonSolidification(Rule):
         block = x[:, None, None] * sx + y[None, :, None] * sy + z[None, None, :] * sz
         dimensions, block = block.shape, xp.asarray(block.reshape(-1))
 
-        grain, liquidus_time, cooling_rate = (
-            to_host(values[block])
-            for values in (state.grain, self._liquidus_time, self._cooling_rate)
+        grain, has_cooled, liquidus_time, cooling_rate = (
+            to_host(values[block]).reshape(dimensions)
+            for values in (
+                state.grain,
+                has_cooled,
+                self._liquidus_time,
+                self._cooling_rate,
+            )
         )
-        melted = to_host(has_cooled[block])
-        rotations = to_host(state.rotations)
-        num_grains = len(rotations)
-        # New grains are numbered on from the largest number
-        given = np.where(grain >= 0, grain, num_grains - 1)
         # With where the block starts in space, so that envelopes that reach a point
         # equally deep are told apart as in the whole Material
         start = np.array([x[0], y[0], z[0]]) - RIM
-        material = Material(
-            dimensions=dimensions,
-            spacing=[state.spacing] * 3,
-            origin=np.asarray(state.origin) + start * state.spacing,
-        )
-        material = material.create_fields(
-            {
-                "grain": given,
-                "orientation": Orientation(rotations[given], "p"),
-                "solid": np.where((grain >= 0) | melted, 1.0, 0.0),
-                "liquidus_time": np.where(melted, liquidus_time, np.nan),
-                "cooling_rate": np.where(melted, cooling_rate, np.nan),
-            }
-        )
-        model = copy.copy(self.model)
-        model.grain_label, model.orientation_label = "grain", "orientation"
-        if model.site_density > 0:
-            model.seed = int(state.rng.integers(2**32))
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            try:
-                new = model(material)
-            finally:
-                for warning in caught:
-                    kind = warning.category, _NUMBER.sub("", str(warning.message))
-                    self._warnings.setdefault(kind, []).append(warning)
-
-        grown = np.asarray(new.extract("grain"))
-        capture_time = np.asarray(new.extract("capture_time"))
-        num_new = grown.max() + 1 - num_grains
-        if num_new > 0:
-            of_points = new.extract("orientation").rotation_matrix
-            _, first = np.unique(grown, return_index=True)
-            state.add_grains(of_points[first[-num_new:]])
-        froze = np.flatnonzero(melted & np.isfinite(capture_time))
-        points = block[xp.asarray(froze)]
-        state.grain[points] = xp.asarray(grown[froze])
-        state.capture_time[points] = xp.asarray(capture_time[froze])
+        seed = None
+        if self.model.site_density > 0:
+            seed = int(state.rng.integers(2**32))
+        with self._warnings:
+            froze, grown, capture_time, new_rotations = grow_melt(
+                self.model,
+                grain,
+                to_host(state.rotations),
+                np.where(has_cooled, liquidus_time, np.nan),
+                cooling_rate,
+                state.spacing,
+                np.asarray(state.origin) + start * state.spacing,
+                seed,
+            )
+        state.add_grains(new_rotations)
+        points = block[xp.asarray(np.flatnonzero(froze))]
+        state.grain[points] = xp.asarray(grown)
+        state.capture_time[points] = xp.asarray(capture_time)
         self._liquidus_time[points] = np.nan
-
-
-def _get_numbers(warning):
-    return [float(number) for number in _NUMBER.findall(str(warning.message))]

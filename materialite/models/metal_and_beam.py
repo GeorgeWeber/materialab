@@ -14,7 +14,8 @@
 import functools
 import inspect
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from numbers import Real
 
 import numpy as np
 
@@ -82,6 +83,7 @@ class Metal:
     heat_of_fusion: float = None
 
     def __post_init__(self):
+        _check_numbers(self)
         for name in ("conductivity", "volumetric_specific_heat", "liquidus_temperature"):
             _check_above_zero(name, getattr(self, name))
         if self.solidus_temperature is not None and not (
@@ -146,6 +148,7 @@ class Beam:
     column_share: float = 0.0
 
     def __post_init__(self):
+        _check_numbers(self)
         if not 0 < self.absorptivity <= 1:
             raise ValueError("The absorptivity is a fraction, above 0 and up to 1.")
         if self.radius is not None:
@@ -230,6 +233,18 @@ def _find_heat_per_mass(volumetric_specific_heat, heat_of_fusion):
                 f"The {what} is per volume, in {units}, and {value:g} is less than that "
                 f"of any metal. It looks like one in {units.replace('m^3', 'kg')}. "
                 "Multiply it by the density in kg/m^3."
+            )
+
+
+def _check_numbers(part):
+    for field in fields(part):
+        value = getattr(part, field.name)
+        is_left_out = value is None and field.default is None
+        if field.name != "shape" and not is_left_out and not isinstance(value, Real):
+            raise TypeError(
+                f"{field.name} must be one number, not a {type(value).__name__}. "
+                "Properties that change with temperature are not possible here: take the "
+                "value at one temperature, as the metal method of a sheet does."
             )
 
 

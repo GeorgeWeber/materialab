@@ -10,6 +10,7 @@
 # specific language governing permissions and limitations under the License.
 
 import inspect
+import pickle
 import warnings
 from dataclasses import replace
 
@@ -139,6 +140,31 @@ def test_a_beam_that_cannot_be_is_an_error(changes, message):
         replace(BEAM, **changes)
 
 
+def test_a_property_that_is_no_number_is_an_error():
+    with pytest.raises(TypeError, match="conductivity must be one number, not a function"):
+        replace(METAL, conductivity=lambda temperature: 10.0 + 0.01 * temperature)
+    with pytest.raises(TypeError, match="heat_of_fusion must be one number"):
+        replace(METAL, heat_of_fusion="210000")
+    with pytest.raises(TypeError, match="absorptivity must be one number"):
+        Beam(None)
+    # Those of NumPy are numbers
+    replace(METAL, conductivity=np.float32(26.0), liquidus_temperature=np.int64(1609))
+
+
+def test_beams_with_equal_shapes_are_equal():
+    first, second = [Beam(0.4, shape=BeamShape.ring(3e-5, 5e-5)) for _ in range(2)]
+    assert first == second and hash(first) == hash(second)
+    assert pickle.loads(pickle.dumps(first)) == first
+    others = [
+        BeamShape.flat_top(5e-5), BeamShape.ring(3e-5, 6e-5), BeamShape.ring(4e-5, 5e-5)
+    ]  # fmt: skip
+    assert all(first.shape != other for other in others)
+    assert first.shape != "ring"
+    assert "BeamShape with a radius of 50 um" in repr(
+        Beam(0.4, shape=BeamShape.flat_top(5e-5))
+    )
+
+
 def test_the_least_heats_of_real_metals_pass():
     # Cesium: 240 J/(kg K), 15.7 kJ/kg and 1930 kg/m^3
     Metal(36.0, 1930.0 * 240.0, 301.6, heat_of_fusion=1930.0 * 15.7e3)
@@ -219,7 +245,23 @@ def test_a_report_finds_what_the_metal_of_a_sheet_worked_out():
         ("J/(m3 K)", "ThermalMap.heat_capacity"),
         ("K", "ThermalMap.liquidus_temperature"),
     }
-    assert "times density" in str(report)
+    rows = {row["name"]: row for row in report.rows}
+    # What is worked out says from what, and does not borrow the errors of one part of it
+    row = rows["volumetric_heat_of_fusion"]
+    assert row["how"] == "heat_of_fusion times density"
+    assert (row["origin"], row["uncertainty"]) == ("worked out", None)
+    assert rows["heat_of_fusion"]["uncertainty"] == "20000 J/kg"
+    assert rows["thermal_diffusivity"]["equal_to"] == ["RosenthalTemperature.diffusivity"]
+    assert "specific_heat times density" in str(report)
+
+
+def test_a_report_says_that_a_worked_out_value_was_held_at_the_edge():
+    sheet = load_sheet("IN718")
+    with pytest.warns(UserWarning, match="outside"):
+        # Above the measured range of the specific heat, and in that of the conductivity
+        sheet.metal(at=1370)
+    held = {row["name"] for row in sheet.report().rows if "held at the edge" in row["how"]}
+    assert held == {"specific_heat", "volumetric_specific_heat", "thermal_diffusivity"}
 
 
 def test_a_sheet_without_latent_heat_gives_a_metal_without():

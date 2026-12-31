@@ -168,6 +168,26 @@ class BeamShape:
         self._below = np.zeros(np.array(shares.shape) + 1)
         self._below[1:, 1:] = shares.cumsum(axis=0).cumsum(axis=1)
 
+    def __repr__(self):
+        columns, rows = np.array(self._below.shape) - 1
+        return (
+            f"<BeamShape with a radius of {self.radius * 1e6:.3g} um, "
+            f"{columns} by {rows} pixels of {self.pixel_size * 1e6:.3g} um>"
+        )
+
+    def __eq__(self, other):
+        """Whether the heat is spread out in the same way, on the same pixels."""
+        if not isinstance(other, BeamShape):
+            return NotImplemented
+        return (
+            self.pixel_size == other.pixel_size
+            and np.array_equal(self._low, other._low)
+            and np.array_equal(self._below, other._below)
+        )
+
+    def __hash__(self):
+        return hash((self.pixel_size, self.radius, self._below.shape))
+
     @classmethod
     def flat_top(cls, radius):
         """A round beam with the same intensity everywhere. The radius is in m."""

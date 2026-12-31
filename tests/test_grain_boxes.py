@@ -25,7 +25,8 @@ from materialite.core_sample import (
     scan_layers,
     simulate_heat,
 )
-from materialite.core_sample.boxes import CONDITIONS
+from materialite.core_sample.boxes import CONDITIONS, _find_hot, _look_up
+from materialite.core_sample.thermal_map import _get_curve
 from materialite.models import SolidificationModel
 from materialite.tensor import Orientation, Vector
 
@@ -405,3 +406,43 @@ def test_measure_leaves_out_the_sides():
     np.testing.assert_allclose(result["width"], 2e-6 * 2 * 19 / 1)
     with pytest.raises(ValueError, match="too narrow"):
         box.measure(grown, edge=40e-6)
+
+
+@pytest.mark.parametrize("number", [7, 12])
+@pytest.mark.parametrize("number_type", [np.float32, np.float64])
+def test_heat_between_known_times_is_added_at_its_places(number, number_type):
+    rng = np.random.default_rng(0)
+    values = rng.uniform(0, 2000, (8, 50)).astype(number_type)
+    places, before = rng.permutation(80)[:50], rng.uniform(0, 2000, 80)
+    first, weights = _get_curve(len(values) - 1, number)
+    for m in range(number + 1):
+        # With 7 steps the times are those that are known
+        new = values[m] if number == 7 else weights[m] @ values[first[m] : first[m] + 4]
+        expected = before.copy()
+        expected[places] += new
+        found = before.copy()
+        _look_up(values, first, weights, m, places, found)
+        np.testing.assert_allclose(found, expected, rtol=1e-14)
+    # On a straight line in time it gives the line
+    line = np.arange(8.0)[:, None] * np.ones(50)
+    found = np.zeros(80)
+    _look_up(line, first, weights, 3, places, found)
+    np.testing.assert_allclose(found[places], 3 * 7 / number)
+
+
+@pytest.mark.parametrize("share", [0.0, 0.004, 0.5])
+def test_hot_metal_is_found_as_numpy_finds_it(share):
+    rng = np.random.default_rng(1)
+    rise = np.where(rng.random((9, 7, 11)) < share, 1500.0, 100.0)
+    is_metal = rng.random(rise.shape) < 0.7
+    if share:
+        # Exactly at the liquidus counts, and what is hot without metal does not
+        rise[4, 3, 8], is_metal[4, 3, 8] = 1309.0, True
+        rise[0], is_metal[0] = 1500.0, False
+    low, high = _find_hot(rise, is_metal, 1309.0)
+    hot = np.nonzero((rise >= 1309.0) & is_metal)
+    if share == 0:
+        assert low[0] > high[0]
+    else:
+        np.testing.assert_array_equal(low, [ids.min() for ids in hot])
+        np.testing.assert_array_equal(high, [ids.max() for ids in hot])

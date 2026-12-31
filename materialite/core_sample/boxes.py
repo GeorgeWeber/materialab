@@ -632,12 +632,14 @@ class _Watcher:
             return
         curve = _get_curve(len(old) - 1, number)
         curves = [_get_curve(len(values) - 1, number) for _, values in heat]
+        whole = np.arange(old.shape[1])
         step = length / number
         for m in range(1, number + 1):
             now = time + m * step
-            rise = _look_up(old, *curve, m)
+            rise = np.zeros(old.shape[1])
+            _look_up(old, *curve, m, whole, rise)
             for (here, values), each in zip(heat, curves):
-                rise[here] += _look_up(values, *each, m)
+                _look_up(values, *each, m, here, rise)
             while (
                 self._pass + 1 < len(self._starts)
                 and now > self._starts[self._pass + 1] + 1e-9
@@ -647,15 +649,13 @@ class _Watcher:
 
     def _step(self, rise, start, step):
         """See which points cooled to the liquidus in a time step."""
-        hot = np.nonzero((rise >= self.liquidus) & self._is_metal)
         window = None
-        if len(hot[0]):
+        low, high = _find_hot(rise, self._is_metal, float(self.liquidus))
+        if low[0] <= high[0]:
             window = np.array(
                 [
-                    np.searchsorted(
-                        curve[0], [ids.min() - _MARGIN - 1, ids.max() + _MARGIN]
-                    )  # fmt: skip
-                    for ids, curve in zip(hot, self._curves)
+                    np.searchsorted(curve[0], [a - _MARGIN - 1, b + _MARGIN])
+                    for a, b, curve in zip(low, high, self._curves)
                 ]
             )
         if window is None and self._hot is None:
@@ -733,11 +733,38 @@ def _get_curves(places, number):
     return first, weights
 
 
-def _look_up(values, first, weights, m):
-    """Values at one of the times between those that are known."""
+@njit(cache=True)
+def _look_up(values, first, weights, m, places, total):
+    """Add the values at one of the times between those that are known, each at its place.
+    No place comes twice."""
     if len(values) == len(first):
-        return np.array(values[m])
-    return weights[m] @ values[first[m] : first[m] + 4]
+        for i in range(len(places)):
+            total[places[i]] += values[m, i]
+        return
+    a, b, c, d = (
+        values[first[m]],
+        values[first[m] + 1],
+        values[first[m] + 2],
+        values[first[m] + 3],
+    )
+    w0, w1, w2, w3 = weights[m]
+    for i in range(len(places)):
+        total[places[i]] += w0 * a[i] + w1 * b[i] + w2 * c[i] + w3 * d[i]
+
+
+@njit(cache=True)
+def _find_hot(rise, is_metal, liquidus):
+    """The lowest and the highest place along x, y and z of metal that is liquid. Without
+    any, the lowest is above the highest."""
+    low, high = np.array(rise.shape), np.full(3, -1)
+    for i in range(rise.shape[0]):
+        for j in range(rise.shape[1]):
+            for k in range(rise.shape[2]):
+                if rise[i, j, k] >= liquidus and is_metal[i, j, k]:
+                    for axis, place in enumerate((i, j, k)):
+                        low[axis] = min(low[axis], place)
+                        high[axis] = max(high[axis], place)
+    return low, high
 
 
 @njit(cache=True, parallel=True)

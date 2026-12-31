@@ -385,7 +385,7 @@ class RosenthalTemperature(RunsOnDevice):
 # numbers are the same to the last bit. Other threads go on while one of these works
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _get_distances(points, position, way, distance, out):
     """The distance of each point from the laser, and that plus its way ahead of it."""
     x, y, z = points[0], points[1], points[2]
@@ -395,7 +395,7 @@ def _get_distances(points, position, way, distance, out):
         out[i] = dx * way[0] + dy * way[1] + dz * way[2] + distance[i]
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _finish_temperature(distance, factor, power, initial, z, height, tolerance, out):
     """From the exponential to the temperature, which is NaN above the laser."""
     for i in range(len(out)):

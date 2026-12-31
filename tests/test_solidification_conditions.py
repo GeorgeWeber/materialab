@@ -1,6 +1,7 @@
 """SolidificationConditions against the Rosenthal solution and cases with known answers."""
 
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -961,6 +962,30 @@ def test_temperatures_at_one_time_are_those_of_the_formula(monkeypatch, num_thre
                 with ThreadPoolExecutor(num_threads) as pool:
                     found = source._get_temperature(points, 0, time, 1e-12, pool)
             assert_array_equal(found, expected)
+
+
+def test_temperatures_come_from_several_threads(monkeypatch):
+    # Without this the results are the same, and only the time tells
+    monkeypatch.setattr(solidification_conditions, "_BLOCK_PER_THREAD", 50)
+    names = set()
+    finish = solidification_conditions._finish_temperature
+
+    def note_thread(*args):
+        names.add(threading.current_thread().name)
+        finish(*args)
+
+    monkeypatch.setattr(solidification_conditions, "_finish_temperature", note_thread)
+    list(scan_block("along x").get_temperatures(block()))
+    assert names and threading.current_thread().name not in names
+
+
+def test_no_conductivity_gives_no_error():
+    source = scan_block("along x")
+    points = np.random.default_rng(0).uniform(0, 1e-4, (3, 100))
+    source.conductivity = 0.0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        expected = source._work_out_temperature(points, 0, 1e-5, 1e-12)
+    assert_array_equal(source._get_temperature(points, 0, 1e-5, 1e-12), expected)
 
 
 def test_a_source_may_write_its_temperatures_into_one_array():

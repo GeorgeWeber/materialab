@@ -1276,6 +1276,35 @@ def test_inverse(o2_tensors, o2_tensor, sym_tensors, sym_tensor, minor_sym_tenso
     assert_allclose(minor_sym_tensors.inverse.components, minor_inverses)
 
 
+@pytest.mark.parametrize(
+    "right_hand_side",
+    [
+        "sym_tensor",
+        "sym_tensors",
+        "sym_tensors_p",
+        "sym_tensors_s",
+        "minor_sym_tensor",
+        "minor_sym_tensors",
+    ],
+)
+def test_solve(request, minor_sym_tensors, right_hand_side):
+    right_hand_side = request.getfixturevalue(right_hand_side)
+
+    solution = minor_sym_tensors.solve(right_hand_side)
+
+    expected = minor_sym_tensors.inv @ right_hand_side
+    assert type(solution) is type(right_hand_side)
+    assert solution.dims_str == expected.dims_str
+    assert_allclose(solution.components, expected.components, atol=1e-12)
+
+
+def test_solve_needs_a_symmetric_tensor(minor_sym_tensor, o2_tensor):
+    with pytest.raises(ValueError):
+        minor_sym_tensor.solve(o2_tensor)
+    with pytest.raises(np.linalg.LinAlgError):
+        Order4SymmetricTensor.zero().solve(Order2SymmetricTensor.identity())
+
+
 def test_transpose(o2_tensors, o2_tensor, sym_tensors, sym_tensor):
     assert_allclose(
         o2_tensors.T.components, np.einsum("psij -> psji", o2_tensors.components)

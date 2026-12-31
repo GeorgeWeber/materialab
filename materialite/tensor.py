@@ -1501,6 +1501,25 @@ class Order4SymmetricTensor(Tensor):
     def inv(self):
         return self.inverse
 
+    def solve(self, tensor):
+        """
+        The tensor ``x`` for which ``self @ x`` is `tensor`.
+
+        This is ``self.inv @ tensor``, faster and more accurate. `tensor` is an
+        Order2SymmetricTensor or an Order4SymmetricTensor, and so is the result.
+        Dimensions are matched by name, as with ``@``.
+        """
+        if not isinstance(tensor, (Order2SymmetricTensor, Order4SymmetricTensor)):
+            raise ValueError(
+                f"cannot solve an Order4SymmetricTensor for a {type(tensor).__name__}"
+            )
+        matrices, values, dims = _broadcast_components(self, tensor)
+        if isinstance(tensor, Order2SymmetricTensor):
+            solutions = np.linalg.solve(matrices, values[..., np.newaxis])[..., 0]
+        else:
+            solutions = np.linalg.solve(matrices, values)
+        return type(tensor)(solutions, dims)
+
     def __setitem__(self, key, item):
         if isinstance(item, Number):
             self.components[key] = item

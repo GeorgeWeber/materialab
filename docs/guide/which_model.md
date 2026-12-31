@@ -262,7 +262,7 @@ way in is their demos.
 | `RosenthalSolidificationModel` | Laser, solidification and coarsening in one call, on a CPU. See its [demo](../_sources/demos/rosenthal_solidification_demo.ipynb) | Needs only grain numbers, not orientations, so it shows grain shapes and not how texture forms. Set its coarsening constants for your alloy. It shortens depths by its `z_scale_factor` (0.6), so its melt pool differs from that of `RosenthalTemperature` |
 | `ConvolutionModel`, `ConvolutionGPUModel` | The temperature alone, with latent heat if you give `enthalpy_props`. See the [demo](../_sources/demos/convolution.ipynb) | Hot Swap can use them as a source |
 | `ConvolutionMicrostructureGPUModel` | Laser and grains in one call. See its [demo](../_sources/demos/convolution_microstructure.ipynb) | Needs an NVIDIA GPU and CuPy |
-| `GrainCoarseningModel` | Coarsening of the solid, no laser. See its [demo](../_sources/demos/grain_coarsening.ipynb) | Counts attempts to change a point, not seconds |
+| `GrainCoarseningModel` | Coarsening of the solid, no laser. See its [demo](../_sources/demos/grain_coarsening.ipynb) | Counts attempts to change a point, not seconds. `in_groups=True` is much faster on large grids, and `use_gpu=True` with it faster still |
 
 `RosenthalSolidificationModel` and `GrainCoarseningModel` are in `materialite.models`. Each
 convolution model has a file of its own, with the `LaserBeam` that belongs to it:

@@ -18,3 +18,7 @@ from .laser_path import LaserPath
 from .rosenthal_solidification_model import RosenthalSolidificationModel
 from .taylor_model import TaylorModel
 from .crop import Crop
+from .coupled import Coupled
+from .damage import Damage
+from .field import solve_field
+from .heat_conduction import HeatConduction

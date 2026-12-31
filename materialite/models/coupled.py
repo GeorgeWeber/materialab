@@ -1,0 +1,257 @@
+# Copyright 2025 United States Government as represented by the Administrator of the
+# National Aeronautics and Space Administration.  All Rights Reserved.
+#
+# The Materialite platform is licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+"""
+Models with their own fields, run together in time.
+
+The models share fields, such as stress and damage, or temperature and strain. In every
+load step they take turns: each checks its equations with the fields of the others and, if
+they don't hold, improves once. The step is done when a turn changes nothing. Then every
+model keeps it; a step that fails is tried again, shorter, from what was kept last.
+
+The idea of partitioned coupling with checkpoints is old and established [1, 2]. Nothing
+here is taken from the code of another project.
+
+[1]: G. Chourdakis et al. preCICE v2: A sustainable and user-friendly coupling library. Open Research Europe, 2022, 2:51. doi: 10.12688/openreseurope.14445.2
+[2]: C. Miehe, M. Hofacker, F. Welschinger. A phase field model for rate-independent crack propagation: Robust algorithmic implementation based on operator splits. Comput. Methods Appl. Mech. Engrg., 2010, 199:2765-2778. doi: 10.1016/j.cma.2010.04.011
+"""
+
+import logging
+from collections import defaultdict
+
+import numpy as np
+from materialite.models.model import Model
+
+
+class Coupled(Model):
+    """
+    Run models together, passing the fields between them.
+
+    Parameters
+    ----------
+    models : list
+        Models that take part, in the order of their turns. Each has these methods:
+
+        start(material)
+            Set up. Returns a dict with the first values of the fields it provides.
+        begin_step(time, time_increment, fields)
+            Begin a try at a load step, from the fields kept last.
+        iterate(fields, settled)
+            Check the equations with these fields. If they hold, change nothing; if
+            not, improve once. Returns (the fields it provides, whether they held), or
+            None if it failed. settled is False while some field still moves.
+        accept()
+            Keep the step. Returns how much longer the next one may be, as a factor.
+        outputs(output_variables, final)
+            The fields to put on the Material.
+
+        A model may also have two dicts, by the label of a field that it provides:
+        tolerances, how close two turns must agree, and max_changes, how much the field
+        may change in one load step.
+    end_time, initial_time_increment, max_time_increment, min_time_increment, start_time
+        As in SmallStrainFFT. The settings of the models themselves are not used.
+
+    Examples
+    --------
+    Cracks, in any constitutive model::
+
+        material = material.run(
+            Coupled(
+                [
+                    SmallStrainFFT(load_schedule, constitutive_model=Damageable(crystal)),
+                    Damage(toughness=0.5, length=0.04),
+                ],
+                end_time=0.02,
+                initial_time_increment=0.00025,
+            )
+        )
+    """
+
+    # Turns allowed in a load step
+    max_turns = 1000
+
+    def __init__(
+        self,
+        models,
+        end_time=1,
+        initial_time_increment=None,
+        max_time_increment=None,
+        min_time_increment=1.0e-9,
+        start_time=0.0,
+    ):
+        self.models = list(models)
+        self.end_time = end_time
+        self.initial_time_increment = (
+            end_time if initial_time_increment is None else initial_time_increment
+        )
+        self.max_time_increment = (
+            self.initial_time_increment
+            if max_time_increment is None
+            else max_time_increment
+        )
+        self.min_time_increment = min_time_increment
+        self.start_time = start_time
+        self._logger = logging.getLogger("Coupled")
+
+    def run(
+        self, material, output_variables=None, output_times=None, postprocessor=None
+    ):
+        fields = {}
+        for model in self.models:
+            fields.update(model.start(material))
+        tolerances = self._collect("tolerances")
+        max_changes = self._collect("max_changes")
+        # A load step is not shortened below this for the growth of fields, which can
+        # be sudden however short the step is. Shorter steps make it worse for a model
+        # that depends on the rate of strain
+        floor = (
+            min(self.initial_time_increment, (self.end_time - self.start_time) / 50)
+            / 16
+        )
+
+        time = self.start_time
+        time_tolerance = self.min_time_increment / 2.0
+        time_increment = self.initial_time_increment
+        next_output_time = np.inf
+        if output_times is not None:
+            time_idx = 0
+            output_times = np.append(output_times, np.inf)
+            next_output_time = output_times[time_idx]
+            if next_output_time < time + time_increment:
+                time_increment = next_output_time - time
+        recorded = defaultdict(list)
+
+        while time < (self.end_time - time_tolerance):
+            self._logger.info(f"New increment: time {time} + {time_increment}")
+            new_fields = self._step(
+                time, time_increment, fields, tolerances, max_changes, floor
+            )
+            if new_fields is None:
+                time_increment = time_increment / 2.0
+                if time_increment < self.min_time_increment:
+                    raise ValueError("min time increment reached")
+                continue
+
+            growth = _growth(new_fields, fields, max_changes)
+            factor = min([model.accept() for model in self.models])
+            fields = new_fields
+            time += time_increment
+            if time >= (next_output_time - time_tolerance):
+                outputs = self._outputs(output_variables, final=False)
+                if postprocessor is not None:
+                    outputs = postprocessor(outputs)
+                for k, v in outputs.items():
+                    recorded[k].append(v)
+                time_idx += 1
+                next_output_time = output_times[time_idx]
+
+            new_time_increment = np.min(
+                [
+                    self.max_time_increment,
+                    np.min([next_output_time - time, self.end_time - time]),
+                    time_increment * factor,
+                ]
+            )
+            # Keep the steps short enough for the fields
+            if growth > 0.6:
+                new_time_increment = min(
+                    new_time_increment, max(time_increment / 2.0, floor)
+                )
+            elif growth > 0.25:
+                new_time_increment = min(new_time_increment, time_increment)
+            time_increment = new_time_increment
+
+        outputs = self._outputs(output_variables, final=True)
+        if output_times is None:
+            # get final values of output variables and create fields
+            new_material = material.create_fields(outputs)
+        elif postprocessor is None:
+            # collect values of output variables into one tensor
+            for k, v in recorded.items():
+                tensor_type = type(v[0])
+                num_tensor_dims = len(v[0].dims_str)
+                recorded[k] = tensor_type.from_stack(
+                    v, new_dim="t", axis=num_tensor_dims
+                )
+            new_material = material.create_fields(recorded)
+        else:
+            new_material = material.create_fields(outputs)
+            new_material.state.update(recorded)
+
+        return new_material
+
+    def _step(self, time, time_increment, kept, tolerances, max_changes, floor):
+        """The fields at the end of the step, or None if it failed."""
+        for model in self.models:
+            model.begin_step(time, time_increment, dict(kept))
+        fields = dict(kept)
+        changes = {label: [] for label in tolerances}
+        for turn in range(1, self.max_turns + 1):
+            held = True
+            for model in self.models:
+                result = model.iterate(fields, _settled(changes, tolerances))
+                if result is None:
+                    return None
+                provided, model_held = result
+                held = held and model_held
+                for label in changes.keys() & provided.keys():
+                    difference = provided[label] - fields[label]
+                    changes[label].append(np.max(np.abs(difference.components)))
+                fields.update(provided)
+            # The first turn is only a prediction
+            if turn > 1 and time_increment > floor:
+                if _growth(fields, kept, max_changes) > 1.0:
+                    self._logger.info("The fields grew too much in this step")
+                    return None
+            if held and _settled(changes, tolerances):
+                return fields
+        self._logger.info("Too many turns in this step")
+        return None
+
+    def _collect(self, name):
+        collected = {}
+        for model in self.models:
+            collected.update(getattr(model, name, {}))
+        return collected
+
+    def _outputs(self, output_variables, final):
+        outputs = {}
+        for model in self.models:
+            outputs.update(model.outputs(output_variables, final))
+        return outputs
+
+
+def _settled(changes, tolerances):
+    """True if every field is expected to change by less than its tolerance."""
+    for label, history in changes.items():
+        if not history:
+            return False
+        change = remaining = history[-1]
+        # A small change doesn't mean settled: a field can creep on for many turns.
+        # Estimate what is left if the changes keep shrinking as they did lately
+        if len(history) > 3 and change > 1.0e-12:
+            ratio = (change / max(history[-4], 1.0e-300)) ** (1.0 / 3.0)
+            remaining = change / (1.0 - min(ratio, 0.98))
+        if remaining > tolerances[label]:
+            return False
+    return True
+
+
+def _growth(fields, kept, max_changes):
+    """The change of the fields in this load step, as a multiple of what is accepted."""
+    return max(
+        (
+            np.max(np.abs((fields[label] - kept[label]).components)) / limit
+            for label, limit in max_changes.items()
+        ),
+        default=0.0,
+    )

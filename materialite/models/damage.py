@@ -1,0 +1,87 @@
+# Copyright 2025 United States Government as represented by the Administrator of the
+# National Aeronautics and Space Administration.  All Rights Reserved.
+#
+# The Materialite platform is licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+"""
+The phase field of damage, for Coupled.
+
+Given the largest energy H that each point has stored (the field "driving_energy"), the
+damage d, from 0 (intact) to 1 (broken), solves [1, 2]
+
+    (Gc / l + 2 H) d - Gc l div(grad d) = 2 H,   d can't decrease
+
+with toughness Gc and length l. What the damage does to the stress is up to the
+constitutive model, such as Damageable.
+
+[1]: B. Bourdin, G.A. Francfort, J.-J. Marigo. Numerical experiments in revisited brittle fracture. J. Mech. Phys. Solids, 2000, 48:797-826. doi: 10.1016/S0022-5096(99)00028-9
+[2]: C. Miehe, M. Hofacker, F. Welschinger. A phase field model for rate-independent crack propagation: Robust algorithmic implementation based on operator splits. Comput. Methods Appl. Mech. Engrg., 2010, 199:2765-2778. doi: 10.1016/j.cma.2010.04.011
+"""
+
+import numpy as np
+from materialite.models.field import field_values, solve_field
+from materialite.tensor import Scalar
+
+
+class Damage:
+    """
+    A crack field that grows with the energy stored at each point. Use it in Coupled,
+    together with a stress solver whose constitutive model is Damageable.
+
+    Parameters
+    ----------
+    toughness : float or str
+        Energy to make a crack, per area (N/mm with stresses in MPa and lengths in mm). A
+        number, or the label of a field of the Material.
+    length : float
+        Width scale of a crack, in the units of the grid spacing, at least two spacings. It
+        is a property of the material, not of the grid: a smaller length makes it stronger.
+    max_damage_increment : float, default 0.025
+        Largest growth of the damage at any point in one load step.
+    tolerance : float, default 2.0e-3
+        The damage is settled when it is expected to change by less than this.
+    """
+
+    def __init__(self, toughness, length, max_damage_increment=0.025, tolerance=2.0e-3):
+        self.toughness = toughness
+        self.length = length
+        self.tolerances = {"damage": tolerance}
+        self.max_changes = {"damage": max_damage_increment}
+
+    def start(self, material):
+        self._dimensions = material.dimensions
+        self._spacing = material.spacing
+        self._toughness = field_values(material, self.toughness)
+        if not (np.all(self._toughness > 0) and self.length > 0):
+            raise ValueError("toughness and length must be positive")
+        self._damage = Scalar(np.zeros(material.num_points), "p")
+        return {"damage": self._damage}
+
+    def begin_step(self, time, time_increment, fields):
+        self._kept = fields["damage"]
+
+    def iterate(self, fields, settled):
+        source = 2.0 * fields["driving_energy"].components
+        damage = solve_field(
+            self._toughness / self.length + source,
+            self._toughness * self.length,
+            source,
+            self._dimensions,
+            self._spacing,
+            guess=fields["damage"].components,
+        )
+        self._damage = Scalar(np.clip(damage, self._kept.components, 1.0), "p")
+        return {"damage": self._damage}, True
+
+    def accept(self):
+        return np.inf
+
+    def outputs(self, output_variables, final):
+        return {"damage": self._damage}

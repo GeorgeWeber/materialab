@@ -23,7 +23,7 @@ diagonal of the matrix, scaled to one for a uniform body [1].
 """
 
 import numpy as np
-from materialite.models.small_strain_fft.field import conjugate_gradient
+from materialite.models.field import conjugate_gradient
 from materialite.tensor import Order2SymmetricTensor
 from scipy.fft import irfftn, rfftn
 

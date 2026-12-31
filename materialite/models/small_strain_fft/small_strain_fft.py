@@ -16,12 +16,13 @@
 # [3]: T.W.J. de Geus, J. Vondrejc. FFT-based non-linear solvers made simple (v0.1.0). Zenodo, 2019. doi:10.5281/zenodo.3550748. url:https://github.com/tdegeus/GooseFFT
 
 import logging
-from collections import defaultdict
+from copy import copy
 
 import numpy as np
 
 from scipy.sparse.linalg import LinearOperator
 from materialite.models import Model
+from materialite.models.coupled import Coupled
 from materialite.models.small_strain_fft.green_jacobi import GreenJacobiSolver
 from materialite.models.small_strain_fft.minres import minres
 from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor
@@ -31,21 +32,18 @@ from scipy.fft import fftfreq, rfftfreq, rfftn, irfftn
 class SmallStrainFFT(Model):
     """Small strain solver on the voxel grid of a Material.
 
-    A constitutive model may have fields of its own on the grid, such as the damage of
-    Cracking, which are solved together with the stress. It does so with two methods:
-
-    set_material(material)
-        Called before initialize, to take the grid and any fields of the Material.
-    update_fields(time_increment)
-        Called after the stresses are computed. Returns (stress, tangent, unsettled,
-        growth): the stress and tangent with the updated fields, how far the fields still
-        are from settled, and how much they changed in this load step, both as multiples
-        of what is accepted. The step is redone shorter if growth is above 1.
-
-    solve_field solves the usual equation of such a field. A model may also have an
-    attribute softened, True while its stiffness varies strongly and smoothly; the
-    "staggered" scheme then uses a second linear solver that is faster there.
+    It runs alone, or with other models in Coupled. There a field "temperature" strains
+    the material, and other fields go to the constitutive model, which takes them with
+    receive(fields) and provides its own with send(), as Damageable does.
     """
+
+    _SETTINGS = dict(
+        orientation_label="orientation",
+        global_tolerance=1.0e-3,
+        strain_correction_tolerance=1.0e-2,
+        linear_solver_tolerance=1.0e-5,
+        G_type="staggered",
+    )
 
     def __init__(
         self,
@@ -79,6 +77,7 @@ class SmallStrainFFT(Model):
         self._num_points = None
         self._projection = None
         self._G_type = None
+        self._settings = self._SETTINGS
 
     def run(
         self,
@@ -92,306 +91,298 @@ class SmallStrainFFT(Model):
         postprocessor=None,
         G_type="staggered",
     ):
-        self._G_type = G_type
+        solver = copy(self)
+        solver._settings = dict(
+            orientation_label=orientation_label,
+            global_tolerance=global_tolerance,
+            strain_correction_tolerance=strain_correction_tolerance,
+            linear_solver_tolerance=linear_solver_tolerance,
+            G_type=G_type,
+        )
+        return Coupled(
+            [solver],
+            self.end_time,
+            self.initial_time_increment,
+            self.max_time_increment,
+            self.min_time_increment,
+            self.start_time,
+        ).run(material, output_variables, output_times, postprocessor)
+
+    # A load step, as Coupled takes it
+
+    def start(self, material):
+        self._G_type = self._settings["G_type"]
         self._sizes = material.sizes
         self._dimensions = material.dimensions
         self._num_points = material.num_points
-        time = self.start_time
-        time_tolerance = self.min_time_increment / 2.0
-        if output_times is not None:
-            time_idx = 0
-            output_times = np.append(output_times, np.inf)
-            next_output_time = output_times[time_idx]
-            if next_output_time < time + self.initial_time_increment:
-                self.initial_time_increment = next_output_time - time
-        else:
-            next_output_time = np.inf
-        new_state = defaultdict(list)
-
         model = self._constitutive_model
         if hasattr(model, "set_material"):
             model.set_material(material)
-        has_fields = hasattr(model, "update_fields")
-        # A load step is not shortened below this for the growth of fields, which can
-        # be sudden however short the step is. Shorter steps make it worse for a model
-        # that depends on the rate of strain
-        shortest_for_growth = (
-            min(self.initial_time_increment, (self.end_time - self.start_time) / 50)
-            / 16
-        )
-        preconditioned_solver = None
-
-        # Values that stay constant
-        orientations = material.extract(orientation_label)
+        orientations = material.extract(self._settings["orientation_label"])
         self._projection = self._get_projection_operator()
-        ndof = self._num_points * 6
+        self._preconditioned_solver = None
 
-        # Initialize
-        tangent = self._constitutive_model.initialize(orientations)
-        ref_stress = (
+        tangent = model.initialize(orientations)
+        self._reference_stress = (
             tangent.mean("p") @ Order2SymmetricTensor([1.0e-10, 0, 0, 0, 0, 0])
         ).components[0]
-        stress = Order2SymmetricTensor.zero().repeat(self._num_points)
-        strain = Order2SymmetricTensor.zero().repeat(self._num_points)
-        thermal_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
-        old_tangent = tangent.copy()
-        old_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
-        old_stress = Order2SymmetricTensor.zero().repeat(self._num_points)
-        old_fluctuation_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
-        old_thermal_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
-        old_max_strain_increment = 0.0
-        summed_von_mises_stress = 0.0
-        time_step_id = 0
-        time_increment = self.initial_time_increment
+        zero = Order2SymmetricTensor.zero().repeat(self._num_points)
+        self._kept = dict(
+            stress=zero,
+            strain=zero,
+            thermal_strain=zero,
+            tangent=tangent.copy(),
+            max_strain_increment=0.0,
+            summed_von_mises_stress=0.0,
+            steps=0,
+        )
+        self._stress = self._strain = self._thermal_strain = zero
+        self._tangent = tangent
+        self._fluctuation = zero
+        self._start_temperature = None
+        self._accepted = True
+        self._time_increment = None
+        fields = model.send() if hasattr(model, "send") else {}
+        self._own_fields = set(fields)
+        return fields
 
-        while time < (self.end_time - time_tolerance):
-            self._logger.info(f"New increment: time {time} + {time_increment}")
-            strain_increment = self.load_schedule.strain_increment(time, time_increment)
-            stress_increment = self.load_schedule.stress_increment(time, time_increment)
-            mean_applied_stress = self.load_schedule.stress(time, time_increment)
+    def begin_step(self, time, time_increment, fields):
+        kept = self._kept
+        self._coupled = bool(fields.keys() - self._own_fields)
+        strain_increment = self.load_schedule.strain_increment(time, time_increment)
+        stress_increment = self.load_schedule.stress_increment(time, time_increment)
+        self._mean_applied_stress = self.load_schedule.stress(time, time_increment)
 
-            # Check for load path change to reset initial guess for fluctuation strains
-            max_strain_increment_idx = np.argmax(np.abs(strain_increment.components))
-            max_strain_increment = strain_increment.components[max_strain_increment_idx]
-            if max_strain_increment * old_max_strain_increment < 0.0:
-                old_fluctuation_strain = Order2SymmetricTensor.zero().repeat(
-                    self._num_points
-                )
-            strain = old_strain + strain_increment + old_fluctuation_strain
-            initial_fluctuation_strain = old_fluctuation_strain
-
-            # Stress and thermal strain increments
-            if not np.all(stress_increment.components < 1.0e-14):
-                strain += tangent.mean().inv @ stress_increment
-            if self.temperature_history is not None:
-                delta_temperature = self.temperature_history.temperature_increment(
-                    time, time_increment
-                )
-                thermal_strain_increment = self._constitutive_model.calculate_thermal_strain(
-                    delta_temperature
-                )
-                thermal_strain = old_thermal_strain + thermal_strain_increment
-            if time_step_id == 0:
-                # Avoid possibility of zero guess stress
-                guess_stress = stress_increment + tangent @ strain_increment
-            else:
-                guess_stress = old_stress + stress_increment
-
-            # Fields that are solved along with the stress take more iterations
-            MAX_ITERATIONS = 1000 if has_fields else 100
-            unsettled = growth = 0.0
-            converged = False
-            iteration = 0
-            all_constit_iters = []
-            while not converged:
-                iteration += 1
-                self._logger.debug(f"global iteration {iteration}")
-                if iteration == 1:
-                    stress, tangent, constit_iters = (
-                        self._constitutive_model.calculate_stress_and_tangent(
-                            strain - thermal_strain, guess_stress, time_increment
-                        )
-                    )
-                    if not constit_iters:
-                        tangent = old_tangent.copy()
-                        break
-                    if has_fields:
-                        stress, tangent, unsettled, growth = model.update_fields(
-                            time_increment
-                        )
-                    b = self._apply_projection_tensor(mean_applied_stress - stress)
-                    mean_von_mises_stress = stress.mean().dev.norm.components * np.sqrt(
-                        1.5
-                    )
-                    stress_normalizer = self._get_stress_normalizer(
-                        mean_von_mises_stress,
-                        summed_von_mises_stress,
-                        ref_stress,
-                        time_step_id,
-                    )
-                    equilibrium_error = np.max(np.abs(b)) / stress_normalizer
-                    self._logger.debug(f"equilibrium error: {equilibrium_error}")
-                    guess_stress = stress.copy()
-                    all_constit_iters.append(constit_iters)
-                old_equilibrium_error = np.max([equilibrium_error, global_tolerance])
-
-                # Solve A * x = b for fluctuation strains
-                if getattr(model, "softened", False) and G_type == "staggered":
-                    if preconditioned_solver is None:
-                        preconditioned_solver = GreenJacobiSolver(
-                            self._get_strain_operator(self._frequencies()),
-                            self._dimensions,
-                            self.load_schedule.stress_mask,
-                        )
-                    # A loose solve is enough, since the fields change after it
-                    fluctuation_strain = preconditioned_solver.solve(
-                        tangent,
-                        mean_applied_stress - stress,
-                        max(linear_solver_tolerance, 0.1),
-                    )
-                else:
-                    fluctuation_strain = self._get_fluctuation_strain(
-                        tangent, ndof, b, linear_solver_tolerance
-                    )
-                strain += fluctuation_strain
-                old_fluctuation_strain += fluctuation_strain
-
-                stress, tangent, constit_iters = (
-                    self._constitutive_model.calculate_stress_and_tangent(
-                        strain - thermal_strain, guess_stress, time_increment
-                    )
-                )
-                # Around a crack, a correction can be more than the constitutive model
-                # can follow. Half of it serves better than a shorter load step
-                halvings = 0
-                while has_fields and not constit_iters and halvings < 5:
-                    halvings += 1
-                    fluctuation_strain = fluctuation_strain * 0.5
-                    strain = strain - fluctuation_strain
-                    old_fluctuation_strain = (
-                        old_fluctuation_strain - fluctuation_strain
-                    )
-                    stress, tangent, constit_iters = (
-                        self._constitutive_model.calculate_stress_and_tangent(
-                            strain - thermal_strain, guess_stress, time_increment
-                        )
-                    )
-                if not constit_iters:
-                    tangent = old_tangent.copy()
-                    break
-                all_constit_iters.append(constit_iters)
-                if has_fields:
-                    stress, tangent, unsettled, growth = model.update_fields(
-                        time_increment
-                    )
-                    if growth > 1.0 and time_increment > shortest_for_growth:
-                        self._logger.info("The fields grew too much in this step")
-                        tangent = old_tangent.copy()
-                        break
-
-                # Update right-hand-side with new stresses
-                b = self._apply_projection_tensor(mean_applied_stress - stress)
-
-                # Check convergence
-                # Equilibrium
-                mean_von_mises_stress = stress.mean().dev.norm.components * np.sqrt(1.5)
-                stress_normalizer = self._get_stress_normalizer(
-                    mean_von_mises_stress,
-                    summed_von_mises_stress,
-                    ref_stress,
-                    time_step_id,
-                )
-                equilibrium_error = np.max(np.abs(b)) / stress_normalizer
-
-                # Strain correction (mapped to stress to filter out zero-stiffness points)
-                max_stress_increment = np.max(
-                    (stress - old_stress).dev.norm.components
-                ) * np.sqrt(1.5)
-                if max_stress_increment < ref_stress:
-                    max_stress_increment = ref_stress
-                scaled_strain_error = (
-                    np.max((tangent @ fluctuation_strain).norm.components)
-                    / max_stress_increment
-                )
-                projected_scaled_strain_error = (
-                    scaled_strain_error * equilibrium_error / old_equilibrium_error
-                )
-
-                if equilibrium_error < global_tolerance and unsettled <= 1.0 and (
-                    # A crack's corrections are large next to the stress increment of
-                    # a short step. Equilibrium and settled fields are the test there
-                    has_fields
-                    or scaled_strain_error < strain_correction_tolerance
-                    or projected_scaled_strain_error < strain_correction_tolerance
-                    or time_step_id == 0
-                    or equilibrium_error < 1e-8
-                ):
-                    converged = True
-
-                guess_stress = stress.copy()
-                self._logger.debug(f"equilibrium error: {equilibrium_error}")
-                self._logger.debug(f"scaled strain error: {scaled_strain_error}")
-                self._logger.debug(
-                    f"projected scaled strain error: {projected_scaled_strain_error}"
-                )
-
-                if iteration == MAX_ITERATIONS and not converged:
-                    self._logger.info("Too many iterations in macroloading loop")
-                    break
-
-            if converged:
-                self._constitutive_model.update_state_variables()
-                old_stress = stress.copy()
-                old_strain = strain.copy()
-                old_tangent = tangent.copy()
-                old_thermal_strain = thermal_strain.copy()
-                summed_von_mises_stress += mean_von_mises_stress
-                old_max_strain_increment = max_strain_increment
-                time_step_id += 1
-                time += time_increment
-                if time >= (next_output_time - time_tolerance):
-                    outputs = self._constitutive_model.generate_outputs(output_variables)
-                    outputs.update({"stress": stress, "strain": strain})
-                    if self.temperature_history is not None:
-                        outputs.update({"thermal_strain": thermal_strain})
-                    if postprocessor is not None:
-                        outputs = postprocessor(outputs)
-                    for k, v in outputs.items():
-                        new_state[k].append(v)
-                    time_idx += 1
-                    next_output_time = output_times[time_idx]
-                max_constit_iters = np.max(all_constit_iters)
-                new_time_increment = self._get_new_time_increment(
-                    time,
-                    time_increment,
-                    next_output_time,
-                    max_constit_iters,
-                )
-                # Keep the steps short enough for the fields
-                if growth > 0.6:
-                    new_time_increment = min(
-                        new_time_increment,
-                        max(time_increment / 2.0, shortest_for_growth),
-                    )
-                elif growth > 0.25:
-                    new_time_increment = min(new_time_increment, time_increment)
-                old_fluctuation_strain = (
-                    old_fluctuation_strain * new_time_increment / time_increment
-                )
-                time_increment = new_time_increment
-            else:
-                time_increment = time_increment / 2.0
-                # With fields, leave out the corrections of the failed try: they can
-                # hold the broken state that a too long step jumped to
-                old_fluctuation_strain = (
-                    initial_fluctuation_strain if has_fields else old_fluctuation_strain
-                ) / 2.0
-                if time_increment < self.min_time_increment:
-                    raise ValueError("min time increment reached")
-
-        outputs = self._constitutive_model.postprocess(output_variables)
-        outputs.update({"stress": stress, "strain": strain})
-        if self.temperature_history is not None:
-            outputs.update({"thermal_strain": thermal_strain})
-        if output_times is None:
-            # get final values of output variables and create fields
-            new_material = material.create_fields(outputs)
-        elif postprocessor is None:
-            # collect values of output variables into one tensor
-            for k, v in new_state.items():
-                tensor_type = type(v[0])
-                num_tensor_dims = len(v[0].dims_str)
-                new_state[k] = tensor_type.from_stack(
-                    v, new_dim="t", axis=num_tensor_dims
-                )
-            new_material = material.create_fields(new_state)
+        # The guess of the fluctuation strains: the last ones, scaled to this step
+        if self._time_increment is None:
+            fluctuation = self._fluctuation
+        elif self._accepted:
+            fluctuation = self._fluctuation * time_increment / self._time_increment
         else:
-            new_material = material.create_fields(outputs)
-            new_material.state.update(new_state)
+            # With fields, leave out the corrections of the failed try: they can
+            # hold the broken state that a too long step jumped to
+            fluctuation = (
+                self._first_fluctuation if self._coupled else self._fluctuation
+            ) * (time_increment / self._time_increment)
+        # Check for load path change to reset initial guess for fluctuation strains
+        max_strain_increment_idx = np.argmax(np.abs(strain_increment.components))
+        max_strain_increment = strain_increment.components[max_strain_increment_idx]
+        if max_strain_increment * kept["max_strain_increment"] < 0.0:
+            fluctuation = Order2SymmetricTensor.zero().repeat(self._num_points)
+        self._fluctuation = self._first_fluctuation = fluctuation
+        strain = kept["strain"] + strain_increment + fluctuation
 
-        return new_material
-    
-    def _get_stress_normalizer(self, mean_von_mises_stress, summed_von_mises_stress, ref_stress, time_step_id):
+        if self._coupled and not self._accepted:
+            self._tangent = kept["tangent"].copy()
+        # Stress and thermal strain increments
+        if not np.all(stress_increment.components < 1.0e-14):
+            strain += self._tangent.mean().inv @ stress_increment
+        self._strain = strain
+        self._thermal_strain = kept["thermal_strain"]
+        if self.temperature_history is not None:
+            if "temperature" in fields:
+                raise ValueError(
+                    "give the temperature as a history or as a model, not both"
+                )
+            delta_temperature = self.temperature_history.temperature_increment(
+                time, time_increment
+            )
+            self._thermal_strain = self._thermal_strain + (
+                self._constitutive_model.calculate_thermal_strain(delta_temperature)
+            )
+        self._start_temperature = self._temperature = fields.get("temperature")
+        if kept["steps"] == 0:
+            # Avoid possibility of zero guess stress
+            self._guess_stress = stress_increment + self._tangent @ strain_increment
+        else:
+            self._guess_stress = kept["stress"] + stress_increment
+
+        self._time_increment = time_increment
+        self._max_strain_increment = max_strain_increment
+        self._evaluated = False
+        self._accepted = False
+        self._solves = 0
+        self._constitutive_iterations = []
+
+    def iterate(self, fields, settled):
+        model = self._constitutive_model
+        temperature = fields.get("temperature")
+        heated = temperature is not None and not np.array_equal(
+            temperature.components, self._temperature.components
+        )
+        if heated:
+            self._temperature = temperature
+            self._thermal_strain = self._kept["thermal_strain"] + (
+                model.calculate_thermal_strain(temperature - self._start_temperature)
+            )
+        received = model.receive(fields) if hasattr(model, "receive") else None
+
+        # The first turn only predicts
+        if not self._evaluated:
+            if not self._evaluate():
+                return None
+            self._evaluated = True
+            self._check_equilibrium()
+            return self._send(), False
+
+        if heated:
+            if not self._evaluate():
+                return None
+            self._check_equilibrium()
+        elif received is not None:
+            self._stress, self._tangent = received
+            self._check_equilibrium()
+        if self._solves > 0 and settled and self._holds():
+            return self._send(), True
+        # Fields that are solved along with the stress take more iterations
+        if self._solves == (1000 if self._coupled else 100):
+            self._logger.info("Too many iterations in macroloading loop")
+            return None
+        if not self._improve():
+            return None
+        return self._send(), False
+
+    def accept(self):
+        self._constitutive_model.update_state_variables()
+        self._kept = dict(
+            stress=self._stress.copy(),
+            strain=self._strain.copy(),
+            thermal_strain=self._thermal_strain.copy(),
+            tangent=self._tangent.copy(),
+            max_strain_increment=self._max_strain_increment,
+            summed_von_mises_stress=self._kept["summed_von_mises_stress"]
+            + self._mean_von_mises_stress,
+            steps=self._kept["steps"] + 1,
+        )
+        self._accepted = True
+        return 2.0 if np.max(self._constitutive_iterations) < 11 else 1.0
+
+    def outputs(self, output_variables, final):
+        model = self._constitutive_model
+        if final:
+            outputs = model.postprocess(output_variables)
+        else:
+            outputs = model.generate_outputs(output_variables)
+        outputs.update({"stress": self._stress, "strain": self._strain})
+        if self.temperature_history is not None or self._start_temperature is not None:
+            outputs.update({"thermal_strain": self._thermal_strain})
+        return outputs
+
+    def _send(self):
+        model = self._constitutive_model
+        return model.send() if hasattr(model, "send") else {}
+
+    def _evaluate(self):
+        """Stress and tangent at the strain as it is. False if the model failed."""
+        stress, tangent, iterations = (
+            self._constitutive_model.calculate_stress_and_tangent(
+                self._strain - self._thermal_strain,
+                self._guess_stress,
+                self._time_increment,
+            )
+        )
+        if not iterations:
+            self._tangent = self._kept["tangent"].copy()
+            return False
+        self._stress, self._tangent = stress, tangent
+        self._guess_stress = stress.copy()
+        self._constitutive_iterations.append(iterations)
+        return True
+
+    def _check_equilibrium(self):
+        self._residual = self._apply_projection_tensor(
+            self._mean_applied_stress - self._stress
+        )
+        self._mean_von_mises_stress = self._stress.mean().dev.norm.components * np.sqrt(
+            1.5
+        )
+        stress_normalizer = self._get_stress_normalizer(
+            self._mean_von_mises_stress,
+            self._kept["summed_von_mises_stress"],
+            self._reference_stress,
+            self._kept["steps"],
+        )
+        self._equilibrium_error = np.max(np.abs(self._residual)) / stress_normalizer
+        self._logger.debug(f"equilibrium error: {self._equilibrium_error}")
+
+    def _improve(self):
+        """One solve for the fluctuation strains. False if the constitutive model failed."""
+        settings = self._settings
+        tolerance = settings["linear_solver_tolerance"]
+        old_equilibrium_error = np.max(
+            [self._equilibrium_error, settings["global_tolerance"]]
+        )
+
+        # Solve A * x = b for fluctuation strains
+        softened = getattr(self._constitutive_model, "softened", False)
+        if softened and self._G_type == "staggered":
+            if self._preconditioned_solver is None:
+                self._preconditioned_solver = GreenJacobiSolver(
+                    self._get_strain_operator(self._frequencies()),
+                    self._dimensions,
+                    self.load_schedule.stress_mask,
+                )
+            # A loose solve is enough, since the fields change after it
+            correction = self._preconditioned_solver.solve(
+                self._tangent,
+                self._mean_applied_stress - self._stress,
+                max(tolerance, 0.1),
+            )
+        else:
+            correction = self._get_fluctuation_strain(
+                self._tangent, self._num_points * 6, self._residual, tolerance
+            )
+        self._strain += correction
+        self._fluctuation += correction
+
+        converged = self._evaluate()
+        # Around a crack, a correction can be more than the constitutive model
+        # can follow. Half of it serves better than a shorter load step
+        halvings = 0
+        while self._coupled and not converged and halvings < 5:
+            halvings += 1
+            correction = correction * 0.5
+            self._strain = self._strain - correction
+            self._fluctuation = self._fluctuation - correction
+            converged = self._evaluate()
+        if not converged:
+            return False
+        self._solves += 1
+        self._check_equilibrium()
+
+        # Strain correction (mapped to stress to filter out zero-stiffness points)
+        max_stress_increment = np.max(
+            (self._stress - self._kept["stress"]).dev.norm.components
+        ) * np.sqrt(1.5)
+        if max_stress_increment < self._reference_stress:
+            max_stress_increment = self._reference_stress
+        self._strain_error = (
+            np.max((self._tangent @ correction).norm.components) / max_stress_increment
+        )
+        self._projected_strain_error = (
+            self._strain_error * self._equilibrium_error / old_equilibrium_error
+        )
+        self._logger.debug(f"scaled strain error: {self._strain_error}")
+        self._logger.debug(
+            f"projected scaled strain error: {self._projected_strain_error}"
+        )
+        return True
+
+    def _holds(self):
+        tolerance = self._settings["strain_correction_tolerance"]
+        return self._equilibrium_error < self._settings["global_tolerance"] and (
+            # A crack's corrections are large next to the stress increment of a short
+            # step. Equilibrium and settled fields are the test there
+            self._coupled
+            or self._strain_error < tolerance
+            or self._projected_strain_error < tolerance
+            or self._kept["steps"] == 0
+            or self._equilibrium_error < 1e-8
+        )
+
+    def _get_stress_normalizer(
+        self, mean_von_mises_stress, summed_von_mises_stress, ref_stress, time_step_id
+    ):
         time_avg_von_mises_stress = (
             summed_von_mises_stress + mean_von_mises_stress
         ) / (time_step_id + 1)
@@ -403,21 +394,6 @@ class SmallStrainFFT(Model):
         else:
             stress_normalizer = mean_von_mises_stress
         return stress_normalizer
-
-    def _get_new_time_increment(
-        self,
-        time,
-        time_increment,
-        next_output_time,
-        max_constit_iters,
-    ):
-        fixed_time_increment = np.min([next_output_time - time, self.end_time - time])
-        eligible_increments = [self.max_time_increment, fixed_time_increment]
-        if max_constit_iters < 11:
-            eligible_increments.append(time_increment * 2.0)
-        else:
-            eligible_increments.append(time_increment)
-        return np.min(eligible_increments)
 
     def _get_fluctuation_strain(self, tangent, ndof, b, linear_solver_tolerance):
         linear_solver_iters = 0
@@ -456,7 +432,9 @@ class SmallStrainFFT(Model):
             Nx, Ny, Nz = self._dimensions
             if Nx % 2 == 0 and Ny % 2 == 0 and Nz % 2 == 0:
                 tensor[Nx // 2, Ny // 2, -1, ...] = 0.0
-            tensor = Order4SymmetricTensor(tensor.reshape(np.prod(freq_points), 6, 6), "p")
+            tensor = Order4SymmetricTensor(
+                tensor.reshape(np.prod(freq_points), 6, 6), "p"
+            )
         else:
             A = np.einsum("im, jxyz, lxyz -> xyzijlm", np.eye(3), k, k, optimize=True)
             B = np.einsum(

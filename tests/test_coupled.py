@@ -9,18 +9,19 @@ from materialite import (
     Scalar,
     SlipSystem,
 )
+from materialite.models import Coupled, Damage, HeatConduction, solve_field
 from materialite.models.small_strain_fft import (
-    Cracking,
+    Damageable,
     Elastic,
     ElasticViscoplastic,
     IsotropicElasticPlastic,
     LoadSchedule,
     SmallStrainFFT,
     perfect_plasticity,
-    solve_field,
     voce,
 )
 from materialite.models.small_strain_fft.green_jacobi import GreenJacobiSolver
+from materialite.models.small_strain_fft.temperature_history import TemperatureHistory
 
 E, NU = 200000.0, 0.3
 MU = E / (2 * (1 + NU))
@@ -67,6 +68,19 @@ def isotropic():
     return IsotropicElasticPlastic(E, MU, 300.0, perfect_plasticity, {})
 
 
+def cracking(
+    load_schedule, model, toughness, length, plastic_fraction=0.0, threshold=0.0, **time
+):
+    damageable = Damageable(model, plastic_fraction, threshold)
+    return Coupled(
+        [
+            SmallStrainFFT(load_schedule, constitutive_model=damageable),
+            Damage(toughness, length),
+        ],
+        **time,
+    )
+
+
 def mean_xx(material, label):
     return material.extract(label).mean("p").components[..., 0]
 
@@ -109,11 +123,13 @@ def test_uniform_bar_follows_the_exact_solution():
     toughness, length = 0.6, 0.25
     critical = np.sqrt(toughness / (3 * E * length))  # strain at the peak stress
     times = critical * np.arange(1, 11) / 9
-    model = SmallStrainFFT(
+    model = cracking(
         PULL,
+        Elastic(STIFFNESS),
+        toughness,
+        length,
         end_time=times[-1],
         initial_time_increment=critical / 9,
-        constitutive_model=Cracking(Elastic(STIFFNESS), toughness, length),
     )
     material = uniform_material([4, 4, 1]).run(model, output_times=times)
 
@@ -126,11 +142,14 @@ def test_uniform_bar_follows_the_exact_solution():
 def test_uniform_bar_with_plasticity_follows_the_exact_solution():
     toughness, length, beta, strain_yield = 40.0, 0.25, 0.5, 300.0 / E
     times = strain_yield * np.arange(1, 9) / 4  # one step ends at the yield point
-    model = SmallStrainFFT(
+    model = cracking(
         PULL,
+        isotropic(),
+        toughness,
+        length,
+        beta,
         end_time=times[-1],
         initial_time_increment=strain_yield / 4,
-        constitutive_model=Cracking(isotropic(), toughness, length, beta),
     )
     material = uniform_material([4, 4, 1]).run(model, output_times=times)
 
@@ -148,12 +167,11 @@ def test_a_closed_crack_carries_pressure():
         Order2SymmetricTensor.zero(),
         np.zeros(6),
     )
-    results = [
-        uniform_material([2, 2, 2]).run(
-            SmallStrainFFT(squeeze, end_time=0.002, constitutive_model=model)
-        )
-        for model in [Elastic(STIFFNESS), Cracking(Elastic(STIFFNESS), 1.0e-4, 0.5)]
+    models = [
+        SmallStrainFFT(squeeze, end_time=0.002, constitutive_model=Elastic(STIFFNESS)),
+        cracking(squeeze, Elastic(STIFFNESS), 1.0e-4, 0.5, end_time=0.002),
     ]
+    results = [uniform_material([2, 2, 2]).run(model) for model in models]
     stresses = [r.extract("stress").components for r in results]
     assert np.allclose(*stresses)
     assert np.abs(results[1].extract("damage").components).max() < 1.0e-12
@@ -162,31 +180,26 @@ def test_a_closed_crack_carries_pressure():
 @pytest.mark.parametrize("make_model", [crystal, isotropic])
 def test_tough_material_behaves_as_the_model_alone(make_model):
     material = polycrystal([6, 6, 6], 8)
-    results = [
-        material.run(
-            SmallStrainFFT(
-                PULL,
-                end_time=0.004,
-                initial_time_increment=0.001,
-                constitutive_model=model,
-            ),
-            global_tolerance=1.0e-5,
-        )
-        for model in [make_model(), Cracking(make_model(), 1.0e12, 0.5, 1.0)]
+    times = dict(end_time=0.004, initial_time_increment=0.001)
+    models = [
+        SmallStrainFFT(PULL, constitutive_model=make_model(), **times),
+        cracking(PULL, make_model(), 1.0e12, 0.5, 1.0, **times),
     ]
-    alone, cracking = [r.extract("stress").components for r in results]
-    assert np.allclose(cracking, alone, atol=1.0e-3 * np.abs(alone).max())
+    alone, tough = [material.run(m).extract("stress").components for m in models]
+    assert np.allclose(tough, alone, atol=1.0e-3 * np.abs(alone).max())
 
 
 # ------------------------------------------------------------------- cracks
 
 
 def run_weak_plane(initial_time_increment, dimensions=(16, 4, 1), **kwargs):
-    model = SmallStrainFFT(
+    model = cracking(
         PULL,
+        Elastic(STIFFNESS),
+        "toughness",
+        0.125,
         end_time=0.006,
         initial_time_increment=initial_time_increment,
-        constitutive_model=Cracking(Elastic(STIFFNESS), "toughness", 0.125),
     )
     return weak_plane_material(list(dimensions)).run(model, **kwargs)
 
@@ -215,11 +228,13 @@ def test_damage_never_decreases_and_is_kept_at_output_times():
         frequency=1.0,
         stress_mask=np.array([0, 1, 1, 1, 1, 1]),
     )
-    model = SmallStrainFFT(
+    model = cracking(
         pull_and_release,
+        Elastic(STIFFNESS),
+        "toughness",
+        0.125,
         end_time=0.5,
         initial_time_increment=0.0125,
-        constitutive_model=Cracking(Elastic(STIFFNESS), "toughness", 0.125),
     )
     material = weak_plane_material([8, 4, 1]).run(
         model, output_times=np.linspace(0.05, 0.5, 10)
@@ -231,17 +246,19 @@ def test_damage_never_decreases_and_is_kept_at_output_times():
 
 
 def test_crack_runs_through_a_crystal_plasticity_polycrystal():
-    model = SmallStrainFFT(
+    model = cracking(
         LoadSchedule.from_constant_rates(
             Order2SymmetricTensor([1, 0, 0, 0, 0, 0]),
             Order2SymmetricTensor.zero(),
             np.array([0, 1, 0, 1, 1, 1]),
         ),
+        crystal(),
+        toughness=0.5,
+        length=0.1,
+        plastic_fraction=1.0,
+        threshold=8.0,
         end_time=0.018,
         initial_time_increment=5.0e-4,
-        constitutive_model=Cracking(
-            crystal(), toughness=0.5, length=0.1, plastic_fraction=1.0, threshold=8.0
-        ),
     )
     times = np.arange(1, 37) * 5.0e-4
     material = polycrystal([20, 20, 1], 10).run(model, output_times=times)
@@ -290,8 +307,75 @@ def test_preconditioned_solver_agrees_with_the_standard_one():
     )
 
 
-def test_cracking_needs_a_grid():
-    with pytest.raises(ValueError, match="grid"):
-        Cracking(Elastic(STIFFNESS), 1.0, 0.1).initialize(
-            Orientation.identity().repeat(2)
-        )
+# ------------------------------------------------- heat, coupled by the same Coupled
+
+
+def cosine_material(n=16):
+    x = (np.arange(n) + 0.5) / n
+    temperature = 100.0 * np.cos(2 * np.pi * x)
+    material = uniform_material([n, 4, 4]).create_fields(
+        {"initial_temperature": Scalar(np.repeat(temperature, 16), "p")}
+    )
+    return material, temperature
+
+
+def decayed(temperature, conductivity, capacity, time_increment, steps, spacing):
+    """A cosine after backward Euler steps of the finite differences on the grid."""
+    n = len(temperature)
+    eigenvalue = (2 - 2 * np.cos(2 * np.pi / n)) / spacing**2
+    factor = 1 + time_increment * conductivity * eigenvalue / capacity
+    return temperature / factor**steps
+
+
+def test_heat_conduction_of_a_cosine():
+    material, initial = cosine_material()
+    model = Coupled(
+        [HeatConduction(0.02, 2.0, "initial_temperature")],
+        end_time=0.5,
+        initial_time_increment=0.1,
+    )
+    result = material.run(model)
+    expected = decayed(initial, 0.02, 2.0, 0.1, 5, 0.25)
+    assert np.allclose(
+        result.extract("temperature").components, np.repeat(expected, 16), atol=1.0e-6
+    )
+
+
+@pytest.mark.parametrize("heat_first", [False, True])
+def test_thermal_stress_of_a_cooling_cosine(heat_first):
+    expansion = 1.0e-5
+    material, initial = cosine_material()
+    elastic = Elastic(
+        STIFFNESS, Order2SymmetricTensor([expansion] * 3 + [0.0] * 3)
+    )
+    no_load = LoadSchedule.from_constant_rates(
+        Order2SymmetricTensor.zero(), Order2SymmetricTensor.zero(), np.ones(6)
+    )
+    models = [
+        SmallStrainFFT(no_load, constitutive_model=elastic),
+        HeatConduction(0.02, 2.0, "initial_temperature"),
+    ]
+    model = Coupled(
+        models[::-1] if heat_first else models,
+        end_time=0.5,
+        initial_time_increment=0.1,
+    )
+    result = material.run(model)
+    cooled = decayed(initial, 0.02, 2.0, 0.1, 5, 0.25) - initial
+    # Free of mean stress, varying along x only: no stress across x, equal ones along it
+    expected = np.zeros((len(cooled), 6))
+    expected[:, 1:3] = (-E * expansion * cooled / (1 - NU))[:, None]
+    stress = result.extract("stress").components
+    assert np.allclose(stress, np.repeat(expected, 16, axis=0), atol=1.0e-3)
+
+
+def test_temperature_given_twice_is_refused():
+    history = TemperatureHistory(np.zeros((1, 2)), np.array([0.0, 1.0]))
+    models = [
+        SmallStrainFFT(
+            PULL, constitutive_model=Elastic(STIFFNESS), temperature_history=history
+        ),
+        HeatConduction(1.0),
+    ]
+    with pytest.raises(ValueError, match="not both"):
+        uniform_material([4, 4, 1]).run(Coupled(models))

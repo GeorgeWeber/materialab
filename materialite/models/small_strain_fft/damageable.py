@@ -1,0 +1,214 @@
+# Copyright 2025 United States Government as represented by the Administrator of the
+# National Aeronautics and Space Administration.  All Rights Reserved.
+#
+# The Materialite platform is licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+"""
+How any constitutive model answers once it is damaged.
+
+The wrapped model sees the strain and answers with the effective stress s, that of its own
+material without any damage. The damage d, from 0 (intact) to 1 (broken), lowers it:
+
+    stress = g (s - c) + c,   g = (1 - d)^2 (1 - r) + r
+    c = min(I : S : s / (I : S : I), 0) I
+
+c is the part of s that a crack still carries when it is pressed shut: a negative pressure,
+taken in the energy of the elastic compliance S, so that the two parts of the energy add up
+for any elastic symmetry. r is the stiffness left in a crack. The damage is driven by the
+largest energy H that each point has stored [1, 2, 3]:
+
+    H = max over time of (s - c) : S : (s - c) / 2 + beta W - threshold,   H >= 0
+
+with a share beta of the plastic work W. Nothing inside the wrapped model is used: its
+plastic strain is the strain minus S : s. The split of the stress follows the idea of [4],
+made orthogonal in the elastic energy [5].
+
+[1]: C. Miehe, M. Hofacker, F. Welschinger. A phase field model for rate-independent crack propagation: Robust algorithmic implementation based on operator splits. Comput. Methods Appl. Mech. Engrg., 2010, 199:2765-2778. doi: 10.1016/j.cma.2010.04.011
+[2]: B. Bourdin, G.A. Francfort, J.-J. Marigo. Numerical experiments in revisited brittle fracture. J. Mech. Phys. Solids, 2000, 48:797-826. doi: 10.1016/S0022-5096(99)00028-9
+[3]: M.J. Borden, T.J.R. Hughes, C.M. Landis, A. Anvari, I.J. Lee. A phase-field formulation for fracture in ductile materials. Comput. Methods Appl. Mech. Engrg., 2016, 312:130-166. doi: 10.1016/j.cma.2016.09.005
+[4]: H. Amor, J.-J. Marigo, C. Maurini. Regularized formulation of the variational brittle fracture with unilateral contact: Numerical experiments. J. Mech. Phys. Solids, 2009, 57:1209-1229. doi: 10.1016/j.jmps.2009.04.011
+[5]: Q.-C. He, Q. Shao. Closed-form coordinate-free decompositions of the two-dimensional strain and stress for modeling tension-compression dissymmetry. J. Appl. Mech., 2019, 86:031007. doi: 10.1115/1.4042217
+"""
+
+import numpy as np
+from materialite.tensor import Order2SymmetricTensor, Scalar
+
+IDENTITY = Order2SymmetricTensor.identity()
+
+
+class Damageable:
+    """
+    A constitutive model that can be damaged: any other one, wrapped.
+
+    Use it like any other constitutive model in SmallStrainFFT. In Coupled, it takes the
+    field "damage", such as from Damage, and provides the field "driving_energy".
+
+    Parameters
+    ----------
+    model
+        The constitutive model of the intact material, such as Elastic, ElasticViscoplastic
+        or Multiphase.
+    plastic_fraction : float, default 0.0
+        Share of the plastic work that drives the damage.
+    threshold : float, default 0.0
+        Stored energy per volume (in units of stress) below which nothing is damaged.
+    residual_stiffness : float, default 1.0e-3
+        Share of the stiffness left in a crack, so that it can be solved.
+    """
+
+    def __init__(
+        self, model, plastic_fraction=0.0, threshold=0.0, residual_stiffness=1.0e-3
+    ):
+        self.model = model
+        self.plastic_fraction = plastic_fraction
+        self.threshold = threshold
+        self.residual_stiffness = residual_stiffness
+
+    def set_material(self, material):
+        if hasattr(self.model, "set_material"):
+            self.model.set_material(material)
+
+    def initialize(self, orientations):
+        stiffness = self.model.initialize(orientations)
+        num_points = len(orientations)
+        if "p" not in stiffness.dims_str:
+            stiffness = stiffness.repeat(num_points)
+        self._compliance = stiffness.inv
+        self._volume = self._compliance @ IDENTITY  # S : I
+        self._bulk = IDENTITY * self._volume  # I : S : I
+        zero = Scalar(np.zeros(num_points), "p")
+        zero_tensor = Order2SymmetricTensor.zero().repeat(num_points)
+        self.damage = zero
+        # What is kept from one load step to the next
+        self._kept = dict(
+            history=zero,
+            plastic_work=zero,
+            plastic_strain=zero_tensor,
+            effective_stress=zero_tensor,
+            anchor=None,
+        )
+        self._time_increment = self._anchor = None
+        self._closed = self._history_now = None
+        return stiffness
+
+    def calculate_stress_and_tangent(self, strain, guess_stress, time_increment):
+        if time_increment != self._time_increment:  # a new try at a load step
+            self._time_increment = time_increment
+            self._anchor = self._kept["anchor"]
+            self._closed = self._history_now = None
+        # The wrapped model needs a guess of the effective stress. Undoing the damage of
+        # the solver's guess would divide by almost nothing in a crack, so go on from the
+        # last one solved
+        if self._anchor is None:
+            guess = guess_stress
+        else:
+            last_strain, last_stress, last_tangent = self._anchor
+            guess = last_stress + last_tangent @ (strain - last_strain)
+        stress, tangent, iterations = self.model.calculate_stress_and_tangent(
+            strain, guess, time_increment
+        )
+        if not iterations:
+            return stress, tangent, iterations
+        self._anchor = (strain, stress, tangent)
+        self._closed = self._history_now = None
+        return (*self._degraded(), iterations)
+
+    def receive(self, fields):
+        """
+        Take the damage. Returns the stress and tangent of the last strain with it, or
+        None if nothing changed.
+        """
+        damage = fields.get("damage")
+        if damage is None or np.array_equal(damage.components, self.damage.components):
+            return None
+        self.damage = damage
+        return None if self._anchor is None else self._degraded()
+
+    def send(self):
+        """The fields that this model provides to the others."""
+        if self._anchor is None:
+            return {"driving_energy": self._kept["history"]}
+        return {"driving_energy": self._history()[0]}
+
+    @property
+    def softened(self):
+        """True if the stiffness varies so much that the solver should precondition."""
+        return self.damage.components.max() > 0.2
+
+    def update_state_variables(self):
+        history, plastic_work, plastic_strain = self._history()
+        self._kept = dict(
+            history=history,
+            plastic_work=plastic_work,
+            plastic_strain=plastic_strain,
+            effective_stress=self._anchor[1],
+            anchor=self._anchor,
+        )
+        self._time_increment = None
+        self.model.update_state_variables()
+
+    def calculate_thermal_strain(self, temperature_increment):
+        return self.model.calculate_thermal_strain(temperature_increment)
+
+    def postprocess(self, output_variables=None):
+        return self.model.postprocess(output_variables)
+
+    def generate_outputs(self, output_variables=None):
+        return self.model.generate_outputs(output_variables)
+
+    def _pressure(self, stress):
+        """I : S : stress / (I : S : I) where negative, else zero."""
+        return (stress * self._volume / self._bulk).apply(lambda c: np.minimum(c, 0.0))
+
+    def _history(self):
+        """History and plastic work up to the strain solved last, and its plastic strain."""
+        if self._history_now is None:
+            strain, stress, _ = self._anchor
+            kept = self._kept
+            open_stress = stress - self._pressure(stress) * IDENTITY
+            energy = 0.5 * (open_stress * (self._compliance @ open_stress))
+            plastic_strain = strain - self._compliance @ stress
+            # Trapezoid rule: the stress at the end of the step alone would move the
+            # onset of damage with the step length
+            middle = 0.5 * (stress + kept["effective_stress"])
+            work = kept["plastic_work"] + (
+                middle * (plastic_strain - kept["plastic_strain"])
+            ).apply(lambda w: np.maximum(w, 0.0))
+            history = _larger(
+                kept["history"], energy + self.plastic_fraction * work - self.threshold
+            )
+            self._history_now = history, work, plastic_strain
+        return self._history_now
+
+    def _degraded(self):
+        """Stress and tangent of the last strain, with the damage as it is now."""
+        _, stress, tangent = self._anchor
+        if self._closed is None:  # the part that damage does not lower
+            self._closed = self._closed_part(stress, tangent)
+        closed, closed_tangent = self._closed
+        g = (1.0 - self.damage) ** 2 * (1.0 - self.residual_stiffness) + (
+            self.residual_stiffness
+        )
+        return (
+            g * (stress - closed) + closed,
+            g * (tangent - closed_tangent) + closed_tangent,
+        )
+
+    def _closed_part(self, stress, tangent):
+        """c and dc / dstrain, made symmetric (it is when plastic flow keeps volume)."""
+        pressure = self._pressure(stress)
+        shut = pressure.apply(lambda c: 1.0 * (c < 0.0))
+        row = tangent @ self._volume / self._bulk
+        closed_tangent = shut * (0.5 * (IDENTITY.outer(row) + row.outer(IDENTITY)))
+        return pressure * IDENTITY, closed_tangent
+
+
+def _larger(first, second):
+    return Scalar(np.maximum(first.components, second.components), first.dims_str)

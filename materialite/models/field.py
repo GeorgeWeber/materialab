@@ -10,10 +10,18 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
-"""Fields with their own equation, such as damage, on the grid of a Material."""
+"""Fields with their own equation, such as damage or temperature, on the grid of a Material."""
 
 import numpy as np
 from scipy.fft import irfftn, rfftn
+
+
+def field_values(material, value):
+    """One value for each point, from a number or the label of a field of the Material."""
+    if isinstance(value, str):
+        value = material.extract(value)
+        value = getattr(value, "components", value)
+    return np.broadcast_to(np.asarray(value, dtype=float), material.num_points)
 
 
 def solve_field(

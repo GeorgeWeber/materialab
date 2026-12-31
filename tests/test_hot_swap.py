@@ -12,7 +12,7 @@
 import numpy as np
 import pytest
 from cupy_stand_in import load_gpu_model
-from materialite.hot_swap import driver, neighbors, rodgers
+from materialite.hot_swap import driver, neighbors, potts, rodgers
 from materialite.hot_swap import (
     ConvolutionTemperature,
     DirectionalTemperature,
@@ -362,7 +362,7 @@ def test_each_pick_is_one_turn_and_no_point_has_two_at_once(monkeypatch):
     monkeypatch.setattr(neighbors, "_take_turns", watch)
     # So close to the liquidus no point lets its turn pass
     temperature = LIQUIDUS - 1e-9
-    rule = Watched(Q=2e5, K_0=1e-3, K_MC=0.3)
+    rule = Watched(Q=2e5, K_0=1e-3, K_MC=0.3, in_groups=False)
     source = recorded(
         [0, 3 / rule.get_rate(LIQUIDUS, SPACING)], temperature, temperature
     )
@@ -371,6 +371,48 @@ def test_each_pick_is_one_turn_and_no_point_has_two_at_once(monkeypatch):
     np.testing.assert_array_equal(
         np.sort(np.concatenate(turns)), np.sort(np.concatenate(picked))
     )
+
+
+def test_long_steps_can_give_the_grains_that_they_gave_before(monkeypatch):
+    """The numbers are from the version that had no in_groups."""
+    material = Material(dimensions=[10, 10, 10], spacing=[5e-6] * 3)
+    material = material.create_fields({"grain": np.arange(1000)})
+    source = recorded([0, 5.0], 1400.0, 1400.0)
+
+    def run(**more):
+        rule = PottsCoarsening(Q=285e3, K_0=0.2994, K_MC=0.27695, **more)
+        new = HotSwap(source, 1609.0, coarsening=rule, seed=3)(material)
+        return new.extract("grain")
+
+    in_groups = run()
+    np.testing.assert_array_equal(in_groups, run(in_groups=True))
+    monkeypatch.setattr(potts, "coarsen_in_groups", None)
+    one_by_one = run(in_groups=False)
+    assert np.any(one_by_one != in_groups)
+    assert len(np.unique(one_by_one)) == 100
+    assert np.sum(one_by_one * np.arange(1000)) == 328385031
+    first = [112, 112, 12, 112, 305, 17, 17, 17, 119, 119, 112, 112]
+    np.testing.assert_array_equal(one_by_one[:12], first)
+
+
+def test_a_long_step_coarsens_as_much_as_many_short_ones():
+    """A long one runs on the loop of GrainCoarseningModel, a short one point by point."""
+    rule = PottsCoarsening(Q=285e3, K_0=0.2994, K_MC=0.27695)
+    material = Material(dimensions=[40, 40, 40], spacing=[SPACING] * 3)
+    material = material.create_fields({"grain": np.arange(material.num_points)})
+    x = material.extract("x_id")
+    temperature = np.where(x < 20, 1400.0, 1550.0)
+    time = 10 / rule.get_rate(1550.0, SPACING)
+    short = np.linspace(0, time, 41)
+    assert rule.get_rate(LIQUIDUS, SPACING) * short[1] < 1
+    numbers = []
+    for times in ([0, time], short):
+        source = recorded(times, *[temperature] * len(times))
+        new = HotSwap(source, LIQUIDUS, coarsening=rule)(material).extract("grain")
+        numbers.append([len(np.unique(new[part])) for part in (x < 20, x >= 20)])
+    # From seed to seed, both numbers scatter by about 1 %
+    np.testing.assert_allclose(*numbers, rtol=0.05)
+    assert numbers[0][0] > 3 * numbers[0][1]
 
 
 @pytest.mark.parametrize("dimensions", [[2, 1, 1], [1, 2, 1], [1, 1, 2]])
@@ -709,6 +751,39 @@ def test_same_grain_statistics_as_the_convolution_microstructure_model():
 
 
 needs_gpu = pytest.mark.skipif(not has_gpu, reason="needs CuPy and a GPU")
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=needs_gpu)])
+def test_no_grain_grows_through_a_gap_in_a_long_hold(device):
+    material = Material(dimensions=[12, 12, 13], spacing=[SPACING] * 3)
+    z = material.extract("z_id")
+    material = material.create_fields(
+        {
+            "grain": np.where(z == 6, -7, np.arange(material.num_points)),
+            "solid": np.where(z == 6, 0, 1),
+        }
+    )
+    rule = PottsCoarsening(Q=285e3, K_0=0.2994, K_MC=0.27695)
+    source = recorded([0, 20 / rule.get_rate(1500.0, SPACING)], 1500.0, 1500.0)
+    simulate = HotSwap(source, LIQUIDUS, coarsening=rule, device=device)
+    old, new = material.extract("grain"), simulate(material).extract("grain")
+    assert np.all(new[z == 6] == -7)
+    for side in (z < 6, z > 6):
+        assert set(new[side]) < set(old[side])
+        assert len(set(new[side])) < side.sum() / 4
+
+
+@needs_gpu
+def test_a_long_hold_gives_the_same_grains_on_a_gpu():
+    rule = PottsCoarsening(Q=285e3, K_0=0.2994, K_MC=0.27695)
+    material = grains([24, 20, 12], 500)
+    temperature = 1400.0 + 5 * material.extract("x_id")
+    source = recorded([0, 20.0], temperature, temperature)
+    on_cpu, on_gpu = (
+        HotSwap(source, LIQUIDUS, coarsening=rule, device=d)(material).extract("grain")
+        for d in ("cpu", "gpu")
+    )
+    np.testing.assert_array_equal(on_gpu, on_cpu)
 
 
 @needs_gpu

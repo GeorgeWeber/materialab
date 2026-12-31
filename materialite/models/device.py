@@ -48,6 +48,11 @@ def get_array_module(device):
     return get_cupy() if check_device(device) == "gpu" else np
 
 
+def to_host(values):
+    """A NumPy array of values that may be a CuPy array."""
+    return values.get() if hasattr(values, "get") else np.asarray(values)
+
+
 def get_cupy():
     """CuPy with a device to run on, or an error that says what is missing."""
     try:

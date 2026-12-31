@@ -15,7 +15,7 @@ import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
-from materialite.models.device import check_device, get_array_module
+from materialite.models.device import check_device, get_array_module, to_host
 from materialite.models.memory import forget
 from materialite.models.model import Model
 from materialite.models.shared_elements import share_elements
@@ -286,8 +286,7 @@ class HotSwap(Model):
     **What each point is made of.** With ``record_material_state`` the returned Material has
     the field ``material_state``, with the numbers of ``MaterialState``. Metal is ``MELTED``
     if it melted in this run or has a ``capture_time`` from one before, and else ``BASE``.
-    Powder is
-    ``UNMELTED_POWDER`` if there is melted metal anywhere above it, and else still
+    Powder is ``UNMELTED_POWDER`` if there is melted metal anywhere above it, and else still
     ``POWDER_LAYER``. The first is the lack of fusion between tracks and layers. It is also
     the powder below an edge of a track that hangs over it, so leave out the sides of the
     scanned area when you measure porosity. Its share of the volume is an upper bound for
@@ -295,6 +294,11 @@ class HotSwap(Model):
     A later run on the same Material goes on from the field and brings it up to date, also
     if it does not ask for it. Where the field does not fit the field ``solid``, as after a
     new layer was added, ``solid`` counts.
+
+    Hot Swap knows the field by its name and its values only. A field of your own that is
+    called ``material_state`` and holds nothing but the numbers 0 to 4 is written over by
+    every run, so give such a field another name. One with any other value is left alone, and
+    stops a run with ``record_material_state``.
 
     **Keyhole pores** are ``KEYHOLE_PORE`` and have a ``solid`` of 0. Grains grow around
     them. If a later track melts a point of a pore, it is filled with metal again. A pore
@@ -898,8 +902,3 @@ def _to_device(xp, values):
     if xp is np:
         values = to_host(values)
     return xp.asarray(values, dtype=float)
-
-
-def to_host(values):
-    """A NumPy array of values that may be a CuPy array."""
-    return values.get() if hasattr(values, "get") else np.asarray(values)

@@ -43,9 +43,10 @@ class GrainCoarseningModel(Model):
     ----------
     in_groups : bool, default False
         Let many points that are not neighbors attempt to flip at the same time, on all
-        cores or on a GPU. This is much faster on large grids. Grains grow as fast as
-        with single points, to about 1 %, so ``num_flip_attempts`` means the same. The
-        random numbers are others, so a seed gives other grains. It works with
+        cores or on a GPU. This is much faster on large grids. The number of grains
+        stays within about 1 % of that with single points and differs as little from
+        seed to seed, so ``num_flip_attempts`` means the same. The random numbers are
+        others, so a seed gives other grains. It works with
         ``only_neighbors`` and a ``neighborhood_distance`` of ``sqrt(3)``. Successful
         attempts are not counted (None) and no energy is recorded.
     use_gpu : bool, default False
@@ -132,6 +133,7 @@ class GrainCoarseningModel(Model):
                     temperature_label: temperature_field,
                 }
             )
+            new_material.state["successful_flip_attempts"] = None
             new_material.recorded_energy = []
             new_material.successful_flip_attempts = None
             return new_material

@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from materialite.models import GrainCoarseningModel, potts_groups
+from materialite.models import GrainCoarseningModel
 from materialite.models.potts_groups import coarsen_in_groups
 from numpy.testing import assert_allclose, assert_array_equal
 
@@ -36,21 +36,21 @@ def count_grains(grains):
 
 
 @pytest.mark.parametrize("shape", [(9, 10, 11), (12, 13, 1), (2, 3, 5), (1, 1, 1)])
-def test_points_of_a_group_do_not_touch(shape):
-    group_of = np.full(shape, -1)
-    groups, _ = potts_groups._draw_groups(shape, 200, np.random.default_rng(0))
-    for number, (x, y, z) in enumerate(np.unique(groups, axis=0)):
-        apart = potts_groups._APART
-        group_of[x::apart, y::apart, z::apart] = number
-    assert group_of.min() == 0  # each point is in a group
-
-    for step in np.ndindex(3, 3, 3):
-        step = np.array(step) - 1
-        if not step.any():
-            continue
-        ahead = tuple(slice(max(s, 0), n + min(s, 0)) for s, n in zip(step, shape))
-        behind = tuple(slice(max(-s, 0), n + min(-s, 0)) for s, n in zip(step, shape))
-        assert not np.any(group_of[ahead] == group_of[behind])
+def test_points_of_a_draw_do_not_touch_and_all_get_their_turn(shape):
+    # With each point a grain of its own, every try changes the point
+    start = one_grain_per_point(*shape)
+    one_draw = 1 / np.prod(np.minimum(shape, 4))
+    tries = np.zeros(shape)
+    for seed in range(3000):
+        changed = coarsen_in_groups(start, one_draw, seed=seed) != start
+        tries += changed
+        near = np.pad(changed.astype(int), 1)  # tries in cubes of 2 x 2 x 2 points
+        for axis in range(3):
+            near = near + np.roll(near, 1, axis)
+        assert near.max() <= 1
+    if start.size > 1:
+        expected = 3000 * one_draw
+        assert_allclose(tries, expected, atol=5 * np.sqrt(expected))
 
 
 def test_grains_grow_as_fast_as_with_points_picked_one_by_one_in_2d():
@@ -75,6 +75,15 @@ def test_as_many_grains_are_left_as_with_points_picked_one_by_one_in_3d(kbTs):
     ]
     # One try per point and sweep would leave 20 % fewer
     assert_allclose(ours, theirs, rtol=0.08)
+
+
+@pytest.mark.parametrize("shape", [(48, 48, 48), (300, 300, 1)])
+def test_grain_counts_differ_as_little_from_seed_to_seed_as_one_by_one(shape):
+    # If all cubes picked the same point, the counts would differ by 7 % in 3D and 6 %
+    # in 2D. One by one they differ by 1 %
+    start = one_grain_per_point(*shape)
+    counts = [count_grains(coarsen_in_groups(start, 10, seed=i)) for i in range(12)]
+    assert np.std(counts, ddof=1) / np.mean(counts) < 0.025
 
 
 def test_mobility_and_empty_points_act_as_in_the_model():
@@ -129,6 +138,31 @@ def test_less_than_one_group_or_a_few_make_the_right_number_of_tries(sweeps):
     assert_allclose(changed, sweeps, rtol=0.1)
 
 
+def test_mobility_outside_0_to_1_and_grains_below_0_act_as_in_the_model():
+    start = one_grain_per_point(14, 15, 16)
+    plain = coarsen_in_groups(start, 6.3, seed=1)
+    assert_array_equal(coarsen_in_groups(start - 9, 6.3, seed=1), plain - 9)
+    high = coarsen_in_groups(start, 6.3, seed=1, mobility=np.full(start.shape, 1.5))
+    assert_array_equal(high, plain)
+    low = coarsen_in_groups(start, 6.3, seed=1, mobility=np.full(start.shape, -0.5))
+    assert_array_equal(low, start)
+
+    # Boundary is added 1.5 times as often with a mobility of 1.5
+    grains = np.zeros((40, 40, 40), dtype=int)
+    grains[20:] = 1
+    for coarsen in (coarsen_in_groups, coarsen_one_by_one):
+        added = [
+            np.mean(
+                [
+                    np.sum(coarsen(grains, 0.2, seed=i, kbTs=3.0, mobility=m) != grains)
+                    for i in range(20)
+                ]
+            )
+            for m in (np.ones(grains.shape), np.full(grains.shape, 1.5))
+        ]
+        assert_allclose(added[1] / added[0], 1.5, atol=0.15)
+
+
 def test_seed_and_input():
     start = one_grain_per_point(10, 11, 12).astype(np.int16)
     copy = start.copy()
@@ -145,12 +179,11 @@ def test_seed_and_input():
     [
         ({"grains": np.ones((3, 3), dtype=int)}, "shape"),
         ({"grains": np.ones((3, 3, 3))}, "integers"),
-        ({"grains": -np.ones((3, 3, 3), dtype=int)}, "numbers of the grains"),
+        ({"grains": np.arange(27).reshape(3, 3, 3) * 2**28}, "numbers of the grains"),
         ({"sweeps": -1}, "sweeps"),
         ({"sweeps": np.inf}, "sweeps"),
         ({"kbTs": -1}, "kbTs"),
-        ({"mobility": np.full((3, 3, 3), 1.5)}, "from 0 to 1"),
-        ({"mobility": np.full((3, 3, 3), np.nan)}, "from 0 to 1"),
+        ({"mobility": np.full((3, 3, 3), np.nan)}, "mobility must not be NaN"),
         ({"mobility": np.ones(27)}, "mobility has the shape"),
         ({"solid": np.ones((3, 3, 1))}, "solid has the shape"),
     ],
@@ -208,10 +241,14 @@ def test_model_in_groups_hands_all_fields_on(use_gpu):
     assert_array_equal(new.extract("spin"), expected.ravel())
     assert_array_equal(new.extract("mobility"), mobility.ravel())
     assert_array_equal(material.extract("spin"), start.ravel())
-    # A run one by one after it does not take these for its own
+    # Runs before and after it keep their own count of attempts
     assert new.successful_flip_attempts is None
     again = GrainCoarseningModel(num_flip_attempts=10, seed=0)(new, grain_label="spin")
     assert again.successful_flip_attempts is not None
+    last = model(again, grain_label="spin")
+    assert last.state["successful_flip_attempts"] is None
+    assert again.state["successful_flip_attempts"] == again.successful_flip_attempts
+
 
 
 def test_model_in_groups_grows_grains_like_one_by_one():

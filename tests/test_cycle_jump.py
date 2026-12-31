@@ -12,6 +12,7 @@ from materialite.models import CycleJump
 from materialite.models.small_strain_fft import (
     Elastic,
     ElasticViscoplastic,
+    FlowModel,
     LoadSchedule,
     Multiphase,
     SmallStrainFFT,
@@ -330,6 +331,24 @@ def test_record():
     history = result.state["cycle_history"]
     assert list(history.columns) == ["cycle", "jump", "error_estimate", "stress"]
     assert_allclose(history.stress, record(result)["stress"], atol=1.0e-6)
+
+
+def test_a_written_flow_rule():
+    def rule(stress, state):
+        mises = np.sqrt(1.5) * stress.dev.norm
+        rate = (mises / state["resistance"]) ** 10
+        flow = 1.5 * rate / mises * stress.dev
+        return flow, {"resistance": 20.0 * (250.0 - state["resistance"]) * rate}
+
+    material = polycrystal()
+    model = one_cycle(FlowModel(STIFFNESS, rule, state={"resistance": 180.0}))
+
+    jumped = material.run(CycleJump(model, num_cycles=60))
+    solved = every_cycle(material, model, 60)
+
+    assert jumped.state["num_solved_cycles"] < 50
+    expected = solved.extract("memory").components[:, -1]  # resistance
+    assert_allclose(jumped.extract("memory").components[:, -1], expected, rtol=0.01)
 
 
 @pytest.mark.parametrize("name", ["remember", "output_times", "postprocessor"])

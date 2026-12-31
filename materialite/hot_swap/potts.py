@@ -12,8 +12,9 @@
 """Grain coarsening with the Potts model, at the temperature of each moment."""
 
 import numpy as np
-from materialite.hot_swap.driver import RIM, Rule
+from materialite.hot_swap.driver import RIM, Rule, to_host
 from materialite.hot_swap.neighbors import try_neighbors
+from materialite.models.potts_groups import coarsen_in_groups
 
 _GAS_CONSTANT = 8.314
 
@@ -39,6 +40,13 @@ class PottsCoarsening(Rule):
         The same constant for the Potts model itself, in grid spacings squared per try
         of each point.
 
+    Notes
+    -----
+    A step in which a point at the liquidus would try once or more, as in the hold of a
+    heat treatment, runs on the parallel loop that ``GrainCoarseningModel`` uses with
+    ``in_groups``. Shorter steps, as those of laser tracks, try point by point, which is
+    faster for few tries. The rule is the same, and so are the average grains.
+
     References
     ----------
     .. [1] T. M. Rodgers et al., Additive Manufacturing 41, 101953, 2021, Eq. 16.
@@ -63,6 +71,9 @@ class PottsCoarsening(Rule):
         # Points are picked at the highest rate there is, at the liquidus, and colder
         # ones then let most of their turns pass
         most = self.get_rate(liquidus, state.spacing) * step.duration * num_points
+        if most >= num_points:
+            self._advance_all(state, step)
+            return
         num_picks = int(state.rng.poisson(most))
         while num_picks > 0:
             number = min(num_picks, max(int(self._SHARE * num_points), 1))
@@ -80,6 +91,30 @@ class PottsCoarsening(Rule):
                 is_repeat[1:] = points[1:] == points[:-1]
                 try_neighbors(state, points[~is_repeat])
                 points = points[is_repeat]
+
+    def _advance_all(self, state, step):
+        """The same for many tries per point, at the rate of the hottest solid."""
+        shape = tuple(size + 2 * RIM for size in state.dimensions)
+        inside = (slice(RIM, -RIM),) * 3
+        grain = to_host(state.grain.reshape(shape)[inside])
+        temperature = to_host(step.temperature.reshape(shape)[inside])
+        solid = grain >= 0
+        if not np.any(solid):
+            return
+        hottest = min(np.max(temperature[solid]), state.liquidus_temperature)
+        mobility = np.zeros(grain.shape)
+        mobility[solid] = np.exp(
+            -self.Q / _GAS_CONSTANT * (1 / temperature[solid] - 1 / hottest)
+        )
+        new = coarsen_in_groups(
+            grain,
+            self.get_rate(hottest, state.spacing) * step.duration,
+            seed=int(state.rng.integers(2**32)),
+            mobility=mobility,
+            solid=solid,
+            use_gpu=state.xp is not np,
+        )
+        state.grain.reshape(shape)[inside] = state.xp.asarray(new)
 
     def _pick_points(self, state, number):
         points = 0

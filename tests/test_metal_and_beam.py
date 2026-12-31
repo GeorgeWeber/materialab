@@ -11,13 +11,20 @@
 
 import inspect
 import pickle
+import sys
 import warnings
 from dataclasses import replace
 
 import numpy as np
 import pytest
+from cupy_stand_in import load_gpu_model
 from materialite.core_sample import ThermalMap
-from materialite.hot_swap import ConvolutionTemperature
+from materialite.hot_swap import (
+    ConvolutionTemperature,
+    FiniteDifferenceTemperature,
+    HotSwap,
+    RodgersSolidification,
+)
 from materialite.models import Beam, BeamShape, LaserPath, Metal, RosenthalTemperature
 from materialite.models.convolution_model import ConvolutionModel
 
@@ -271,3 +278,185 @@ def test_a_sheet_without_latent_heat_gives_a_metal_without():
         del sheet._records[name]
     metal = sheet.metal(at=1350)
     assert (metal.solidus_temperature, metal.heat_of_fusion) == (None, None)
+
+
+SLAB = dict(dimensions=[50, 21, 20], spacing=[5e-6] * 3)
+SMALL = Beam(absorptivity=0.4, radius=40e-6)
+
+
+def make_slab_path(heights=(95e-6,), start_time=0.0, pause=1e-4):
+    """One track on each height."""
+    starts = start_time + np.arange(len(heights)) * (1.7e-4 + pause)
+    return LaserPath(
+        [[4e-5, 5e-5, z] for z in heights],
+        [[2.1e-4, 5e-5, z] for z in heights],
+        starts,
+        starts + 1.7e-4,
+        [150.0] * len(heights),
+    )
+
+
+def get_hottest(source, material):
+    return np.maximum.reduce([t for _, t in source.get_temperatures(material)]).reshape(
+        material.dimensions
+    )
+
+
+def find_edge(values):
+    """How many points from the first one on are liquid, with a part of the last."""
+    inside = np.flatnonzero(values >= METAL.liquidus_temperature)[-1]
+    drop = values[inside] - values[inside + 1]
+    return inside + (values[inside] - METAL.liquidus_temperature) / drop
+
+
+@pytest.mark.parametrize(
+    "fusion, share, depth",
+    [(0.0, 0.0, None), (1.7e9, 0.0, None), (0.0, 0.6, None), (0.0, 0.0, 6e-5)],
+)
+def test_convolution_from_a_path_melts_as_the_finite_differences(fusion, share, depth):
+    metal = replace(METAL, heat_of_fusion=fusion)
+    # Slow enough for a keyhole where there is a column
+    material = Material(dimensions=[50, 21, 40], spacing=[5e-6] * 3)
+    top = 39 * 5e-6
+    path = LaserPath.single_line_scan([4e-5, 5e-5, top], [2.1e-4, 5e-5, top], 1.0, 150.0)
+    beam = Beam(0.4, 30e-6, depth, column_share=share)
+    convolution = ConvolutionTemperature.from_path(
+        path, 4e-6, metal, beam, cooling_time=1e-4
+    )
+    differences = FiniteDifferenceTemperature(
+        path,
+        4e-6,
+        30e-6,
+        depth,
+        conductivity=metal.conductivity,
+        volumetric_specific_heat=metal.volumetric_specific_heat,
+        absorptivity=0.4,
+        heat_of_fusion=fusion,
+        solidus_temperature=1533.0,
+        liquidus_temperature=1609.0,
+        cooling_time=1e-4,
+        column_share=share,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ours, theirs = [get_hottest(s, material)[25] for s in (convolution, differences)]
+    # The surface of the convolution model is half a point above its highest points
+    depths = find_edge(ours[10, ::-1]) + 0.5, find_edge(theirs[10, ::-1])
+    widths = find_edge(ours[10:, -1]), find_edge(theirs[10:, -1])
+    assert depths[0] == pytest.approx(depths[1], rel=0.04)
+    assert widths[0] == pytest.approx(widths[1], rel=0.03)
+
+
+def test_convolution_from_a_path_keeps_its_clock_and_its_layers():
+    material = Material(**SLAB)
+    path = make_slab_path([75e-6, 95e-6], start_time=0.5)
+    source = ConvolutionTemperature.from_path(path, 1e-5, METAL, SMALL, cooling_time=2e-4)
+    times, there = [], []
+    for time, temperature in source.get_temperatures(material):
+        times.append(time)
+        there.append(np.isfinite(temperature.reshape(material.dimensions)[0, 0]).sum())
+    times, there = np.array(times), np.array(there)
+    assert times[0] == 0.5 and times[-1] == pytest.approx(path.end_times[-1] + 2e-4)
+    assert np.all(np.diff(times) > 0) and np.diff(times).max() <= 1.001e-5
+    # At 1 m/s, steps of half a point
+    is_on = (times > 0.5) & (times < path.end_times[0] + 1e-12)
+    np.testing.assert_allclose(np.diff(times[: is_on.sum() + 1]), 2.5e-6, rtol=1e-6)
+    for time in (*path.start_times, *path.end_times):
+        assert np.abs(times - time).min() < 1e-12
+    # As in the other sources, the points at the height of the laser are there
+    np.testing.assert_array_equal(
+        there, np.where(times > path.start_times[1] + 1e-12, 20, 16)
+    )
+
+
+@pytest.mark.parametrize("radius, depth", [(1e-5, 2e-5), (2e-5, 1e-5)])
+def test_convolution_from_a_path_takes_short_steps_for_a_small_beam(radius, depth):
+    """Slow enough that the way of the laser does not limit the steps."""
+    path = LaserPath.single_line_scan(
+        [1e-4, 5e-5, 95e-6], [1.05e-4, 5e-5, 95e-6], 0.05, 5.0
+    )
+    beam = Beam(0.4, radius, depth)
+    source = ConvolutionTemperature.from_path(path, 1e-4, METAL, beam)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        times = [time for time, _ in source.get_temperatures(Material(**SLAB))]
+    # Heat spreads by a third of the smaller size in a step
+    spread = np.sqrt(2 * METAL.diffusivity * np.diff(times))
+    assert 0.9 * 1e-5 / 3 < spread.min() and spread.max() < 1e-5 / 3
+
+
+@pytest.mark.parametrize("points_above", [5, 30])
+def test_convolution_from_a_path_above_the_material_heats_its_top(points_above):
+    material = Material(**SLAB)
+    hottest = [
+        get_hottest(
+            ConvolutionTemperature.from_path(make_slab_path([z]), 1e-5, METAL, SMALL),
+            material,
+        )
+        for z in (95e-6, 95e-6 + points_above * 5e-6)
+    ]
+    np.testing.assert_array_equal(*hottest)
+
+
+@pytest.mark.parametrize("heights", [[-1e-5], [-1e-5, 95e-6]])
+def test_convolution_from_a_path_below_the_material_is_an_error(heights):
+    source = ConvolutionTemperature.from_path(make_slab_path(heights), 1e-5, METAL, SMALL)
+    with pytest.raises(ValueError, match="below the Material"):
+        next(source.get_temperatures(Material(**SLAB)))
+
+
+def test_convolution_from_a_path_runs_in_hot_swap_and_can_be_used_again():
+    material = Material(**SLAB).create_voronoi(
+        num_regions=60, label="grain", rng=np.random.default_rng(1)
+    )
+    material = material.assign_random_orientations("grain", rng=np.random.default_rng(2))
+    source = ConvolutionTemperature.from_path(
+        make_slab_path(), 1e-5, METAL, SMALL, cooling_time=3e-4
+    )
+    assert source.liquidus_temperature == METAL.liquidus_temperature
+    simulate = HotSwap(
+        source, 1609.0, RodgersSolidification(lambda dT: 1.09e-10 * dT**5.23)
+    )
+    first, second = simulate(material), simulate(material)
+    assert np.isfinite(first.extract("capture_time")).sum() > 500
+    np.testing.assert_array_equal(first.extract("grain"), second.extract("grain"))
+
+
+def test_convolution_from_a_path_on_a_gpu_is_that_of_the_cpu(monkeypatch):
+    import materialite.models
+
+    module = load_gpu_model("convolution_gpu_model")
+    monkeypatch.setitem(sys.modules, "materialite.models.convolution_gpu_model", module)
+    monkeypatch.setattr(materialite.models, "convolution_gpu_model", module, raising=False)
+    path, material = make_slab_path(), Material(**SLAB)
+    cpu, gpu = [
+        ConvolutionTemperature.from_path(path, 1e-5, METAL, SMALL, device=device)
+        for device in ("cpu", "gpu")
+    ]
+    assert type(gpu.model).__name__ == "ConvolutionGPUModel"
+    pairs = zip(cpu.get_temperatures(material), gpu.get_temperatures(material))
+    for (_, one), (_, other) in pairs:
+        other = other.get() if hasattr(other, "get") else other
+        np.testing.assert_allclose(np.asarray(other), one, rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [
+        ({"metal": replace(METAL, heat_of_fusion=None)}, "give it a heat_of_fusion of 0"),
+        ({"metal": replace(METAL, solidus_temperature=None)}, "needs a solidus"),
+        ({"metal": 26.0}, "must be a Metal"),
+        ({"beam": Beam(0.4)}, "needs a radius"),
+        ({"beam": Beam(0.4, shape=SHAPE)}, "cannot use the shape"),
+        ({"time_step": 0.0}, "time_step"),
+        ({"margin": -1.0}, "margin"),
+        ({"z_range": 0}, "z_range"),
+        ({"z_range": -3}, "z_range"),
+        ({"device": "tpu"}, "device"),
+        ({"laser_path": make_slab_path([95e-6, 75e-6])}, "must not move down"),
+    ],
+)
+def test_convolution_from_a_path_that_cannot_be_is_an_error(changes, message):
+    settings = dict(laser_path=make_slab_path(), time_step=1e-5, metal=METAL, beam=SMALL)
+    with pytest.raises(ValueError, match=message):
+        ConvolutionTemperature.from_path(**{**settings, **changes})

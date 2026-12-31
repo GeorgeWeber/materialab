@@ -10,6 +10,7 @@
 # specific language governing permissions and limitations under the License.
 
 import copy
+import re
 import warnings
 
 import numpy as np
@@ -353,8 +354,9 @@ def test_warnings_of_many_passes_become_one():
         warnings.simplefilter("always")
         box.grow(SolidificationModel(growth_law))
     texts = [str(warning.message) for warning in caught]
-    assert len(texts) == len(set(text.split(": ", 1)[1][:30] for text in texts))
-    assert all("of 3 passes" in text for text in texts)
+    # Each kind once, whatever its numbers are
+    assert len(texts) == len({re.sub(r"[\d.e+-]+", "", text) for text in texts}) > 0
+    assert all("The model said this 3 times" in text for text in texts)
 
 
 def test_measures_of_grains_with_known_shape():

@@ -485,6 +485,18 @@ def test_a_beam_that_the_models_refuse_is_an_error_of_the_form(steps):
         assert [p.setting for p in errors(r)] == wrong, beam
 
 
+@pytest.mark.parametrize("beam_y, times", [(40.0, None), (20.0, 16), (8.0, 100)])
+def test_a_slim_ellipse_is_said_to_take_long_before_the_run(beam_y, times):
+    r = recipe(("part", {}), ("thermal_map", {"form": "ellipse", "beam_y": beam_y}))
+    said = [p for p in checks.look(r, GPU) if "roughly" in p.text]
+    if times is None:
+        assert said == []
+    else:
+        (warning,) = said
+        assert warning.level == "warning" and f"roughly {times} times" in warning.text
+        assert warning.setting == "beam_y"
+
+
 def test_a_plate_that_is_liquid_from_the_start_is_an_error():
     r = recipe(("part", {}), ("thermal_map", {"start_temperature": 1609.0}))
     assert [p.setting for p in errors(r)] == ["start_temperature"]
@@ -496,7 +508,7 @@ def say(call):
         call()
     texts = [str(warning.message) for warning in caught]
     ours = [
-        [_in_our_words(STEPS[k], t) for t in texts] for k in ("hot_swap", "thermal_map")
+        [_in_our_words(STEPS[k], t, 5.0) for t in texts] for k in ("hot_swap", "thermal_map")
     ]
     assert ours[0] == ours[1]
     for text in ours[0]:
@@ -549,9 +561,16 @@ def test_a_shallow_window_for_a_keyhole_is_told_in_the_words_of_the_form(voxels,
     depths = np.array([2e-4, 2e-4])
     with pytest.warns(UserWarning) as caught:
         convolution_checks._warn_if_a_column_is_deep(material, laser, 10, 0.0, depths)
-    text = _in_our_words(STEPS["hot_swap"], str(caught[0].message))
-    assert "Depth in which heat is followed" in text and "z_range" not in text
-    assert ("voxels higher" in text) is more
+    model = str(caught[0].message)
+    text = _in_our_words(STEPS["hot_swap"], model, 5.0)
+    # The form asks for a length and the model counts voxels, here of 5 um
+    needed = int(re.search(r"z_range >= (\d+)", model)[1])
+    assert f"'Depth in which heat is followed' to {5 * needed} µm or more" in text
+    assert "z_range" not in text and "voxels" not in text
+    assert ("µm higher" in text) is more
+    if more:
+        missing = int(re.search(r"(\d+) more voxels", model)[1])
+        assert f"make the block {5 * missing} µm higher" in text
 
 
 def test_hot_swap_refuses_what_cannot_work():

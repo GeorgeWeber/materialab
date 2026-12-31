@@ -276,6 +276,14 @@ def _look(s, before):
         )
 
 
+def _tell_of_shallow_window(voxel, window, depth, needed, missing):
+    """The model counts voxels, and the form asks for a length."""
+    advice = f"Set 'Depth in which heat is followed' to {int(needed) * voxel:.5g} µm or more"  # fmt: skip
+    if missing:
+        advice += f", and make the block {int(missing) * voxel:.5g} µm higher"
+    return f"Heat is followed {window} µm deep, but the keyhole goes {depth} µm deep, so the melt pool will be too hot and too deep. {advice}."  # fmt: skip
+
+
 HEATS = (
     ("differences", "heat equation, step by step"),
     ("convolution", "convolution"),
@@ -372,12 +380,8 @@ register(
         hears=(
             *KEYHOLES,
             (
-                r"^The thermal window is (\S+) um deep .* column of heat goes (\S+) um deep .* z_range >= (\d+) and a Material with (\d+) more voxels",
-                "Heat is followed {0} µm deep, but the keyhole goes {1} µm deep, so the melt pool will be too hot and too deep. Set 'Depth in which heat is followed' to {2} voxels or more, and make the block {3} voxels higher.",
-            ),
-            (
-                r"^The thermal window is (\S+) um deep .* column of heat goes (\S+) um deep .* z_range >= (\d+)",
-                "Heat is followed {0} µm deep, but the keyhole goes {1} µm deep, so the melt pool will be too hot and too deep. Set 'Depth in which heat is followed' to {2} voxels or more.",
+                r"^The thermal window is (\S+) um deep .* column of heat goes (\S+) um deep .* z_range >= (\d+)(?: and a Material with (\d+) more voxels)?",
+                _tell_of_shallow_window,
             ),
             (
                 r"dendrite_growth_speed of \S+ was asked at .* outside \S+ to (\S+) K",

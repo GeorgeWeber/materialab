@@ -276,6 +276,7 @@ def test_tensor_state_and_multiphase(material, isotropic_stiffness, load_schedul
         (lambda stress: stress, "must return"),
         (lambda stress: (stress.dev.norm, {}), "must return"),
         (lambda stress: (0.0 * stress, {"wear": Scalar(np.ones(3), "s")}), "shape"),
+        (lambda stress: (stress * Scalar(np.ones(3), "s"), {"wear": 0.0}), "sum"),
         (lambda stress: (np.nan * stress, {"wear": 0.0}), "NaN"),
     ],
 )
@@ -376,6 +377,24 @@ def test_state_that_flows_at_zero_stress(isotropic_stiffness):
     flow, _ = creep_from_backstress(stress, {"backstress": backstress.repeat(1)})
     expected = isotropic_stiffness @ (-1.0 * flow)
     assert_allclose(stress.components, expected.components, atol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "rate", [0.0, Scalar(np.zeros(1)), np.zeros(1), Scalar(np.zeros((1, 12)), "ps")]
+)
+def test_forms_a_rate_can_take(isotropic_stiffness, rate):
+    def with_resistances(stress, state):
+        return creep(stress, state)[0], {"resistance": rate}
+
+    constitutive_model = FlowModel(
+        isotropic_stiffness,
+        with_resistances,
+        state={"resistance": Scalar(150.0 * np.ones(12), "s")},
+    )
+
+    _, _, converged = one_point(constitutive_model, shear(0.001), 0.001)
+
+    assert converged
 
 
 def test_every_state_needs_a_rate(isotropic_stiffness):

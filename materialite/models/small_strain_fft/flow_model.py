@@ -25,6 +25,10 @@ _TAKEN_NAMES = (
     "strain",
     "thermal_strain",
 )
+# The six directions a symmetric stress can be nudged in
+_DIRECTIONS = Order2SymmetricTensor(np.eye(6), "s")
+# A stress with shear, to add to one without
+_SHEAR = Order2SymmetricTensor([2.0, -1.0, -1.0, 1.0, 1.0, 1.0])
 
 
 class FlowModel:
@@ -85,9 +89,8 @@ class FlowModel:
             raise ValueError(f"the state can't use these names: {taken}")
         self.initial_state = dict()
         for k, v in state.items():
-            v = v if isinstance(v, Order2SymmetricTensor) else Scalar(v)
             # whole numbers would otherwise be kept, and hardening cut off
-            v = type(v)(v.components.astype(float), v.dims_str)
+            v = 1.0 * (v if isinstance(v, Order2SymmetricTensor) else Scalar(v))
             if "p" in v.dims_str:
                 v = v.reorder("p" + v.dims_str.replace("p", ""))
             self.initial_state[k] = v
@@ -104,23 +107,22 @@ class FlowModel:
 
     def initialize(self, orientations):
         num_points = len(orientations)
-        state = dict()
         for k, v in self.initial_state.items():
-            values = v.components
-            if "p" not in v.dims_str:
-                values = np.broadcast_to(values, (num_points, *values.shape))
-            elif len(values) != num_points:
+            if "p" in v.dims_str and len(v) != num_points:
                 raise ValueError(
-                    f"the starting value of {k!r} has {len(values)} points, but the "
+                    f"the starting value of {k!r} has {len(v)} points, but the "
                     f"model has {num_points} (in Multiphase, those of its phase)"
                 )
-            state[k] = np.array(values)
+        state = {
+            k: Scalar(np.ones(num_points)) * v for k, v in self.initial_state.items()
+        }
+        no_strain = Order2SymmetricTensor.zero().repeat(num_points)
         self.state_variables = {
             "orientations": orientations,
             "_state": state,
             "_old_state": state,
-            "_plastic_strains": np.zeros((num_points, 6)),
-            "_old_plastic_strains": np.zeros((num_points, 6)),
+            "_plastic_strains": no_strain,
+            "_old_plastic_strains": no_strain,
         }
         self._report(self.state_variables)
         if self.thermal_expansion_coefficients is not None:
@@ -133,9 +135,8 @@ class FlowModel:
         TOLERANCE = 2.0e-5
         MAX_ITERATIONS = 100
         orientations = self.state_variables["orientations"]
-        strains = strains.rotate(orientations.inv).components
-        stresses = guess_stresses.rotate(orientations.inv).components.copy()
-        stiffness = self.stiffness.components
+        strains = strains.rotate(orientations.inv)
+        stresses = guess_stresses.rotate(orientations.inv)
         old_plastic_strains = self.state_variables["_old_plastic_strains"]
         old_state = self.state_variables["_old_state"]
         state = {k: v.copy() for k, v in self.state_variables["_state"].items()}
@@ -143,76 +144,71 @@ class FlowModel:
         difference = 1.0e-9 * self._ref_modulus
 
         num_points = len(stresses)
-        jacobians = np.zeros((num_points, 6, 6))
-        plastic_strains = np.zeros((num_points, 6))
+        jacobians = Order4SymmetricTensor.identity().repeat(num_points)
+        plastic_strains = old_plastic_strains.copy()
         # Zero stress is always a safe place to fall back towards. Its error is the
         # elastic trial stress (nothing flows at zero stress, unless the state says
         # otherwise).
-        accepted_stresses = np.zeros_like(stresses)
+        accepted_stresses = 0.0 * stresses
         accepted_state = {k: v.copy() for k, v in state.items()}
-        accepted_errors = np.linalg.norm(
-            (strains - old_plastic_strains) @ stiffness, axis=1
-        )
+        accepted_errors = (self.stiffness @ (strains - old_plastic_strains)).norm
         active = np.arange(num_points)
         # A stress too small to matter
         negligible = 1.0e-12 * self._ref_modulus
         # How far to move each state variable towards its new value, and by how
         # much it was off the last time
-        relaxation = {k: np.ones(num_points) for k in state}
-        state_errors = {k: np.zeros_like(v) for k, v in state.items()}
+        relaxation = {k: Scalar(np.ones(num_points)) for k in state}
+        state_errors = {k: 0.0 * v for k, v in state.items()}
 
-        with np.errstate(over="ignore", invalid="ignore"):
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
             for iteration in range(1, MAX_ITERATIONS + 1):
                 stress = stresses[active]
                 x = {k: v[active] for k, v in state.items()}
                 flow, rates = self._evaluate(stress, x)
-                if iteration == 1 and np.isnan(flow).any():
-                    bad = np.flatnonzero(np.isnan(flow).any(axis=1))[0]
+                if iteration == 1 and np.isnan(flow.norm.components).any():
+                    bad = np.flatnonzero(np.isnan(flow.norm.components))[0]
                     raise ValueError(
                         "the flow rule returned NaN at the stress "
-                        f"{stress[bad].tolist()} (Mandel components, crystal frame)"
+                        f"{stress[bad].components.tolist()} "
+                        "(Mandel components, crystal frame)"
                     )
 
                 # Numerical derivatives with respect to the six stress components
-                d_flow = np.empty((len(active), 6, 6))
-                d_rates = {
-                    k: np.empty((len(active), 6, *v.shape[1:])) for k, v in x.items()
-                }
-                for j in range(6):
-                    nudged = stress.copy()
-                    nudged[:, j] += difference
-                    flow_j, rates_j = self._evaluate(nudged, x)
-                    d_flow[:, :, j] = (flow_j - flow) / difference
-                    for k in x:
-                        d_rates[k][:, j] = (rates_j[k] - rates[k]) / difference
-
-                residual = (
-                    stress
-                    - (
-                        strains[active]
-                        - old_plastic_strains[active]
-                        - time_increment * flow
+                d_flow = Order4SymmetricTensor.zero()
+                nudged_rates = []
+                for direction in _DIRECTIONS:
+                    nudged_flow, nudged = self._evaluate(
+                        stress + difference * direction, x
                     )
-                    @ stiffness
+                    d_flow = d_flow + ((nudged_flow - flow) / difference).outer(
+                        direction
+                    )
+                    nudged_rates.append(nudged)
+
+                # Backward Euler: stress = stiffness @ (strain - plastic strain)
+                residual = stress - self.stiffness @ (
+                    strains[active]
+                    - old_plastic_strains[active]
+                    - time_increment * flow
                 )
-                errors = np.linalg.norm(residual, axis=1)
+                errors = residual.norm
 
                 # Where the last step overshot wildly (the error is larger than the
                 # stress itself), go half as far
-                allowed = np.maximum(
-                    2.0 * accepted_errors[active], np.linalg.norm(stress, axis=1)
-                )
+                within = (
+                    errors.components <= 2.0 * accepted_errors[active].components
+                ) | (errors.components <= stress.norm.components)
                 # Going back is no use from where we would go back to
-                distance = np.linalg.norm(stress - accepted_stresses[active], axis=1)
-                overshot = ~(errors <= allowed) & ~(
-                    (distance <= negligible) & np.isfinite(errors)
+                distance = (stress - accepted_stresses[active]).norm.components
+                overshot = ~within & ~(
+                    (distance <= negligible) & np.isfinite(errors.components)
                 )
                 if overshot.any():
                     back = active[overshot]
                     halfway = 0.5 * (stresses[back] + accepted_stresses[back])
-                    stresses[back] = np.where(
-                        np.isfinite(halfway), halfway, 0.5 * accepted_stresses[back]
-                    )
+                    lost = ~np.isfinite(halfway.norm.components)
+                    halfway[lost] = 0.5 * accepted_stresses[back][lost]
+                    stresses[back] = halfway
                     for k in state:
                         state[k][back] = accepted_state[k][back]
                 kept = ~overshot
@@ -223,35 +219,39 @@ class FlowModel:
                     accepted_state[k][points] = x[k][kept]
 
                 # Newton step
-                jacobian = np.eye(6) + time_increment * stiffness @ d_flow[kept]
+                jacobian = (
+                    Order4SymmetricTensor.identity()
+                    + time_increment * self.stiffness @ d_flow[kept]
+                )
                 try:
-                    change = -np.linalg.solve(jacobian, residual[kept][:, :, None])
+                    change = -jacobian.solve(residual[kept])
                 except np.linalg.LinAlgError:
                     self._logger.info("Singular matrix in material loop")
                     return None, None, False
-                change = change[:, :, 0]
                 new_stress = stress[kept] + change
                 stresses[points] = new_stress
                 jacobians[points] = jacobian
                 plastic_strains[points] = old_plastic_strains[
                     points
-                ] + time_increment * (
-                    flow[kept] + np.einsum("pij,pj->pi", d_flow[kept], change)
-                )
+                ] + time_increment * (flow[kept] + d_flow[kept] @ change)
 
-                size = np.linalg.norm(change, axis=1)
+                size = change.norm.components
                 converged = np.isfinite(size) & (
-                    (size <= TOLERANCE * np.linalg.norm(new_stress, axis=1))
+                    (size <= TOLERANCE * new_stress.norm.components)
                     | (size / self._ref_modulus < 1.0e-12)
                 )
-                # The state follows the new stress
+                # The state follows the new stress, to first order: each rate changes
+                # by its derivative along each direction, times that part of the step
+                steps = [(change * e) / difference for e in _DIRECTIONS]
                 for k in state:
-                    new = old_state[k][points] + time_increment * (
-                        rates[k][kept]
-                        + np.einsum("pj...,pj->p...", d_rates[k][kept], change)
-                    )
+                    rate = follow = rates[k][kept]
+                    for step, nudged in zip(steps, nudged_rates):
+                        follow = follow + step * (nudged[k][kept] - rate)
+                    new = old_state[k][points] + time_increment * follow
                     error = new - x[k][kept]
-                    small = np.abs(error) <= TOLERANCE * np.abs(new) + 1.0e-12
+                    small = np.abs(error.components) <= (
+                        TOLERANCE * np.abs(new.components) + 1.0e-12
+                    )
                     converged &= small.all(axis=tuple(range(1, small.ndim)))
                     # A state that acts strongly on itself overshoots back and
                     # forth, so go only part of the way (Aitken's method, as in
@@ -261,13 +261,12 @@ class FlowModel:
                             relaxation[k][points], state_errors[k][points], error
                         )
                     state_errors[k][points] = error
-                    weight = relaxation[k][points].reshape(-1, *[1] * (error.ndim - 1))
-                    state[k][points] = x[k][kept] + weight * error
+                    state[k][points] = x[k][kept] + relaxation[k][points] * error
 
                 # A converged point takes the whole step
                 for k in state:
-                    state[k][points[converged]] = x[k][kept][converged] + (
-                        state_errors[k][points[converged]]
+                    state[k][points[converged]] = (
+                        x[k][kept][converged] + state_errors[k][points[converged]]
                     )
                 active = np.concatenate([active[overshot], points[~converged]])
                 if not len(active):
@@ -280,46 +279,37 @@ class FlowModel:
         self.state_variables["_state"] = state
         self.state_variables["_plastic_strains"] = plastic_strains
 
-        tangent = np.linalg.solve(
-            jacobians, np.broadcast_to(stiffness, jacobians.shape)
-        )
+        tangent = jacobians.solve(self.stiffness)
         return (
-            Order2SymmetricTensor(stresses, "p").rotate(orientations),
-            Order4SymmetricTensor(tangent, "p").rotate(orientations),
+            stresses.rotate(orientations),
+            tangent.rotate(orientations),
             iteration,
         )
 
     @staticmethod
     def _relaxation(previous, old_errors, errors):
-        entries = tuple(range(1, errors.ndim))
-        change = errors - old_errors
-        size = (change * change).sum(axis=entries)
-        estimate = -previous * np.divide(
-            (old_errors * change).sum(axis=entries),
-            size,
-            out=-np.ones_like(size),
-            where=size > 0.0,
-        )
-        return np.clip(estimate, 0.1, 1.0)
+        def over_entries(product):
+            for dim in product.dims.replace("p", ""):
+                product = product.sum(dim)
+            return product
 
-    def _evaluate(self, stresses, state):
-        """The flow rule, from arrays to arrays."""
+        change = errors - old_errors
+        size = over_entries(change * change)
+        estimate = -previous * over_entries(old_errors * change) / size
+        unchanged = ~(size.components > 0.0)
+        estimate[unchanged] = previous[unchanged]
+        return estimate.apply(lambda weight: np.clip(weight, 0.1, 1.0))
+
+    def _evaluate(self, stress, state):
+        """The flow rule, each rate shaped like what it is the rate of."""
         # Flow directions such as dev(stress) / norm(dev(stress)) do not exist
         # without shear, so the flow rule is never asked about such a stress
-        shear = stresses - stresses[:, :3].mean(axis=1, keepdims=True) * np.array(
-            [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
-        )
         difference = 1.0e-9 * self._ref_modulus
-        no_shear = np.linalg.norm(shear, axis=1) < difference
+        no_shear = stress.dev.norm.components < difference
         if no_shear.any():
-            stresses = stresses.copy()
-            stresses[no_shear] += difference * np.array(
-                [2.0, -1.0, -1.0, 1.0, 1.0, 1.0]
-            )
-        result = self.flow_rule(
-            Order2SymmetricTensor(stresses, "p"),
-            {k: self._as_tensor(k, v) for k, v in state.items()},
-        )
+            stress = stress.copy()
+            stress[no_shear] = stress[no_shear] + difference * _SHEAR
+        result = self.flow_rule(stress, dict(state))
         if not (
             isinstance(result, tuple)
             and len(result) == 2
@@ -336,20 +326,30 @@ class FlowModel:
                 f"the flow rule returned rates for {list(rates)}, "
                 f"but the state is {list(state)}"
             )
-        arrays = dict()
+        shaped = dict()
         for k, v in state.items():
-            rate = getattr(rates[k], "components", rates[k])
             # one rate for each point serves every entry of a state such as "s"
-            if np.shape(rate) == (len(v),) and v.ndim == 2:
-                rate = np.asarray(rate)[:, None]
             try:
-                arrays[k] = np.broadcast_to(rate, v.shape)
-            except ValueError:
+                rate = rates[k]
+                if isinstance(rate, np.ndarray):
+                    rate = type(v)(rate)
+                shaped[k] = 0.0 * v + rate
+                fits = shaped[k].shape == v.shape and type(shaped[k]) is type(v)
+            except (TypeError, ValueError):
+                fits = False
+            if not fits:
+                shape = np.shape(getattr(rates[k], "components", rates[k]))
                 raise ValueError(
-                    f"the rate of {k!r} has shape {np.shape(rate)}, which does not "
-                    f"fit that state's {v.shape} (points first)"
-                ) from None
-        return np.broadcast_to(flow.components, stresses.shape), arrays
+                    f"the rate of {k!r} has shape {shape}, which does not fit that "
+                    f"state's {v.shape} (points first)"
+                )
+        flow = 0.0 * stress + flow
+        if flow.shape != stress.shape:
+            raise ValueError(
+                f"the plastic strain rate has shape {flow.shape}, but there is one "
+                f"for each of {len(stress)} points (is a sum over slip systems missing?)"
+            )
+        return flow, shaped
 
     def update_state_variables(self):
         self.state_variables["_old_state"] = self.state_variables["_state"]
@@ -361,19 +361,13 @@ class FlowModel:
     def _report(self, state_variables):
         """Put the accepted state under its public names, in the sample frame."""
         orientations = state_variables["orientations"]
-        state_variables["plastic_strains"] = Order2SymmetricTensor(
-            state_variables["_old_plastic_strains"], "p"
-        ).rotate(orientations)
+        state_variables["plastic_strains"] = state_variables[
+            "_old_plastic_strains"
+        ].rotate(orientations)
         for k, v in state_variables["_old_state"].items():
-            value = self._as_tensor(k, v)
-            if isinstance(value, Order2SymmetricTensor):
-                value = value.rotate(orientations)
-            state_variables[k] = value
-
-    def _as_tensor(self, name, values):
-        """A state variable's array, one row for each point, as its tensor."""
-        initial = self.initial_state[name]
-        return type(initial)(values, "p" + initial.dims_str.replace("p", ""))
+            if isinstance(v, Order2SymmetricTensor):
+                v = v.rotate(orientations)
+            state_variables[k] = v
 
     def postprocess(self, output_variables=None):
         outputs = self.generate_outputs(output_variables)

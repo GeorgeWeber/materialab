@@ -117,7 +117,8 @@ table.to_csv("grain_boxes.csv", index=False)
 ```
 
 On a computer with many cores, `num_processes=8` runs eight simulations at the same time and gives
-the same table. In a script, the call must then stand below `if __name__ == "__main__":`.
+the same table. In a script, then put everything but the imports and functions below
+`if __name__ == "__main__":`. Otherwise each of the eight makes the thermal map again.
 
 This page loads the table that these lines made. Run the code from the folder `materialab`,
 or change the path.

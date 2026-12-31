@@ -19,10 +19,12 @@ the grains depend on the conditions of freezing, and fills in all points of a pa
 """
 
 import copy
+import itertools
 import multiprocessing
 import pickle
+import sys
 import warnings
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from numbers import Integral
 
@@ -39,6 +41,8 @@ from materialite.models.model import Model
 QUANTITIES = "width", "elongation", "texture"
 #: The ways to describe a quantity, from the simplest on: see ``GrainMaps``
 FORMS = "density", "tilt", "power law", "linear", "smooth"
+# Python allows no more on Windows
+_MOST_PROCESSES = 61 if sys.platform == "win32" else sys.maxsize
 _DENSITY = "log_site_density"
 _COLUMNS = {
     "density": (_DENSITY,),
@@ -105,17 +109,26 @@ def measure_grains(
     Eight simulations took 484 s one after the other on a laptop with 24 cores, 150 s with
     4 processes and 108 s with 8. Each process needs memory for a box of its own.
 
-    With more than one, the call in a script must stand below
-    ``if __name__ == "__main__":``, because each new Python reads the script again. The
-    growth law must be one that they can find: one from ``materialite.alloy.growth_law``
-    or a function in a file. A ``lambda`` or a function from a notebook does not work.
+    With more than one, put everything in a script but the imports and functions below
+    ``if __name__ == "__main__":``. Each new Python runs the script again, and what stands
+    above that line, such as a thermal map, is then done again in each. The growth law must
+    be one that they can find: one from ``materialite.alloy.growth_law`` or a function in a
+    file. A ``lambda`` or a function from a notebook does not work.
+
+    After an error in one simulation no other one starts. Those that run are ended at once
+    from Python 3.14 on, and finish first with older versions.
     """
     if site_densities is None:
         site_densities = [model.site_density]
     if model.nucleation_undercooling is None:
         raise ValueError("The model needs a nucleation_undercooling for new grains.")
-    if not isinstance(num_processes, Integral) or num_processes < 1:
-        raise ValueError(f"num_processes should be 1 or more, not {num_processes}.")
+    is_whole = isinstance(num_processes, Integral) and not isinstance(
+        num_processes, bool
+    )
+    if not is_whole or num_processes < 1:
+        raise ValueError(
+            f"num_processes should be a whole number of 1 or more, not {num_processes!r}."
+        )
     rows, runs = [], []
     for number, box in enumerate(boxes, first_number):
         for density in np.atleast_1d(site_densities).astype(float):
@@ -166,8 +179,7 @@ def _run_side_by_side(runs, model, num_processes):
             "The model cannot be sent to other processes. Use a growth law from "
             "materialite.alloy.growth_law or a function in a file, or num_processes=1."
         ) from error
-    num_processes = max(min(num_processes, len(runs)), 1)
-    found = []
+    num_processes = max(min(num_processes, len(runs), _MOST_PROCESSES), 1)
     with ProcessPoolExecutor(
         num_processes,
         # The same on all systems. A copy of a process with threads can hang
@@ -176,17 +188,27 @@ def _run_side_by_side(runs, model, num_processes):
         (max(get_num_threads() // num_processes, 1),),
     ) as pool:
         try:
-            for values, caught in pool.map(_catch_warnings, runs):
-                found.append(values)
-                for warning in caught:
-                    warnings.warn_explicit(*warning)
-        except BrokenProcessPool as error:
+            running = [pool.submit(_catch_warnings, run) for run in runs]
+            for each in as_completed(running):
+                each.result()
+        except BaseException as error:
+            # Without this, all that were asked for would still run
+            if hasattr(pool, "terminate_workers"):
+                pool.terminate_workers()
+            else:
+                pool.shutdown(wait=False, cancel_futures=True)
+            if not isinstance(error, BrokenProcessPool):
+                raise
             raise RuntimeError(
-                "The other processes stopped, and their messages above say why. In a "
-                'script, measure_grains must stand below if __name__ == "__main__": when '
-                "num_processes is above 1. The growth law cannot be a function from a "
-                "notebook."
+                "The other processes stopped. Either their messages above say why, or one "
+                "was killed, for example for lack of memory. When num_processes is above "
+                "1, everything in a script but the imports and functions must stand below "
+                'if __name__ == "__main__":, and the growth law cannot be a function from '
+                "a notebook."
             ) from error
+    found, caught = zip(*[each.result() for each in running])
+    for warning in itertools.chain(*caught):
+        warnings.warn_explicit(*warning)
     return found
 
 

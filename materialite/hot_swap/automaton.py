@@ -52,8 +52,9 @@ class AutomatonSolidification(Rule):
       ``use_gpu=True``. The melt is copied each time that it runs. Its warnings are
       shown when ``HotSwap`` ends, also with an error: each kind once, with how often
       it came and the largest numbers.
-    - Where a powder point, with a ``solid`` of 0, gets hot, it stays powder. No part of
-      Hot Swap melts it. ``SolidificationModel`` does, and sets ``solid`` to 1.
+    - Where a powder point, with a ``solid`` of 0, gets hot, it stays powder, unless
+      ``HotSwap`` has ``melt_powder=True``. ``SolidificationModel`` by itself always melts
+      it, and sets ``solid`` to 1.
     - Boundaries depend on the grid, and nucleation has limits of its own: see
       ``SolidificationModel``.
 
@@ -124,6 +125,9 @@ class AutomatonSolidification(Rule):
             self._has_new = True
         if self._has_new and not is_hot.any():
             self._grow(state)
+
+    def leave(self, state, points):
+        self._liquidus_time[points] = np.nan
 
     def finish(self, state):
         if self._has_new:

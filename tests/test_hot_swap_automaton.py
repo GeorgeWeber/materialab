@@ -19,6 +19,7 @@ from materialite.hot_swap import (
     FiniteDifferenceTemperature,
     HotSwap,
     PottsCoarsening,
+    RodgersSolidification,
 )
 from materialite.models import (
     LaserPath,
@@ -488,3 +489,72 @@ def test_gpu_gives_the_grains_of_the_cpu():
     on_cpu, on_gpu = run("cpu"), run("gpu")
     for field in ("grain", "capture_time"):
         np.testing.assert_array_equal(on_gpu.extract(field), on_cpu.extract(field))
+
+
+def with_powder(material):
+    """The two highest layers are powder, with grains of their own numbers."""
+    powder = material.extract("z_id") >= 10
+    return material.create_fields({"solid": np.where(powder, 0.0, 1.0)}), powder
+
+
+@pytest.mark.parametrize("source", ["rosenthal", "convolution", "finite difference"])
+def test_powder_melts_as_in_the_model_by_itself(source):
+    material, powder = with_powder(grains([24, 20, 12], 30))
+    conditions = SolidificationConditions(ALL_SOURCES[source](), LIQUIDUS)
+    expected = SolidificationModel(tip_speed)(conditions(material))
+    new = HotSwap(
+        ALL_SOURCES[source](), LIQUIDUS, automaton(), record_conditions=True, melt_powder=True
+    )(material)
+    solid = new.extract("solid")
+    assert solid[powder].sum() > 200 and np.all(solid[~powder] == 1)
+    for field in ("grain", "solid", "capture_time", "melt_count", "cooling_rate"):
+        values = [m.extract(field) for m in (new, expected)]
+        np.testing.assert_array_equal(*[getattr(v, "components", v) for v in values])
+
+
+@pytest.mark.parametrize("rule", [automaton, lambda: RodgersSolidification(tip_speed)])
+def test_metal_from_powder_keeps_its_solid_when_the_second_track_melts_it(rule):
+    """The temperatures end with the laser, so a part of the melt never freezes."""
+    old = grains([24, 20, 12], 30).extract("grain")
+    material, powder = with_powder(Material([24, 20, 12], spacing=[SPACING] * 3))
+    powder_grain = old.max() + 1
+    material = material.create_fields({"grain": np.where(powder, powder_grain, old)})
+    material = material.assign_random_orientations("grain", rng=np.random.default_rng(3))
+    source = two_tracks()
+    source.cooling_time = 0.0
+    with pytest.warns(UserWarning, match="still liquid"):
+        new = HotSwap(source, LIQUIDUS, rule(), melt_powder=True)(material)
+    is_metal = new.extract("grain") != powder_grain
+    again = powder & is_metal & np.isnan(new.extract("capture_time"))
+    assert again.sum() > 100
+    np.testing.assert_array_equal(new.extract("solid"), is_metal)
+
+
+def test_powder_that_goes_away_before_it_is_grown_is_not_grown_later():
+    """It waits for a hot spot, is taken away, and then melts and stays liquid."""
+    material = Material(dimensions=[4, 1, 1], spacing=[SPACING] * 3)
+    material = material.create_fields(
+        {"grain": np.array([0, 5, 6, 7]), "solid": np.array([1.0, 0.0, 0.0, 1.0])}
+    )
+    material = material.create_uniform_field("orientation", Orientation.identity())
+    source = recorded(
+        1e-3 * np.arange(5),
+        np.array([1000.0, 1700, 1000, 1700]),
+        np.array([1000.0, 1500, 1000, 1700]),
+        np.array([1000.0, np.nan, 1000, 1700]),
+        np.array([1000.0, 1700, 1000, 1700]),
+        np.array([1000.0, 1700, 1000, 1700]),
+    )
+    with pytest.warns(UserWarning, match="still liquid"):
+        new = HotSwap(source, LIQUIDUS, automaton(), melt_powder=True)(material)
+    np.testing.assert_array_equal(new.extract("solid"), material.extract("solid"))
+    np.testing.assert_array_equal(new.extract("grain"), material.extract("grain"))
+
+
+def test_powder_does_not_melt_unasked():
+    material, powder = with_powder(grains([24, 20, 12], 30))
+    new = HotSwap(finite_difference(), solidification=automaton())(material)
+    np.testing.assert_array_equal(new.extract("solid"), material.extract("solid"))
+    np.testing.assert_array_equal(
+        new.extract("grain")[powder], material.extract("grain")[powder]
+    )

@@ -27,7 +27,7 @@ from a few small boxes in which they are simulated.
 | How fast and in how steep a gradient the metal froze under a few tracks | `SolidificationConditions` with a temperature source |
 | The grains after one track | `SolidificationModel` |
 | The grains after overlapping tracks | `HotSwap` with `AutomatonSolidification` |
-| The grains after a layer of powder melts onto the metal | `SolidificationConditions` and `SolidificationModel`, run once for each track. Hot Swap never turns powder (`solid` = 0) into metal |
+| The grains after a layer of powder melts onto the metal | `HotSwap` with a solidification part and `melt_powder=True`. Points with a `solid` of 0 are powder |
 | How much the answer depends on the model | `HotSwap`, with one part exchanged at a time |
 | Whether grains grow further in the hot solid | `HotSwap` with `PottsCoarsening` |
 | How deep the melt pool is when the laser makes a keyhole | [Deep End](deep_end.md), an option of `FiniteDifferenceTemperature`, `ThermalMap` and the convolution models |
@@ -123,11 +123,11 @@ One simulation with exchangeable parts:
 | Coarsening | `PottsCoarsening`, or none |
 
 Exchange one part and keep the rest to see what that part does to the answer. It runs on
-a CPU, or on a GPU with `device="gpu"`. `AutomatonSolidification` always does its work on
-the CPU.
+a CPU, or on a GPU with `device="gpu"`. `AutomatonSolidification` does its work on the CPU,
+unless its `SolidificationModel` has `use_gpu=True`.
 
 *What to know.* No grains grow in from outside of the block, so keep the melt away from its
-sides. Powder does not turn into metal: use `SolidificationModel` for that. The Rodgers rule
+sides. Powder turns into metal only with `melt_powder=True`. The Rodgers rule
 has a `smoothing` setting, which decides how smooth the boundaries are.
 
 ### Core Sample

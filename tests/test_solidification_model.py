@@ -1911,6 +1911,72 @@ def test_loops_are_compiled_without_a_place_for_the_cache(monkeypatch):
     assert solidification_model._compile()(len) is len
 
 
+def make_random_melt(seed):
+    """Inputs of ``grow_grains``: another shape of the isotherms for each seed."""
+    rng = np.random.default_rng(seed)
+    dimensions = rng.integers(3, [26, 22, 14])
+    spacing = rng.choice([2.0e-6, 2.5e-6, 5.0e-6], 3)
+    ids = get_ids(dimensions)
+    x, y, z = (ids * spacing).T
+    direction = rng.normal(size=3)
+    time = [
+        (ids * spacing) @ direction / np.linalg.norm(direction),
+        # Tracks side by side, both sides of a track, and no gradient at all
+        ids[:, 1] // 5 * 1.0e-4 + x + z / 3,
+        z - np.abs(y - y.mean()),
+        np.zeros(len(ids)),
+    ][seed % 4] / 0.5
+    if seed % 3 == 0:
+        time = time + 2.0e-6 * rng.random(len(ids))
+    melted = rng.random(len(ids)) < 0.95
+    # Some crystals lie along the axes, so that several of their corners are level
+    angles = rng.uniform(0, 2 * np.pi, (40, 3))
+    angles[::3] = np.pi / 4 * rng.integers(0, 3, (len(angles[::3]), 3))
+    matrices = np.asarray(Orientation.from_euler_angles(angles).rotation_matrix)
+    seeds = rng.choice(np.flatnonzero(melted), 10)
+    return dict(
+        dimensions=dimensions,
+        spacing=spacing,
+        melted=melted,
+        liquidus_time=time,
+        cooling_rate=1.0e6 * (1 + 0.3 * rng.random(len(ids))),
+        rotations=matrices[(ids // 3 @ [1, 7, 49]) % 40],
+        tip_speed=tip_speed,
+        seeds=seeds,
+        seed_undercoolings=rng.choice([0.0, 10.0, 25.0], len(seeds)),
+        sharing_distance=[0.0, 5.0e-7][seed % 2],
+    )
+
+
+@pytest.mark.parametrize("seed", range(24))
+def test_envelopes_that_are_left_alone_have_reached_nothing_new(monkeypatch, seed):
+    melt = make_random_melt(seed)
+    share_out = solidification_model._share_out
+
+    def look_at_all(loop, front, *args):
+        if loop is solidification_model._find_reached:
+            points = args[2]
+            quiet_size = points.kept[:, solidification_model._QUIET_SIZE]
+            quiet_size[front] = -1.0
+            points.covered[front] = 0
+        return share_out(loop, front, *args)
+
+    found = grow_grains(**melt)
+    monkeypatch.setattr(solidification_model, "_share_out", look_at_all)
+    for each, expected in zip(found, grow_grains(**melt)):
+        assert_array_equal(each, expected)
+    assert np.isfinite(found[1]).sum() > 20
+
+
+def test_seed_that_is_given_twice_grows_once():
+    melt = make_random_melt(4)
+    seeds, undercoolings = melt["seeds"], melt["seed_undercoolings"]
+    expected = grow_grains(**melt)
+    melt.update(seeds=np.repeat(seeds, 2), seed_undercoolings=np.repeat(undercoolings, 2))  # fmt: skip
+    for each, other in zip(grow_grains(**melt), expected):
+        assert_array_equal(each, other)
+
+
 def test_every_bit_of_the_liquid_neighbors_has_its_place():
     # The loop over the front takes a bit apart by a product that wraps around
     for place in range(32):

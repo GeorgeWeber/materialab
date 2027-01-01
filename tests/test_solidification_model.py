@@ -19,6 +19,7 @@ from materialite.models.solidification_model import (
     _PLACE_OF_BIT,
     SolidificationModel,
     _choose,
+    _find_edge_of_melt,
     _get_liquidus_slope,
     _get_new_envelopes,
     _get_origin,
@@ -646,6 +647,23 @@ def test_warns_when_the_grid_is_too_coarse_for_grains_to_compete():
         SolidificationModel(tip_speed)(material)
 
 
+def test_warning_of_a_coarse_grid_leaves_out_points_that_did_not_melt():
+    material, melted = melted_bar()
+    rng = np.random.default_rng(0)
+    melted = melted & (rng.random(len(melted)) < 0.4)
+    times = material.extract("liquidus_time").components.ravel()
+    rates = material.extract("cooling_rate").components.ravel() * 20
+    material = material.create_fields({"cooling_rate": np.where(melted, rates, np.nan)})
+    messages = []
+    # Without a cooling rate a point did not melt, whatever its liquidus time is
+    for others in (np.nan, times - 0.6 * SPACING / PULL_SPEED):
+        new = {"liquidus_time": np.where(melted, times, others)}
+        with pytest.warns(UserWarning, match="trails an aligned one by") as caught:
+            SolidificationModel(tip_speed)(material.create_fields(new))
+        messages.append([str(each.message) for each in caught])
+    assert messages[0] == messages[1]
+
+
 def test_jump_of_the_liquidus_time_is_not_taken_for_a_slope():
     # Along x the liquidus time rises by 1 ms a point, and jumps by 1 s halfway
     grid = _Grid(np.array([8, 1, 1]), np.array([SPACING] * 3))
@@ -664,6 +682,99 @@ def test_jump_of_the_liquidus_time_is_not_taken_for_a_slope():
     # A point at a turn of the liquidus time, such as the last to freeze, has none
     slope = _get_liquidus_slope(grid, np.abs(np.arange(8.0) - 4))
     assert slope[4, 0] == 0.0
+
+
+def test_slopes_along_an_axis_follow_from_its_own_line_only():
+    """Against the rules for one line, written out for each of them in turn."""
+
+    def get_slope(line, i):
+        known = [i - 1 >= 0 and np.isfinite(line[i - 1])]
+        known.append(i + 1 < len(line) and np.isfinite(line[i + 1]))
+        if not np.isfinite(line[i]) or not any(known):
+            return 0.0
+        if all(known):
+            steps = [line[i] - line[i - 1], line[i + 1] - line[i]]
+        else:
+            # To one side only: also the next step to that side, if there is one
+            way = 1 if known[1] else -1
+            places = [i + way * n for n in range(3) if 0 <= i + way * n < len(line)]
+            steps = way * np.diff(line[places])
+            steps = steps[np.isfinite(steps)]
+        if min(steps) < 0 < max(steps) or 0 in steps:
+            return 0.0
+        return min(steps, key=abs)
+
+    rng = np.random.default_rng(0)
+    dimensions, spacing = np.array([7, 6, 5]), np.array([2e-6, 3e-6, 5e-6])
+    for share in (0.0, 0.3, 0.7):
+        times = rng.integers(0, 6, dimensions) * rng.random(dimensions)
+        times[rng.random(dimensions) < share] = np.nan
+        slope = _get_liquidus_slope(_Grid(dimensions, spacing), times.ravel())
+        for axis in range(3):
+            expected = [
+                [get_slope(line, i) for i in range(len(line))]
+                for line in np.moveaxis(times, axis, -1).reshape(-1, dimensions[axis])
+            ]
+            others = np.delete(dimensions, axis)
+            expected = np.reshape(expected, (*others, dimensions[axis]))
+            expected = np.moveaxis(expected, -1, axis) / spacing[axis]
+            assert_array_equal(slope[:, axis], expected.ravel())
+
+
+def test_edge_of_the_melt_takes_after_its_nearest_solid_neighbors():
+    rng = np.random.default_rng(1)
+    dimensions, spacing = np.array([6, 7, 5]), np.array([1e-6] * 3)
+    grid = _Grid(dimensions, spacing)
+    ids = get_ids(dimensions)
+    assert_array_equal(grid.ids, ids)
+    for chances in ([0.1, 0.8, 0.1], [0.02, 0.9, 0.08], [0.0, 1.0, 0.0]):
+        # Solid, liquid and absent
+        state = rng.choice([0, 1, 3], len(ids), p=chances).astype(np.int8)
+        points, parents = _find_edge_of_melt(grid, state)
+        away = np.abs(ids[:, None] - ids).max(axis=2)
+        has_solid = ((away == 1) & (state == 0)).any(axis=1)
+        assert_array_equal(points, np.flatnonzero((state == 1) & has_solid))
+        for point, parent in zip(points, parents):
+            beside = np.flatnonzero((away[point] == 1) & (state == 0))
+            distances = np.sum((ids[beside] - ids[point]) ** 2, axis=1)
+            assert parent in beside[distances == distances.min()]
+
+
+def test_orientations_by_grain_and_by_point_give_the_same_grains():
+    rng = np.random.default_rng(2)
+    dimensions = [12, 10, 8]
+    z = get_ids(dimensions)[:, 2]
+    rows = rng.integers(0, 20, len(z))
+    # The numbers of the grains have gaps, and the table is in no order
+    numbers = rng.permutation(100)[:20]
+    orientations = Orientation.random(20, rng=rng)
+    fields = {
+        "grain": numbers[rows],
+        "liquidus_time": np.where(z > 1, 1e-3 * z, np.nan),
+        "cooling_rate": np.where(z > 1, 1e3, np.nan),
+    }
+    material = Material(dimensions=dimensions, spacing=[SPACING] * 3)
+    material = material.create_fields(fields)
+    by_grain = material.create_regional_fields(
+        "grain", {"grain": numbers, "orientation": orientations}
+    )
+    by_point = material.create_fields({"orientation": orientations[rows]})
+    # A grain without points, and in this table without an orientation
+    spare = by_grain.create_regional_fields(
+        "grain", {"grain": numbers, "phase": np.ones(20, dtype=int)}
+    ).update_regional_field("grain", {"grain": [200], "phase": [1]})
+    model = SolidificationModel(tip_speed)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        one, two, three = model(by_grain), model(by_point), model(spare)
+    assert len(np.unique(one.extract("grain")[z > 1])) > 5
+    assert_array_equal(one.extract("grain"), three.extract("grain"))
+    for label in ("grain", "capture_time", "capture_undercooling"):
+        assert_array_equal(one.extract(label), two.extract(label))
+    assert_array_equal(
+        one.extract("orientation").rotation_matrix,
+        two.extract("orientation").rotation_matrix,
+    )
 
 
 class LawWithAnEnd:

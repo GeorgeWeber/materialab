@@ -13,6 +13,7 @@
 from materialite.models.model import Model
 
 from .beam_shape import BeamShape
+from .boundary_migration_model import BoundaryMigrationModel
 from .decoupled_crystal_elasticity import DecoupledCrystalElasticity
 from .front_morphology import FrontMorphology
 from .grain_coarsening_model import GrainCoarseningModel
@@ -20,6 +21,7 @@ from .laser_path import LaserPath
 from .memory import forget
 from .metal_and_beam import Beam, Metal
 from .cycle_jump import CycleJump
+from .nucleation_model import NucleationModel
 from .rosenthal_solidification_model import RosenthalSolidificationModel
 from .taylor_model import TaylorModel
 from .registration import Registration, SolidStrain

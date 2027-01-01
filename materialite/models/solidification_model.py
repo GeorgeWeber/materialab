@@ -31,10 +31,12 @@ References
 import bisect
 import dataclasses
 import warnings
+from functools import cached_property
 from numbers import Real
 from typing import NamedTuple
 
 import numpy as np
+import pandas as pd
 from materialite.luck import reroll
 from materialite.material import Material
 from materialite.models.device import RunsOnDevice, check_device, get_cupy
@@ -468,7 +470,7 @@ class SolidificationModel(RunsOnDevice, Model):
         self._warn_of_coarse_grid(material, melted, liquidus_time, cooling_rate)
         self._warn_of_long_sharing_distance(material)
         grains = np.array(read.extract(self.grain_label))
-        rotations = read.extract(self.orientation_label).rotation_matrix
+        rotations = self._get_rotations(read, grains, has_orientations_of_grains)
         has_solid = "solid" in read.get_fields()
         absent = self.get_solid(read) == 0 if has_solid else None
         luck = self._get_luck(read)
@@ -612,6 +614,21 @@ class SolidificationModel(RunsOnDevice, Model):
                 "the orientations by point or by grain."
             )
         return bool(owners)
+
+    def _get_rotations(self, material, grains, has_orientations_of_grains):
+        """The rotation matrix of each point."""
+        if has_orientations_of_grains:
+            # Each row of the table once is faster than an orientation for each point. Rows
+            # of grains without points may have no orientation
+            table = material._regional_fields[self.grain_label]
+            rows = pd.Index(table[self.grain_label]).get_indexer(grains)
+            if np.all(rows >= 0):
+                used, rows = np.unique(rows, return_inverse=True)
+                orientations = Orientation.from_list(
+                    table[self.orientation_label].iloc[used].to_list()
+                )
+                return orientations.rotation_matrix.reshape(-1, 3, 3)[rows]
+        return material.extract(self.orientation_label).rotation_matrix
 
     def _warn_of_unknown_conditions(self, material):
         if "melt_count" not in material.get_fields():
@@ -911,7 +928,7 @@ def grow_grains(
     with np.errstate(invalid="ignore"):
         flat = cooling_rate * slowness * smallest < _NO_GRADIENT
     slopes[flat] = 0.0
-    slowness = np.linalg.norm(slopes, axis=1)
+    slowness[flat] = 0.0
     # Times that differ by less than this count as one time: that in which the
     # liquidus passes a millionth of the spacing. Else of two points that cool
     # together, as on both sides of a track, the last digit says which one a time
@@ -1847,32 +1864,50 @@ def _get_new_envelopes(local, sizes, reach, corners=None):
 def _get_liquidus_slope(grid, liquidus_time):
     """Gradient of the liquidus time in s/m, from the neighbors that have one."""
     shape = tuple(grid.dimensions)
-    values = liquidus_time.reshape(shape)
+    values = np.ascontiguousarray(liquidus_time, dtype=float).reshape(shape)
     slope = np.zeros((*shape, 3))
-    for axis in range(3):
-        along = np.moveaxis(values, axis, 0)
-        ahead = np.full_like(along, np.nan)
-        behind = np.full_like(along, np.nan)
-        ahead[:-1] = along[1:] - along[:-1]
-        behind[1:] = along[1:] - along[:-1]
-        # At the edge of the melt there is a difference to one side only. The next
-        # difference to that side stands in for the other
-        further_ahead = np.full_like(along, np.nan)
-        further_behind = np.full_like(along, np.nan)
-        further_ahead[:-1] = ahead[1:]
-        further_behind[1:] = behind[:-1]
-        first = np.where(np.isfinite(ahead), ahead, behind)
-        second = np.where(np.isfinite(behind), behind, further_ahead)
-        second = np.where(np.isfinite(ahead), second, further_behind)
-        second = np.where(np.isfinite(second), second, first)
-        # The smaller of the two, or none if they differ in sign: where the melt of
-        # a later track starts, the liquidus time jumps, which is not a slope
-        with np.errstate(invalid="ignore"):
-            smaller = np.where(np.abs(first) < np.abs(second), first, second)
-            smaller = np.where(first * second > 0, smaller, 0.0)
-        difference = np.where(np.isfinite(first), smaller, 0.0)
-        slope[..., axis] = np.moveaxis(difference, 0, axis) / grid.spacing[axis]
+    _fill_in_slopes(values, np.asarray(grid.spacing, dtype=float), slope)
     return slope.reshape(-1, 3)
+
+
+@_compile(parallel=True)
+def _fill_in_slopes(values, spacing, slope):
+    nx, ny, nz = values.shape
+    for i in prange(nx):
+        for j in range(ny):
+            for k in range(nz):
+                if not np.isfinite(values[i, j, k]):
+                    continue
+                slope[i, j, k, 0] = _get_difference(values[:, j, k], i) / spacing[0]
+                slope[i, j, k, 1] = _get_difference(values[i, :, k], j) / spacing[1]
+                slope[i, j, k, 2] = _get_difference(values[i, j], k) / spacing[2]
+
+
+@_compile()
+def _get_difference(line, i):
+    """From one point of a line to the next, at a point with a value."""
+    here, last = line[i], len(line) - 1
+    ahead = line[i + 1] - here if i < last else np.nan
+    behind = here - line[i - 1] if i > 0 else np.nan
+    # At the edge of the melt there is a difference to one side only. The next
+    # difference to that side stands in for the other
+    if np.isfinite(ahead):
+        first, second = ahead, behind
+        if not np.isfinite(behind) and i + 1 < last:
+            second = line[i + 2] - line[i + 1]
+    elif np.isfinite(behind):
+        first, second = behind, np.nan
+        if i > 1:
+            second = line[i - 1] - line[i - 2]
+    else:
+        return 0.0
+    if not np.isfinite(second):
+        return first
+    # The smaller of the two, or none if they differ in sign: where the melt of a later
+    # track starts, the liquidus time jumps, which is not a slope
+    if not first * second > 0:
+        return 0.0
+    return first if abs(first) < abs(second) else second
 
 
 def _first_step(fastest, time, distance):
@@ -1905,13 +1940,24 @@ def _shorten_step(fastest, time, step, distance, law_so_far):
 def _find_edge_of_melt(grid, state):
     """Liquid points with a solid neighbor, and the nearest such neighbor of each."""
     liquid = np.nonzero(state == _LIQUID)[0]
-    parents = np.full(len(liquid), -1)
-    for offset in _OFFSETS:
-        neighbors, exists = grid.get_neighbors(liquid, offset)
-        found = exists & (state[neighbors] == _SOLID) & (parents < 0)
-        parents[found] = neighbors[found]
+    parents = _find_solid_neighbors(liquid, state.reshape(tuple(grid.dimensions)))
     at_edge = parents >= 0
     return liquid[at_edge], parents[at_edge]
+
+
+@_compile()
+def _find_solid_neighbors(points, state):
+    """For each point the first solid neighbor in the order of the offsets, or -1."""
+    nx, ny, nz = state.shape
+    found = np.full(len(points), -1)
+    for row, point in enumerate(points):
+        i, j, k = point // (ny * nz), point // nz % ny, point % nz
+        for n in range(len(_OFFSETS)):
+            a, b, c = i + _OFFSETS[n, 0], j + _OFFSETS[n, 1], k + _OFFSETS[n, 2]
+            if 0 <= a < nx and 0 <= b < ny and 0 <= c < nz and state[a, b, c] == _SOLID:
+                found[row] = (a * ny + b) * nz + c
+                break
+    return found
 
 
 def _last_event(values):
@@ -1929,22 +1975,16 @@ class _Grid:
     def __init__(self, dimensions, spacing):
         self.dimensions = dimensions
         self.spacing = spacing
-        num_points = int(np.prod(dimensions))
-        ids = np.unravel_index(np.arange(num_points), dimensions)
-        self.ids = np.column_stack(ids).astype(np.int32)
         self._strides = np.array([dimensions[1] * dimensions[2], dimensions[2], 1])
 
-    def get_ids(self, points):
-        return self.ids[points]
+    @cached_property
+    def ids(self):
+        """The place of each point along x, y and z, counted in points."""
+        ids = np.indices(tuple(self.dimensions), dtype=np.int32)
+        return np.ascontiguousarray(ids.reshape(3, -1).T)
 
     def get_positions(self, points):
         return self.ids[points] * self.spacing
-
-    def get_neighbors(self, points, offset):
-        """Neighbors at one offset, or one for each point, and whether they exist."""
-        ids = self.ids[points] + offset
-        exists = np.all((ids >= 0) & (ids < self.dimensions), axis=1)
-        return np.where(exists, points + self.get_jumps(offset), 0), exists
 
     def get_jumps(self, offset):
         """How far the number of the neighbor at an offset is from that of a point."""

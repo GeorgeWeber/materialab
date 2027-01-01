@@ -171,7 +171,9 @@ def plot(
 
     ids = _line_ids(column, names, label, values, what, boundaries, present, dims)
     if boundaries not in (None, False, True) and not isinstance(boundaries, str):
-        notes.append(f"line: {name} = {boundaries:g}")
+        reached = _at(values, times) >= boundaries
+        if reached.any() and not reached.all():  # only a line that is there
+            notes.append(f"line: {name} = {boundaries:g}")
     if what == "label" and label.startswith("spin") and np.any(_at(values, times) == 0):
         notes.append("black: liquid (spin 0)")
     frames = [
@@ -509,7 +511,7 @@ def _line_ids(column, names, label, values, what, boundaries, present, dims):
     elif boundaries is not None and boundaries is not True:
         if what != "number":
             raise ValueError("A value for boundaries needs a field of numbers.")
-        source = values > boundaries
+        source = values >= boundaries  # a capped temperature reaches, not passes
     elif what != "label" and "temperature" not in label and label != "solid":
         grains = next((f for f in ("grain", "spin") if f in names), None)
         source = None if grains is None else _numbers(column, grains)

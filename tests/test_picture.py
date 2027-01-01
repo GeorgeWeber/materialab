@@ -290,3 +290,15 @@ def test_a_field_kept_once_is_drawn_on_the_last_state_of_the_run(material, tmp_p
     material.plot("grain", deformed=True, save=tmp_path / "grain.gif")
     with Image.open(tmp_path / "grain.gif") as movie:
         assert movie.n_frames == 2
+
+
+def test_a_line_at_a_value_that_is_only_reached(material):
+    capped = material.create_fields(
+        {"temperature": Scalar(np.minimum(material.extract("x"), 4.0), "p")}
+    )
+    flat = pixels(capped.plot("temperature", boundaries=False, view="z"))
+    lined = capped.plot("temperature", boundaries=4.0, view="z")
+    assert np.any(pixels(lined) != flat)
+    assert "line: temperature = 4" in [t.get_text() for t in lined[1].texts]
+    _, ax = capped.plot("temperature", boundaries=5.0)
+    assert not [t for t in ax.texts if t.get_text().startswith("line")]

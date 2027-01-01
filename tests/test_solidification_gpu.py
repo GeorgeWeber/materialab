@@ -11,7 +11,6 @@
 
 import sys
 import warnings
-from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
 
@@ -25,7 +24,7 @@ from materialite.models.solidification_model import (
     _LawSoFar,
     grow_grains,
 )
-from numpy.testing import assert_array_equal
+from numpy.testing import assert_allclose, assert_array_equal
 from scipy.spatial.transform import Rotation
 import test_solidification_model
 from test_hot_swap import LIQUIDUS, SOURCES, grains
@@ -33,6 +32,7 @@ from test_solidification_model import (
     grow_tracks,
     melted_bar,
     rotation,
+    stored,
     tip_speed,
     with_luck,
 )
@@ -148,17 +148,6 @@ def nearly_level(size=3e-7, seed=0):
     return {**case, "rotations": in_cells(get_ids(case["dimensions"]), rotations)}
 
 
-def stored(name):
-    """A case that was found by trying many, with its numbers as they were."""
-    with np.load(Path(__file__).parent / "solidification_gpu_cases.npz") as file:
-        fields = {
-            key[len(name) + 1 :]: file[key] for key in file if key.startswith(name)
-        }
-    rotations = fields.pop("rotations")[fields.pop("grain")]
-    fields["step_fraction"] = float(fields["step_fraction"])
-    return {**fields, "rotations": rotations, "tip_speed": tip_speed}
-
-
 CASES = {
     "pool": pool,
     "pool of other grains": lambda: pool(seed=1),
@@ -209,6 +198,12 @@ def test_corner_without_a_sign_is_held_back_as_on_the_cpu():
     # A corner on a crystal axis that is perpendicular to the liquidus slope has
     # no sign, and counts as the side of its envelope, which can be held back
     grow_on_both(stored("zero_corner"))
+
+
+def test_corner_without_a_sign_is_held_back_on_the_cpu():
+    # If it is not, these points are captured one or more time steps earlier
+    _, capture_time, _ = grow_grains(**stored("zero_corner"))
+    assert_allclose(capture_time[[6, 10, 19, 22, 23]], 1.51072e-5, rtol=1e-9)
 
 
 @needs_gpu

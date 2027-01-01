@@ -2,6 +2,8 @@
 
 import dataclasses
 import warnings
+from itertools import count
+from pathlib import Path
 from time import monotonic
 
 import numpy as np
@@ -34,6 +36,19 @@ A, B = 1.09e-10, 5.23
 SPACING = 2.5e-6
 GRADIENT = 1.0e5
 PULL_SPEED = 0.05
+
+
+@pytest.fixture(autouse=True)
+def fail_if_a_run_does_not_end(monkeypatch):
+    """An envelope that is never looked at again would let the time stand still."""
+    share_out, num_calls = solidification_model._share_out, count(1)
+
+    def count_calls(*args):
+        if next(num_calls) > 150_000:
+            pytest.fail("the model did not stop")
+        return share_out(*args)
+
+    monkeypatch.setattr(solidification_model, "_share_out", count_calls)
 
 
 def tip_speed(undercooling):
@@ -1909,6 +1924,170 @@ def test_loops_are_compiled_without_a_place_for_the_cache(monkeypatch):
 
     monkeypatch.setattr(solidification_model, "njit", refuse)
     assert solidification_model._compile()(len) is len
+
+
+def make_random_melt(seed):
+    """Inputs of ``grow_grains``: another shape of the isotherms for each seed."""
+    rng = np.random.default_rng(seed)
+    dimensions = rng.integers(3, [26, 22, 14])
+    spacing = rng.choice([2.0e-6, 2.5e-6, 5.0e-6], 3)
+    ids = get_ids(dimensions)
+    x, y, z = (ids * spacing).T
+    direction = rng.normal(size=3)
+    time = [
+        (ids * spacing) @ direction / np.linalg.norm(direction),
+        # Tracks side by side, both sides of a track, and no gradient at all
+        ids[:, 1] // 5 * 1.0e-4 + x + z / 3,
+        z - np.abs(y - y.mean()),
+        np.zeros(len(ids)),
+    ][seed % 4] / 0.5
+    if seed % 3 == 0:
+        time = time + 2.0e-6 * rng.random(len(ids))
+    melted = rng.random(len(ids)) < 0.95
+    # Some crystals lie along the axes, so that several of their corners are level
+    angles = rng.uniform(0, 2 * np.pi, (40, 3))
+    angles[::3] = np.pi / 4 * rng.integers(0, 3, (len(angles[::3]), 3))
+    matrices = np.asarray(Orientation.from_euler_angles(angles).rotation_matrix)
+    seeds = rng.choice(np.flatnonzero(melted), 10)
+    return dict(
+        dimensions=dimensions,
+        spacing=spacing,
+        melted=melted,
+        liquidus_time=time,
+        cooling_rate=1.0e6 * (1 + 0.3 * rng.random(len(ids))),
+        rotations=matrices[(ids // 3 @ [1, 7, 49]) % 40],
+        tip_speed=tip_speed,
+        seeds=seeds,
+        seed_undercoolings=rng.choice([0.0, 10.0, 25.0], len(seeds)),
+        sharing_distance=[0.0, 5.0e-7][seed % 2],
+    )
+
+
+def stored(name):
+    """A case that was found by trying many, with its numbers as they were."""
+    with np.load(Path(__file__).parent / "solidification_gpu_cases.npz") as file:
+        fields = {
+            key[len(name) + 1 :]: file[key] for key in file if key.startswith(name)
+        }
+    rotations = fields.pop("rotations")[fields.pop("grain")]
+    fields["step_fraction"] = float(fields["step_fraction"])
+    return {**fields, "rotations": rotations, "tip_speed": tip_speed}
+
+
+def make_flat_columns():
+    """
+    Columns that freeze at random times, each nearly at once, with all crystals along
+    the axes. Where two neighbors of a column freeze together, one axis of its crystal
+    lies exactly across the slope of the liquidus time, which is next to nothing.
+    """
+    ids = get_ids([6, 6, 4])
+    time = np.random.default_rng(287).random((6, 6)).round(2)
+    return dict(
+        dimensions=[6, 6, 4],
+        spacing=[1.0e-6] * 3,
+        melted=ids[:, 2] > 0,
+        liquidus_time=1.0e-4 * time[ids[:, 0], ids[:, 1]] + 2.0e-12 * ids[:, 2],
+        cooling_rate=np.full(len(ids), 1.0e6),
+        rotations=np.broadcast_to(np.eye(3), (len(ids), 3, 3)),
+        tip_speed=lambda undercooling: 1.0e-5 * undercooling**2,
+    )
+
+
+def test_corner_that_never_moves_ahead_is_no_division_by_zero():
+    melt = make_flat_columns()
+    _, capture_time, _ = grow_grains(**melt)
+    assert np.all(np.isfinite(capture_time[melt["melted"]]))
+
+
+@pytest.mark.parametrize("start", [0.0, 1.0e5])
+@pytest.mark.parametrize("melt", [*range(8), "zero_corner", "rounding", "columns"])
+def test_envelope_is_looked_at_before_it_can_reach_something_new(
+    monkeypatch, melt, start
+):
+    # Every envelope is looked at, and put at the largest size at which it is left alone.
+    # Then another look must still find nothing new, also if nothing holds it back any
+    # more. Late times have few digits left for the small differences between them, and
+    # envelopes that are made smaller do not cover the points that their centers are in
+    if melt == "columns":
+        melt = make_flat_columns()
+    else:
+        melt = stored(melt) if isinstance(melt, str) else make_random_melt(melt)
+    melt["liquidus_time"] = melt["liquidus_time"] + start
+    share_out, num_compared = solidification_model._share_out, []
+    quiet_size = solidification_model._QUIET_SIZE
+
+    def find_pairs(front, time, soon, points):
+        """Which envelopes reach which points, and the front that is left."""
+        most = solidification_model._MOST_REACHED * len(front)
+        reached = solidification_model._Reached.make(most)
+        args = front.copy(), time, soon, points, reached
+        num, num_left, _ = share_out(solidification_model._find_reached, *args)
+        pairs = set(zip(reached.captors[:num], reached.captured[:num]))
+        return pairs, args[0][:num_left]
+
+    def copy(points, **changes):
+        names = ("state", "covered", "tip_time", "kept")
+        copies = {name: getattr(points, name).copy() for name in names}
+        return points._replace(**copies, **changes)
+
+    def look_again(front, points):
+        points.kept[front, quiet_size] = -1.0
+        points.covered[front] = 0
+
+    def compare(loop, front, *args):
+        if loop is solidification_model._find_reached:
+            time, soon, points, _ = args
+            for part in (1.0, 0.3):
+                first = copy(points, sizes=part * points.sizes)
+                look_again(front, first)
+                known, left = find_pairs(front, time, soon, first)
+                if len(left) == 0:
+                    continue
+                limits = first.kept[left, quiet_size]
+                can_grow = (limits > first.sizes[left]) & np.isfinite(limits)
+                first.sizes[left[can_grow]] = limits[can_grow]
+                num_compared.append(np.sum(can_grow))
+                for sharing_distance in (points.sharing_distance, np.inf):
+                    alone = copy(first, sharing_distance=sharing_distance)
+                    again = copy(first, sharing_distance=sharing_distance)
+                    look_again(left, again)
+                    left_alone, _ = find_pairs(left, time, soon, alone)
+                    looked_at, _ = find_pairs(left, time, soon, again)
+                    assert left_alone <= looked_at <= left_alone | known
+        return share_out(loop, front, *args)
+
+    monkeypatch.setattr(solidification_model, "_share_out", compare)
+    grow_grains(**melt)
+    assert sum(num_compared) > 100
+
+
+@pytest.mark.parametrize("seed", range(24))
+def test_envelopes_that_are_left_alone_have_reached_nothing_new(monkeypatch, seed):
+    melt = make_random_melt(seed)
+    share_out = solidification_model._share_out
+
+    def look_at_all(loop, front, *args):
+        if loop is solidification_model._find_reached:
+            points = args[2]
+            quiet_size = points.kept[:, solidification_model._QUIET_SIZE]
+            quiet_size[front] = -1.0
+            points.covered[front] = 0
+        return share_out(loop, front, *args)
+
+    found = grow_grains(**melt)
+    monkeypatch.setattr(solidification_model, "_share_out", look_at_all)
+    for each, expected in zip(found, grow_grains(**melt)):
+        assert_array_equal(each, expected)
+    assert np.isfinite(found[1]).sum() > 20
+
+
+def test_seed_that_is_given_twice_grows_once():
+    melt = make_random_melt(4)
+    seeds, undercoolings = melt["seeds"], melt["seed_undercoolings"]
+    expected = grow_grains(**melt)
+    melt.update(seeds=np.repeat(seeds, 2), seed_undercoolings=np.repeat(undercoolings, 2))  # fmt: skip
+    for each, other in zip(grow_grains(**melt), expected):
+        assert_array_equal(each, other)
 
 
 def test_every_bit_of_the_liquid_neighbors_has_its_place():

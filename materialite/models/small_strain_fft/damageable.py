@@ -174,7 +174,8 @@ class Damageable:
         set_temperature = getattr(self.model, "set_temperature", None)
         if set_temperature is not None and set_temperature(temperature):
             raise NotImplementedError(
-                "Damageable doesn't work with properties that depend on temperature yet"
+                "Damageable doesn't work with Meltable or with properties that depend on "
+                "temperature yet"
             )
         return False
 

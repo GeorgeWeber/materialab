@@ -17,6 +17,7 @@ from .flow_model import FlowModel
 from .hardening_laws import armstrong_frederick, linear, perfect_plasticity, voce
 from .isotropic_elastic_plastic import IsotropicElasticPlastic
 from .load_schedule import LoadSchedule
+from .meltable import Meltable
 from .multiphase import Multiphase
 from .small_strain_fft import SmallStrainFFT
 from .nested import Nested

@@ -361,6 +361,10 @@ class ElasticViscoplastic(TemperatureDependentModel):
         expected_slip_rates[
             expected_slip_rates * plastic_slip_rates.components < 0.0
         ] = 0.0
+        # Far from the solution a power law gives rates that no metal could have, and
+        # hardening with them sends the iteration back and forth without end
+        highest_rate = 1.0 / time_increment
+        expected_slip_rates = np.clip(expected_slip_rates, -highest_rate, highest_rate)
         slip_resistances = self.hardening_function(
             hardening_properties,
             old_accumulated_slip,

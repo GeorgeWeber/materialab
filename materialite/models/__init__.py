@@ -34,3 +34,4 @@ from .coupled import Coupled
 from .damage import Damage
 from .field import solve_field
 from .heat_conduction import HeatConduction
+from .recorded_temperature import RecordedTemperature

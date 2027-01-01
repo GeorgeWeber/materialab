@@ -424,7 +424,9 @@ class SmallStrainFFT(Model):
             steps=self._kept["steps"] + 1,
         )
         self._accepted = True
-        return 2.0 if np.max(self._constitutive_iterations) < 11 else 1.0
+        # A step may grow after one whose local solves were all easy
+        easy = getattr(self._constitutive_model, "easy_iterations", 10)
+        return 2.0 if np.max(self._constitutive_iterations) <= easy else 1.0
 
     def finish(self, material):
         """The Material with what later simulations need, if it remembers."""
@@ -541,7 +543,8 @@ class SmallStrainFFT(Model):
                     self._mean_applied_stress - self._stress,
                     max(tolerance, 0.1),
                 )
-            except RuntimeError:
+            except (RuntimeError, np.linalg.LinAlgError):
+                # Singular if no point has any stiffness, such as when all have melted
                 self._logger.info("Falling back on the standard linear solver")
         if correction is None:
             correction = self._get_fluctuation_strain(

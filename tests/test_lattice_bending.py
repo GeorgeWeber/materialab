@@ -192,7 +192,9 @@ def stress_of(material):
 
 def test_smaller_grains_are_stronger_at_either_spacing():
     plain = stress_of(pulled(24, 5.0, copper()))
-    small = [stress_of(pulled(n, 5.0, copper(burgers_vector=BURGERS))) for n in (24, 48)]
+    small = [
+        stress_of(pulled(n, 5.0, copper(burgers_vector=BURGERS))) for n in (24, 48)
+    ]
     large = stress_of(pulled(24, 80.0, copper(burgers_vector=BURGERS)))
 
     assert small[0] > 1.2 * plain
@@ -230,9 +232,9 @@ def test_smaller_hard_particles_strengthen_more():
         ).create_fields(
             {
                 "phase": particle,
-                "orientation": Orientation.random(1, rng=np.random.default_rng(3)).repeat(
-                    points**2
-                ),
+                "orientation": Orientation.random(
+                    1, rng=np.random.default_rng(3)
+                ).repeat(points**2),
             }
         )
         stiffness = Order4SymmetricTensor.from_cubic_constants(400e3, 150e3, 125e3)

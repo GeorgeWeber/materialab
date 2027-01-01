@@ -44,6 +44,10 @@ solver may need shorter steps in the second run, because it starts without the l
 first guess. A cropped Material is out of balance with its new surroundings, so its stresses
 change in the next run. Changing the fields ``strain`` and ``stress`` has no effect.
 
+A wrapper with state of its own, as Damageable has, adds the methods ``get_own_memory``, which
+returns arrays with a row for each point, and ``set_own_memory``, which takes them side by side.
+Where it gets NaN, the earlier run did not have the wrapper, and it starts as it can.
+
 A constitutive model needs one line to be remembered: ``memory = [...]``, with the names of the
 state variables that a time step starts from. ``update_state_variables`` must set all others that
 change, such as old values. A model that keeps its state elsewhere, as ``FlowModel`` does, has the
@@ -125,6 +129,7 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
     # The metal that is still there, as a share of each point, and of the metal in it now
     kept = np.where(is_same, np.minimum(solid, last_solid), 0.0)
     old = (kept / np.where(solid > 0, solid, 1.0))[:, np.newaxis]
+    end = 0
     for model, points in _get_parts(constitutive_model, material.num_points):
         new_state = _get_state(model, len(points))
         share = old[points]
@@ -133,6 +138,17 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
         new_state[all_old] = stored[all_old]
         new_state[partly] = (share * stored + (1.0 - share) * new_state)[partly]
         _set_state(model, new_state)
+        end = max(end, new_state.shape[1])
+
+    # The state of wrappers follows. New material has none of it, and NaN stands for
+    # what an earlier run without the wrapper did not write
+    for wrapper in _get_wrappers(constitutive_model):
+        width = _get_own_state(wrapper, material.num_points).shape[1]
+        stored = np.full((material.num_points, width), np.nan)
+        found = state[:, end : end + width]
+        stored[:, : found.shape[1]] = found
+        wrapper.set_own_memory(np.where(old > 0, old * stored, 0.0))
+        end += width
 
     if not np.all(is_same):
         warnings.warn(
@@ -154,6 +170,21 @@ def unwrap(constitutive_model):
     while hasattr(constitutive_model, "wrapped"):
         constitutive_model = constitutive_model.wrapped
     return constitutive_model
+
+
+def _get_wrappers(constitutive_model):
+    """The wrappers that have state of their own, from the outside in."""
+    wrappers = []
+    while hasattr(constitutive_model, "wrapped"):
+        if hasattr(constitutive_model, "get_own_memory"):
+            wrappers.append(constitutive_model)
+        constitutive_model = constitutive_model.wrapped
+    return wrappers
+
+
+def _get_own_state(wrapper, num_points):
+    values = [v.reshape(num_points, -1) for v in wrapper.get_own_memory()]
+    return np.hstack(values)
 
 
 def identify(constitutive_model, num_points):
@@ -191,6 +222,9 @@ def quantities(constitutive_model, num_points):
     strain, stress, thermal strain, birth strain, and every remembered state variable of the
     constitutive model, which must be initialized. Rotations and identities don't change.
     """
+    if _get_wrappers(constitutive_model):
+        name = type(_get_wrappers(constitutive_model)[0]).__name__
+        raise ValueError(f"load cycles can't be skipped with {name} yet")
     every_point = np.arange(num_points)
     found = [(every_point, slice(start, start + 6)) for start in [0] + _ENDS[:3]]
     for model, points in _get_parts(constitutive_model, num_points):
@@ -215,7 +249,8 @@ def get_state(constitutive_model, num_points):
     all_states = np.full((num_points, max(s.shape[1] for s in states)), np.nan)
     for (_, points), state in zip(parts, states):
         all_states[points, : state.shape[1]] = state
-    return all_states
+    own = [_get_own_state(w, num_points) for w in _get_wrappers(constitutive_model)]
+    return np.hstack([all_states, *own])
 
 
 def set_state(constitutive_model, state):

@@ -623,10 +623,147 @@ def test_memory_with_heat_makes_two_runs_equal_one():
         )
 
 
-def test_memory_of_damage_is_refused():
-    model = cracking(PULL, Elastic(STIFFNESS), 1.0, 0.5, end_time=0.001)
-    with pytest.raises(ValueError, match="Damageable can't be remembered"):
-        uniform_material([4, 4, 1]).run(model, remember=True)
+def test_two_pulls_of_a_cracking_material_equal_one():
+    toughness, length, beta, strain_yield = 40.0, 0.25, 0.5, 300.0 / E
+    times = strain_yield * np.arange(1, 9) / 4
+
+    def pull(start, end):
+        return cracking(
+            PULL,
+            isotropic(),
+            toughness,
+            length,
+            beta,
+            start_time=start,
+            end_time=end,
+            initial_time_increment=strain_yield / 4,
+        )
+
+    material = uniform_material([4, 4, 1])
+    whole = material.run(pull(0.0, times[-1]))
+    half = material.run(pull(0.0, times[4]), remember=True)
+    rest = half.run(pull(times[4], times[-1]))
+    for label in ("stress", "damage"):
+        expected = whole.extract(label).components
+        atol = 1.0e-3 * np.abs(expected).max()
+        assert np.allclose(rest.extract(label).components, expected, atol=atol)
+
+
+def test_cracking_continues_what_the_model_alone_remembers():
+    material = polycrystal([6, 6, 6], 8)
+    z = LoadSchedule.from_constant_uniaxial_strain_rate(direction="z")
+
+    def solver(model, start, end):
+        return SmallStrainFFT(
+            z,
+            start_time=start,
+            end_time=end,
+            initial_time_increment=0.0005,
+            constitutive_model=model,
+        )
+
+    deformed = material.run(solver(crystal(), 0.0, 0.004), remember=True)
+    plain = deformed.run(solver(crystal(), 0.004, 0.005))
+    # Too tough to crack: no damage, and no plastic work from before counts as new
+    tough = deformed.run(
+        cracking(
+            z,
+            crystal(),
+            1.0e6,
+            0.4,
+            1.0,
+            start_time=0.004,
+            end_time=0.005,
+            initial_time_increment=0.0005,
+        )
+    )
+    assert np.allclose(
+        tough.extract("stress").components,
+        plain.extract("stress").components,
+        atol=0.5,
+    )
+    assert tough.extract("damage").components.max() < 1.0e-4
+    # And back: the model alone continues what cracked
+    again = tough.run(solver(crystal(), 0.005, 0.006))
+    expected = plain.run(solver(crystal(), 0.005, 0.006))
+    assert np.allclose(
+        again.extract("stress").components,
+        expected.extract("stress").components,
+        atol=0.5,
+    )
+
+
+def test_a_later_run_starts_from_the_damage_that_is_there():
+    material = weak_plane_material([16, 4, 1])
+    model = cracking(
+        PULL,
+        Elastic(STIFFNESS),
+        "toughness",
+        0.125,
+        end_time=0.004,
+        initial_time_increment=0.0005,
+    )
+    cracked = material.run(model)
+    damage = cracked.extract("damage").components
+    assert damage.max() > 0.5
+    # Without any load the crack stays, whether or not Damage takes part
+    zero = Order2SymmetricTensor.zero()
+    still = LoadSchedule.from_constant_rates(zero, zero, np.ones(6))
+    for model in (
+        cracking(still, Elastic(STIFFNESS), "toughness", 0.125, end_time=0.001),
+        SmallStrainFFT(still, constitutive_model=Damageable(Elastic(STIFFNESS))),
+    ):
+        again = cracked.remove_field("stress").remove_field("strain").run(model)
+        if "damage" in again.get_fields():
+            assert np.all(again.extract("damage").components >= damage - 1.0e-12)
+    stiffness = cracked.run(
+        SmallStrainFFT(
+            PULL,
+            constitutive_model=Damageable(Elastic(STIFFNESS)),
+            end_time=0.0001,
+        )
+    )
+    assert mean_xx(stiffness, "stress") < 0.5 * E * 0.0001
+
+
+def test_cracking_with_properties_that_depend_on_temperature():
+    expansion = Order2SymmetricTensor.zero()
+    history = TemperatureHistory([800.0, 800.0], [0.0, 0.002])
+
+    def stiffness_at(T):
+        return STIFFNESS * (1.0 - (T - 293.15) / 2000.0)
+
+    material = uniform_material([4, 4, 1])
+    varying = Coupled(
+        [
+            SmallStrainFFT(
+                PULL,
+                constitutive_model=Damageable(Elastic(stiffness_at, expansion)),
+                temperature_history=history,
+            ),
+            Damage(0.4, 0.25),
+        ],
+        end_time=0.002,
+        initial_time_increment=0.00025,
+    )
+    constant = Coupled(
+        [
+            SmallStrainFFT(
+                PULL,
+                constitutive_model=Damageable(Elastic(stiffness_at(800.0), expansion)),
+                temperature_history=history,
+            ),
+            Damage(0.4, 0.25),
+        ],
+        end_time=0.002,
+        initial_time_increment=0.00025,
+    )
+    a, b = material.run(varying), material.run(constant)
+    for label in ("stress", "damage"):
+        assert np.allclose(
+            a.extract(label).components, b.extract(label).components, rtol=1.0e-6
+        )
+    assert a.extract("damage").components.max() > 0.01
 
 
 def test_stress_error_tolerance_needs_the_solver_alone():

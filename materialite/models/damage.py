@@ -13,6 +13,8 @@
 """
 The phase field of damage, for Coupled.
 
+A Material keeps the damage that it has: a later run starts from it.
+
 Given the largest energy H that each point has stored (the field "driving_energy"), the
 damage d, from 0 (intact) to 1 (broken), solves [1, 2]
 
@@ -28,6 +30,20 @@ constitutive model, such as Damageable.
 import numpy as np
 from materialite.models.field import field_values, solve_field
 from materialite.tensor import Scalar
+
+
+def damage_of(material):
+    """The damage of each point of a Material: its field "damage", at the last time if it
+    has several, or none."""
+    if "damage" not in material.get_fields():
+        return np.zeros(material.num_points)
+    damage = material.extract("damage")
+    damage = np.array(getattr(damage, "components", damage), dtype=float)
+    if damage.ndim == 2:
+        damage = damage[:, -1]
+    if not np.all((damage >= 0) & (damage <= 1)):
+        raise ValueError('The field "damage" must have values from 0 to 1.')
+    return damage
 
 
 class Damage:
@@ -73,7 +89,7 @@ class Damage:
             raise ValueError("toughness can't be negative or zero everywhere")
         if not self.length > 0:
             raise ValueError("length must be positive")
-        self._damage = Scalar(np.zeros(material.num_points), "p")
+        self._damage = Scalar(damage_of(material), "p")
         return {"damage": self._damage}
 
     def begin_step(self, time, time_increment, fields):

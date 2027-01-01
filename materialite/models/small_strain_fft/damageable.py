@@ -38,8 +38,11 @@ made orthogonal in the elastic energy [5].
 """
 
 import numpy as np
+from materialite.models.damage import damage_of
 from materialite.models.field import field_values
 from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor, Scalar
+
+from .meltable import Meltable
 
 IDENTITY = Order2SymmetricTensor.identity()
 
@@ -51,6 +54,10 @@ class Damageable:
     Use it like any other constitutive model in SmallStrainFFT. In Coupled, it takes the
     field "damage", such as from Damage, and provides the field "driving_energy". For
     several phases, wrap the Multiphase, not each model in it.
+
+    It continues a Material that remembers, whether the earlier run had Damageable or only
+    the model inside it, and starts from the damage that the Material has. Properties of the
+    model may depend on temperature.
 
     Where a load is given as a stress, a broken body still carries it, on the little
     stiffness left in the crack: watch the strain.
@@ -79,7 +86,16 @@ class Damageable:
         self.residual_stiffness = residual_stiffness
         self._fraction, self._threshold = plastic_fraction, threshold
 
+    @property
+    def wrapped(self):
+        return self.model
+
+    @property
+    def depends_on_temperature(self):
+        return getattr(self.model, "depends_on_temperature", False)
+
     def set_material(self, material):
+        self._damage_at_start = damage_of(material)
         self._fraction, self._threshold = (
             Scalar(field_values(material, v), "p") if isinstance(v, str) else v
             for v in (self.plastic_fraction, self.threshold)
@@ -89,9 +105,28 @@ class Damageable:
 
     def initialize(self, orientations):
         stiffness = self.model.initialize(orientations)
-        num_points = len(orientations)
+        num_points = self._num_points = len(orientations)
         if "p" not in stiffness.dims_str:
             stiffness = stiffness.repeat(num_points)
+        self._set_stiffness(stiffness)
+        zero = Scalar(np.zeros(num_points), "p")
+        zero_tensor = Order2SymmetricTensor.zero().repeat(num_points)
+        self.damage = Scalar(getattr(self, "_damage_at_start", zero.components), "p")
+        # What is kept from one load step to the next. "unknown" marks points whose
+        # plastic strain and stress before this run are not known
+        self._kept = dict(
+            history=zero,
+            plastic_work=zero,
+            plastic_strain=zero_tensor,
+            effective_stress=zero_tensor,
+            unknown=np.zeros(num_points, bool),
+            anchor=None,
+        )
+        self._anchor = None
+        self._closed = self._history_now = None
+        return stiffness
+
+    def _set_stiffness(self, stiffness):
         # A pore has no stiffness, and here no compliance: it stores nothing
         empty = stiffness.norm.apply(lambda n: 1.0 * (n == 0.0))
         self._compliance = (1.0 - empty) * (
@@ -99,20 +134,31 @@ class Damageable:
         ).inv
         self._volume = self._compliance @ IDENTITY  # S : I
         self._bulk = IDENTITY * self._volume + empty  # I : S : I
-        zero = Scalar(np.zeros(num_points), "p")
-        zero_tensor = Order2SymmetricTensor.zero().repeat(num_points)
-        self.damage = zero
-        # What is kept from one load step to the next
-        self._kept = dict(
-            history=zero,
-            plastic_work=zero,
-            plastic_strain=zero_tensor,
-            effective_stress=zero_tensor,
-            anchor=None,
+
+    def get_own_memory(self):
+        """The history, plastic work, plastic strain and effective stress of each point."""
+        kept = self._kept
+        unknown = np.where(kept["unknown"], np.nan, 0.0)[:, np.newaxis]
+        return [
+            kept["history"].components + unknown[:, 0],
+            kept["plastic_work"].components + unknown[:, 0],
+            kept["plastic_strain"].components + unknown,
+            kept["effective_stress"].components + unknown,
+        ]
+
+    def set_own_memory(self, memory):
+        """Start from the arrays of get_own_memory, side by side. NaN where an earlier run
+        had no Damageable: then nothing was stored, and no plastic work counts."""
+        unknown = np.isnan(memory[:, 0])
+        memory = np.nan_to_num(memory.astype(float))
+        history, work, plastic_strain, stress = np.split(memory, [1, 2, 8], axis=1)
+        self._kept.update(
+            history=Scalar(history[:, 0], "p"),
+            plastic_work=Scalar(work[:, 0], "p"),
+            plastic_strain=Order2SymmetricTensor(plastic_strain, "p"),
+            effective_stress=Order2SymmetricTensor(stress, "p"),
+            unknown=unknown,
         )
-        self._anchor = None
-        self._closed = self._history_now = None
-        return stiffness
 
     def begin_step(self):
         """A new try at a load step, from what was kept."""
@@ -166,18 +212,21 @@ class Damageable:
             plastic_work=plastic_work,
             plastic_strain=plastic_strain,
             effective_stress=self._anchor[1],
+            unknown=np.zeros(self._num_points, bool),
             anchor=self._anchor,
         )
         self.model.update_state_variables()
 
     def set_temperature(self, temperature):
+        if isinstance(self.model, Meltable):
+            raise NotImplementedError("Damageable doesn't work with Meltable yet")
         set_temperature = getattr(self.model, "set_temperature", None)
-        if set_temperature is not None and set_temperature(temperature):
-            raise NotImplementedError(
-                "Damageable doesn't work with Meltable or with properties that depend on "
-                "temperature yet"
-            )
-        return False
+        if set_temperature is None or not set_temperature(temperature):
+            return False
+        # The energy and the plastic strain are reckoned with the stiffness of now
+        self._set_stiffness(self.model.stiffness_now())
+        self._closed = self._history_now = None
+        return True
 
     def calculate_thermal_strain(self, temperature_increment):
         return self.model.calculate_thermal_strain(temperature_increment)
@@ -200,11 +249,20 @@ class Damageable:
             open_stress = stress - self._pressure(stress) * IDENTITY
             energy = 0.5 * (open_stress * (self._compliance @ open_stress))
             plastic_strain = strain - self._compliance @ stress
+            last_plastic_strain = kept["plastic_strain"]
+            last_stress = kept["effective_stress"]
+            unknown = kept["unknown"]
+            if np.any(unknown):
+                # No plastic work counts in the step that finds them out
+                last_plastic_strain = last_plastic_strain.copy()
+                last_plastic_strain.components[unknown] = plastic_strain.components[
+                    unknown
+                ]
             # Trapezoid rule: the stress at the end of the step alone would move the
             # onset of damage with the step length
-            middle = 0.5 * (stress + kept["effective_stress"])
+            middle = 0.5 * (stress + last_stress)
             work = kept["plastic_work"] + (
-                middle * (plastic_strain - kept["plastic_strain"])
+                middle * (plastic_strain - last_plastic_strain)
             ).apply(lambda w: np.maximum(w, 0.0))
             history = _larger(
                 kept["history"], energy + self._fraction * work - self._threshold

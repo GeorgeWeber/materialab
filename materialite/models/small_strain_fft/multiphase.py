@@ -86,6 +86,13 @@ class Multiphase:
         ]
         return any(dependent)
 
+    def stiffness_now(self):
+        """The stiffness of each point, in the sample frame, at its temperature."""
+        stiffness = Order4SymmetricTensor.zero().repeat(self.num_points)
+        for m, i in zip(self.models, self.indices):
+            stiffness[i] = m.stiffness_now()
+        return stiffness
+
     def calculate_thermal_strain(self, temperature_increment):
         thermal_strain = Order2SymmetricTensor.zero().repeat(self.num_points)
         for m, i in zip(self.models, self.indices):

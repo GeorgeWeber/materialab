@@ -8,6 +8,7 @@ from materialite.models.small_strain_fft import (
     FlowModel,
     IsotropicElasticPlastic,
     LoadSchedule,
+    Meltable,
     Multiphase,
     SmallStrainFFT,
     linear,
@@ -295,15 +296,15 @@ def test_without_a_temperature_a_dependent_model_says_so():
         metal().run(solver)
 
 
-def test_damage_refuses_properties_that_depend_on_temperature():
+def test_damage_refuses_metal_that_melts():
     solver = SmallStrainFFT(
         LoadSchedule.from_constant_uniaxial_strain_rate(),
         end_time=1.0e-3,
-        constitutive_model=Damageable(Elastic(stiffness)),
+        constitutive_model=Damageable(Meltable(Elastic(stiffness), PEAK)),
         temperature_history=history([0, 1], [ROOM, PEAK]),
     )
 
-    with pytest.raises(NotImplementedError, match="temperature"):
+    with pytest.raises(NotImplementedError, match="Meltable"):
         metal().run(solver)
 
 

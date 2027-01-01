@@ -312,6 +312,10 @@ class IsotropicElasticPlastic(TemperatureDependentModel):
 
         return stresses, d_sigma_d_epsilon, iteration
 
+    def stiffness_now(self):
+        """The stiffness of each point, at its temperature."""
+        return self.state_variables["stiffnesses"]
+
     def update_state_variables(self):
         self.state_variables["old_plastic_strains"] = self.state_variables[
             "plastic_strains"

@@ -12,8 +12,10 @@
 
 import numpy as np
 
+from .temperature_dependence import TemperatureDependentModel
 
-class Elastic:
+
+class Elastic(TemperatureDependentModel):
     memory = []
 
     def __init__(self, stiffness, thermal_expansion_coefficients=None):
@@ -22,16 +24,36 @@ class Elastic:
         self.state_variables = dict()
         self.available_state_variables = None
         self._state_variable_info = dict()
+        self._find_functions(
+            stiffness=stiffness,
+            thermal_expansion_coefficients=thermal_expansion_coefficients,
+        )
 
     def initialize(self, orientations):
-        self.state_variables["stiffnesses"] = self.stiffness.rotate(orientations)
-        if self.thermal_expansion_coefficients is not None:
+        self._orientations = orientations
+        self._forget_temperature()
+        if "stiffness" in self._tables:
+            stiffnesses = self._at_start("stiffness").rotate(orientations)
+        else:
+            stiffnesses = self.stiffness.rotate(orientations)
+        self.state_variables["stiffnesses"] = stiffnesses
+        if (
+            self.thermal_expansion_coefficients is not None
+            and "thermal_expansion_coefficients" not in self._tables
+        ):
             self.state_variables["thermal_expansion_coefficients"] = (
                 self.thermal_expansion_coefficients.rotate(orientations)
             )
         return self.state_variables["stiffnesses"]
 
+    def _apply_temperature(self):
+        if "stiffness" in self._tables:
+            self.state_variables["stiffnesses"] = self._property("stiffness").rotate(
+                self._orientations
+            )
+
     def calculate_stress_and_tangent(self, strain, guess_stress, time_increment):
+        self._require_temperature()
         stress = self.state_variables["stiffnesses"] @ strain
         return stress, self.state_variables["stiffnesses"], 1
 
@@ -51,6 +73,10 @@ class Elastic:
         return outputs
 
     def calculate_thermal_strain(self, temperature_increment):
+        if "thermal_expansion_coefficients" in self._tables:
+            return self._integrate_thermal_expansion(temperature_increment).rotate(
+                self._orientations
+            )
         if self.thermal_expansion_coefficients is None:
             raise ValueError(
                 "Thermal expansion coefficients not defined for this material."
@@ -60,4 +86,6 @@ class Elastic:
             return coefficients * temperature_increment
 
     def __repr__(self):
+        if "stiffness" in self._tables:
+            return "Elastic(stiffness=a function of temperature)"
         return f"Elastic(stiffness={np.round(self.stiffness.voigt, 3)})"

@@ -16,12 +16,14 @@ import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Vector
 
+from .temperature_dependence import TemperatureDependentModel
+
 
 class _StepTooLarge(Exception):
     """A Newton matrix of the local solve was lost to overflow or rounding."""
 
 
-class ElasticViscoplastic:
+class ElasticViscoplastic(TemperatureDependentModel):
     memory = [
         "_plastic_strains",
         "slip_resistances",
@@ -41,13 +43,32 @@ class ElasticViscoplastic:
         thermal_expansion_coefficients=None,
     ):
         self.stiffness = stiffness
+        self._find_functions(
+            hardening_properties,
+            stiffness=stiffness,
+            reference_slip_rate=reference_slip_rate,
+            rate_exponent=rate_exponent,
+            initial_slip_resistance=slip_resistance,
+            thermal_expansion_coefficients=thermal_expansion_coefficients,
+        )
         self._ref_modulus = float(
-            stiffness.directional_modulus(Vector([1, 0, 0])).components
+            self._at_start("stiffness")
+            .directional_modulus(Vector([1, 0, 0]))
+            .components
         )
         self.slip_systems = slip_systems
-        self.reference_slip_rate = Scalar(reference_slip_rate)
-        self.rate_exponent = Scalar(rate_exponent)
+        self.reference_slip_rate = (
+            reference_slip_rate
+            if callable(reference_slip_rate)
+            else Scalar(reference_slip_rate)
+        )
+        self.rate_exponent = (
+            rate_exponent if callable(rate_exponent) else Scalar(rate_exponent)
+        )
         self.initial_slip_resistance = slip_resistance
+        if callable(slip_resistance):
+            # Also remembered, so that a later run knows what hardening has added
+            self.memory = [*type(self).memory, "_initial_slip_resistances"]
         self.hardening_function = hardening_function
         self.hardening_properties = hardening_properties
         self.thermal_expansion_coefficients = thermal_expansion_coefficients
@@ -76,15 +97,25 @@ class ElasticViscoplastic:
                 ],
             )
         )
+        self._orientations = orientations
+        self._forget_temperature()
+        initial_slip_resistance = self._at_start("initial_slip_resistance")
         slip_resistances = (
             Scalar.zero().repeat((num_points, num_slip_systems))
-            + self.initial_slip_resistance
+            + initial_slip_resistance
         )
+        if "initial_slip_resistance" in self._tables:
+            self.state_variables["_initial_slip_resistances"] = Scalar(
+                initial_slip_resistance
+            ).repeat(num_points)
+        self._reference_slip_rate = self._at_start("reference_slip_rate")
+        self._rate_exponent = self._at_start("rate_exponent")
+        self._hardening_properties = self.hardening_properties
         plastic_strains = Order2SymmetricTensor.zero().repeat(num_points)
         slip_system_shear_strains = Scalar.zero().repeat((num_points, num_slip_systems))
         accumulated_slip = Scalar.zero().repeat(num_points)
         self.state_variables["orientations"] = orientations
-        self.state_variables["stiffnesses"] = self.stiffness
+        self.state_variables["stiffnesses"] = self._at_start("stiffness")
         self.state_variables["schmid_tensors"] = schmid_tensor
         self.state_variables["schmid_outer_schmid"] = schmid_tensor.outer(schmid_tensor)
         self.state_variables["slip_resistances"] = slip_resistances
@@ -99,14 +130,34 @@ class ElasticViscoplastic:
         self.state_variables["accumulated_slip"] = accumulated_slip
         self.state_variables["old_accumulated_slip"] = accumulated_slip.copy()
 
-        if self.thermal_expansion_coefficients is not None:
+        if (
+            self.thermal_expansion_coefficients is not None
+            and "thermal_expansion_coefficients" not in self._tables
+        ):
             self.state_variables["thermal_expansion_coefficients"] = (
                 self.thermal_expansion_coefficients.rotate(orientations)
             )
 
-        return self.stiffness.rotate(orientations)
+        return self.state_variables["stiffnesses"].rotate(orientations)
+
+    def _apply_temperature(self):
+        if "stiffness" in self._tables:
+            self.state_variables["stiffnesses"] = self._property("stiffness")
+        for name in ("reference_slip_rate", "rate_exponent"):
+            if name in self._tables:
+                setattr(self, f"_{name}", self._property(name))
+        if "initial_slip_resistance" in self._tables:
+            # The resistance is that of new metal plus what hardening has added,
+            # which stays as the temperature changes
+            initial = self._property("initial_slip_resistance")
+            shift = initial - self.state_variables["_initial_slip_resistances"]
+            for name in ("slip_resistances", "old_slip_resistances"):
+                self.state_variables[name] = self.state_variables[name] + shift
+            self.state_variables["_initial_slip_resistances"] = initial
+        self._hardening_properties = self._get_hardening_properties()
 
     def calculate_stress_and_tangent(self, strains, guess_stresses, time_increment):
+        self._require_temperature()
         try:
             return self._solve_local_problem(strains, guess_stresses, time_increment)
         except _StepTooLarge:
@@ -139,7 +190,7 @@ class ElasticViscoplastic:
         converged_percent = 0.0
         while not converged:
             iteration += 1
-            if converged_percent >= 0.5:
+            if converged_percent >= 0.5 and not self._tables:
                 not_converged = np.logical_not(conv_check)
                 (
                     stresses[not_converged],
@@ -197,7 +248,7 @@ class ElasticViscoplastic:
 
         # The state kept is exactly what the reported slip gives
         slip_resistances = self.hardening_function(
-            self.hardening_properties,
+            self._hardening_properties,
             old_accumulated_slip,
             old_slip_resistances,
             slip_increments / time_increment,
@@ -247,9 +298,9 @@ class ElasticViscoplastic:
 
         # Plastic slip rate
         prefactor = (
-            self.reference_slip_rate
+            self._reference_slip_rate
             * (resolved_shear_stresses / slip_resistances).abs
-            ** (self.rate_exponent - 1)
+            ** (self._rate_exponent - 1)
             / slip_resistances
         )
 
@@ -262,7 +313,7 @@ class ElasticViscoplastic:
         )
 
         # Derivative for N-R Jacobian
-        derivatives = self.rate_exponent * prefactor
+        derivatives = self._rate_exponent * prefactor
         jacobians = (
             Order4SymmetricTensor.identity()
             + time_increment
@@ -293,7 +344,7 @@ class ElasticViscoplastic:
             expected_slip_rates * plastic_slip_rates.components < 0.0
         ] = 0.0
         slip_resistances = self.hardening_function(
-            self.hardening_properties,
+            self._hardening_properties,
             old_accumulated_slip,
             old_slip_resistances,
             Scalar(expected_slip_rates, "ps"),
@@ -351,6 +402,10 @@ class ElasticViscoplastic:
         return outputs
 
     def calculate_thermal_strain(self, temperature_increment):
+        if "thermal_expansion_coefficients" in self._tables:
+            return self._integrate_thermal_expansion(temperature_increment).rotate(
+                self._orientations
+            )
         if self.thermal_expansion_coefficients is None:
             raise ValueError(
                 "Thermal expansion coefficients not defined for this material."
@@ -360,11 +415,12 @@ class ElasticViscoplastic:
             return coefficients * temperature_increment
 
     def __repr__(self):
+        stiffness = getattr(self.stiffness, "voigt", "a function of temperature")
         return (
-            f"ElasticViscoplastic(stiffness={self.stiffness.voigt}, \n"
+            f"ElasticViscoplastic(stiffness={stiffness}, \n"
             + f"slip_systems={self.slip_systems}, \n"
-            + f"reference_slip_rate={self.reference_slip_rate.components}, "
-            + f"rate_exponent={self.rate_exponent.components}, "
+            + f"reference_slip_rate={getattr(self.reference_slip_rate, 'components', 'a function')}, "
+            + f"rate_exponent={getattr(self.rate_exponent, 'components', 'a function')}, "
             + f"initial_slip_resistance={self.initial_slip_resistance}, "
             + f"hardening_function={self.hardening_function.__name__}, "
             + f"hardening_properties={self.hardening_properties})"

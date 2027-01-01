@@ -28,6 +28,10 @@ class TemperatureHistory:
             return Scalar(0.0)
         return self.interpolate(end) - self.interpolate(start)
 
+    def temperature(self, time):
+        """Temperature at a time. It is held constant outside the range of the history."""
+        return self.interpolate(np.clip(time, self.times[0], self.times[-1]))
+
     def interpolate(self, time):
         idx = max(np.searchsorted(self.times, time), 1)
         t0 = self.times[idx - 1]

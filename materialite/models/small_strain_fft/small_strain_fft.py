@@ -325,6 +325,12 @@ class SmallStrainFFT(Model):
                 raise ValueError(
                     "give the temperature as a history or as a model, not both"
                 )
+            # Models with properties that depend on temperature need the temperature
+            # itself, at the end of the step
+            if hasattr(model, "set_temperature"):
+                model.set_temperature(
+                    self.temperature_history.temperature(time + time_increment)
+                )
             delta_temperature = self.temperature_history.temperature_increment(
                 time, time_increment
             )
@@ -336,6 +342,8 @@ class SmallStrainFFT(Model):
         if self._temperature is None:
             self._temperature = fields.get("temperature")
         self._start_temperature = self._temperature
+        if self._temperature is not None and hasattr(model, "set_temperature"):
+            model.set_temperature(self._temperature)
         if kept["steps"] == 0:
             # Avoid possibility of zero guess stress
             self._guess_stress = stress_increment + self._tangent @ strain_increment
@@ -357,6 +365,8 @@ class SmallStrainFFT(Model):
         )
         if heated:
             self._temperature = temperature
+            if hasattr(model, "set_temperature"):
+                model.set_temperature(temperature)
             self._thermal_strain = self._kept["thermal_strain"] + (
                 model.calculate_thermal_strain(temperature - self._start_temperature)
             )

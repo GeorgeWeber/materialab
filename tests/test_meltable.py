@@ -352,7 +352,47 @@ def test_a_later_run_must_have_the_same_phases():
         heat(swapped, Meltable(other, MELTING), [0, 1], [500.0, ROOM], remember=True)
 
 
-def test_a_plain_run_does_not_continue_as_a_meltable_one():
+@pytest.mark.parametrize("model", [isotropic, crystal, flow_model])
+def test_a_later_run_can_drop_or_add_meltable(model):
+    times, temperatures = [0, 1, 2, 3], [ROOM, 1900.0, 1100.0, ROOM]
+    one = heat(block(), Meltable(model(), MELTING), times, temperatures, step=0.05)
+    first = heat(
+        block(),
+        Meltable(model(), MELTING),
+        [0, 1, 2],
+        temperatures[:3],
+        step=0.05,
+        remember=True,
+    )
+    # What froze is free of stress in its shape then, which the Material keeps
+    second = heat(first, model(), [0, 1], temperatures[2:], step=0.05, remember=True)
+    np.testing.assert_allclose(stress_of(second), stress_of(one), rtol=2e-3, atol=0.1)
+    # And it can melt again later
+    again = heat(second, Meltable(model(), MELTING), [0, 1], [ROOM, ROOM])
+    plain = heat(second, model(), [0, 1], [ROOM, ROOM])
+    np.testing.assert_allclose(stress_of(again), stress_of(plain), rtol=1e-9, atol=1e-6)
+
+
+def test_metal_still_liquid_is_remembered_as_just_frozen():
+    material = block()
+    model = isotropic(yield_stress=1.0e9)
+    times, temperatures = [0, 1, 2], [ROOM, 2000.0, ROOM]
+    one = heat(material, Meltable(model, MELTING), times, temperatures)
+    liquid = heat(
+        material, Meltable(model, MELTING), [0, 1], temperatures[:2], remember=True
+    )
+    for later in (model, Meltable(model, MELTING)):
+        two = heat(liquid, later, [0, 1], temperatures[1:])
+        np.testing.assert_allclose(stress_of(two), stress_of(one), rtol=1e-6, atol=1e-6)
+
+
+def test_a_temperature_jump_can_not_be_refined():
     first = heat(block(), isotropic(), [0, 1], [ROOM, 500.0], remember=True)
-    with pytest.raises(ValueError, match="every point"):
-        heat(first, Meltable(isotropic(), MELTING), [0, 1], [500.0, ROOM])
+    with pytest.raises(ValueError, match="starts away from the temperature"):
+        heat(
+            first,
+            isotropic(),
+            [0, 1],
+            [900.0, 900.0],
+            stress_error_tolerance=0.01,
+        )

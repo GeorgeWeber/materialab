@@ -16,12 +16,14 @@
 # [3]: T.W.J. de Geus, J. Vondrejc. FFT-based non-linear solvers made simple (v0.1.0). Zenodo, 2019. doi:10.5281/zenodo.3550748. url:https://github.com/tdegeus/GooseFFT
 
 import logging
+import warnings
 
 import numpy as np
 
 from scipy.sparse.linalg import LinearOperator
 from materialite.models import Model
 from materialite.models.coupled import Coupled
+from materialite.models.damage import heal
 from materialite.models.memory import read_memory, write_memory
 from materialite.models.small_strain_fft.green_jacobi import GreenJacobiSolver
 from materialite.models.small_strain_fft.minres import minres
@@ -181,21 +183,24 @@ class SmallStrainFFT(Model):
         stress = strain = thermal_strain = birth_strain = zero
         summed_von_mises_stress = 0.0
         steps = 0
+        temperature = None
         last, identities = read_memory(material, model, orientations, solid, remember)
         if last is not None:
             # The last simulation counts as the first time step
-            strain, stress, thermal_strain, birth_strain = last
+            strain, stress, thermal_strain, birth_strain, temperature = last
             summed_von_mises_stress = stress.dev.norm.mean().components * np.sqrt(1.5)
             steps = 1
+        if stress_error_tolerance is not None:
+            self._check_starting_temperature(temperature)
         self._memory = None
         if remember or last is not None:
             self._memory = identities, orientations, solid
-        self._birth_strain = birth_strain
         self._kept = dict(
+            birth_strain=birth_strain,
             stress=stress,
             strain=strain,
             thermal_strain=thermal_strain,
-            temperature=None,
+            temperature=temperature,
             tangent=tangent.copy(),
             max_strain_increment=0.0,
             summed_von_mises_stress=summed_von_mises_stress,
@@ -209,6 +214,8 @@ class SmallStrainFFT(Model):
         self._temperature = None
         self._accepted = True
         self._time_increment = None
+        self._melted = np.zeros(self._num_points, bool)
+        self._warn_of_cracks(material, model)
 
         self._control = None
         if stress_error_tolerance is not None:
@@ -220,6 +227,31 @@ class SmallStrainFFT(Model):
             )
         self.judges_steps = self._control is not None
         return self._send()
+
+    def _warn_of_cracks(self, material, model):
+        if hasattr(model, "receive") or "damage" not in material.get_fields():
+            return
+        damage = material.extract("damage")
+        if np.any(np.asarray(getattr(damage, "components", damage)) > 0):
+            warnings.warn(
+                "This Material is cracked (field damage). Without Damageable the crack is "
+                "not felt, and the history that grows it is not carried on. Wrap the "
+                "constitutive model in Damageable, or remove the field."
+            )
+
+    def _check_starting_temperature(self, remembered):
+        """A jump in temperature happens in the first load step however short it is, so
+        no step length can bring the error of it down."""
+        history = self.temperature_history
+        if history is None or remembered is None:
+            return
+        start = history.temperature(self.start_time).components
+        if np.max(np.abs(start - remembered.components)) > 1.0:
+            raise ValueError(
+                "the temperature_history starts away from the temperature that the "
+                "Material remembers, and with stress_error_tolerance that jump can't be "
+                "split into steps. Begin the history where the last run ended."
+            )
 
     def plan(self, time, time_increment):
         """The length of the next try. It doesn't pass a time of the temperature history
@@ -330,30 +362,33 @@ class SmallStrainFFT(Model):
                 pass
         self._strain = strain
         self._thermal_strain = kept["thermal_strain"]
+        # The temperature that goes with the thermal strain that was kept
+        self._temperature = kept["temperature"]
         if self.temperature_history is not None:
             if "temperature" in fields:
                 raise ValueError(
                     "give the temperature as a history or as a model, not both"
                 )
-            # Models with properties that depend on temperature need the temperature
-            # itself, at the end of the step
+            # The change is from the temperature that the metal has, which may be that
+            # of an earlier simulation, to that of the history at the end of the step
+            start = self._temperature
+            if start is None:
+                start = self.temperature_history.temperature(time)
+            self._temperature = self.temperature_history.temperature(
+                time + time_increment
+            )
+            # Models with properties that depend on temperature need it itself
             if hasattr(model, "set_temperature"):
-                model.set_temperature(
-                    self.temperature_history.temperature(time + time_increment)
-                )
-            delta_temperature = self.temperature_history.temperature_increment(
-                time, time_increment
-            )
+                model.set_temperature(self._temperature)
             self._thermal_strain = self._thermal_strain + (
-                model.calculate_thermal_strain(delta_temperature)
+                model.calculate_thermal_strain(self._temperature - start)
             )
-        # The temperature that goes with the thermal strain that was kept
-        self._temperature = kept["temperature"]
-        if self._temperature is None:
-            self._temperature = fields.get("temperature")
-        self._start_temperature = self._temperature
-        if self._temperature is not None and hasattr(model, "set_temperature"):
-            model.set_temperature(self._temperature)
+        else:
+            if self._temperature is None:
+                self._temperature = fields.get("temperature")
+            self._start_temperature = self._temperature
+            if self._temperature is not None and hasattr(model, "set_temperature"):
+                model.set_temperature(self._temperature)
         if kept["steps"] == 0:
             # Avoid possibility of zero guess stress
             self._guess_stress = stress_increment + self._tangent @ strain_increment
@@ -411,8 +446,19 @@ class SmallStrainFFT(Model):
         return self._send(), False
 
     def accept(self):
-        self._constitutive_model.update_state_variables()
+        model = self._constitutive_model
+        model.update_state_variables()
+        # New metal, such as what froze, has no stress in the shape it has now
+        birth_strain = self._kept["birth_strain"]
+        if hasattr(model, "new_material"):
+            new = model.new_material()
+            if np.any(new):
+                self._melted |= new
+                birth_strain = birth_strain.copy()
+                shape = (self._strain - self._thermal_strain).components
+                birth_strain.components[new] = shape[new]
         self._kept = dict(
+            birth_strain=birth_strain,
             stress=self._stress.copy(),
             strain=self._strain.copy(),
             thermal_strain=self._thermal_strain.copy(),
@@ -430,9 +476,14 @@ class SmallStrainFFT(Model):
 
     def finish(self, material):
         """The Material with what later simulations need, if it remembers."""
+        material = heal(material, self._melted)  # a crack that froze is closed
         if self._memory is None:
             return material
         identities, orientations, solid = self._memory
+        temperature = self._kept["temperature"]
+        model = self._constitutive_model
+        if temperature is not None and hasattr(model, "solid_temperature"):
+            temperature = model.solid_temperature(temperature)
         # Metal that fills an empty point later has no stress in its present shape
         empty = self._empty
         return write_memory(
@@ -444,8 +495,9 @@ class SmallStrainFFT(Model):
             self._strain,
             self._stress,
             self._thermal_strain,
-            self._birth_strain * (1.0 - empty)
+            self._kept["birth_strain"] * (1.0 - empty)
             + (self._strain - self._thermal_strain) * empty,
+            temperature,
         )
 
     def outputs(self, output_variables, final):
@@ -472,7 +524,7 @@ class SmallStrainFFT(Model):
         # stress in its solid. The strain of an empty point has no meaning, so use zero.
         stress, tangent, iterations = (
             self._constitutive_model.calculate_stress_and_tangent(
-                (self._strain - self._thermal_strain - self._birth_strain)
+                (self._strain - self._thermal_strain - self._kept["birth_strain"])
                 * (1.0 - self._empty),
                 self._guess_stress / (self._solid + self._empty),
                 self._time_increment,

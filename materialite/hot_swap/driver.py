@@ -788,7 +788,7 @@ class HotSwap(Model):
         if rotations is not None and not belongs_to_grains:
             orientations = Orientation(rotations, "p")
             fields[self.orientation_label] = share_elements(orientations, new)
-        return forget(material, melted).create_fields(fields)
+        return forget(material, melted, melted=True).create_fields(fields)
 
     def _get_solid_field(self, material):
         if "solid" in material.get_fields():

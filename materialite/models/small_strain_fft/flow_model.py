@@ -405,6 +405,10 @@ class FlowModel(TemperatureDependentModel):
         self.state_variables["_plastic_strains"] = memory[:, :6].astype(float)
         self.update_state_variables()
 
+    def stiffness_now(self):
+        """The stiffness of each point, in the sample frame, at its temperature."""
+        return self._stiffness.rotate(self._orientations)
+
     def update_state_variables(self):
         self.state_variables["_old_state"] = self.state_variables["_state"]
         self.state_variables["_old_plastic_strains"] = self.state_variables[

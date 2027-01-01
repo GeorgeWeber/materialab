@@ -20,4 +20,5 @@ from .load_schedule import LoadSchedule
 from .meltable import Meltable
 from .multiphase import Multiphase
 from .small_strain_fft import SmallStrainFFT
+from .temperature_history import TemperatureHistory
 from .nested import Nested

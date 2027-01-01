@@ -18,10 +18,15 @@ After ``material.run(model, remember=True)``, the Material has one more field, `
 later run of ``SmallStrainFFT`` starts from it and updates it. If the Material is cropped, so is
 its memory. Remove the field to start from undeformed material.
 
+The temperature is remembered too, if the run had one. A later run starts from it: a
+temperature_history or temperature field that begins elsewhere expands or shrinks the metal by
+the difference, and without either, the metal stays at the temperature it has.
+
 There is one rule. Where the crystal or its constitutive model changed since the last run, the
 point is new material: it has no stress in its present shape, and the starting values of its
 constitutive model, such as its yield stress. A model that makes new material without changing the
-crystal, such as one that melts it, says so with ``forget``.
+crystal, such as one that grows or melts grains, says so with ``forget``. A constitutive model
+that makes new material during a run, such as Meltable, names the points in ``new_material()``.
 
 The same rule holds for metal that the field ``solid`` adds to a point, such as when a pore is
 filled: the metal that was there keeps its stress and hardening, and the new metal has none. A point
@@ -30,12 +35,18 @@ elasticity and approximate for hardening.
 
 A constitutive model is the same if it is of the same class, starts from the same values and
 belongs to the same phase. Its other properties may change, such as the stiffness if the next run
-is at another temperature.
+is at another temperature. A wrapper, such as Meltable, names the model inside it in ``wrapped``.
+What is remembered is the state of that model, so a wrapper can be added or taken away between
+runs.
 
 Two runs equal one run within the tolerances of the solver, if they take the same time steps. The
 solver may need shorter steps in the second run, because it starts without the last step as a
 first guess. A cropped Material is out of balance with its new surroundings, so its stresses
 change in the next run. Changing the fields ``strain`` and ``stress`` has no effect.
+
+A wrapper with state of its own, as Damageable has, adds the methods ``get_own_memory``, which
+returns arrays with a row for each point, and ``set_own_memory``, which takes them side by side.
+Where it gets NaN, the earlier run did not have the wrapper, and it starts as it can.
 
 A constitutive model needs one line to be remembered: ``memory = [...]``, with the names of the
 state variables that a time step starts from. ``update_state_variables`` must set all others that
@@ -47,13 +58,15 @@ import warnings
 import zlib
 
 import numpy as np
+from materialite.models.damage import heal
 from materialite.tensor import Order2SymmetricTensor, Scalar
 
 # The memory of a point: strain, stress, thermal strain, birth strain (the strain, without the
 # thermal strain, at which the point became new material), rotation matrix, constitutive model
-# (see ``identify``), solid share, and the state variables of that model, followed by NaN if
-# others have more
-_ENDS = [6, 12, 18, 24, 33, 35, 36]
+# (see ``identify``), solid share, temperature (NaN if there was none), the number of columns for
+# state variables of the model, those state variables, followed by NaN if others have more, and
+# the state of any wrappers
+_ENDS = [6, 12, 18, 24, 33, 35, 36, 37, 38]
 _ROTATION = slice(24, 33)
 
 
@@ -67,19 +80,27 @@ def write_memory(
     stress,
     thermal_strain,
     birth_strain,
+    temperature=None,
 ):
+    model_state = _get_model_state(constitutive_model, material.num_points)
     state = get_state(constitutive_model, material.num_points)
+    widths = np.full(material.num_points, model_state.shape[1])
     tensors = [t.components for t in (strain, stress, thermal_strain, birth_strain)]
     rotations = orientations.rotation_matrix.reshape(-1, 9)
-    memory = np.hstack([*tensors, rotations, identities, solid[:, np.newaxis], state])
+    heat = np.broadcast_to(
+        np.nan if temperature is None else temperature.components, material.num_points
+    )
+    scalars = np.stack([solid, heat, widths], axis=1)
+    memory = np.hstack([*tensors, rotations, identities, scalars, state])
     return material.create_fields({"memory": Scalar(memory, "ps")})
 
 
 def read_memory(material, constitutive_model, orientations, solid, remember):
     """
     Give an initialized constitutive model the state that the Material remembers. Returns the last
-    strain, stress, thermal strain and birth strain, or None if the Material has no memory, and
-    what ``identify`` says about the model, or None if there is nothing to remember.
+    strain, stress, thermal strain, birth strain and temperature (None if it isn't known), or None
+    if the Material has no memory, and what ``identify`` says about the model, or None if there is
+    nothing to remember.
     """
     if "memory" not in material.get_fields():
         if "strain" in material.get_fields():
@@ -91,10 +112,13 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
         return None, identify(constitutive_model, num_points) if remember else None
     identities = identify(constitutive_model, material.num_points)
     memory = material.extract("memory").components
-    *last, rotations, last_identities, last_solid, state = np.split(
-        memory, _ENDS, axis=1
+    *last, rotations, last_identities, last_solid, temperature, widths, state = (
+        np.split(memory, _ENDS, axis=1)
     )
+    width = int(widths.max())
+    state, own_state = state[:, :width], state[:, width:]
     last_solid = last_solid[:, 0]
+    temperature = temperature[:, 0]
     changes = np.abs(rotations - orientations.rotation_matrix.reshape(-1, 9))
     is_same = np.all(changes < 1.0e-6, axis=1)
     # NaN fits everything: a model without phases can become one of several phases
@@ -113,11 +137,20 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
     for model, points in _get_parts(constitutive_model, material.num_points):
         new_state = _get_state(model, len(points))
         share = old[points]
-        stored = state[points, : new_state.shape[1]]
+        stored = _columns(state[points], 0, new_state.shape[1])
         all_old, partly = share[:, 0] == 1, (share[:, 0] > 0) & (share[:, 0] < 1)
         new_state[all_old] = stored[all_old]
         new_state[partly] = (share * stored + (1.0 - share) * new_state)[partly]
         _set_state(model, new_state)
+
+    # New material has none of a wrapper's state, and NaN stands for what an earlier
+    # run without the wrapper did not write
+    end = 0
+    for wrapper in _get_wrappers(constitutive_model):
+        size = _get_own_state(wrapper, material.num_points).shape[1]
+        stored = _columns(own_state, end, size)
+        wrapper.set_own_memory(np.where(old > 0, old * stored, 0.0))
+        end += size
 
     if not np.all(is_same):
         warnings.warn(
@@ -129,7 +162,31 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
     # Stress is an average over the point, so it only drops if metal was removed
     stress *= (kept / np.where(last_solid > 0, last_solid, 1.0))[:, np.newaxis]
     birth_strain[:] = old * birth_strain + (1.0 - old) * (strain - thermal_strain)
-    return [Order2SymmetricTensor(t, "p") for t in last], identities
+    last = [Order2SymmetricTensor(t, "p") for t in last]
+    known = not np.any(np.isnan(temperature))
+    return [*last, Scalar(temperature, "p") if known else None], identities
+
+
+def unwrap(constitutive_model):
+    """The model inside any wrappers, such as Meltable."""
+    while hasattr(constitutive_model, "wrapped"):
+        constitutive_model = constitutive_model.wrapped
+    return constitutive_model
+
+
+def _get_wrappers(constitutive_model):
+    """The wrappers that have state of their own, from the outside in."""
+    wrappers = []
+    while hasattr(constitutive_model, "wrapped"):
+        if hasattr(constitutive_model, "get_own_memory"):
+            wrappers.append(constitutive_model)
+        constitutive_model = constitutive_model.wrapped
+    return wrappers
+
+
+def _get_own_state(wrapper, num_points):
+    values = [v.reshape(num_points, -1) for v in wrapper.get_own_memory()]
+    return np.hstack(values)
 
 
 def identify(constitutive_model, num_points):
@@ -137,12 +194,7 @@ def identify(constitutive_model, num_points):
     Two numbers for the constitutive model of each point, which must be initialized: one for its
     class and the values that it starts from, and one for its phase, or NaN if there are no phases.
     """
-    # A wrapper says which model it wraps, whose phases and values tell it apart
-    wrapped = getattr(constitutive_model, "wrapped", None)
-    if wrapped is not None:
-        identities = identify(wrapped, num_points)
-        identities[:, 0] *= 2.0
-        return identities
+    constitutive_model = unwrap(constitutive_model)
     identities = np.full((num_points, 2), np.nan)
     phases = getattr(constitutive_model, "phases", [None])
     parts = _get_parts(constitutive_model, num_points)
@@ -157,8 +209,13 @@ def identify(constitutive_model, num_points):
     return identities
 
 
-def forget(material, points):
-    """Make points new material, which starts without stress or hardening in its present shape."""
+def forget(material, points, melted=False):
+    """
+    Make points new material, which starts without stress or hardening in its present shape.
+    Give melted=True if they melted, which also closes any crack there.
+    """
+    if melted:
+        material = heal(material, points)
     if "memory" not in material.get_fields():
         return material
     memory = material.extract("memory").copy()
@@ -172,6 +229,9 @@ def quantities(constitutive_model, num_points):
     strain, stress, thermal strain, birth strain, and every remembered state variable of the
     constitutive model, which must be initialized. Rotations and identities don't change.
     """
+    if _get_wrappers(constitutive_model):
+        name = type(_get_wrappers(constitutive_model)[0]).__name__
+        raise ValueError(f"load cycles can't be skipped with {name} yet")
     every_point = np.arange(num_points)
     found = [(every_point, slice(start, start + 6)) for start in [0] + _ENDS[:3]]
     for model, points in _get_parts(constitutive_model, num_points):
@@ -189,8 +249,25 @@ def warn_if_unused(model, material):
         )
 
 
+def _columns(values, start, number):
+    """number columns of a 2D array from start, NaN where it has none."""
+    found = np.full((len(values), number), np.nan)
+    part = values[:, start : start + number]
+    found[:, : part.shape[1]] = part
+    return found
+
+
 def get_state(constitutive_model, num_points):
-    """What a constitutive model remembers at each point, followed by NaN if others have more."""
+    """
+    What a constitutive model remembers at each point, followed by NaN if others have more,
+    and then by the state of any wrappers.
+    """
+    model_state = _get_model_state(constitutive_model, num_points)
+    own = [_get_own_state(w, num_points) for w in _get_wrappers(constitutive_model)]
+    return np.hstack([model_state, *own])
+
+
+def _get_model_state(constitutive_model, num_points):
     parts = _get_parts(constitutive_model, num_points)
     states = [_get_state(model, len(points)) for model, points in parts]
     all_states = np.full((num_points, max(s.shape[1] for s in states)), np.nan)
@@ -206,6 +283,7 @@ def set_state(constitutive_model, state):
 
 def _get_parts(constitutive_model, num_points):
     """Constitutive models with their points. Multiphase has one for each phase."""
+    constitutive_model = unwrap(constitutive_model)
     models = getattr(constitutive_model, "models", [constitutive_model])
     indices = getattr(constitutive_model, "indices", [np.arange(num_points)])
     for model, points in zip(models, indices):

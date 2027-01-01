@@ -486,6 +486,12 @@ class ElasticViscoplastic(TemperatureDependentModel):
                 raise
             raise _StepTooLarge from error
 
+    def stiffness_now(self):
+        """The stiffness of each point, in the sample frame, at its temperature."""
+        return self.state_variables["stiffnesses"].rotate(
+            self.state_variables["orientations"]
+        )
+
     def update_state_variables(self):
         reference_plastic_strains = self.state_variables["_plastic_strains"]
         self.state_variables["_old_plastic_strains"] = reference_plastic_strains.copy()

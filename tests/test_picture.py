@@ -266,3 +266,27 @@ def test_a_strain_that_no_periodic_block_has_warns(material):
 def test_views_of_pyvista_refuse_what_they_cannot_do(material, tmp_path):
     with pytest.raises(ValueError, match="do not work"):
         material.plot("grain", opacity=0.5, save=tmp_path / "grain.png")
+
+
+def test_a_field_kept_once_is_drawn_on_the_last_state_of_the_run(material, tmp_path):
+    # Damage and strain were kept twice; the grains and the share of solid once
+    damage = np.zeros((material.num_points, 2))
+    damage[material.extract("x") == 7, 1] = 1.0
+    strain = np.zeros((material.num_points, 2, 6))
+    strain[:, 1, 2] = 0.01
+    material = material.create_fields(
+        {
+            "damage": Scalar(damage, "pt"),
+            "strain": Order2SymmetricTensor.from_strain_voigt(strain, "pt"),
+        }
+    ).create_uniform_field("solid", 1.0)
+
+    _, ax = material.plot("grain", deformed=True)
+    notes = ax.texts[-1].get_text()
+    assert "cracks" in notes and "exaggerated" in notes
+    _, ax = material.plot("grain", time=0)
+    assert not ax.texts or "cracks" not in ax.texts[-1].get_text()
+
+    material.plot("grain", deformed=True, save=tmp_path / "grain.gif")
+    with Image.open(tmp_path / "grain.gif") as movie:
+        assert movie.n_frames == 2

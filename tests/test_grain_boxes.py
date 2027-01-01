@@ -580,13 +580,28 @@ def test_heat_of_a_narrow_part_is_taken_from_its_own_points(num_x):
     for place, value in zip(places, found):
         np.testing.assert_allclose(rise[x == place], value, atol=1e-9)
     assert len(places) >= 3
-    straight = 100 * (places + 1) if num_x > 1 else np.full(len(places), 100)
-    np.testing.assert_allclose(found, straight, atol=18)
+    # Past the first and the last point it stays as it is there, as no heat passes
+    straight = 100 * (np.clip(places, 0, num_x - 1) + 1)
+    np.testing.assert_allclose(found, straight, atol=7)
     is_point = np.isclose(places, np.rint(places))
     np.testing.assert_allclose(found[is_point], straight[is_point], atol=1e-9)
-    # From the other side the heat falls in the same way
+    # From the other side the heat falls in the same way, if the box has both sides
     if num_x < 4:
         np.testing.assert_allclose(found + found[::-1], 100 * (num_x + 1), atol=1e-9)
+
+
+def test_an_empty_layer_on_top_changes_nothing(build):
+    # Then the grid of the part ends higher up, but the metal is the same
+    part, model, _, boxes = build
+    solid = part.extract("solid").reshape(14, 9, 3)
+    higher = Material(dimensions=[14, 9, 4], spacing=SPACING, origin=SPACING / 2)
+    higher = higher.create_fields({"solid": np.pad(solid, [(0, 0), (0, 0), (0, 1)]).ravel()})  # fmt: skip
+    spots = [box.spot for box in boxes]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        others = simulate_heat(higher, model, spots, 1.5e-4, LAYERS, 5e-6)
+    assert max(layer for box in boxes for layer, *_ in box.passes) == 2
+    assert_same_passes(boxes, others)
 
 
 @pytest.mark.parametrize("number", [7, 12])

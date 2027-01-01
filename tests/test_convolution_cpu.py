@@ -210,6 +210,34 @@ def test_a_short_path_does_not_shorten_later_runs():
     assert max(model.temperature_history) == 40
 
 
+@pytest.mark.parametrize("heat_of_fusion", [0.0, 1.5e9])
+def test_the_phase_is_that_of_the_temperature_at_the_same_time(heat_of_fusion):
+    material = small_block()
+    enthalpy_props = {
+        "vapor_temperature": 3000.0,
+        "heat_of_fusion": heat_of_fusion,
+        "heat_of_vapor": 0.0,
+        "melt_range": 100.0,
+        "vapor_range": 100.0,
+    }
+    model = ConvolutionModel(
+        time_steps=20, z_range=8, save_frequency=1, progress_bar=False,
+        enthalpy_props=enthalpy_props,
+    )  # fmt: skip
+    model.run(material, small_laser(material), "temperature")
+
+    places, phases = [1500.0], [0, 1]
+    if heat_of_fusion:
+        places, phases = [1400.0, 1500.0, 2900.0, 3000.0], [0, 1, 2, 3, 4]
+    num_changed = 0
+    for step in range(1, 21):
+        temperature, phase = model.temperature_history[step], model.phase_history[step]
+        expected = np.array(phases)[np.digitize(temperature, places)]
+        np.testing.assert_array_equal(phase, expected)
+        num_changed += np.sum(phase != model.phase_history[step - 1])
+    assert num_changed > 20
+
+
 def test_a_run_without_history():
     material = small_block()
     laser = small_laser(material)

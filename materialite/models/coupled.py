@@ -26,6 +26,7 @@ here is taken from the code of another project.
 """
 
 import logging
+import warnings
 from collections import defaultdict
 
 import numpy as np
@@ -93,6 +94,14 @@ class Coupled(Model):
         start_time=0.0,
     ):
         self.models = list(models)
+        for model in self.models:
+            # 1 is the default of a model: then nothing was said
+            ignored = getattr(model, "end_time", 1)
+            if ignored != 1 and not np.isclose(ignored, end_time):
+                warnings.warn(
+                    f"Coupled runs to its own end_time, {end_time}, and not to that of "
+                    f"{type(model).__name__}, {ignored}. Give the times to Coupled."
+                )
         self.end_time = end_time
         self.initial_time_increment = (
             end_time if initial_time_increment is None else initial_time_increment

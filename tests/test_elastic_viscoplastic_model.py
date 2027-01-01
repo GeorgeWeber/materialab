@@ -8,6 +8,7 @@ from materialite import (
     Order2SymmetricTensor,
     Order4SymmetricTensor,
     Orientation,
+    Scalar,
     SlipSystem,
     Sphere,
 )
@@ -300,13 +301,10 @@ def test_singular_matrix_is_only_absorbed_when_the_step_is_too_large(
     strain = Order2SymmetricTensor([0, 0, 1.0e-3, 0, 0, 0]).repeat(num_points)
     small_stress = Order2SymmetricTensor([0, 0, 1.0e2, 0, 0, 0]).repeat(num_points)
     large_stress = Order2SymmetricTensor([0, 0, 1.0e4, 0, 0, 0]).repeat(num_points)
-    # A stress that far off is pulled back before the first iteration, so only a
-    # strain increment beyond all reason still makes the matrices that large
-    huge_strain = Order2SymmetricTensor([0, 0, 1.0e5, 0, 0, 0]).repeat(num_points)
     mocker.patch("numpy.linalg.solve", side_effect=np.linalg.LinAlgError)
 
     result = constitutive_model.calculate_stress_and_tangent(
-        huge_strain, large_stress, 1.0e-3
+        strain, large_stress, 1.0e-3
     )
     assert result == (None, None, False)
     with pytest.raises(np.linalg.LinAlgError):
@@ -326,9 +324,12 @@ def test_singular_matrix_at_every_step_size_ends_with_an_error(
         model(material_no_defect)
 
 
-def test_hardening_far_from_the_solution_does_not_stall_the_local_solve():
+@pytest.mark.parametrize("num_points", [1, 2])
+def test_hardening_far_from_the_solution_does_not_stall_the_local_solve(num_points):
     # Soft metal strained from rest: the first iterate is far above the solution, and
-    # hardening with the slip rates found there would never let the iteration settle
+    # hardening with the slip rates found there would never let the iteration settle.
+    # Unless stresses are kept within bounds, the matrices here are so close to singular
+    # that success depends on the number of points and on the linear algebra library.
     model = ElasticViscoplastic(
         stiffness=Order4SymmetricTensor.from_cubic_constants(243300, 156700, 117800),
         slip_systems=SlipSystem.octahedral(),
@@ -338,9 +339,9 @@ def test_hardening_far_from_the_solution_does_not_stall_the_local_solve():
         hardening_function=voce,
         hardening_properties={"tau_1": 4.0, "theta_0": 120.0, "theta_1": 8.0},
     )
-    model.initialize(Orientation(np.tile(np.eye(3), (2, 1, 1)), "p"))
-    strain = Order2SymmetricTensor([0, 0, 0, 5.0e-3, 0, 0]).repeat(2)
-    at_rest = Order2SymmetricTensor.zero().repeat(2)
+    model.initialize(Orientation(np.tile(np.eye(3), (num_points, 1, 1)), "p"))
+    strain = Order2SymmetricTensor([0, 0, 0, 5.0e-3, 0, 0]).repeat(num_points)
+    at_rest = Order2SymmetricTensor.zero().repeat(num_points)
     with np.errstate(over="ignore", invalid="ignore"):
         _, _, iterations = model.calculate_stress_and_tangent(strain, at_rest, 4.0e-5)
     assert iterations
@@ -373,3 +374,34 @@ def test_a_stress_far_above_the_solution_is_not_crept_back_from(rate_exponent):
     again, _, iterations = model.calculate_stress_and_tangent(strain, stress, 1.0e-2)
     assert iterations <= 2
     assert_allclose(again.components, stress.components, atol=0.1)
+
+
+def test_a_metal_that_softens_sharply_within_the_step_is_still_solved():
+    # Keeping stresses within bounds leads two of these points astray
+    def softening(
+        properties, accumulated_slip, resistances, slip_rates, time_increment
+    ):
+        slip = (slip_rates.abs.sum("s") * time_increment).components[:, None]
+        left = np.exp(-30.0 * slip)
+        return Scalar(30.0 + (resistances.components - 30.0) * left, "ps")
+
+    stiffness = Order4SymmetricTensor.from_cubic_constants(243300, 156700, 117800)
+    model = ElasticViscoplastic(
+        stiffness=stiffness,
+        slip_systems=SlipSystem.octahedral(),
+        reference_slip_rate=1.0,
+        rate_exponent=20.0,
+        slip_resistance=300.0,
+        hardening_function=softening,
+        hardening_properties=None,
+    )
+    orientations = Orientation.random(200, rng=np.random.default_rng(0))
+    model.initialize(orientations)
+    strain = Order2SymmetricTensor([-0.005, -0.005, 0.01, 0, 0, 0]).repeat(200)
+
+    stress, _, _ = model.calculate_stress_and_tangent(
+        strain, stiffness.rotate(orientations) @ strain, 1.0e-2
+    )
+
+    assert stress is not None
+    assert model.state_variables["slip_resistances"].components.min() < 200.0

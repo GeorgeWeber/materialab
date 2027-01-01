@@ -166,14 +166,25 @@ class ElasticViscoplastic(TemperatureDependentModel):
 
     def calculate_stress_and_tangent(self, strains, guess_stresses, time_increment):
         self._require_temperature()
+        arguments = (strains, guess_stresses, time_increment)
+        # Keeping stresses within bounds saves most of the iterations. Where a metal
+        # softens sharply within the step it can also lead them astray, so a step that
+        # is not solved that way is tried again without.
         try:
-            return self._solve_local_problem(strains, guess_stresses, time_increment)
+            with np.errstate(all="ignore"):
+                result = self._solve_local_problem(*arguments, limited=True)
+            if result[0] is not None:
+                return result
+        except (_StepTooLarge, np.linalg.LinAlgError):
+            pass
+        try:
+            return self._solve_local_problem(*arguments, limited=False)
         except _StepTooLarge:
             # Report no convergence so that the solver halves the time step
             self._logger.info("Singular matrix in material loop")
             return None, None, False
 
-    def _solve_local_problem(self, strains, guess_stresses, time_increment):
+    def _solve_local_problem(self, strains, guess_stresses, time_increment, limited):
         TOLERANCE = 2.0e-5
         MAX_ITERATIONS = 60
         orientations = self.state_variables["orientations"]
@@ -196,12 +207,15 @@ class ElasticViscoplastic(TemperatureDependentModel):
         schmid_outer_schmid = self.state_variables["schmid_outer_schmid"]
 
         # Start from a stress that the solution could have
-        stress_limits = self._limit_stresses(
-            stiffnesses,
-            strains - old_plastic_strains,
-            old_slip_resistances.min("s"),
-            time_increment,
-        )
+        if limited:
+            stress_limits = self._limit_stresses(
+                stiffnesses,
+                strains - old_plastic_strains,
+                old_slip_resistances.min("s"),
+                time_increment,
+            )
+        else:
+            stress_limits = Scalar(np.full(len(guess_stress_norms), 1.0e100), "p")
         excess = (
             stresses * schmid_tensors / (stress_limits * old_slip_resistances)
         ).abs.max("s")
@@ -375,7 +389,10 @@ class ElasticViscoplastic(TemperatureDependentModel):
         # dozens of iterations. A point takes its whole step unless that carries a
         # slip system past what the solution can have, and then only up to there.
         changes = steps * schmid_tensors
-        largest = stress_limits * slip_resistances
+        # Softening within the step leaves the limit where the step started
+        largest = stress_limits * slip_resistances.apply(
+            lambda g: np.maximum(g, old_slip_resistances.components)
+        )
         room = (largest - changes.apply(np.sign) * resolved_shear_stresses) / (
             changes.abs + np.finfo(float).eps * largest
         )
@@ -426,7 +443,9 @@ class ElasticViscoplastic(TemperatureDependentModel):
         step. A power law does at least reference_slip_rate * time_increment *
         resistance * ratio ** (rate_exponent + 1) of work on each slip system. Leaving
         out the factor of four, and taking the weakest resistance at the start of the
-        step, keeps the limit above the solution.
+        step, keeps the limit above the solution. It is applied to the larger of the
+        current resistance and the one at the start, and so stays above the solution
+        however much the metal hardens or softens within the step.
         """
         work = (stiffnesses @ trial_strains) * trial_strains + np.finfo(float).tiny
         return (

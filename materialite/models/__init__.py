@@ -12,6 +12,7 @@
 
 from materialite.models.model import Model
 
+from .boundary_migration_model import BoundaryMigrationModel
 from .decoupled_crystal_elasticity import DecoupledCrystalElasticity
 from .grain_coarsening_model import GrainCoarseningModel
 from .laser_path import LaserPath

@@ -1,0 +1,335 @@
+# Copyright 2025 United States Government as represented by the Administrator of the
+# National Aeronautics and Space Administration.  All Rights Reserved.
+#
+# The Materialite platform is licensed under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+"""Grain boundaries that move by their curvature and by stored energy, in physical units.
+
+Each point holds a fraction of each grain near it. A boundary is about two points wide, with the
+profile (1 + tanh(s / a)) / 2 across it (a is the spacing, s the distance). The reaction term of
+the sharp phase field [1, 2] makes that profile an equilibrium wherever the boundary sits between
+points, so no boundary sticks to the grid. In each step the fractions relax, which moves boundaries
+by curvature, and are then multiplied by exp(-2 M E dt / a) and scaled to add to 1, which shifts a
+flat boundary by exactly M (E_ahead - E_behind) dt.
+
+[1]: A. Finel, Y. Le Bouar, B. Dabas, B. Appolaire, Y. Yamada, T. Mitsui. Sharp phase field method. Physical Review Letters, 2018, 121:025501. doi: 10.1103/PhysRevLett.121.025501
+[2]: A. Dimokrati, Y. Le Bouar, M. Benyoucef, A. Finel. S-PFM model for ideal grain growth. Acta Materialia, 2020, 201:147-157. doi: 10.1016/j.actamat.2020.09.073
+"""
+
+import numpy as np
+from materialite.models import Model
+from materialite.tensor import Scalar
+from numba import jit
+
+_SLOTS = 6  # grains that can share a point
+_CUT = 1.0e-8  # smaller fractions are dropped
+_TANH2 = (
+    np.tanh(1.0) ** 2
+)  # of one spacing over the width of the profile, also one spacing
+# On the grid, curvature moves a profile this wide slower than it should, by a factor that follows
+# from the profile and the 27-point Laplacian: (2 + 3 (coth 1 - 1) / sinh(1)^2) / 3
+_CURVATURE = (2.0 + 3.0 * (1.0 / np.tanh(1.0) - 1.0) / np.sinh(1.0) ** 2) / 3.0
+
+
+class BoundaryMigrationModel(Model):
+    """Move grain boundaries for a length of time.
+
+    A boundary moves at mobility * (stored energy ahead - stored energy behind -
+    boundary_energy * curvature), so a ball of one grain in another obeys
+    R^2 = R0^2 - 4 mobility * boundary_energy * time. A point that changes grain is a new crystal,
+    without stored energy. Any consistent units, for example SI, or micrometres, seconds and MPa.
+
+    All boundaries have the same mobility and energy. Grains thinner than about six points shrink
+    too fast or vanish. No grains are nucleated.
+
+    Give orientations per grain (assign_random_orientations(region_label="grain")) so that they
+    follow the boundaries.
+
+    Parameters
+    ----------
+    mobility : float
+        Boundary mobility: speed per driving pressure (m^4/(J s) in SI).
+    boundary_energy : float
+        Energy per area of a grain boundary (J/m^2 in SI).
+    time : float
+        How long the boundaries move.
+    periodic : bool, default False
+        Whether the Material repeats itself, as for SmallStrainFFT. Otherwise boundaries meet the
+        faces of the Material at right angles.
+
+    Examples
+    --------
+    Anneal for an hour (micrometres and seconds), starting from a field "grain":
+
+    >>> annealing = BoundaryMigrationModel(mobility=0.1, boundary_energy=0.6, time=3600.0)
+    >>> annealed = material.run(annealing)
+    """
+
+    def __init__(self, mobility, boundary_energy, time, periodic=False):
+        if min(mobility, boundary_energy, time) < 0:
+            raise ValueError("mobility, boundary_energy and time can't be negative")
+        self.mobility = mobility
+        self.boundary_energy = boundary_energy
+        self.time = time
+        self.periodic = periodic
+
+    def run(
+        self,
+        material,
+        grain_label="grain",
+        stored_energy_label="stored_energy",
+        fractions_label="grain_fractions",
+    ):
+        """
+        Parameters
+        ----------
+        material : Material
+            With a field of grain numbers, 0 or larger. The spacing must be the same along each
+            direction in which there is more than one point.
+        grain_label : str, default "grain"
+            The grain numbers.
+        stored_energy_label : str, default "stored_energy"
+            Energy per volume at each point, if the field exists, for example of dislocations.
+        fractions_label : str, default "grain_fractions"
+            Where the boundaries are between the points. Written by this model, and read by the
+            next run, so that many short runs move boundaries as one long run does. A point
+            whose grain number was changed by something else starts afresh.
+
+        Returns
+        -------
+        Material
+            With new grain numbers, grain_fractions, and stored energy that is zero where the
+            grain changed.
+        """
+        self.verify_material(material, [grain_label])
+        spacing = material.spacing[material.dimensions > 1]
+        if spacing.size and not np.allclose(spacing, spacing[0]):
+            raise ValueError(
+                "BoundaryMigrationModel needs equal spacing along x, y and z"
+            )
+        a = float(spacing[0]) if spacing.size else float(material.spacing[0])
+        shape = tuple(int(n) for n in material.dimensions)
+        grain = np.asarray(material.extract(grain_label)).astype(np.int64)
+        if grain.min() < 0:
+            raise ValueError("grain numbers can't be negative")
+
+        fields = material.get_fields()
+        has_energy = stored_energy_label in fields
+        energy = np.zeros(grain.size)
+        if has_energy:
+            stored = material.extract(stored_energy_label)
+            energy = np.array(getattr(stored, "components", stored), dtype=float)
+
+        ids = np.full((grain.size, _SLOTS), -1, np.int64)
+        fractions = np.zeros((grain.size, _SLOTS))
+        ids[:, 0] = grain
+        fractions[:, 0] = 1.0
+        if fractions_label in fields:
+            kept = np.asarray(material.extract(fractions_label).components)
+            same = kept[:, 0].astype(np.int64) == grain
+            ids[same] = kept[same, :_SLOTS].astype(np.int64)
+            fractions[same] = kept[same, _SLOTS:]
+
+        # What the boundaries can cover in one step of an explicit scheme
+        spread = self.mobility * self.boundary_energy * self.time / (_CURVATURE * a**2)
+        push = self.mobility * self.time / a
+        steps = int(
+            max(1, np.ceil(spread / 0.15), np.ceil(push * np.ptp(energy) / 0.25))
+        )
+
+        carried = np.empty_like(fractions)
+        _extend(ids, grain, energy, shape, self.periodic, carried)
+        now = (ids, fractions, carried, grain, energy)
+        new = tuple(x.copy() for x in now)
+        for _ in range(steps):
+            _step(now, new, shape, self.periodic, spread / steps, push / steps)
+            now, new = new, now
+        ids, fractions, _, grain, energy = now
+
+        new_fields = {
+            grain_label: grain,
+            fractions_label: Scalar(np.hstack([ids.astype(float), fractions]), "ps"),
+        }
+        if has_energy:
+            new_fields[stored_energy_label] = energy
+        return material.create_fields(new_fields)
+
+
+@jit(nopython=True)
+def _neighbors(x, shape, periodic, near):
+    """The 27 points around x, itself in the middle. Beyond a face there is the face again."""
+    nx, ny, nz = shape
+    i, j, k = x // (ny * nz), (x // nz) % ny, x % nz
+    n = 0
+    for di in (-1, 0, 1):
+        ii = (i + di) % nx if periodic else min(max(i + di, 0), nx - 1)
+        for dj in (-1, 0, 1):
+            jj = (j + dj) % ny if periodic else min(max(j + dj, 0), ny - 1)
+            for dk in (-1, 0, 1):
+                kk = (k + dk) % nz if periodic else min(max(k + dk, 0), nz - 1)
+                near[n] = (ii * ny + jj) * nz + kk
+                n += 1
+
+
+@jit(nopython=True)
+def _extend(ids, grain, energy, shape, periodic, carried):
+    """The stored energy of each grain at each point that has some of it: the point's own for its
+    main grain, and for the others the value carried out from the grain's own points."""
+    near = np.empty(27, np.int64)
+    for x in range(grain.size):
+        for s in range(_SLOTS):
+            carried[x, s] = energy[x] if ids[x, s] == grain[x] else np.nan
+    changed = True
+    while changed:
+        changed = False
+        found = carried.copy()
+        for x in range(grain.size):
+            for s in range(_SLOTS):
+                if ids[x, s] < 0 or not np.isnan(carried[x, s]):
+                    continue
+                _neighbors(x, shape, periodic, near)
+                total = 0.0
+                number = 0
+                for y in near:
+                    for r in range(_SLOTS):
+                        if ids[y, r] == ids[x, s] and not np.isnan(carried[y, r]):
+                            total += carried[y, r]
+                            number += 1
+                if number:
+                    found[x, s] = total / number
+                    changed = True
+        carried[:] = found
+    for x in range(grain.size):
+        for s in range(_SLOTS):
+            if np.isnan(carried[x, s]):
+                carried[x, s] = energy[x]
+
+
+@jit(nopython=True)
+def _step(now, new, shape, periodic, spread, push):
+    """One time step, from the arrays in now to those in new. spread is mobility * boundary_energy
+    * dt / spacing^2 (over _CURVATURE) and push is mobility * dt / spacing."""
+    ids, fractions, carried, grain, energy = now
+    new_ids, new_fractions, new_carried, new_grain, new_energy = new
+
+    laplacian = np.empty(27)
+    n = 0
+    for di in (-1, 0, 1):
+        for dj in (-1, 0, 1):
+            for dk in (-1, 0, 1):
+                laplacian[n] = (-128.0, 14.0, 3.0, 1.0)[
+                    abs(di) + abs(dj) + abs(dk)
+                ] / 30.0
+                n += 1
+
+    # The grain that has a point to itself, or -1
+    pure = np.empty(grain.size, np.int64)
+    for x in range(grain.size):
+        pure[x] = ids[x, 0] if ids[x, 1] < 0 else -1
+
+    # For each grain at a point or around it
+    size = 27 * _SLOTS
+    local = np.empty(size, np.int64)  # its number
+    value = np.empty(size)  # its fraction here
+    spreading = np.empty(size)  # Laplacian of its fraction
+    own_sum, own_weight = np.empty(size), np.empty(
+        size
+    )  # stored energy of its own points
+    sum_, weight = np.empty(size), np.empty(size)  # stored energy carried out from them
+    near = np.empty(27, np.int64)
+
+    for x in range(grain.size):
+        _neighbors(x, shape, periodic, near)
+        boundary = pure[x] < 0
+        for y in near:
+            boundary = boundary or pure[y] != pure[x]
+        if not boundary:
+            new_ids[x] = ids[x]
+            new_fractions[x] = fractions[x]
+            new_carried[x] = energy[x]
+            new_grain[x] = grain[x]
+            new_energy[x] = energy[x]
+            continue
+
+        count = 0
+        for n in range(27):
+            y = near[n]
+            for s in range(_SLOTS):
+                g = ids[y, s]
+                if g < 0:
+                    break
+                c = 0
+                while c < count and local[c] != g:
+                    c += 1
+                if c == count:
+                    local[c] = g
+                    value[c] = spreading[c] = 0.0
+                    own_sum[c] = own_weight[c] = sum_[c] = weight[c] = 0.0
+                    count += 1
+                fraction = fractions[y, s]
+                spreading[c] += laplacian[n] * fraction
+                if n == 13:
+                    value[c] = fraction
+                sum_[c] += fraction * carried[y, s]
+                weight[c] += fraction
+                if g == grain[y]:
+                    own_sum[c] += fraction * energy[y]
+                    own_weight[c] += fraction
+
+        # Relax, keeping the sum of the fractions
+        mean = 0.0
+        for c in range(count):
+            t = 2.0 * value[c] - 1.0
+            spreading[c] += t * _TANH2 * (1.0 - t * t) / (1.0 - t * t * _TANH2)
+            mean += spreading[c]
+        mean /= count
+        for c in range(count):
+            value[c] = min(max(value[c] + spread * (spreading[c] - mean), 0.0), 1.0)
+
+        # Push by the stored energy
+        least = np.inf
+        for c in range(count):
+            if own_weight[c] > 0.0:
+                sum_[c] = own_sum[c] / own_weight[c]
+            else:
+                sum_[c] /= weight[c]
+            least = min(least, sum_[c])
+        total = 0.0
+        for c in range(count):
+            value[c] *= np.exp(-2.0 * push * (sum_[c] - least))
+            total += value[c]
+
+        # Keep the largest fractions, largest first
+        kept = 0.0
+        number = 0
+        for s in range(_SLOTS):
+            best = -1
+            for c in range(count):
+                if value[c] > _CUT * total and (best < 0 or value[c] > value[best]):
+                    best = c
+            if best < 0:
+                break
+            new_ids[x, s] = local[best]
+            new_fractions[x, s] = value[best]
+            new_carried[x, s] = sum_[best]
+            kept += value[best]
+            value[best] = -1.0
+            number += 1
+        for s in range(_SLOTS):
+            if s < number:
+                new_fractions[x, s] /= kept
+            else:
+                new_ids[x, s] = -1
+                new_fractions[x, s] = 0.0
+
+        new_grain[x] = new_ids[x, 0]
+        # A point that another grain takes is a new crystal
+        new_energy[x] = energy[x] if new_grain[x] == grain[x] else 0.0
+        new_carried[x, 0] = new_energy[x]

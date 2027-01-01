@@ -506,6 +506,35 @@ def test_a_plate_that_is_liquid_from_the_start_is_an_error():
     assert [p.setting for p in errors(r)] == ["start_temperature"]
 
 
+@pytest.mark.parametrize("kind", ["laser_heat", "laser_grains"])
+@pytest.mark.parametrize(
+    "metal, wrong",
+    [
+        ({}, []),
+        ({"boiling": 1928.0}, ["boiling"]),
+        # A heat of boiling that starts below melting bends the enthalpy curve back
+        ({"boiling": 1933.0}, ["boil_range"]),
+        ({"boiling": 1937.9}, ["boil_range"]),
+        ({"boiling": 1938.0}, []),
+        ({"boil_range": 1072.5}, ["boil_range"]),
+        ({"boil_range": 1072.0}, []),
+        ({"boiling": 1933.0, "boil_range": 5.0}, []),
+        ({"boiling": 1933.0, "boil_range": 30.0}, ["boil_range"]),
+        # Without a heat of boiling the curve gives the same temperatures either way
+        ({"boiling": 1933.0, "boil_range": 30.0, "vapour": 0.0}, []),
+        ({"boiling": 1933.0, "boil_range": 30.0, "latent": False}, []),
+    ],
+)
+def test_boiling_that_starts_below_melting_is_an_error(kind, metal, wrong):
+    block = {"size": [40, 24, 12], "voxel": 10.0}
+    start = [("block", block), ("spins", {})][: 1 + (kind == "laser_grains")]
+    r = recipe(*start, (kind, metal))
+    found = errors(r)
+    assert [p.setting for p in found] == wrong
+    if wrong == ["boil_range"]:
+        assert "Boiling would start below melting" in found[0].text
+
+
 def say(call):
     """The warnings of a call, in the words of Hot Swap and of the thermal map."""
     with pytest.warns(UserWarning) as caught:

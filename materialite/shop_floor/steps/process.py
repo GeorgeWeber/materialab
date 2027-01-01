@@ -192,6 +192,8 @@ def look_at_laser(s, before):
         yield "error", "layers", f"The block is {z:.4g} µm high, too low for {s['layers']} layers of {s['thickness']:.4g} µm."  # fmt: skip
     if s["latent"] and s["boiling"] <= s["melting"]:
         yield "error", "boiling", "Boiling has to be above melting."
+    elif s["latent"] and s["vapour"] > 0 and s["boiling"] - s["boil_range"] < s["melting"]:  # fmt: skip
+        yield "error", "boil_range", f"Boiling would start below melting. Boiling is {s['boiling'] - s['melting']:.4g} K above melting, so it can start at most that far below."  # fmt: skip
     if s["start_temperature"] >= s["melting"]:
         yield "error", "start_temperature", "The block would be liquid from the start."
     if s["pause"] < 0.2:

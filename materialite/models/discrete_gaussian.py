@@ -24,7 +24,11 @@ smoothing once by a whole step.
 
 import numba
 import numpy as np
+from materialite.models.convolution_steps import threads_for
 from scipy.special import ive
+
+# Points of a row that stay in the fast memory of the CPU
+_PIECE = 512
 
 _cache = {}
 
@@ -73,7 +77,8 @@ def smooth_window(values, weights, outside, out=None):
     """Smooth a 3D array along each axis with symmetric weights, on a CPU.
 
     This is ``scipy.ndimage.correlate1d`` along x, y and z, with the same result and
-    several times faster.
+    several times faster. It runs on as many threads as Numba is set to use, or fewer for
+    a small window, and the result does not depend on how many.
 
     Parameters
     ----------
@@ -102,43 +107,54 @@ def smooth_window(values, weights, outside, out=None):
 
     smooth = np.empty_like(values) if out is None else out
     rows, smooth_rows = (a.reshape(nx, ny * nz) for a in (values, smooth))
-    _smooth_rows(rows, weights, x, outside, smooth_rows)
-    _smooth_planes(smooth, weights, y, z, outside)
+    with threads_for(values.size):
+        _smooth_pieces(rows, weights, x, outside, smooth_rows)
+        _smooth_planes(smooth, weights, y, z, outside)
     return smooth
 
 
-@numba.njit
+@numba.njit(cache=True, parallel=True)
+def _smooth_pieces(rows, weights, places, outside, smooth):
+    """Smooth along the first axis, with pieces of the rows shared out to threads."""
+    width = rows.shape[1]
+    for piece in numba.prange((width + _PIECE - 1) // _PIECE):
+        start = piece * _PIECE
+        end = min(start + _PIECE, width)
+        _smooth_rows(rows, weights, places, outside, smooth, start, end)
+
+
+@numba.njit(cache=True, parallel=True)
 def _smooth_planes(values, weights, y, z, outside):
     """Smooth along the second and third axis, in place."""
     num_planes, ny, nz = values.shape
-    plane = np.empty((ny, nz))
-    # Turned around, so that whole rows are added up along z too
-    turned, smooth = np.empty((nz, ny)), np.empty((nz, ny))
-    for i in range(num_planes):
-        _smooth_rows(values[i], weights, y, outside, plane)
+    for i in numba.prange(num_planes):
+        plane = np.empty((ny, nz))
+        # Turned around, so that whole rows are added up along z too
+        turned, smooth = np.empty((nz, ny)), np.empty((nz, ny))
+        _smooth_rows(values[i], weights, y, outside, plane, 0, nz)
         for j in range(ny):
             for k in range(nz):
                 turned[k, j] = plane[j, k]
-        _smooth_rows(turned, weights, z, outside, smooth)
+        _smooth_rows(turned, weights, z, outside, smooth, 0, ny)
         for j in range(ny):
             for k in range(nz):
                 values[i, j, k] = smooth[k, j]
 
 
-@numba.njit
-def _smooth_rows(rows, weights, places, outside, smooth):
+@numba.njit(cache=True)
+def _smooth_rows(rows, weights, places, outside, smooth, first, last):
     """Smooth along the first axis: each new row is a weighted sum of rows.
+
+    Only the points ``first`` to ``last`` of the rows, without the last.
 
     The terms are added in the order of SciPy, from the ends of the kernel to its
     middle, so that the rounding is the same too.
     """
-    num_rows, width = rows.shape
+    num_rows = len(rows)
     radius = len(weights) // 2
-    # Pieces of rows that stay in the fast memory of the CPU
-    piece = 512
-    beyond = np.full(piece, outside)
-    for start in range(0, width, piece):
-        end = min(start + piece, width)
+    beyond = np.full(_PIECE, outside)
+    for start in range(first, last, _PIECE):
+        end = min(start + _PIECE, last)
         n = end - start
         for i in range(num_rows):
             new = smooth[i, start:end]

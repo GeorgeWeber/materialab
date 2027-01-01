@@ -485,9 +485,13 @@ def test_a_beam_that_the_models_refuse_is_an_error_of_the_form(steps):
         assert [p.setting for p in errors(r)] == wrong, beam
 
 
-@pytest.mark.parametrize("beam_y, times", [(40.0, None), (20.0, 16), (8.0, 100)])
-def test_a_slim_ellipse_is_said_to_take_long_before_the_run(beam_y, times):
-    r = recipe(("part", {}), ("thermal_map", {"form": "ellipse", "beam_y": beam_y}))
+@pytest.mark.parametrize(
+    "beam_y, turn, times",
+    [(40.0, 0.0, None), (20.0, 0.0, 4), (8.0, 90.0, 10), (8.0, 45.0, 20)],
+)
+def test_a_slim_ellipse_is_said_to_take_long_before_the_run(beam_y, turn, times):
+    settings = {"form": "ellipse", "beam_y": beam_y, "beam_turn": turn}
+    r = recipe(("part", {}), ("thermal_map", settings))
     said = [p for p in checks.look(r, GPU) if "roughly" in p.text]
     if times is None:
         assert said == []
@@ -542,13 +546,13 @@ def test_a_keyhole_with_a_shape_is_told_in_the_words_of_the_form():
 
 
 def test_a_map_that_takes_long_says_so_in_the_words_of_the_form():
-    settings = {"form": "ellipse", "beam_y": 8.0}
+    settings = {"form": "ellipse", "beam_y": 8.0, "beam_turn": 45.0}
     r = recipe(("part", {}), ("thermal_map", settings))
     names = {}
     exec(r.script().split("material = material.run(model)")[0], names)  # noqa: S102
     model, spacing = names["model"], np.array(names["material"].spacing)
     source = np.array([model.beam_shape.detail, model.beam_depth / 2])
-    parts = model._divide(source, spacing, 1.0)
+    parts = model._divide(source, spacing, 1.0, model.beam_shape.details)
     (long,) = say(lambda: model._check_time(*parts, spacing, 1.0))
     assert re.search(r"The map takes very roughly \d+ times as long", long)
 

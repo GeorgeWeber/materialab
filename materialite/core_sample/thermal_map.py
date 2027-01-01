@@ -211,10 +211,10 @@ class ThermalMap(Model):
     of the liquidus (half of them for AlSi10Mg).
 
     **Other beam shapes.** A ``beam_shape`` goes onto the same fine grids as the round
-    beam. These get finer for a ring, a narrow ellipse or a sharp picture, and slower with
-    it: a track took about 3 times as long with a flat top as with the round beam, and 30
-    to 40 times as long with a ring, which depends on the machine. There is a warning from
-    about 10 times on.
+    beam. These get finer for a ring, across the narrow side of an ellipse or for a sharp
+    picture, and slower with it: a track took about 3 times as long with a flat top as with
+    the round beam, and 30 to 40 times as long with a ring, which depends on the machine.
+    There is a warning from about 10 times on.
 
     Against the exact solutions for one track with beams of 80 um radius, 60 um deep, on a
     block with points of 50 by 50 by 40 um, the temperature at which points freeze is
@@ -379,7 +379,8 @@ class ThermalMap(Model):
         pauses = [scans[first, 0] - scans[first - 1, 1] for _, first, _ in layers[1:]]
         self._check_pauses(pauses, self._STAY * stretch)
         speed = np.linalg.norm(scans[:, 4:6], axis=1).max()
-        parts, step = self._divide(source, spacing, speed)
+        details = source[[0, 0]] if shape is None else shape.details
+        parts, step = self._divide(source, spacing, speed, details)
         if shape is not None:
             self._check_time(parts, step, spacing, speed)
         # A multiple of both numbers of longer steps, and three of the longest at least
@@ -418,10 +419,16 @@ class ThermalMap(Model):
                 )  # fmt: skip
         return self._make_material(material, ids, known)
 
-    def _divide(self, source, spacing, speed):
+    def _divide(self, source, spacing, speed, details):
         """Into how many points of a fine grid a point of the part is divided along each
-        axis, and the time step there."""
-        parts = np.ceil(spacing / (self._FINE * source[[0, 0, 1]]) - 1e-9).astype(int)
+        axis, and the time step there. The details are how fine the beam is along x and
+        y."""
+        finest = np.array([*details, source[1]])
+        parts = np.ceil(spacing / (self._FINE * finest) - 1e-9).astype(int)
+        # Along the wide side of a beam the melt pool is still finer than the beam. So there
+        # are as many parts as for the narrow side, up to three
+        most = np.ceil(spacing[:2] / (self._FINE * min(details)) - 1e-9).astype(int)
+        parts[:2] = np.maximum(parts[:2], np.minimum(most, 3))
         parts += 1 - parts % 2
         diffusivity = self.conductivity / self.heat_capacity
         step = self._SPREAD * source.min() ** 2 / diffusivity
@@ -430,7 +437,7 @@ class ThermalMap(Model):
     def _check_time(self, parts, step, spacing, speed):
         """Warn if a beam has such fine parts that it takes much longer."""
         source = np.array([self.beam_radius / 2, self.beam_depth / 2])
-        round_parts, round_step = self._divide(source, spacing, speed)
+        round_parts, round_step = self._divide(source, spacing, speed, source[[0, 0]])
         longer = np.prod(parts) / np.prod(round_parts) * round_step / step
         if longer > 10:
             warnings.warn(

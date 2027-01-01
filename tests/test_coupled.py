@@ -938,3 +938,19 @@ def test_heat_conduction_starts_from_the_temperature_that_is_there():
     result = material.run(HeatConduction(1.0))
 
     assert np.allclose(result.extract("temperature").components, 800.0)
+
+
+def test_damage_of_the_size_of_rounding_is_not_in_the_way():
+    # Such as a run at almost no load leaves behind
+    material = uniform_material([2, 2, 2])
+    noise = material.create_fields({"damage": Scalar(np.full(8, 1.0e-30), "p")})
+    pulls = [
+        m.run(
+            cracking(PULL, Elastic(STIFFNESS), 1.0, 2.0, end_time=2.0e-3,
+                     initial_time_increment=1.0e-4)  # fmt: skip
+        )
+        for m in (material, noise)
+    ]
+    np.testing.assert_allclose(
+        *(p.extract("damage").components for p in pulls), rtol=1e-6
+    )

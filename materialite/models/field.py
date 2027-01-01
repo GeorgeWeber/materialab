@@ -204,7 +204,12 @@ class FieldModel(Model):
             # What the source loses as the field grows is taken implicitly
             loss = 0.0
             if callable(self.source):
-                nudge = 1.0e-7 * (np.abs(u) + 1.0e-7 * (np.abs(u).max() or 1.0))
+                # With nothing stored, the source alone fixes the field. One that
+                # holds only rounding errors must not be nudged by less than them
+                largest = np.abs(u).max()
+                if largest < 1.0e-12 and not np.any(stored):
+                    largest = 1.0
+                nudge = 1.0e-7 * (np.abs(u) + 1.0e-7 * (largest or 1.0))
                 fields[self.name] = Scalar(u + nudge, "p")
                 nudged = self._points(self.source(fields))
                 loss = np.maximum((source - nudged) / nudge, 0.0)

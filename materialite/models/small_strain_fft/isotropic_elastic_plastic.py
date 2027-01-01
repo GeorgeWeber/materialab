@@ -142,7 +142,8 @@ class IsotropicElasticPlastic(TemperatureDependentModel):
         stiffnesses = self.state_variables["stiffnesses"]
         yield_stresses = self.yield_stress
         if "yield_stress" in self._tables:
-            yield_stresses = Scalar(self._at_start("yield_stress")).repeat(num_points)
+            # The yield stress of new metal is added once the temperature is known
+            yield_stresses = Scalar(0.0).repeat(num_points)
             self.state_variables["_initial_yield_stresses"] = yield_stresses.copy()
         self._hardening_properties = self.hardening_properties
         self.state_variables["plastic_strains"] = Order2SymmetricTensor.zero().repeat(

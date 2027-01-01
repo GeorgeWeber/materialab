@@ -13,6 +13,7 @@ from materialite.models.small_strain_fft import (
     linear,
     voce,
 )
+from materialite.models.small_strain_fft.temperature_dependence import PropertyTable
 from materialite.models.small_strain_fft.temperature_history import TemperatureHistory
 from numpy.testing import assert_allclose
 
@@ -304,3 +305,47 @@ def test_damage_refuses_properties_that_depend_on_temperature():
 
     with pytest.raises(NotImplementedError, match="temperature"):
         metal().run(solver)
+
+
+def test_a_law_is_only_asked_about_temperatures_that_occur():
+    temperatures = np.array([301.0, 598.7])
+    asked = []
+
+    def law(T):
+        asked.append(T)
+        return T
+
+    table = PropertyTable(law, "strength")
+    assert_allclose(table(temperatures).components, temperatures)
+    assert min(asked) == temperatures.min() and max(asked) == temperatures.max()
+
+
+@pytest.mark.parametrize("value", [np.nan, 1.0j, np.array([1.0, 2.0])])
+def test_a_property_that_is_not_a_number_or_a_tensor_is_named(value):
+    table = PropertyTable(lambda T: value, "yield_stress")
+    with pytest.raises(ValueError, match="yield_stress"):
+        table(np.array([300.0]))
+
+
+def test_a_peak_between_two_steps_is_not_missed():
+    # The heat comes and goes within one step of the length asked for
+    model = IsotropicElasticPlastic(
+        modulus=modulus(ROOM),
+        shear_modulus=modulus(ROOM) / 2.6,
+        yield_stress=lambda T: 250.0 - 0.2 * (T - ROOM),
+        hardening_function=linear,
+        hardening_properties={"hardening_rate": 0.0},
+        thermal_expansion_coefficients=expansion(ROOM),
+    )
+    solver = SmallStrainFFT(
+        held_in_z(),
+        constitutive_model=model,
+        temperature_history=history(
+            [0, 0.9, 1, 1.1, 2], [ROOM, ROOM, PEAK, ROOM, ROOM]
+        ),
+        end_time=2.0,
+        initial_time_increment=2.0,
+    )
+    stress = metal().run(solver).extract("stress").components.mean(axis=0)
+    # It yields hot, and on cooling it is stretched until it yields again
+    assert_allclose(stress[2], 250.0, rtol=1.0e-6)

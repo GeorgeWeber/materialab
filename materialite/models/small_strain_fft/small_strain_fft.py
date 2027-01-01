@@ -222,8 +222,18 @@ class SmallStrainFFT(Model):
         return self._send()
 
     def plan(self, time, time_increment):
-        """The length of the next try. With stress_error_tolerance, it is shortened
-        until the load is close to linear across it."""
+        """The length of the next try. It doesn't pass a time of the temperature history
+        if the constitutive model depends on temperature, so that no peak is missed. With
+        stress_error_tolerance, it is also shortened until the load is close to linear
+        across it."""
+        history = self.temperature_history
+        if history is not None and getattr(
+            self._constitutive_model, "depends_on_temperature", False
+        ):
+            later = np.asarray(history.times)
+            later = later[later > time + 1.0e-9 * max(abs(time), 1.0e-12)]
+            if later.size:
+                time_increment = min(time_increment, later.min() - time)
         control = self._control
         if control is None or not control.starting_a_step:
             return time_increment

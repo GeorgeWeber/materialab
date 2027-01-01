@@ -155,6 +155,7 @@ class Coupled(Model):
         recorded = defaultdict(list)
 
         while time < (self.end_time - time_tolerance):
+            wanted = time_increment
             for model in self.models:
                 if hasattr(model, "plan"):
                     time_increment = model.plan(time, time_increment)
@@ -186,6 +187,10 @@ class Coupled(Model):
                     f"at time {time}, in a step too short to shorten further"
                 )
             factor = min([model.accept() for model in self.models])
+            longer = time_increment * factor
+            if factor >= 1.0 and time_increment < wanted:
+                # A step that plan shortened is no reason for the next ones to be short
+                longer = max(longer, wanted)
             fields = new_fields
             time += time_increment
             if time >= (next_output_time - time_tolerance):
@@ -201,7 +206,7 @@ class Coupled(Model):
                 [
                     self.max_time_increment,
                     np.min([next_output_time - time, self.end_time - time]),
-                    time_increment * factor if judge is None else next_increment,
+                    longer if judge is None else next_increment,
                 ]
             )
             # Keep the steps short enough for the fields

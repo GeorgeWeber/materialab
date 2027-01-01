@@ -66,6 +66,10 @@ class Multiphase:
             iterations.append(converged)
         return stress, tangent, np.max(iterations)
 
+    @property
+    def depends_on_temperature(self):
+        return any(getattr(m, "depends_on_temperature", False) for m in self.models)
+
     def set_temperature(self, temperature):
         pointwise = "p" in temperature.dims_str
         dependent = [

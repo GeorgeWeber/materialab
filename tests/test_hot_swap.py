@@ -644,10 +644,14 @@ def test_a_rule_must_copy_the_temperatures_that_it_keeps(longest):
     assert not np.any(np.isclose(first[np.isfinite(first)], keep.expected[0]))
 
 
-@pytest.fixture(params=[1, 3])
+@pytest.fixture(params=[None, 1, 3])
 def threads(request, monkeypatch):
-    """Runs on one thread and on up to three, with any number of points."""
+    """Without threads, and with blocks of points on one thread and on up to three."""
+    if request.param is None:
+        yield
+        return
     most = get_num_threads()
+    monkeypatch.setattr(driver, "_FEWEST_FOR_THREADS", 0)
     monkeypatch.setattr(convolution_steps, "_POINTS_PER_THREAD", 1)
     set_num_threads(min(request.param, most))
     yield

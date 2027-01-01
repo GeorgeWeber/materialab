@@ -842,97 +842,130 @@ class _History:
 
 
 # These look at every point in every step, and mostly find none. Compiled, they go over
-# the points once, where the same in NumPy fills an array for each comparison. Blocks of
-# points go to several threads, and what they find is in the order of the points
+# the points once, where the same in NumPy fills an array for each comparison. In a large
+# Material blocks of points go to several threads. What they find is the same, and in the
+# order of the points
 
 _BLOCK = 16384
+# With fewer points than this, threads take longer to start than they save
+_FEWEST_FOR_THREADS = 200_000
 
 
 def _copy(values, out):
-    if not isinstance(out, np.ndarray):
+    if isinstance(out, np.ndarray) and values.size >= _FEWEST_FOR_THREADS:
+        with threads_for(values.size):
+            _copy_on_threads(values, out)
+    else:
         out[:] = values
-        return
-    with threads_for(values.size):
-        _copy_on_cpu(values, out)
 
 
 @njit(cache=True, parallel=True)
-def _copy_on_cpu(values, out):
+def _copy_on_threads(values, out):
     for i in prange(len(values)):
         out[i] = values[i]
 
 
 def _find_changed_presence(xp, temperature, grain):
     """Points that have a temperature and are absent, or the other way around."""
-    if xp is np:
-        with threads_for(len(grain)):
-            return _find_changed_presence_on_cpu(temperature, grain)
-    return xp.flatnonzero(xp.isfinite(temperature) == (grain == ABSENT))
+    if xp is not np:
+        return xp.flatnonzero(xp.isfinite(temperature) == (grain == ABSENT))
+    if len(grain) < _FEWEST_FOR_THREADS:
+        return _find_changed_presence_on_cpu(temperature, grain)
+    with threads_for(len(grain)):
+        return _find_changed_presence_on_threads(temperature, grain)
+
+
+@njit(cache=True)
+def _find_changed_presence_on_cpu(temperature, grain):
+    num = 0
+    for i in range(len(grain)):
+        num += np.isfinite(temperature[i]) == (grain[i] == ABSENT)
+    found, place = np.empty(num, np.intp), 0
+    for i in range(len(grain) if num else 0):
+        if np.isfinite(temperature[i]) == (grain[i] == ABSENT):
+            found[place] = i
+            place += 1
+    return found
 
 
 @njit(cache=True, parallel=True)
-def _find_changed_presence_on_cpu(temperature, grain):
-    num = len(grain)
-    ends = np.zeros((num + _BLOCK - 1) // _BLOCK + 1, np.intp)
+def _find_changed_presence_on_threads(temperature, grain):
+    ends = np.zeros((len(grain) + _BLOCK - 1) // _BLOCK + 1, np.intp)
     for block in prange(len(ends) - 1):
-        count = 0
-        for i in range(block * _BLOCK, min((block + 1) * _BLOCK, num)):
-            count += np.isfinite(temperature[i]) == (grain[i] == ABSENT)
-        ends[block + 1] = count
+        part = slice(block * _BLOCK, (block + 1) * _BLOCK)
+        found = _find_changed_presence_on_cpu(temperature[part], grain[part])
+        ends[block + 1] = len(found)
     ends = np.cumsum(ends)
-    found = np.empty(ends[-1], np.intp)
+    all_found = np.empty(ends[-1], np.intp)
     for block in prange(len(ends) - 1):
-        place, i = ends[block], block * _BLOCK
-        while place < ends[block + 1]:
-            if np.isfinite(temperature[i]) == (grain[i] == ABSENT):
-                found[place] = i
-                place += 1
-            i += 1
-    return found
+        if ends[block + 1] > ends[block]:
+            part = slice(block * _BLOCK, (block + 1) * _BLOCK)
+            found = _find_changed_presence_on_cpu(temperature[part], grain[part])
+            all_found[ends[block] : ends[block + 1]] = found + block * _BLOCK
+    return all_found
 
 
 def _find_melting(xp, temperature, liquidus, grain):
     """Solid points that are at or above the liquidus."""
-    if xp is np:
-        with threads_for(len(grain)):
-            return _find_melting_on_cpu(temperature, float(liquidus), grain)
-    return xp.flatnonzero((temperature >= liquidus) & (grain >= 0))
+    if xp is not np:
+        return xp.flatnonzero((temperature >= liquidus) & (grain >= 0))
+    if len(grain) < _FEWEST_FOR_THREADS:
+        return _find_melting_on_cpu(temperature, float(liquidus), grain)
+    with threads_for(len(grain)):
+        return _find_melting_on_threads(temperature, float(liquidus), grain)
+
+
+@njit(cache=True)
+def _find_melting_on_cpu(temperature, liquidus, grain):
+    num = 0
+    for i in range(len(grain)):
+        num += (temperature[i] >= liquidus) & (grain[i] >= 0)
+    found, place = np.empty(num, np.intp), 0
+    for i in range(len(grain) if num else 0):
+        if temperature[i] >= liquidus and grain[i] >= 0:
+            found[place] = i
+            place += 1
+    return found
 
 
 @njit(cache=True, parallel=True)
-def _find_melting_on_cpu(temperature, liquidus, grain):
-    num = len(grain)
-    ends = np.zeros((num + _BLOCK - 1) // _BLOCK + 1, np.intp)
+def _find_melting_on_threads(temperature, liquidus, grain):
+    ends = np.zeros((len(grain) + _BLOCK - 1) // _BLOCK + 1, np.intp)
     for block in prange(len(ends) - 1):
-        count = 0
-        for i in range(block * _BLOCK, min((block + 1) * _BLOCK, num)):
-            count += (temperature[i] >= liquidus) & (grain[i] >= 0)
-        ends[block + 1] = count
+        part = slice(block * _BLOCK, (block + 1) * _BLOCK)
+        found = _find_melting_on_cpu(temperature[part], liquidus, grain[part])
+        ends[block + 1] = len(found)
     ends = np.cumsum(ends)
-    found = np.empty(ends[-1], np.intp)
+    all_found = np.empty(ends[-1], np.intp)
     for block in prange(len(ends) - 1):
-        place, i = ends[block], block * _BLOCK
-        while place < ends[block + 1]:
-            if temperature[i] >= liquidus and grain[i] >= 0:
-                found[place] = i
-                place += 1
-            i += 1
-    return found
+        if ends[block + 1] > ends[block]:
+            part = slice(block * _BLOCK, (block + 1) * _BLOCK)
+            found = _find_melting_on_cpu(temperature[part], liquidus, grain[part])
+            all_found[ends[block] : ends[block + 1]] = found + block * _BLOCK
+    return all_found
 
 
 def _go_part_of_the_way(start, end, share, out):
     """Write the values that lie a share of the way from the start to the end."""
-    if isinstance(out, np.ndarray):
+    if not isinstance(out, np.ndarray):
+        out[:] = end - start
+        out *= share
+        out += start
+    elif len(out) < _FEWEST_FOR_THREADS:
+        _go_part_of_the_way_on_cpu(start, end, share, out)
+    else:
         with threads_for(len(out)):
-            _go_part_of_the_way_on_cpu(start, end, share, out)
-        return
-    out[:] = end - start
-    out *= share
-    out += start
+            _go_part_of_the_way_on_threads(start, end, share, out)
+
+
+@njit(cache=True)
+def _go_part_of_the_way_on_cpu(start, end, share, out):
+    for i in range(len(out)):
+        out[i] = share * (end[i] - start[i]) + start[i]
 
 
 @njit(cache=True, parallel=True)
-def _go_part_of_the_way_on_cpu(start, end, share, out):
+def _go_part_of_the_way_on_threads(start, end, share, out):
     for i in prange(len(out)):
         out[i] = share * (end[i] - start[i]) + start[i]
 

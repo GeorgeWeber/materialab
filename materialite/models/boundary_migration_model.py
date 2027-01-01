@@ -27,6 +27,7 @@ import warnings
 
 import numpy as np
 from materialite.models import Model
+from materialite.models.memory import forget
 from materialite.tensor import Scalar
 from numba import jit
 
@@ -48,12 +49,13 @@ class BoundaryMigrationModel(Model):
 
     A point that changes grain is a new crystal, without stored energy. So once a boundary has
     moved, there is nothing behind it and all the stored energy ahead drives it on, also where
-    the grains on its two sides started with the same. Other fields that describe the old
-    crystal, such as dislocation densities or slip resistances, are not reset.
+    the grains on its two sides started with the same. The Material's memory of being deformed
+    forgets the point too, so a later simulation starts it without stress or hardening. Other
+    fields that describe the old crystal, such as output slip resistances, are not reset.
 
     All boundaries have the same mobility and energy. Grains thinner than about six points shrink
     too fast or vanish, and stored energy differences above 5 * boundary_energy / spacing move
-    boundaries too slowly (a warning says so). No grains are nucleated.
+    boundaries too slowly (a warning says so). No grains are nucleated here: see NucleationModel.
 
     Give orientations per grain (assign_random_orientations(region_label="grain")) so that they
     follow the boundaries.
@@ -167,6 +169,7 @@ class BoundaryMigrationModel(Model):
             )
         steps = int(max(1, np.ceil(spread / 0.15), np.ceil(push * contrast / 0.25)))
 
+        old_grain = grain
         carried = np.empty_like(fractions)
         _extend(ids, grain, energy, shape, self.periodic, carried)
         now = (ids, fractions, carried, grain, energy)
@@ -189,7 +192,7 @@ class BoundaryMigrationModel(Model):
             for label in new_fields:
                 if label in table.columns and label != region:
                     material = material.remove_field(label, in_regional_field=region)
-        return material.create_fields(new_fields)
+        return forget(material.create_fields(new_fields), grain != old_grain)
 
 
 @jit(nopython=True)

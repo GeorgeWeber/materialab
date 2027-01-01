@@ -393,7 +393,8 @@ def test_forget(material):
     points = np.arange(216) < 100
     with pytest.warns(UserWarning, match="100 of 216 points have a new"):
         forget(first, points).run(pull(isotropic(), 0.001))
-    with pytest.raises(ValueError, match="other crystals .* at every point"):
+    # All of it may be new on purpose, for example after recrystallization
+    with pytest.warns(UserWarning, match="216 of 216 points have a new"):
         forget(first, points | True).run(pull(isotropic(), 0.001))
     assert forget(material, points) is material
 

@@ -100,7 +100,8 @@ def read_memory(material, constitutive_model, orientations, remember):
             new_state[same] = state[points[same], : new_state.shape[1]]
         _set_state(model, new_state)
 
-    if not np.any(is_same):
+    forgotten = np.all(np.isnan(rotations), axis=1)  # made new on purpose
+    if not np.any(is_same | forgotten):
         raise ValueError(
             "The Material remembers other crystals or another constitutive model at every point. "
             "Remove its field 'memory' to start from undeformed material. A constitutive model is the same if "

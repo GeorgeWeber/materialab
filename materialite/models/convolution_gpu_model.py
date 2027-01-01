@@ -182,6 +182,19 @@ class ConvolutionGPUModel(Model):
             if self.vapor_range <= 0:
                 self.vapor_range = 0.1
 
+            # With a heat of boiling, boiling that starts below the melting temperature
+            # makes the enthalpy curve turn back
+            if (
+                self.heat_of_vapor > 0
+                and self.vapor_temperature - self.vapor_range < self.melt_temperature
+            ):
+                raise ValueError(
+                    f"With a heat_of_vapor, vapor_temperature - vapor_range "
+                    f"({self.vapor_temperature:g} K - {self.vapor_range:g} K) can't be "
+                    f"below melt_temperature ({self.melt_temperature:g} K). Raise "
+                    f"vapor_temperature or lower vapor_range."
+                )
+
             if self.vapor_temperature <= self.melt_temperature:
                 self.vapor_temperature = self.melt_temperature + 0.1
 

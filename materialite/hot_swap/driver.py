@@ -188,6 +188,8 @@ class Step:
         is absent.
     undercooled : array of int
         The liquid points that are below the liquidus at the end.
+    liquid : array of int
+        All liquid points, by number.
     """
 
     start: float
@@ -195,6 +197,7 @@ class Step:
     before: object
     temperature: object
     undercooled: object = None
+    liquid: object = None
 
     @property
     def duration(self):
@@ -592,6 +595,7 @@ class HotSwap(Model):
         at_start = whole.before
         for number in range(_MOST_PIECES):
             rest = Step(start, whole.end, at_start, whole.temperature)
+            rest.liquid = history.liquid
             rest.undercooled = self._get_undercooled(history, rest.temperature)
             longest = min([p.longest_step(state, rest) for p in parts], default=np.inf)
             if longest >= rest.duration:
@@ -613,6 +617,7 @@ class HotSwap(Model):
 
     def _advance(self, state, history, step):
         self._melt(state, history, step.temperature)
+        step.liquid = history.liquid
         step.undercooled = self._get_undercooled(history, step.temperature)
         if self.solidification is not None:
             self.solidification.advance(state, step)

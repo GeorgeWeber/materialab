@@ -91,13 +91,12 @@ class AutomatonSolidification(Rule):
         self._has_new = False
 
     def advance(self, state, step):
-        xp, liquidus = state.xp, state.liquidus_temperature
-        is_liquid = state.grain == LIQUID
-        is_hot = is_liquid & (step.temperature >= liquidus)
+        xp, liquidus, liquid = state.xp, state.liquidus_temperature, step.liquid
+        is_hot = step.temperature[liquid] >= liquidus
         # Metal that cooled and melts again froze in between. The metal around it that
         # is to grow now has to find it solid
-        melts = is_hot | (is_liquid & (step.before >= liquidus))
-        again = xp.flatnonzero(melts & xp.isfinite(self._liquidus_time))
+        melts = is_hot | (step.before[liquid] >= liquidus)
+        again = liquid[melts & xp.isfinite(self._liquidus_time[liquid])]
         if len(again):
             self._grow(state)
             froze = again[state.grain[again] >= 0]

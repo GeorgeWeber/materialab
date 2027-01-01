@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pytest
 
@@ -562,3 +564,12 @@ def test_temperature_given_twice_is_refused():
     ]
     with pytest.raises(ValueError, match="not both"):
         uniform_material([4, 4, 1]).run(Coupled(models))
+
+
+def test_warning_if_a_model_has_an_end_time_that_coupled_ignores():
+    solver = SmallStrainFFT(PULL, end_time=0.002, constitutive_model=Elastic(STIFFNESS))
+    with pytest.warns(UserWarning, match="Coupled runs to its own end_time, 1,"):
+        Coupled([solver])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        Coupled([solver], end_time=0.002)

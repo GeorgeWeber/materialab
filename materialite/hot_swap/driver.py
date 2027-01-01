@@ -15,6 +15,7 @@ import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
+from materialite.models.convolution_steps import threads_for
 from materialite.models.device import check_device, get_array_module, to_host
 from materialite.models.memory import forget
 from materialite.models.model import Model
@@ -22,7 +23,7 @@ from materialite.models.shared_elements import share_elements
 from materialite.models.solidification_conditions import ConditionsRecorder
 from materialite.models.solidification_model import SolidificationModel
 from materialite.tensor import Orientation, Scalar
-from numba import njit
+from numba import njit, prange
 
 from .powder_and_pores import (
     Bubbles,
@@ -307,6 +308,9 @@ class HotSwap(Model):
 
     Orientations belong to grains: all points of a grain need the same one.
 
+    On a CPU it runs on the threads of Numba. To run two at once in one Python process,
+    Numba needs its threading layer "tbb" or "omp": with "workqueue" it ends Python.
+
     Examples
     --------
     One track over random grains. The thermal properties are the defaults of the
@@ -574,7 +578,8 @@ class HotSwap(Model):
     def _add_rim(self, state, given, new):
         """Write the temperatures of the Material in an array with a rim of NaN."""
         with_rim = new.reshape([n + 2 * RIM for n in state.dimensions])
-        with_rim[RIM:-RIM, RIM:-RIM, RIM:-RIM] = given.reshape(state.dimensions)
+        inside = with_rim[RIM:-RIM, RIM:-RIM, RIM:-RIM]
+        _copy(given.reshape(state.dimensions), inside)
         return new
 
     def _cross(self, state, history, whole, parts):
@@ -837,14 +842,37 @@ class _History:
 
 
 # These look at every point in every step, and mostly find none. Compiled, they go over
-# the points once, where the same in NumPy fills an array for each comparison
+# the points once, where the same in NumPy fills an array for each comparison. In a large
+# Material blocks of points go to several threads. What they find is the same, and in the
+# order of the points
+
+_BLOCK = 16384
+# With fewer points than this, threads take longer to start than they save
+_FEWEST_FOR_THREADS = 200_000
+
+
+def _copy(values, out):
+    if isinstance(out, np.ndarray) and values.size >= _FEWEST_FOR_THREADS:
+        with threads_for(values.size):
+            _copy_on_threads(values, out)
+    else:
+        out[:] = values
+
+
+@njit(cache=True, parallel=True)
+def _copy_on_threads(values, out):
+    for i in prange(len(values)):
+        out[i] = values[i]
 
 
 def _find_changed_presence(xp, temperature, grain):
     """Points that have a temperature and are absent, or the other way around."""
-    if xp is np:
+    if xp is not np:
+        return xp.flatnonzero(xp.isfinite(temperature) == (grain == ABSENT))
+    if len(grain) < _FEWEST_FOR_THREADS:
         return _find_changed_presence_on_cpu(temperature, grain)
-    return xp.flatnonzero(xp.isfinite(temperature) == (grain == ABSENT))
+    with threads_for(len(grain)):
+        return _find_changed_presence_on_threads(temperature, grain)
 
 
 @njit(cache=True)
@@ -860,11 +888,31 @@ def _find_changed_presence_on_cpu(temperature, grain):
     return found
 
 
+@njit(cache=True, parallel=True)
+def _find_changed_presence_on_threads(temperature, grain):
+    ends = np.zeros((len(grain) + _BLOCK - 1) // _BLOCK + 1, np.intp)
+    for block in prange(len(ends) - 1):
+        part = slice(block * _BLOCK, (block + 1) * _BLOCK)
+        found = _find_changed_presence_on_cpu(temperature[part], grain[part])
+        ends[block + 1] = len(found)
+    ends = np.cumsum(ends)
+    all_found = np.empty(ends[-1], np.intp)
+    for block in prange(len(ends) - 1):
+        if ends[block + 1] > ends[block]:
+            part = slice(block * _BLOCK, (block + 1) * _BLOCK)
+            found = _find_changed_presence_on_cpu(temperature[part], grain[part])
+            all_found[ends[block] : ends[block + 1]] = found + block * _BLOCK
+    return all_found
+
+
 def _find_melting(xp, temperature, liquidus, grain):
     """Solid points that are at or above the liquidus."""
-    if xp is np:
+    if xp is not np:
+        return xp.flatnonzero((temperature >= liquidus) & (grain >= 0))
+    if len(grain) < _FEWEST_FOR_THREADS:
         return _find_melting_on_cpu(temperature, float(liquidus), grain)
-    return xp.flatnonzero((temperature >= liquidus) & (grain >= 0))
+    with threads_for(len(grain)):
+        return _find_melting_on_threads(temperature, float(liquidus), grain)
 
 
 @njit(cache=True)
@@ -880,19 +928,45 @@ def _find_melting_on_cpu(temperature, liquidus, grain):
     return found
 
 
+@njit(cache=True, parallel=True)
+def _find_melting_on_threads(temperature, liquidus, grain):
+    ends = np.zeros((len(grain) + _BLOCK - 1) // _BLOCK + 1, np.intp)
+    for block in prange(len(ends) - 1):
+        part = slice(block * _BLOCK, (block + 1) * _BLOCK)
+        found = _find_melting_on_cpu(temperature[part], liquidus, grain[part])
+        ends[block + 1] = len(found)
+    ends = np.cumsum(ends)
+    all_found = np.empty(ends[-1], np.intp)
+    for block in prange(len(ends) - 1):
+        if ends[block + 1] > ends[block]:
+            part = slice(block * _BLOCK, (block + 1) * _BLOCK)
+            found = _find_melting_on_cpu(temperature[part], liquidus, grain[part])
+            all_found[ends[block] : ends[block + 1]] = found + block * _BLOCK
+    return all_found
+
+
 def _go_part_of_the_way(start, end, share, out):
     """Write the values that lie a share of the way from the start to the end."""
-    if isinstance(out, np.ndarray):
+    if not isinstance(out, np.ndarray):
+        out[:] = end - start
+        out *= share
+        out += start
+    elif len(out) < _FEWEST_FOR_THREADS:
         _go_part_of_the_way_on_cpu(start, end, share, out)
-        return
-    out[:] = end - start
-    out *= share
-    out += start
+    else:
+        with threads_for(len(out)):
+            _go_part_of_the_way_on_threads(start, end, share, out)
 
 
 @njit(cache=True)
 def _go_part_of_the_way_on_cpu(start, end, share, out):
     for i in range(len(out)):
+        out[i] = share * (end[i] - start[i]) + start[i]
+
+
+@njit(cache=True, parallel=True)
+def _go_part_of_the_way_on_threads(start, end, share, out):
+    for i in prange(len(out)):
         out[i] = share * (end[i] - start[i]) + start[i]
 
 

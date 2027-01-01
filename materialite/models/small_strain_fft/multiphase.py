@@ -15,6 +15,8 @@ import copy
 import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor
+from materialite.models.memory import unwrap
+from materialite.tensor import Order2Tensor
 
 from .meltable import Meltable
 
@@ -34,6 +36,17 @@ class Multiphase:
         ]
         self.indices = indices
         self.num_points = num_points
+        # Bending is felt from neighbor to neighbor, across phases too: a phase that
+        # deforms without saying how much would pass for one that stays rigid
+        inside = [unwrap(m) for m in self.models]
+        bends = [getattr(m, "burgers_vector", None) is not None for m in inside]
+        if any(bends):
+            for m, bend in zip(inside, bends):
+                if not bend and getattr(m, "memory", None) != []:
+                    raise ValueError(
+                        "with a burgers_vector in one phase, every phase that deforms "
+                        f"plastically needs one, and {type(m).__name__} has none"
+                    )
         self.available_state_variables = []
         for m in self.models:
             new_state_variables = m.available_state_variables
@@ -106,6 +119,33 @@ class Multiphase:
     def update_state_variables(self):
         for m in self.models:
             m.update_state_variables()
+
+    def plastic_distortion(self):
+        """The plastic distortion of the phases that give one, and zero elsewhere."""
+        distortions = [
+            getattr(unwrap(m), "plastic_distortion", lambda: None)()
+            for m in self.models
+        ]
+        if all(d is None for d in distortions):
+            return None
+        distortion = Order2Tensor(np.zeros((self.num_points, 3, 3)), "p")
+        for d, i in zip(distortions, self.indices):
+            if d is not None:
+                distortion[i] = d
+        return distortion
+
+    def dislocation_spacing(self):
+        """The distance between dislocations at each point, in the phases that bend."""
+        spacing = np.zeros(self.num_points)
+        for m, i in zip(self.models, self.indices):
+            if getattr(unwrap(m), "burgers_vector", None) is not None:
+                spacing[i] = unwrap(m).dislocation_spacing()
+        return spacing
+
+    def harden_by_bending(self, bending):
+        for m, i in zip(self.models, self.indices):
+            if getattr(unwrap(m), "burgers_vector", None) is not None:
+                unwrap(m).harden_by_bending(bending[i])
 
     def postprocess(self, output_variables):
         outputs = self.generate_outputs(output_variables)

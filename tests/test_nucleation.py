@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pytest
 from materialite import Material, Orientation, Scalar
@@ -226,7 +228,8 @@ def test_recrystallized_metal_starts_without_hardening():
     annealed = deformed_material.run(new_grains).run(annealing)
     old = material.extract("grain").max()
     assert annealed.extract("grain").min() > old
-    with pytest.warns(UserWarning, match="points have a new crystal"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
         again = pull(annealed, 0.01)
     fresh = pull(annealed.remove_field("memory"), 0.01)
     assert_allclose(
@@ -258,3 +261,11 @@ def test_empty_points_are_walls():
     seeded = new_material.extract("grain") != material.extract("grain")
     assert seeded.any()
     assert np.all(material.extract("solid")[seeded] > 0)
+
+
+def test_stored_energy_in_time_is_refused():
+    material = grains(2.0)
+    energy = Scalar(np.ones((material.num_points, 2)), "pt")
+
+    with pytest.raises(ValueError, match="at one time"):
+        material.create_fields({"stored_energy": energy}).run(nucleation())

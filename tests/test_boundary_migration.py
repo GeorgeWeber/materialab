@@ -251,3 +251,13 @@ def test_empty_points_are_walls():
         rtol=0.05,
     )
     assert_array_equal(material.extract("grain")[(y < 4).ravel()], 2)
+
+
+def test_stored_energy_in_time_is_refused():
+    grain = (np.arange(16) >= 8).astype(int).reshape(16, 1, 1)
+    material = make_material(grain)
+    energy = Scalar(np.ones((16, 2)), "pt")
+    material = material.create_fields({"stored_energy": energy})
+
+    with pytest.raises(ValueError, match="at one time"):
+        material.run(BoundaryMigrationModel(M, GAMMA, 0.1))

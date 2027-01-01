@@ -48,9 +48,11 @@ from materialite.tensor import Order2SymmetricTensor, Scalar
 
 # The memory of a point: strain, stress, thermal strain, birth strain (the strain, without the
 # thermal strain, at which the point became new material), rotation matrix, constitutive model
-# (see ``identify``), and the state variables of that model, followed by NaN if others have more
-_ENDS = [6, 12, 18, 24, 33, 35]
+# (see ``identify``), the fraction of stored energy that heat has left (see ``soften``), and the
+# state variables of that model, followed by NaN if others have more
+_ENDS = [6, 12, 18, 24, 33, 35, 36]
 _ROTATION = slice(24, 33)
+_LEFT = 35
 
 
 def write_memory(
@@ -70,11 +72,10 @@ def write_memory(
         state[points, : s.shape[1]] = s
     tensors = [t.components for t in (strain, stress, thermal_strain, birth_strain)]
     rotations = orientations.rotation_matrix.reshape(-1, 9)
-    memory = np.hstack([*tensors, rotations, identities, state])
+    left = np.ones((material.num_points, 1))  # what is written has already recovered
+    memory = np.hstack([*tensors, rotations, identities, left, state])
     material = material.create_fields({"memory": Scalar(memory, "ps")})
-    if "unrecovered" in material.get_fields():  # what is remembered has recovered
-        material = material.remove_field("unrecovered")
-    return material
+    return _refresh_stored_energy(material, parts)
 
 
 def read_memory(material, constitutive_model, orientations, remember):
@@ -93,7 +94,7 @@ def read_memory(material, constitutive_model, orientations, remember):
         return None, identify(constitutive_model, num_points) if remember else None
     identities = identify(constitutive_model, material.num_points)
     memory = material.extract("memory").components
-    *last, rotations, last_identities, state = np.split(memory, _ENDS, axis=1)
+    *last, rotations, last_identities, left, state = np.split(memory, _ENDS, axis=1)
     changes = np.abs(rotations - orientations.rotation_matrix.reshape(-1, 9))
     is_same = np.all(changes < 1.0e-6, axis=1)
     # NaN fits everything: a model without phases can become one of several phases
@@ -105,8 +106,7 @@ def read_memory(material, constitutive_model, orientations, remember):
         if np.any(same):
             new_state[same] = state[points[same], : new_state.shape[1]]
         _set_state(model, new_state)
-    if "unrecovered" in material.get_fields():
-        _recover(constitutive_model, np.asarray(material.extract("unrecovered")))
+    recover(constitutive_model, left[:, 0])
 
     forgotten = np.all(np.isnan(rotations), axis=1)  # made new on purpose
     if not np.any(is_same) and not np.all(forgotten):
@@ -151,12 +151,11 @@ def soften(material, left):
     Heat removed stored energy: of what is remembered at each point, the fraction ``left``
     remains. The next simulation starts from that.
     """
-    fields = material.get_fields()
-    if "memory" not in fields:
+    if "memory" not in material.get_fields():
         return material
-    if "unrecovered" in fields:
-        left = left * np.asarray(material.extract("unrecovered"))
-    return material.create_fields({"unrecovered": left})
+    memory = material.extract("memory").copy()
+    memory.components[:, _LEFT] *= left
+    return material.create_fields({"memory": memory})
 
 
 def forget(material, points):
@@ -191,15 +190,31 @@ def _get_parts(constitutive_model, num_points):
     return [(m, np.asarray(i)) for m, i in zip(models, indices)]
 
 
-def _recover(constitutive_model, left):
+def recover(constitutive_model, left):
+    """Keep the fraction ``left`` of the stored energy in an initialized constitutive model."""
     for model, points in _get_parts(constitutive_model, len(left)):
-        if not model.memory or np.all(left[points] == 1.0):
+        elastic = getattr(model, "memory", None) == []
+        if elastic or np.all(left[points] == 1.0):
             continue
         if not hasattr(model, "recover"):
             raise ValueError(
                 f"{type(model).__name__} can't recover: it has no method 'recover'."
             )
         model.recover(left[points])
+
+
+def _refresh_stored_energy(material, parts):
+    """Keep the field stored_energy, if there is one, true to what was just remembered."""
+    if "stored_energy" not in material.get_fields():
+        return material
+    energy = np.zeros(material.num_points)
+    for model, points in parts:
+        stored = model.state_variables.get("stored_energy")
+        if stored is not None:
+            energy[points] = stored.components
+        elif model.memory:  # it hardens, but doesn't say what it stores
+            return material.remove_field("stored_energy")
+    return material.create_fields({"stored_energy": Scalar(energy, "p")})
 
 
 def _get_variables(model, num_points):

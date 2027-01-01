@@ -97,11 +97,12 @@ def test_two_runs_equal_one_run():
         assert_allclose(twice.extract(label), once.extract(label))
 
 
-def test_new_deformation_starts_from_new_subgrains():
+def test_new_deformation_brings_new_subgrains_beside_the_old():
     heated = points([0.1, 0.1]).run(RecoveryModel(1.0, 10.0, 2.0, 0.0))
     deformed_again = heated.create_fields({"stored_energy": np.array([0.3, 0.1])})
     again = deformed_again.run(RecoveryModel(1.0, 0.0, 2.0, 0.0))
-    assert_allclose(again.extract("subgrain_radius"), [2.0, 3.0])
+    # a third of the energy came with subgrains of radius 3, the rest with radius 2
+    assert_allclose(again.extract("subgrain_radius"), [2.0 + 1.0 / 3.0, 3.0])
 
 
 def test_points_made_new_lose_their_record():
@@ -150,7 +151,6 @@ def test_next_simulation_starts_from_the_softened_metal(model):
         remember=True,
         output_variables=OUTPUTS,
     )
-    assert "unrecovered" not in held.get_fields()
     assert_allclose(
         held.extract("stored_energy").components,
         heated.extract("stored_energy").components,
@@ -172,7 +172,9 @@ def test_two_recoveries_between_simulations_equal_one():
     twice = deformed_material.run(RecoveryModel(1.0, 40.0, 1.0, 1.0)).run(
         RecoveryModel(1.0, 60.0, 1.0, 1.0)
     )
-    assert_allclose(twice.extract("unrecovered"), once.extract("unrecovered"))
+    assert_allclose(
+        twice.extract("memory").components, once.extract("memory").components
+    )
 
 
 @pytest.mark.parametrize(
@@ -217,7 +219,7 @@ def test_without_hardening_there_is_nothing_to_recover():
 
 def test_material_without_memory_only_changes_its_fields():
     heated = points([0.1]).run(RecoveryModel(1.0, 10.0, 1.0, 1.0))
-    assert "unrecovered" not in heated.get_fields()
+    assert "memory" not in heated.get_fields()
 
 
 def test_model_that_cannot_recover_says_so(monkeypatch):
@@ -234,3 +236,33 @@ def test_model_that_cannot_recover_says_so(monkeypatch):
 def test_bad_values(values):
     with pytest.raises(ValueError):
         RecoveryModel(*values)
+
+
+@pytest.mark.parametrize("model", [crystal, isotropic])
+def test_stored_energy_stays_true_to_what_is_remembered(model):
+    first = grains().run(pull(model()), remember=True, output_variables=OUTPUTS)
+    second = pull(model(), end=0.04, start=0.02)
+    unasked = first.run(second, remember=True)
+    asked = first.run(second, remember=True, output_variables=OUTPUTS)
+    assert_allclose(
+        unasked.extract("stored_energy").components,
+        asked.extract("stored_energy").components,
+    )
+
+
+def test_recovery_keeps_the_strain_that_the_metal_has_seen():
+    first = grains().run(pull(isotropic()), remember=True, output_variables=OUTPUTS)
+    heated = first.run(RecoveryModel(1.0, 100.0, 1.0, 1.0))
+    held = heated.run(
+        pull(isotropic(), end=0.020002, start=0.02),
+        output_variables=["eq_plastic_strains"],
+    )
+    before = first.run(
+        pull(isotropic(), end=0.020002, start=0.02),
+        output_variables=["eq_plastic_strains"],
+    )
+    assert_allclose(
+        held.extract("eq_plastic_strains").components,
+        before.extract("eq_plastic_strains").components,
+        rtol=1.0e-2,
+    )

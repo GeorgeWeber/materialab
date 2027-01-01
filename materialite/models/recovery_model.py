@@ -29,13 +29,14 @@ A subgrain of radius r at a grain boundary becomes a new grain if r * w > 2 * bo
 [2], and w * R changes as R**(1 - recovery_exponent). So heating brings on recrystallization if
 the exponent is below 1, and never does if it is 1 or more: recovery wins.
 
-With an exponent of 0, as for copper, which recovers very little [3], subgrain growth only, and
+With an exponent of 0, as for copper, which recovers very little [3], subgrains only grow, and
 NucleationModel after it counts more new grains the longer and hotter the metal was kept, as in
-[1]. The activation energy of the mobility then gives how the strain at which recrystallization
-starts depends on temperature. Its dependence on grain size is not predicted: grain size only
-enters through the area of boundary, which hardly matters, and through the stored energy, which
-our hardening laws don't make depend on it. Recovery exponents above 0 have not been compared with
-measured softening.
+[1]. Fitted to one measured critical strain of copper, with the activation energy of boundary
+diffusion, the strain at which recrystallization starts then changes with temperature about as
+measured, if subgrain_radius is near 1 um (too little at 2 um). Its change with grain size is not
+predicted: grain size only enters through the area of boundary, which hardly matters, and through
+the stored energy, which our hardening laws don't make depend on it. Recovery exponents above 0
+have not been compared with measured softening.
 
 [1]: H. S. Zurob, Y. Brechet, J. Dunlop. Quantitative criterion for recrystallization nucleation in single-phase alloys: prediction of critical strains and incubation times. Acta Materialia, 2006, 54:3983-3990. doi: 10.1016/j.actamat.2006.04.028
 [2]: J. E. Bailey, P. B. Hirsch. The recrystallization process in some polycrystalline metals. Proceedings of the Royal Society A, 1962, 267:11-30. doi: 10.1098/rspa.1962.0080
@@ -48,8 +49,7 @@ from materialite.models.boundary_migration_model import set_point_fields
 from materialite.models.memory import soften
 from materialite.tensor import Scalar
 
-_AFTER = "energy_after_recovery"  # tells whether the metal was deformed since
-_ROSE = 1.01  # a rise of the stored energy beyond this means it was
+_AFTER = "energy_after_recovery"  # tells how much of the stored energy is new since
 
 
 class RecoveryModel(Model):
@@ -61,9 +61,13 @@ class RecoveryModel(Model):
     metal: each rise of a slip resistance or yield stress above its starting value shrinks by the
     square root of the fraction of stored energy that is left.
 
-    Deforming the metal again builds new subgrains: where the stored energy rose since, the next
-    run starts from subgrain_radius again. Stresses stay as they are, so relax them with a
-    simulation.
+    Deforming the metal again builds new subgrains of radius subgrain_radius: the next run
+    starts from a mean of the old and the new, by the stored energy that came with each. Points
+    that melt in a stress simulation keep their record (remove the field subgrain_radius).
+    Stresses stay as they are, so relax them with a simulation.
+
+    IsotropicElasticPlastic hardens again as the recovered metal would, and its output
+    eq_plastic_strains stays the strain that the metal has seen.
 
     Parameters
     ----------
@@ -102,12 +106,7 @@ class RecoveryModel(Model):
         self.subgrain_radius = subgrain_radius
         self.recovery_exponent = recovery_exponent
 
-    def run(
-        self,
-        material,
-        stored_energy_label="stored_energy",
-        subgrain_radius_label="subgrain_radius",
-    ):
+    def run(self, material, stored_energy_label="stored_energy"):
         """
         Parameters
         ----------
@@ -115,14 +114,13 @@ class RecoveryModel(Model):
             With a field of stored energy per volume, for example from the constitutive models.
         stored_energy_label : str, default "stored_energy"
             The stored energy.
-        subgrain_radius_label : str, default "subgrain_radius"
-            Written by this model and read by the next run and by NucleationModel, so that a
-            heating history can be split into many runs. 0 where there is no record.
 
         Returns
         -------
         Material
-            With less stored energy and larger subgrains.
+            With less stored energy, and the field subgrain_radius (0 where there is no record),
+            which the next run and NucleationModel read, so that a heating history can be split
+            into many runs.
         """
         self.verify_material(material, [stored_energy_label])
         stored = material.extract(stored_energy_label)
@@ -131,9 +129,7 @@ class RecoveryModel(Model):
             raise ValueError(
                 f"{stored_energy_label} must be one finite number at each point, at one time"
             )
-        radius = subgrain_radii(
-            material, energy, self.subgrain_radius, subgrain_radius_label
-        )
+        radius = subgrain_radii(material, energy, self.subgrain_radius)
 
         stores = energy > 0
         power = 1.0 + self.recovery_exponent
@@ -148,25 +144,29 @@ class RecoveryModel(Model):
             stored_energy_label: (
                 Scalar(energy, "p") if isinstance(stored, Scalar) else energy
             ),
-            subgrain_radius_label: np.where(
-                stores, radius * growth ** (1 / power), 0.0
-            ),
+            "subgrain_radius": np.where(stores, radius * growth ** (1 / power), 0.0),
             _AFTER: energy,
         }
         return soften(set_point_fields(material, new_fields), left)
 
 
-def subgrain_radii(material, energy, default, label="subgrain_radius"):
-    """The mean subgrain radius at each point: what RecoveryModel recorded, and the default where
-    it recorded nothing or the metal was deformed since."""
+def subgrain_radii(material, energy, default):
+    """
+    The mean subgrain radius at each point: the default, or where RecoveryModel recorded one,
+    that one. Metal deformed since then has new subgrains of the default radius beside the old
+    ones, and the radius is their mean, weighted by the stored energy that came with each.
+    """
     radius = np.full(energy.shape, float(default))
     fields = material.get_fields()
-    if label not in fields or _AFTER not in fields:
+    if "subgrain_radius" not in fields or _AFTER not in fields:
         return radius
     recorded, after = [
         np.asarray(getattr(x, "components", x), dtype=float)
-        for x in (material.extract(label), material.extract(_AFTER))
+        for x in (material.extract("subgrain_radius"), material.extract(_AFTER))
     ]
-    holds = (recorded > 0) & (energy <= _ROSE * after)
-    radius[holds] = recorded[holds]
+    held = recorded > 0
+    old = np.ones_like(energy)
+    more = held & (energy > after)
+    old[more] = after[more] / energy[more]
+    radius[held] += old[held] * (recorded[held] - radius[held])
     return radius

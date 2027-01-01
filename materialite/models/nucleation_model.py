@@ -26,7 +26,8 @@ the points. A 2D Material is a sheet as thick as its spacing across it.
 This model has no temperature and no time. Run RecoveryModel first to let subgrains grow while the
 metal is hot, as in [2]: it writes the field subgrain_radius, which is used here where it holds.
 Compared with measured critical strains of copper (three grain sizes and three temperatures, [4],
-Table 2), that gives how they depend on temperature, but not how they depend on grain size.
+Table 2), that gives about the measured change with temperature for subgrain radii near 1 um, but
+not the change with grain size.
 
 [1]: J. E. Bailey, P. B. Hirsch. The recrystallization process in some polycrystalline metals. Proceedings of the Royal Society A, 1962, 267:11-30. doi: 10.1098/rspa.1962.0080
 [2]: H. S. Zurob, Y. Brechet, J. Dunlop. Quantitative criterion for recrystallization nucleation in single-phase alloys: prediction of critical strains and incubation times. Acta Materialia, 2006, 54:3983-3990. doi: 10.1016/j.actamat.2006.04.028

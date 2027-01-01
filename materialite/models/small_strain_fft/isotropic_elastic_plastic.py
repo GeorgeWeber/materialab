@@ -27,7 +27,12 @@ class IsotropicElasticPlastic:
     (about 3 for fcc metals, times 0.3).
     """
 
-    memory = ["plastic_strains", "eq_plastic_strains", "yield_stresses"]
+    memory = [
+        "plastic_strains",
+        "eq_plastic_strains",
+        "yield_stresses",
+        "recovered_strains",
+    ]
 
     def __init__(
         self,
@@ -86,6 +91,8 @@ class IsotropicElasticPlastic:
         )
         self.state_variables["eq_plastic_strains"] = Scalar(0.0).repeat(num_points)
         self.state_variables["old_eq_plastic_strains"] = Scalar(0.0).repeat(num_points)
+        # Of the strain it has seen, what recovery has undone for hardening
+        self.state_variables["recovered_strains"] = Scalar(0.0).repeat(num_points)
         yield_stresses = Scalar(0.0).repeat(num_points) + self.yield_stress
         self.state_variables["yield_stresses"] = yield_stresses
         self.state_variables["old_yield_stresses"] = yield_stresses.copy()
@@ -141,7 +148,7 @@ class IsotropicElasticPlastic:
             )
             yield_stresses = self.hardening_function(
                 self.hardening_properties,
-                old_eq_plastic_strains,
+                old_eq_plastic_strains - self.state_variables["recovered_strains"],
                 old_yield_stresses,
                 eq_plastic_strain_increments / time_increment,
                 time_increment,
@@ -204,16 +211,19 @@ class IsotropicElasticPlastic:
 
     def recover(self, left):
         """Keep the fraction ``left`` of the stored energy at each point."""
-        stresses, strains = recover_hardening(
+        strains = self.state_variables["eq_plastic_strains"].components
+        stresses, hardening_strains = recover_hardening(
             self.hardening_function,
             self.hardening_properties,
             self.yield_stress.components,
             self.state_variables["yield_stresses"].components,
-            self.state_variables["eq_plastic_strains"].components,
+            strains - self.state_variables["recovered_strains"].components,
             left,
         )
         self.state_variables["yield_stresses"] = Scalar(stresses, "p")
-        self.state_variables["eq_plastic_strains"] = Scalar(strains, "p")
+        self.state_variables["recovered_strains"] = Scalar(
+            strains - hardening_strains, "p"
+        )
         self.update_state_variables()
 
     def postprocess(self, output_variables=None):

@@ -9,7 +9,6 @@ from materialite import (
 )
 from materialite.models import Coupled, RecordedTemperature
 from materialite.models.small_strain_fft import (
-    Damageable,
     Elastic,
     ElasticViscoplastic,
     FlowModel,
@@ -262,11 +261,6 @@ def test_it_needs_the_temperature():
     )
     with pytest.raises(ValueError, match="needs the temperature"):
         material.run(solver)
-
-
-def test_damage_inside_is_refused():
-    with pytest.raises(NotImplementedError, match="Damageable"):
-        Meltable(Damageable(isotropic()), MELTING)
 
 
 def test_a_history_is_not_stepped_over():

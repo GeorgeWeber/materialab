@@ -18,12 +18,10 @@ from materialite import Order2SymmetricTensor, Order4SymmetricTensor
 from materialite.models.memory import unwrap
 from materialite.tensor import Order2Tensor
 
-from .meltable import Meltable
-
 
 class Multiphase:
     def __init__(self, phases, models, indices, num_points):
-        if any(isinstance(m, Meltable) for m in models):
+        if any(hasattr(m, "new_material") for m in models):  # Meltable, at any depth
             raise NotImplementedError(
                 "Wrap the whole model, as Meltable(Multiphase(...), melting_temperature), "
                 "rather than its phases"

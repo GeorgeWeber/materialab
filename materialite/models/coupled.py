@@ -66,7 +66,8 @@ class Coupled(Model):
         after it, with judges_steps True.
 
         A model may also have needs, the labels of fields that another model has to
-        provide, and two dicts by the label of a field that it provides: tolerances,
+        provide, irreversible, those of its fields that only grow, except where the
+        material is made anew (only their growth is held against max_changes), and two dicts by the label of a field that it provides: tolerances,
         how close two turns must agree, and max_changes, how much the field may change
         in one load step.
     end_time, initial_time_increment, max_time_increment, min_time_increment, start_time
@@ -144,6 +145,7 @@ class Coupled(Model):
             judge = self.models[0].judge
         tolerances = self._collect("tolerances")
         max_changes = self._collect("max_changes")
+        irreversible = {f for m in self.models for f in getattr(m, "irreversible", ())}
         # A load step is not shortened below this for the growth of fields, which can
         # be sudden however short the step is. Shorter steps make it worse for a model
         # that depends on the rate of strain
@@ -171,7 +173,13 @@ class Coupled(Model):
                     time_increment = model.plan(time, time_increment)
             self._logger.debug(f"New increment: time {time} + {time_increment}")
             new_fields = self._step(
-                time, time_increment, fields, tolerances, max_changes, floor
+                time,
+                time_increment,
+                fields,
+                tolerances,
+                max_changes,
+                irreversible,
+                floor,
             )
             if judge is not None:
                 keep, start, next_increment = judge(
@@ -190,7 +198,7 @@ class Coupled(Model):
                     )
                 continue
 
-            growth = _growth(new_fields, fields, max_changes)
+            growth = _growth(new_fields, fields, max_changes, irreversible)
             if growth > 1.0:
                 self._logger.warning(
                     f"A field changed by {growth:.1f} times its limit in one load step "
@@ -251,7 +259,9 @@ class Coupled(Model):
 
         return new_material
 
-    def _step(self, time, time_increment, kept, tolerances, max_changes, floor):
+    def _step(
+        self, time, time_increment, kept, tolerances, max_changes, irreversible, floor
+    ):
         """The fields at the end of the step, or None if it failed."""
         for model in self.models:
             model.begin_step(time, time_increment, dict(kept))
@@ -273,7 +283,7 @@ class Coupled(Model):
                 fields.update(provided)
             # The first turn is only a prediction
             if turn > 1 and time_increment > floor:
-                if _growth(fields, kept, max_changes) > 1.0:
+                if _growth(fields, kept, max_changes, irreversible) > 1.0:
                     self._logger.info("The fields grew too much in this step")
                     return None
             if all(held) and _settled(changes, tolerances):
@@ -338,12 +348,13 @@ def _settled(changes, tolerances):
     return True
 
 
-def _growth(fields, kept, max_changes):
-    """The change of the fields in this load step, as a multiple of what is accepted."""
-    return max(
-        (
-            np.max(np.abs((fields[label] - kept[label]).components)) / limit
-            for label, limit in max_changes.items()
-        ),
-        default=0.0,
-    )
+def _growth(fields, kept, max_changes, irreversible):
+    """The change of the fields in this load step, as a multiple of what is accepted. Of
+    a field that only grows, a fall is not counted: it is that of material made anew."""
+
+    def change(label):
+        difference = (fields[label] - kept[label]).components
+        return np.max(difference if label in irreversible else np.abs(difference))
+
+    limits = max_changes.items()
+    return max((change(label) / limit for label, limit in limits), default=0.0)

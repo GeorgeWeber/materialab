@@ -47,7 +47,8 @@ change in the next run. Changing the fields ``strain`` and ``stress`` has no eff
 
 A wrapper with state of its own, as Damageable has, adds the methods ``get_own_memory``, which
 returns arrays with a row for each point, and ``set_own_memory``, which takes them side by side.
-Where it gets NaN, the earlier run did not have the wrapper, and it starts as it can.
+Where it gets NaN, the earlier run did not have the wrapper, and it starts as it can. New material
+has none of that state: it gets zeros. See ``materialite.models.small_strain_fft.wrapper``.
 
 Heat can remove stored energy in between (see RecoveryModel). A constitutive model that supports
 this has a method ``recover(left)``, which keeps that fraction of it at each point.
@@ -190,7 +191,8 @@ def _get_wrappers(constitutive_model):
     """The wrappers that have state of their own, from the outside in."""
     wrappers = []
     while hasattr(constitutive_model, "wrapped"):
-        if hasattr(constitutive_model, "get_own_memory"):
+        # Of its own class: a wrapper also has what the models inside it have
+        if hasattr(type(constitutive_model), "get_own_memory"):
             wrappers.append(constitutive_model)
         constitutive_model = constitutive_model.wrapped
     return wrappers

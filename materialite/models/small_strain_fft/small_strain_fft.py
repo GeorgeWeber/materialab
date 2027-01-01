@@ -513,16 +513,19 @@ class SmallStrainFFT(Model):
     def accept(self):
         model = self._constitutive_model
         model.update_state_variables()
-        self._keep_distortion(self._time_increment)
-        # New metal, such as what froze, has no stress in the shape it has now
+        # New metal, such as what froze, has the state of new material and no stress in
+        # the shape it has now
         birth_strain = self._kept["birth_strain"]
         if hasattr(model, "new_material"):
             new = model.new_material()
             if np.any(new):
+                if hasattr(model, "forget"):
+                    model.forget(new)
                 self._melted |= new
                 birth_strain = birth_strain.copy()
                 shape = (self._strain - self._thermal_strain).components
                 birth_strain.components[new] = shape[new]
+        self._keep_distortion(self._time_increment)
         self._kept = dict(
             birth_strain=birth_strain,
             stress=self._stress.copy(),

@@ -25,6 +25,9 @@ with toughness Gc and length l: the FieldModel of damage that is never stored, c
 by Gc l, made at the rate 2 H (1 - d) - Gc d / l and irreversible. What the damage does to the stress is up to the
 constitutive model, such as Damageable.
 
+Where the field "liquid" is not zero, such as from Meltable, there is no crack and none passes
+through, as in a pore. Melting is the one thing that heals: what freezes starts without damage.
+
 [1]: B. Bourdin, G.A. Francfort, J.-J. Marigo. Numerical experiments in revisited brittle fracture. J. Mech. Phys. Solids, 2000, 48:797-826. doi: 10.1016/S0022-5096(99)00028-9
 [2]: C. Miehe, M. Hofacker, F. Welschinger. A phase field model for rate-independent crack propagation: Robust algorithmic implementation based on operator splits. Comput. Methods Appl. Mech. Engrg., 2010, 199:2765-2778. doi: 10.1016/j.cma.2010.04.011
 """
@@ -83,6 +86,7 @@ class Damage(FieldModel):
     """
 
     needs = ("driving_energy",)
+    irreversible = ("damage",)
 
     def __init__(self, toughness, length, max_damage_increment=0.025, tolerance=2.0e-3):
         super().__init__(
@@ -99,12 +103,11 @@ class Damage(FieldModel):
         self.tolerances = {"damage": tolerance}
 
     def start(self, material):
-        self._toughness = field_values(material, self.toughness)
+        toughness = field_values(material, self.toughness)
         if "solid" in material.get_fields():  # no crack in a pore, nor through it
-            self._toughness = np.where(
-                material.extract("solid") > 0, self._toughness, 0.0
-            )
-        if not (np.all(self._toughness >= 0) and np.any(self._toughness > 0)):
+            toughness = np.where(material.extract("solid") > 0, toughness, 0.0)
+        self._toughness = self._toughness_if_solid = toughness
+        if not (np.all(toughness >= 0) and np.any(toughness > 0)):
             raise ValueError("toughness can't be negative or zero everywhere")
         if not self.length > 0:
             raise ValueError("length must be positive")
@@ -112,14 +115,14 @@ class Damage(FieldModel):
         self.initial = damage_of(material)
         return super().start(material)
 
-    def begin_step(self, time, time_increment, fields):
-        super().begin_step(time, time_increment, fields)
-        self.bounds = (self._kept, 1.0)  # damage can't decrease
-
     def _held(self, damage, given):
         return True
 
     def iterate(self, fields, settled):
+        # A liquid is as empty as a pore to a crack. Elsewhere damage can't decrease
+        liquid = fields["liquid"].components > 0 if "liquid" in fields else False
+        self._toughness = np.where(liquid, 0.0, self._toughness_if_solid)
+        self.bounds = (np.where(liquid, 0.0, self._kept), 1.0)
         result = super().iterate(fields, settled)
         if result:  # exactly none in empty points, where the solver's remainder shows
             self._field.components[self._toughness == 0] = 0.0

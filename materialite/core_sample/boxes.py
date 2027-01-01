@@ -192,7 +192,8 @@ def simulate_heat(
         Layers of points of the part from the bottom of a box: those in which the grains
         lose the memory of the grains that they started from, those that are measured,
         and those that melt the measured ones again. The spot is in a measured layer, with
-        as many of them below it as above, or one less.
+        as many of them below it as above, or one less. With no layers above, the top of
+        the part is measured as it freezes last.
     spacing : float, default 3.4e-6
         Distance in m between the points of the boxes. It is made a little smaller, so that
         a layer is a whole number of points high.
@@ -576,11 +577,13 @@ class _Watcher:
             slice(max(i[0] - 2, 0), min(i[-1] + 3, n))
             for i, n in zip(self._ids, grid.solid.shape)
         )
-        # Where the grid of the part ends, a rim takes the heat of the nearest metal, as no
-        # heat passes. So the curves never go on past the last points that they know
+        # Where the grid of the part ends at a side or at the top, a rim takes the heat of
+        # the nearest metal, as no heat passes. So the curves do not go on past the last
+        # points that they know. At the bottom of the base plate, which keeps its
+        # temperature, heat does pass, and there the curves go on
         self._rim = [
-            (2 * (part.start == 0), 2 * (part.stop == n))
-            for part, n in zip(self._window, grid.solid.shape)
+            (2 * (part.start == 0 and axis < 2), 2 * (part.stop == n))
+            for axis, (part, n) in enumerate(zip(self._window, grid.solid.shape))
         ]
         self._old_curves = [
             _get_curves(

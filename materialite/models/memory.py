@@ -79,7 +79,8 @@ def read_memory(material, constitutive_model, orientations, remember):
     what ``identify`` says about the model, or None if there is nothing to remember.
     """
     if "memory" not in material.get_fields():
-        if "strain" in material.get_fields():
+        # Both are left by a simulation. A strain alone may be measured, as by Registration
+        if {"strain", "stress"} <= set(material.get_fields()):
             warnings.warn(
                 "This Material was deformed before, but doesn't remember it, so this simulation starts from "
                 "undeformed material. To start where the earlier one ended, run that one with remember=True."
@@ -141,7 +142,18 @@ def identify(constitutive_model, num_points):
 
 
 def forget(material, points):
-    """Make points new material, which starts without stress or hardening in its present shape."""
+    """
+    Make points new material, which starts without stress or hardening in its present shape,
+    and with no stored energy.
+    """
+    if "stored_energy" in material.get_fields():
+        stored = material.extract("stored_energy")
+        energy = np.array(getattr(stored, "components", stored), dtype=float)
+        if energy.ndim == 1 and np.any(energy[points]):
+            energy[points] = 0.0
+            if isinstance(stored, Scalar):
+                energy = Scalar(energy, "p")
+            material = material.create_fields({"stored_energy": energy})
     if "memory" not in material.get_fields():
         return material
     memory = material.extract("memory").copy()

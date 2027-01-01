@@ -22,8 +22,9 @@ properties too: a function among them is taken to be a function of temperature.
 
 The functions are asked at multiples of SPACING and interpolated linearly in between,
 so they need no code for arrays. They are only asked about temperatures between the
-lowest and the highest of the points, so a law need not hold elsewhere. The one
-exception is the stiffness, which is also asked at ROOM_TEMPERATURE to scale the solver.
+lowest and the highest of the points, so a law need not hold elsewhere. Two things are also
+asked at ROOM_TEMPERATURE: the stiffness, to scale the solver, and the hardening
+properties, when a model recovers (see RecoveryModel).
 """
 
 import numpy as np
@@ -152,6 +153,16 @@ class TemperatureDependentModel:
         for name, table in self._tables.items():
             if name.startswith("hardening_properties."):
                 properties[name.split(".", 1)[1]] = table(self._temperature)
+        return properties
+
+    def _get_hardening_at_room_temperature(self):
+        """The hardening properties, with those that are functions at room temperature."""
+        properties = self.hardening_properties
+        if isinstance(properties, dict):
+            properties = dict(properties)
+        for name, table in self._tables.items():
+            if name.startswith("hardening_properties."):
+                properties[name.split(".", 1)[1]] = table.at(ROOM_TEMPERATURE)
         return properties
 
     def _require_temperature(self):

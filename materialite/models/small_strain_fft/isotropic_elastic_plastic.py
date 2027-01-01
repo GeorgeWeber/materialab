@@ -13,7 +13,7 @@
 import numpy as np
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar
 
-from .hardening_laws import taylor_stored_energy
+from .hardening_laws import recover_hardening, taylor_stored_energy
 from .temperature_dependence import TemperatureDependentModel
 
 
@@ -84,7 +84,12 @@ class IsotropicElasticPlastic(TemperatureDependentModel):
     (about 3 for fcc metals, times 0.3).
     """
 
-    memory = ["plastic_strains", "eq_plastic_strains", "yield_stresses"]
+    memory = [
+        "plastic_strains",
+        "eq_plastic_strains",
+        "yield_stresses",
+        "recovered_strains",
+    ]
 
     def __init__(
         self,
@@ -169,6 +174,8 @@ class IsotropicElasticPlastic(TemperatureDependentModel):
         )
         self.state_variables["eq_plastic_strains"] = Scalar(0.0).repeat(num_points)
         self.state_variables["old_eq_plastic_strains"] = Scalar(0.0).repeat(num_points)
+        # Of the strain it has seen, what recovery has undone for hardening
+        self.state_variables["recovered_strains"] = Scalar(0.0).repeat(num_points)
         yield_stresses = Scalar(0.0).repeat(num_points) + yield_stresses
         self.state_variables["yield_stresses"] = yield_stresses
         self.state_variables["old_yield_stresses"] = yield_stresses.copy()
@@ -244,7 +251,7 @@ class IsotropicElasticPlastic(TemperatureDependentModel):
         def yield_stresses_after(increments):
             return self.hardening_function(
                 self._hardening_properties,
-                old_eq_plastic_strains,
+                old_eq_plastic_strains - self.state_variables["recovered_strains"],
                 old_yield_stresses,
                 Scalar(increments / time_increment, dims),
                 time_increment,
@@ -333,6 +340,25 @@ class IsotropicElasticPlastic(TemperatureDependentModel):
             self.taylor_constant,
             self._shear_modulus,
         )
+
+    def recover(self, left):
+        """Keep the fraction ``left`` of the stored energy at each point."""
+        # Of new metal, a state variable if it depends on temperature
+        initial = self.state_variables.get("_initial_yield_stresses", self.yield_stress)
+        strains = self.state_variables["eq_plastic_strains"].components
+        stresses, hardening_strains = recover_hardening(
+            self.hardening_function,
+            self._get_hardening_at_room_temperature(),
+            initial.components,
+            self.state_variables["yield_stresses"].components,
+            strains - self.state_variables["recovered_strains"].components,
+            left,
+        )
+        self.state_variables["yield_stresses"] = Scalar(stresses, "p")
+        self.state_variables["recovered_strains"] = Scalar(
+            strains - hardening_strains, "p"
+        )
+        self.update_state_variables()
 
     def postprocess(self, output_variables=None):
         outputs = self.generate_outputs(output_variables)

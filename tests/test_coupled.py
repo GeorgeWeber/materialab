@@ -858,3 +858,47 @@ def test_damage_inside_a_point_is_refused():
     inside = uniform_material([2, 2, 2])
     with pytest.raises(NotImplementedError, match="inside a point"):
         Nested(inside, Damageable(Elastic(STIFFNESS)))
+
+
+def test_a_field_the_stress_does_not_use_costs_no_solves(monkeypatch):
+    class Creeping:
+        """A field that is still moving for many turns and that no one else reads."""
+
+        tolerances = {"creeping": 1.0e-6}
+
+        def start(self, material):
+            self._value = np.zeros(material.num_points)
+            return {"creeping": Scalar(self._value, "p")}
+
+        def begin_step(self, time, time_increment, fields):
+            self._value = fields["creeping"].components
+
+        def iterate(self, fields, settled):
+            old = fields["creeping"].components
+            return {"creeping": Scalar(0.5 * (old + 1.0), "p")}, True
+
+        def accept(self):
+            return 1.0
+
+        def outputs(self, output_variables, final):
+            return {}
+
+    solves = []
+    solve = SmallStrainFFT._get_fluctuation_strain
+    monkeypatch.setattr(
+        SmallStrainFFT,
+        "_get_fluctuation_strain",
+        lambda *args: solves.append(1) or solve(*args),
+    )
+    material = polycrystal([8, 8, 1], 4)
+    solver = SmallStrainFFT(PULL, constitutive_model=Elastic(STIFFNESS))
+    time = dict(end_time=0.002, initial_time_increment=0.001)
+
+    alone = material.run(Coupled([solver], **time))
+    num_alone = len(solves)
+    together = material.run(Coupled([solver, Creeping()], **time))
+
+    assert len(solves) == 2 * num_alone
+    assert np.array_equal(
+        together.extract("stress").components, alone.extract("stress").components
+    )

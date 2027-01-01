@@ -300,10 +300,13 @@ def test_singular_matrix_is_only_absorbed_when_the_step_is_too_large(
     strain = Order2SymmetricTensor([0, 0, 1.0e-3, 0, 0, 0]).repeat(num_points)
     small_stress = Order2SymmetricTensor([0, 0, 1.0e2, 0, 0, 0]).repeat(num_points)
     large_stress = Order2SymmetricTensor([0, 0, 1.0e4, 0, 0, 0]).repeat(num_points)
+    # A stress that far off is pulled back before the first iteration, so only a
+    # strain increment beyond all reason still makes the matrices that large
+    huge_strain = Order2SymmetricTensor([0, 0, 1.0e5, 0, 0, 0]).repeat(num_points)
     mocker.patch("numpy.linalg.solve", side_effect=np.linalg.LinAlgError)
 
     result = constitutive_model.calculate_stress_and_tangent(
-        strain, large_stress, 1.0e-3
+        huge_strain, large_stress, 1.0e-3
     )
     assert result == (None, None, False)
     with pytest.raises(np.linalg.LinAlgError):
@@ -341,3 +344,32 @@ def test_hardening_far_from_the_solution_does_not_stall_the_local_solve():
     with np.errstate(over="ignore", invalid="ignore"):
         _, _, iterations = model.calculate_stress_and_tangent(strain, at_rest, 4.0e-5)
     assert iterations
+
+
+@pytest.mark.parametrize("rate_exponent", [10.0, 20.0])
+def test_a_stress_far_above_the_solution_is_not_crept_back_from(rate_exponent):
+    # The guess is the elastic stress, many times what the metal can carry. Newton's
+    # method alone takes a fraction of about 1 / rate_exponent off it each time: 27
+    # iterations at 10, and more than the 60 allowed at 20.
+    stiffness = Order4SymmetricTensor.from_cubic_constants(243300, 156700, 117800)
+    model = ElasticViscoplastic(
+        stiffness=stiffness,
+        slip_systems=SlipSystem.octahedral(),
+        reference_slip_rate=1.0,
+        rate_exponent=rate_exponent,
+        slip_resistance=100.0,
+        hardening_function=perfect_plasticity,
+        hardening_properties=None,
+    )
+    orientations = Orientation.random(20, rng=np.random.default_rng(0))
+    model.initialize(orientations)
+    strain = Order2SymmetricTensor([-0.005, -0.005, 0.01, 0, 0, 0]).repeat(20)
+    guess = stiffness.rotate(orientations) @ strain
+
+    stress, _, iterations = model.calculate_stress_and_tangent(strain, guess, 1.0e-2)
+
+    assert iterations <= 15
+    # Started from the answer, the iteration has nowhere to go
+    again, _, iterations = model.calculate_stress_and_tangent(strain, stress, 1.0e-2)
+    assert iterations <= 2
+    assert_allclose(again.components, stress.components, atol=0.1)

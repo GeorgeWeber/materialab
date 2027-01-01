@@ -61,7 +61,8 @@ class FieldModel(Model):
     of the Material, or a function ``f(fields)``. There ``fields[label]`` is a field of
     another model in Coupled, as it is now, or else of the Material, and
     ``fields[name]`` is this field. A function acts on each point by itself. The grid is
-    periodic.
+    periodic. The field "solid" is not looked at: to keep a field out of pores, make its
+    conductivity zero there, such as ``lambda fields: 2.0 * fields["solid"]``.
 
     Parameters
     ----------

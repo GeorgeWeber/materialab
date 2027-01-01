@@ -113,10 +113,11 @@ class SmallStrainFFT(Model):
         time_step_id = 0
         time_increment = self.initial_time_increment
         self._spacing = material.spacing
-        self._distortion = None
+        self._bent = None
 
         while time < (self.end_time - time_tolerance):
             self._logger.info(f"New increment: time {time} + {time_increment}")
+            self._harden_by_bending(time_increment)
             strain_increment = self.load_schedule.strain_increment(time, time_increment)
             stress_increment = self.load_schedule.stress_increment(time, time_increment)
             mean_applied_stress = self.load_schedule.stress(time, time_increment)
@@ -137,8 +138,8 @@ class SmallStrainFFT(Model):
                 delta_temperature = self.temperature_history.temperature_increment(
                     time, time_increment
                 )
-                thermal_strain_increment = self._constitutive_model.calculate_thermal_strain(
-                    delta_temperature
+                thermal_strain_increment = (
+                    self._constitutive_model.calculate_thermal_strain(delta_temperature)
                 )
                 thermal_strain = old_thermal_strain + thermal_strain_increment
             if time_step_id == 0:
@@ -245,7 +246,7 @@ class SmallStrainFFT(Model):
 
             if converged:
                 self._constitutive_model.update_state_variables()
-                self._harden_by_bending()
+                self._keep_distortion(time_increment)
                 old_stress = stress.copy()
                 old_strain = strain.copy()
                 old_tangent = tangent.copy()
@@ -255,7 +256,9 @@ class SmallStrainFFT(Model):
                 time_step_id += 1
                 time += time_increment
                 if time >= (next_output_time - time_tolerance):
-                    outputs = self._constitutive_model.generate_outputs(output_variables)
+                    outputs = self._constitutive_model.generate_outputs(
+                        output_variables
+                    )
                     outputs.update({"stress": stress, "strain": strain})
                     if self.temperature_history is not None:
                         outputs.update({"thermal_strain": thermal_strain})
@@ -303,25 +306,40 @@ class SmallStrainFFT(Model):
             new_material.state.update(new_state)
 
         return new_material
-    
-    def _harden_by_bending(self):
+
+    def _keep_distortion(self, time_increment):
         """
-        Tell a constitutive model how much its lattice is bent, if it wants to know. Any
-        model takes part that gives plastic_distortion(), an Order2Tensor at each point,
-        and takes harden_by_bending(bending), the norm of Nye's tensor at each point.
+        Keep the plastic distortion of a load step, for a constitutive model that wants
+        to know how much its lattice is bent. Any model takes part that gives
+        plastic_distortion(), an Order2Tensor at each point (or None), and takes
+        harden_by_bending(bending), the norm of Nye's tensor at each point.
         """
         model = self._constitutive_model
         distortion = getattr(model, "plastic_distortion", lambda: None)()
         if distortion is None:
             return
-        # The latest change says which way each point is going
-        going = distortion if self._distortion is None else distortion - self._distortion
-        self._distortion = distortion
-        model.harden_by_bending(
-            lattice_bending(distortion, going, self._dimensions, self._spacing)
+        before = distortion * 0.0 if self._bent is None else self._bent[0]
+        self._bent = distortion, distortion - before, time_increment
+        self._harden_by_bending(0.0)
+
+    def _harden_by_bending(self, time_increment):
+        """
+        Harden by the bending expected this long after the last load step that was kept,
+        going on as it did during that step. Looking ahead makes the error second order
+        in the time increment; using the bending as it was is first order, and much too
+        soft where bending is strong.
+        """
+        if self._bent is None:
+            return
+        distortion, change, last_increment = self._bent
+        expected = distortion + change * (time_increment / last_increment)
+        self._constitutive_model.harden_by_bending(
+            lattice_bending(expected, change, self._dimensions, self._spacing)
         )
 
-    def _get_stress_normalizer(self, mean_von_mises_stress, summed_von_mises_stress, ref_stress, time_step_id):
+    def _get_stress_normalizer(
+        self, mean_von_mises_stress, summed_von_mises_stress, ref_stress, time_step_id
+    ):
         time_avg_von_mises_stress = (
             summed_von_mises_stress + mean_von_mises_stress
         ) / (time_step_id + 1)
@@ -399,7 +417,9 @@ class SmallStrainFFT(Model):
             Nx, Ny, Nz = self._dimensions
             if Nx % 2 == 0 and Ny % 2 == 0 and Nz % 2 == 0:
                 tensor[Nx // 2, Ny // 2, -1, ...] = 0.0
-            tensor = Order4SymmetricTensor(tensor.reshape(np.prod(freq_points), 6, 6), "p")
+            tensor = Order4SymmetricTensor(
+                tensor.reshape(np.prod(freq_points), 6, 6), "p"
+            )
         else:
             A = np.einsum("im, jxyz, lxyz -> xyzijlm", np.eye(3), k, k, optimize=True)
             B = np.einsum(

@@ -138,7 +138,7 @@ def test_slab_between_walls_in_the_solver():
         SmallStrainFFT(
             load,
             end_time=0.0082,
-            initial_time_increment=0.0001,
+            initial_time_increment=0.00005,
             constitutive_model=model,
         ),
         output_variables=["slip_system_shear_strains"],

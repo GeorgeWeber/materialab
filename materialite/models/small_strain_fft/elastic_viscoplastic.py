@@ -35,10 +35,11 @@ class ElasticViscoplastic:
     Burgers vector, in the units of the Material's spacing. ``shear_modulus`` is by
     default the average of the crystal's shear moduli over all orientations (Voigt).
 
-    The bending of a load step hardens from the next step on, so take enough steps
-    through yield. It gives an output variable "geometric_dislocation_density"
-    (per length squared). It has no effect on the stress at first yield, only on
-    hardening, and the model has no back stress.
+    Each load step hardens by the bending that the steps before it point to, so take
+    enough steps through yield: halving max_time_increment should change little. It
+    gives an output variable "geometric_dislocation_density" (per length squared). It
+    has no effect on first yield, only on hardening, and the model has no back
+    stress.
     """
 
     def __init__(
@@ -335,10 +336,7 @@ class ElasticViscoplastic:
         return distortion.rotate(self.state_variables["orientations"])
 
     def harden_by_bending(self, bending):
-        """
-        Take the norm of Nye's tensor at each point (1 / length), which hardens from the
-        next load step on.
-        """
+        """Take the norm of Nye's tensor at each point (1 / length), for what follows."""
         strength = self.taylor_constant * self.shear_modulus
         self._bending = Scalar(strength**2 * self.burgers_vector * bending, "p")
         self.state_variables["geometric_dislocation_density"] = Scalar(

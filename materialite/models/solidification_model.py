@@ -1025,6 +1025,16 @@ def grow_grains(
         new_undercoolings = start_undercoolings[num_started:end][still]
         num_started = end
         new, new_parents = new[still], new_parents[still]
+        # A seed that is given twice starts once, at its earliest entry
+        seeds_here = np.flatnonzero(new_parents == new)
+        if len(seeds_here) > 1:
+            first = np.unique(new[seeds_here], return_index=True)[1]
+            if len(first) < len(seeds_here):
+                once = np.ones(len(new), dtype=bool)
+                once[seeds_here] = False
+                once[seeds_here[first]] = True
+                new, new_parents = new[once], new_parents[once]
+                new_times, new_undercoolings = new_times[once], new_undercoolings[once]
         crystal[new] = new_parents
         _join_front(new, points)
         centers[new] = grid.get_positions(new)

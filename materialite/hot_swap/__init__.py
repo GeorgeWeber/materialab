@@ -32,6 +32,7 @@ from .finite_difference import FiniteDifferenceTemperature
 from .potts import PottsCoarsening
 from .powder_and_pores import KeyholePores, MaterialState
 from .rodgers import RodgersSolidification
+from .stress import TemperatureForStress
 from .temperature import (
     ConvolutionTemperature,
     DirectionalTemperature,

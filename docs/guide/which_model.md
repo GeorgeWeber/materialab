@@ -104,6 +104,7 @@ from a few small boxes in which they are simulated.
 | Where a material property came from | The [property sheet](#property-sheets): `load_sheet` |
 | Grain size, shape and texture as numbers | `materialite.structure` |
 | Stress and strain in the grains I have | `SmallStrainFFT`, see its [demos](../_sources/demos) |
+| The stress that the laser leaves | [Hot Swap first, then the stress](#from-hot-swap-to-stress) |
 
 ## The pieces
 
@@ -208,6 +209,85 @@ stainless steel 316L, so fit them to tracks of your alloy.
 *What to know.* No grains grow in from outside of the block, so keep the melt away from its
 sides. Powder turns into metal only with `melt_powder=True`. The Rodgers rule
 has a `smoothing` setting, which decides how smooth the boundaries are.
+
+#### From Hot Swap to stress
+
+`from materialite.hot_swap import TemperatureForStress`
+
+Metal that freezes wants to shrink, the cold metal around it holds it, and stress is left
+behind. Run Hot Swap first. Then give the same heat to the stress solver, on the block that
+Hot Swap returned. Here a track melts a layer of powder onto a plate:
+
+```python
+from materialite import Order2SymmetricTensor
+from materialite.hot_swap import TemperatureForStress
+from materialite.models import Coupled, RecordedTemperature
+from materialite.models.small_strain_fft import (
+    IsotropicElasticPlastic,
+    LoadSchedule,
+    Meltable,
+    SmallStrainFFT,
+    voce,
+)
+
+plate = Material(dimensions=[10, 16, 10], spacing=[20e-6, 20e-6, 20e-6])
+plate = plate.create_voronoi(60, "grain", rng=np.random.default_rng(1))
+plate = plate.assign_random_orientations("grain", rng=np.random.default_rng(2))
+plate = plate.create_fields({"solid": 1.0 * (plate.extract("z") < 130e-6)})  # 0 is powder
+
+path = LaserPath.single_line_scan(
+    start=[-4e-5, 16e-5, 16e-5], end=[24e-5, 16e-5, 16e-5], velocity=0.5, power=150.0
+)
+heat = FiniteDifferenceTemperature(path, 2e-5, metal=metal, beam=beam, cooling_time=1.5e-3)
+printed = plate.run(HotSwap(heat, solidification=grains, melt_powder=True))
+
+no_load = Order2SymmetricTensor.zero()
+held_in_plane = LoadSchedule.from_constant_rates(
+    no_load, no_load, np.array([0, 0, 1, 1, 1, 0])
+)
+# Round numbers, in MPa. Each can also be a function of the temperature
+model = IsotropicElasticPlastic(
+    modulus=200e3,
+    shear_modulus=77e3,
+    yield_stress=lambda T: np.interp(T, [300, 1000, 1500], [600, 500, 50]),
+    hardening_function=voce,
+    hardening_properties={"tau_1": 100.0, "theta_0": 5000.0, "theta_1": 1000.0},
+    thermal_expansion_coefficients=Order2SymmetricTensor([1.5e-5] * 3 + [0, 0, 0]),
+)
+stressed = printed.run(
+    Coupled(
+        [
+            RecordedTemperature(TemperatureForStress(heat, before=plate, largest_change=50)),
+            SmallStrainFFT(
+                held_in_plane,
+                constitutive_model=Meltable(model, metal.solidus_temperature),
+            ),
+        ],
+        end_time=path.end_times[-1] + 1.5e-3,
+        initial_time_increment=2e-5,
+        max_time_increment=2e-4,
+    )
+)
+melted = np.isfinite(stressed.extract("capture_time"))
+along_x = stressed.extract("stress").components[melted, 0].mean()
+print(f"along the track: {along_x / 1000:.1f} GPa")
+```
+
+```text
+along the track: 0.6 GPa
+```
+
+`RecordedTemperature` plays the heat to the solver, and `Meltable` makes metal that freezes new
+and free of stress. `TemperatureForStress` adds what Hot Swap knows: powder, and metal of
+later layers, carries nothing until it has melted. It needs the block from `before` the run
+for that. With `largest_change` the solver skips times at which no point has changed by more
+than that many kelvin, which saves steps while the metal cools.
+
+*What to know.* The stress run has the final grains from its start. It takes much longer than
+the heat and the grains, so begin with a small block. For crystals, take `ElasticViscoplastic`
+as the model, as in the [demo on melting](../_sources/demos/melting.ipynb). Put several tracks
+or layers in one `LaserPath`, and run both once. To add a track later, let the block cool down
+first, and run the stress with `remember=True`.
 
 ### Core Sample
 

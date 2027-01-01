@@ -16,52 +16,15 @@ import numpy as np
 import pytest
 from materialite import Material
 from materialite.models import LaserPath, RosenthalSolidificationModel
-from materialite.tensor import Scalar
-
-
-@pytest.fixture
-def model():
-    path = LaserPath.single_line_scan(
-        start=[0, 0, 0.009], end=[0.02, 0, 0.009], velocity=1.0, power=50
-    )
-    return RosenthalSolidificationModel(
-        laser_path=path,
-        thermophysical_properties={
-            "diffusivity": 5.0e-6,
-            "conductivity": 10.0,
-            "absorptivity": 0.5,
-            "melt_temperature": 1500.0,
-        },
-        time_steps=10,
-        time_step_duration=0.001,
-    )
-
-
-def count_coarsening_attempts(model, mocker, num_solid, num_steps, spacing):
-    counts = []
-
-    def counting_flips(grain_ids, voxel_status, neighbors, mobility, selected):
-        counts.append(len(selected))
-        return grain_ids
-
-    mocker.patch.object(module, "_potts_monte_carlo_flips", counting_flips)
-    num_points = 2 * num_solid
-    solid = np.arange(num_points) < num_solid
-    model._flip_attempts_carried = 0.0
-    model._spacing = spacing
-    for _ in range(num_steps):
-        model._coarsen_microstructure(
-            np.where(solid, 3, 1),
-            np.arange(num_points),
-            Scalar(np.full(num_points, 1000.0), dims="p"),
-            np.full((num_points, 1), -1),
-            solid,
-        )
-    return counts
+from test_rosenthal_solidification_model import count_coarsening_attempts
 
 
 @pytest.mark.parametrize("spacing", [2.5e-6, 5.0e-6, 10.0e-6, 20.0e-6])
-def test_coarsening_attempts_follow_the_spacing(model, mocker, spacing):
+def test_coarsening_attempts_follow_the_spacing(mocker, spacing):
+    path = LaserPath.single_line_scan(
+        start=[0, 0, 0], end=[1e-3, 0, 0], velocity=1.0, power=50
+    )
+    model = RosenthalSolidificationModel(path, time_step_duration=0.001)
     # One sweep takes dx^2 * K_MC / K_0 * exp(Q / (R * T_melt)) of real time
     sweeps_per_second = (
         0.2994 / (spacing**2 * 0.27695) * np.exp(-285000 / 8.314 / 1500.0)

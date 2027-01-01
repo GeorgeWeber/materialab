@@ -274,6 +274,15 @@ def test_refuses_what_makes_no_sense():
         FiniteDifferenceTemperature(path, 1e-5, 1e-5, cooling_time=-1.0)
     with pytest.raises(ValueError, match="needs a solidus temperature"):
         FiniteDifferenceTemperature(path, 1e-5, 1e-5, heat_of_fusion=1e9)
+    for name, value in [
+        ("liquidus_temperature", np.inf),
+        ("solidus_temperature", -np.inf),
+        ("solidus_temperature", np.nan),
+    ]:
+        with pytest.raises(ValueError, match="both must be finite"):
+            FiniteDifferenceTemperature(
+                path, 1e-5, 1e-5, **{**LATENT_HEAT, name: value}
+            )
     down = LaserPath.from_list(
         [line([0, 0, 1e-5], [1e-4, 0, 1e-5]), line([0, 0, 0], [1e-4, 0, 0], 40.0, 1.0)]
     )
@@ -422,6 +431,18 @@ def test_the_compiled_temperature_gives_the_numbers_of_the_array_one(
     partly = (taken_up > 0) & (taken_up < latent)
     assert partly.any() and (taken_up == 0).any() and (taken_up == latent).any()
     assert np.all(body._temperature[:, :, num_layers:] == 0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_latent_heat_that_is_not_a_number_shows_in_the_temperature(device):
+    # The source refuses an infinite liquidus, so this one comes in afterwards
+    source = FiniteDifferenceTemperature(
+        line([0, 0, 0], [3e-5, 0, 0]), 1e-6, 2e-5, device=device, **LATENT_HEAT
+    )
+    body = source._make_body(Material([4, 3, 2], spacing=[5e-6] * 3))
+    body.add_layers_up_to(5e-6)
+    source.solidus_temperature = -np.inf
+    assert np.all(np.isnan(to_host(body._update_temperature())))
 
 
 @pytest.mark.parametrize("latent", [{}, LATENT_HEAT])

@@ -686,6 +686,28 @@ def test_compiled_looks_at_every_point_find_what_numpy_finds(threads, share, num
     np.testing.assert_array_equal(found, 0.3 * (temperature - other) + other)
 
 
+@pytest.mark.parametrize("more", [-1, 0])
+def test_threads_start_at_the_number_of_points_that_pays(more, monkeypatch):
+    num = driver._FEWEST_FOR_THREADS + more
+    temperature, grain = np.full(num, 300.0), np.zeros(num, dtype=int)
+    calls, out = [], np.empty(num)
+
+    def count(name):
+        loop = getattr(driver, name)
+        monkeypatch.setattr(
+            driver, name, lambda *args: calls.append(name) or loop(*args)
+        )
+
+    names = ["_find_melting", "_find_changed_presence", "_go_part_of_the_way", "_copy"]
+    for name in names:
+        count(f"{name}_on_threads")
+    driver._find_melting(np, temperature, LIQUIDUS, grain)
+    driver._find_changed_presence(np, temperature, grain)
+    driver._go_part_of_the_way(temperature, temperature, 0.5, out)
+    driver._copy(temperature.reshape(-1, 1, 1), out.reshape(-1, 1, 1))
+    assert calls == ([] if more < 0 else [f"{name}_on_threads" for name in names])
+
+
 def test_points_that_change_in_one_block_only_are_found(threads):
     num = 3 * driver._BLOCK
     temperature, grain = np.full(num, 300.0), np.zeros(num, dtype=int)

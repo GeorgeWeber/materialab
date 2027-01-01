@@ -283,11 +283,11 @@ class FiniteDifferenceTemperature:
         if heat_of_fusion > 0 and (
             solidus_temperature is None
             or liquidus_temperature is None
-            or not solidus_temperature < liquidus_temperature
+            or not -np.inf < solidus_temperature < liquidus_temperature < np.inf
         ):
             raise ValueError(
                 "A heat of fusion needs a solidus temperature and a liquidus "
-                "temperature above it."
+                "temperature above it, and both must be finite."
             )
         check_column_share(column_share)
         if column_share > 0 and (
@@ -731,8 +731,9 @@ extern "C" __global__ void _get_temperature_of(
 {
     POINT(num_layers)
     double latent = (heat[here] - solidus_heat) * share;
-    latent = latent > 0.0 ? latent : 0.0;
-    latent = latent < heat_of_fusion ? latent : heat_of_fusion;
+    // In this order a NaN stays one
+    latent = latent < 0.0 ? 0.0 : latent;
+    latent = latent > heat_of_fusion ? heat_of_fusion : latent;
     temperature[here] = (heat[here] - latent) / heat_capacity;
 }
 

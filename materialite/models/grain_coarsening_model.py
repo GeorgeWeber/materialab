@@ -15,6 +15,7 @@ import random
 import numpy as np
 from materialite.models import Model
 from materialite.models.device import RunsOnDevice, check_device
+from materialite.models.memory import forget
 from materialite.models.potts_groups import coarsen_in_groups
 from materialite.tensor import Scalar
 from numba import jit
@@ -144,6 +145,8 @@ class GrainCoarseningModel(RunsOnDevice, Model):
                     temperature_label: temperature_field,
                 }
             )
+            # As below: a point that another grain takes is a new crystal
+            new_material = forget(new_material, new_spin_field.ravel() != spin_field)
             new_material.state["successful_flip_attempts"] = None
             new_material.recorded_energy = []
             new_material.successful_flip_attempts = None
@@ -158,6 +161,7 @@ class GrainCoarseningModel(RunsOnDevice, Model):
         )
         solid_mobility = mobility_field * (num_solid_neighbors > 0)
 
+        grains_at_start = spin_field.copy()  # the flips change spin_field in place
         if self.only_neighbors:
             new_spin_field, successful_flip_attempts, recorded_energy = (
                 self._do_neighbor_flips(
@@ -193,6 +197,8 @@ class GrainCoarseningModel(RunsOnDevice, Model):
                 temperature_label: temperature_field,
             }
         )
+        # A point that another grain takes is a new crystal
+        new_material = forget(new_material, new_spin_field != grains_at_start)
 
         new_material.state["successful_flip_attempts"] = successful_flip_attempts
 

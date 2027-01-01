@@ -37,12 +37,23 @@ class HeatConduction(FieldModel):
         Heat flow per temperature gradient.
     capacity : float, str or function, default 1.0
         Heat to warm a unit volume by one degree.
-    initial_temperature : float or str, default 0.0
-        Temperature at the start.
+    initial_temperature : float or str, optional
+        Temperature at the start. By default the field "temperature" of the Material, as
+        an earlier run leaves it, or 0.
     source : float, str or function, default 0.0
         Heat added per volume and time.
     tolerance : float, default 1.0e-3
         The temperature is settled when it changes by less than this from turn to turn.
+    end_time, initial_time_increment : float
+        Used when the model runs alone, as in FieldModel.
+
+    Examples
+    --------
+    Let a hot spot spread, without stresses::
+
+        material = material.run(
+            HeatConduction(1.0, end_time=0.1, initial_time_increment=0.005)
+        )
     """
 
     solver_tolerance = 1.0e-10
@@ -51,9 +62,11 @@ class HeatConduction(FieldModel):
         self,
         conductivity,
         capacity=1.0,
-        initial_temperature=0.0,
+        initial_temperature=None,
         source=0.0,
         tolerance=1.0e-3,
+        end_time=1.0,
+        initial_time_increment=None,
     ):
         super().__init__(
             "temperature",
@@ -62,6 +75,8 @@ class HeatConduction(FieldModel):
             source=source,
             initial=initial_temperature,
             tolerance=tolerance,
+            end_time=end_time,
+            initial_time_increment=initial_time_increment,
         )
 
     def start(self, material):

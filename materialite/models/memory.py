@@ -24,9 +24,10 @@ the difference, and without either, the metal stays at the temperature it has.
 
 There is one rule. Where the crystal or its constitutive model changed since the last run, the
 point is new material: it has no stress in its present shape, and the starting values of its
-constitutive model, such as its yield stress. A model that makes new material without changing the
-crystal, such as one that grows or melts grains, says so with ``forget``. A constitutive model
-that makes new material during a run, such as Meltable, names the points in ``new_material()``.
+constitutive model, such as its yield stress. A model that makes new material, such as one that
+grows or melts grains, says so with ``forget``, and the next run warns only of other changes, such
+as new orientations that you gave by hand. A constitutive model that makes new material during a
+run, such as Meltable, names the points in ``new_material()``.
 
 The same rule holds for metal that the field ``solid`` adds to a point, such as when a pore is
 filled: the metal that was there keeps its stress and hardening, and the new metal has none. A point
@@ -111,7 +112,8 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
     nothing to remember.
     """
     if "memory" not in material.get_fields():
-        if "strain" in material.get_fields():
+        # Both are left by a simulation. A strain alone may be measured, as by Registration
+        if {"strain", "stress"} <= set(material.get_fields()):
             warnings.warn(
                 "This Material was deformed before, but doesn't remember it, so this simulation starts from "
                 "undeformed material. To start where the earlier one ended, run that one with remember=True."
@@ -161,9 +163,10 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
         wrapper.set_own_memory(np.where(old > 0, old * stored, 0.0))
         end += size
 
-    if not np.all(is_same):
+    changed = ~is_same & ~forgotten  # what no model made new on purpose
+    if np.any(changed):
         warnings.warn(
-            f"{np.sum(~is_same)} of {len(is_same)} points have a new crystal or constitutive model. "
+            f"{np.sum(changed)} of {len(is_same)} points have a new crystal or constitutive model. "
             "They start as new material, without stress or hardening. If they are the same crystals, give them "
             "the orientations of the last simulation."
         )
@@ -232,9 +235,18 @@ def soften(material, left):
 
 def forget(material, points, melted=False):
     """
-    Make points new material, which starts without stress or hardening in its present shape.
-    Give melted=True if they melted, which also closes any crack there.
+    Make points new material, which starts without stress or hardening in its present shape,
+    and with no stored energy. Give melted=True if they melted, which also closes any crack
+    there.
     """
+    if "stored_energy" in material.get_fields():
+        stored = material.extract("stored_energy")
+        energy = np.array(getattr(stored, "components", stored), dtype=float)
+        if energy.ndim == 1 and np.any(energy[points]):
+            energy[points] = 0.0
+            if isinstance(stored, Scalar):
+                energy = Scalar(energy, "p")
+            material = material.create_fields({"stored_energy": energy})
     if melted:
         material = heal(material, points)
     if "subgrain_radius" in material.get_fields():

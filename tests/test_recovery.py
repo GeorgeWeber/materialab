@@ -372,3 +372,11 @@ def test_recovery_with_properties_that_depend_on_temperature():
         heated.extract("stored_energy").components,
         rtol=2.0e-2,
     )
+
+
+def test_stored_energy_in_time_is_refused():
+    energy = Scalar(np.ones((3, 2)), "pt")
+    timed = points([0.1, 0.1, 0.1]).create_fields({"stored_energy": energy})
+
+    with pytest.raises(ValueError, match="at one time"):
+        timed.run(RecoveryModel(0.5, 20.0, 2.0, 0.5))

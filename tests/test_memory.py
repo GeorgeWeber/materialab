@@ -1,4 +1,5 @@
 import warnings
+from contextlib import contextmanager
 
 import numpy as np
 import pytest
@@ -121,6 +122,14 @@ def material():
         .assign_random_orientations(rng=rng)
         .create_fields({"phase": np.where(np.arange(216) % 6 < 3, 1, 2)})
     )
+
+
+@contextmanager
+def quiet():
+    """Fails on any UserWarning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        yield
 
 
 @pytest.mark.parametrize(
@@ -303,15 +312,16 @@ def test_cropping_crops_the_memory(material):
     assert_allclose(result.extract("strain").mean().cartesian[2, 2], expected_strain)
 
 
-def test_new_crystals_are_new_material(material):
+@pytest.mark.parametrize("in_groups", [False, True])
+def test_new_crystals_are_new_material(material, in_groups):
     first = material.run(pull(crystal(), 0.004), remember=True)
-    grown = first.run(
-        GrainCoarseningModel(num_flip_attempts=2000, seed=0), grain_label="region"
-    )
+    growth = GrainCoarseningModel(num_flip_attempts=2000, seed=0, in_groups=in_groups)
+    grown = first.run(growth, grain_label="region")
     is_new = grown.extract("region") != first.extract("region")
+    assert np.any(is_new)
     zero = Order2SymmetricTensor.zero()
     hold = change_stress(crystal(), zero, zero)
-    with pytest.warns(UserWarning, match=f"{is_new.sum()} of 216 points have a new"):
+    with quiet():  # the model made them new on purpose
         result = grown.run(hold, output_variables=["slip_resistances"])
 
     old = first.run(hold, output_variables=["slip_resistances"])
@@ -351,7 +361,7 @@ def test_melted_points_are_new_material(material):
     first = material.run(pull(crystal(), 0.004), remember=True)
     path = LaserPath.single_line_scan([0, 3, 5], [5, 3, 5], velocity=1000.0, power=3e5)
     printed = first.run(RosenthalSolidificationModel(path), grain_id_label="region")
-    with pytest.warns(UserWarning, match="points have a new crystal"):
+    with quiet():
         printed.run(pull(crystal(), 0.001))
 
     # Only the points on the path of the laser melted
@@ -436,8 +446,19 @@ def test_model_can_change_but_not_its_starting_values(material):
 def test_forget(material):
     first = material.run(pull(isotropic(), 0.004), remember=True)
     points = np.arange(216) < 100
-    with pytest.warns(UserWarning, match="100 of 216 points have a new"):
+    with quiet():
         forget(first, points).run(pull(isotropic(), 0.001))
+    # Points made new on purpose don't hide crystals that were turned by hand
+    rotations = material.extract("orientation").rotation_matrix
+    single = Material([6, 6, 6]).create_fields({"orientation": Orientation(rotations)})
+    single = single.run(pull(Elastic(STIFFNESS)), remember=True)
+    turn = Orientation.from_euler_angles([0.1, 0.0, 0.0]).rotation_matrix
+    rotations[200:] = rotations[200:] @ turn
+    by_hand = forget(single, points).create_fields(
+        {"orientation": Orientation(rotations)}
+    )
+    with pytest.warns(UserWarning, match="16 of 216 points have a new"):
+        by_hand.run(pull(Elastic(STIFFNESS)))
     # One point made new on purpose does not excuse other crystals everywhere else
     turned = forget(first, np.arange(216) < 1).assign_random_orientations(
         rng=np.random.default_rng(5)
@@ -445,7 +466,7 @@ def test_forget(material):
     with pytest.raises(ValueError, match="other crystals .* at every point"):
         turned.run(pull(isotropic(), 0.001))
     # All of it may be new on purpose, for example after recrystallization
-    with pytest.warns(UserWarning, match="216 of 216 points have a new"):
+    with quiet():
         forget(first, points | True).run(pull(isotropic(), 0.001))
     assert forget(material, points) is material
 
@@ -488,3 +509,20 @@ def test_error_if_constitutive_model_does_not_fit(material):
     material.run(pull(NoMemory(STIFFNESS), 0.001))
     with pytest.raises(ValueError, match="NoMemory can't be remembered"):
         material.run(pull(NoMemory(STIFFNESS), 0.001), remember=True)
+
+
+def test_new_material_has_no_stored_energy():
+    energy = np.linspace(1.0, 2.0, 216)
+    material = Material([6, 6, 6]).create_fields({"stored_energy": energy})
+    points = np.arange(216) < 100
+
+    left = forget(material, points).extract("stored_energy")
+
+    assert_array_equal(left[points], 0.0)
+    assert_array_equal(left[~points], energy[~points])
+
+
+def test_a_measured_strain_is_not_taken_for_an_earlier_simulation(material):
+    strain = Order2SymmetricTensor.zero().repeat(216)
+    with quiet():
+        material.create_fields({"strain": strain}).run(pull(crystal(), 0.001))

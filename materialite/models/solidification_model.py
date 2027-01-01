@@ -929,10 +929,6 @@ def grow_grains(
     law_so_far = _LawSoFar()
     # The deepest that a point is in the envelopes that reach it in a time step
     best = np.full(num_points, -np.inf)
-    # The liquidus time at the corner of each envelope of the front that is ahead
-    tip_time = np.zeros(num_points)
-    # What does not change while an envelope grows, and until when it reaches nothing new
-    kept = np.zeros((num_points, _NUM_KEPT))
 
     # Melted points that start to grow when they reach the liquidus: those next to
     # material that did not melt, which take its crystal, and the seeds
@@ -1006,8 +1002,9 @@ def grow_grains(
         crystal=crystal,
         centers=centers,
         sizes=sizes,
-        tip_time=tip_time,
-        kept=kept,
+        tip_time=np.zeros(num_points),
+        # Not for the GPU, which looks at every envelope in each step
+        kept=np.zeros((num_points, _NUM_KEPT)),
         sharing_distance=float(sharing_distance),
     )
     reached = _Reached.make(0)
@@ -1536,6 +1533,9 @@ def _find_reached_in_block(front, time, soon, points, reached, first_row):
                 # It is one of the liquid neighbors, so the quiet ends with its liquidus
                 continue
             if passed < -soon:
+                if along[axis] == 0:
+                    # On an axis across the slope, the corner never moves ahead
+                    continue
                 # The size at which it has
                 times = liquidus_time[neighbor], liquidus_time[point]
                 there = (times[0] - soon - times[1] - later) / abs(along[axis])

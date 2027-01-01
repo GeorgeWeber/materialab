@@ -11,7 +11,6 @@
 
 import sys
 import warnings
-from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
 
@@ -33,6 +32,7 @@ from test_solidification_model import (
     grow_tracks,
     melted_bar,
     rotation,
+    stored,
     tip_speed,
     with_luck,
 )
@@ -146,17 +146,6 @@ def nearly_level(size=3e-7, seed=0):
     hair = Rotation.from_rotvec(size * turns).as_matrix()
     rotations = hair @ np.array(level)[np.arange(200) % 4]
     return {**case, "rotations": in_cells(get_ids(case["dimensions"]), rotations)}
-
-
-def stored(name):
-    """A case that was found by trying many, with its numbers as they were."""
-    with np.load(Path(__file__).parent / "solidification_gpu_cases.npz") as file:
-        fields = {
-            key[len(name) + 1 :]: file[key] for key in file if key.startswith(name)
-        }
-    rotations = fields.pop("rotations")[fields.pop("grain")]
-    fields["step_fraction"] = float(fields["step_fraction"])
-    return {**fields, "rotations": rotations, "tip_speed": tip_speed}
 
 
 CASES = {

@@ -35,6 +35,14 @@ from materialite.tensor import Orientation, Vector
 CONDITIONS = "log_gradient", "log_speed", "tilt", "preheat"
 # Points of the box that are looked at beside the hot ones, on the grid of the heat
 _MARGIN = 3
+# Share of the liquidus above which those count as hot. Between points that are not below
+# zero, curves of third order along x, y and z can reach 1.477 times the largest of them:
+# 9/8 along each, and a little more where two of the numbers that count them are negative.
+# So where all of them are below 0.677 of the liquidus nothing is liquid
+_HOT = 0.67
+# The same for the curves in time, which can reach 1.32 times the largest value near the
+# ends of a stretch
+_MOST_BETWEEN_TIMES = 1.32
 
 
 def get_conditions(part, width=200e-6, layers=4):
@@ -529,7 +537,7 @@ class _Watcher:
         self._fill = _find_nearest(self._is_metal, grid.spacing / parts)
         metal = grid.solid[self._window].copy()
         metal[:, :, max(grid.top - self._window[2].start, 0) :] = False
-        self._old_fill = _find_nearest(metal, grid.spacing)
+        self._old_fill = _find_nearest(self._add_rim(metal), grid.spacing)
         height = grid.top - grid.offset[2]
         top = self._corner[2] + height * grid.spacing[2]
         self._can_melt = self.box.metal & (self.box.axes[2] < top)
@@ -558,9 +566,15 @@ class _Watcher:
             slice(max(i[0] - 2, 0), min(i[-1] + 3, n))
             for i, n in zip(self._ids, grid.solid.shape)
         )
+        # The curves need four points. Where the part has fewer, a rim around them takes
+        # the heat of the nearest metal
+        nums = [part.stop - part.start for part in self._window]
+        self._rim = [(0, 0) if n > 3 else (1, max(3 - n, 1)) for n in nums]
         self._old_curves = [
-            _get_curves((f + 0.5) / n - 0.5 + o - part.start, part.stop - part.start)
-            for f, n, o, part in zip(fine, parts, grid.offset, self._window)
+            _get_curves((f + 0.5) / n - 0.5 + o - part.start + rim[0], num + sum(rim))
+            for f, n, o, part, num, rim in zip(
+                fine, parts, grid.offset, self._window, nums, self._rim
+            )
         ]
         self._places = np.stack(np.meshgrid(*fine, indexing="ij"), axis=-1)
         self._places = self._places.reshape(-1, 3) + grid.offset * parts
@@ -580,11 +594,16 @@ class _Watcher:
         watched[id(self)] = begin, here
         return places[here]
 
+    def _add_rim(self, values):
+        """Values in the window on the grid of the part, with a rim of zeros if needed."""
+        return np.pad(values, self._rim) if np.any(self._rim) else values
+
     def add_old(self, grid):
         """Take the heat that is on the grid of the part."""
         rise = np.zeros([part.stop - part.start for part in self._window])
         old = grid.rise[self._window]
         rise[:, :, : old.shape[2]] = old
+        rise = self._add_rim(rise)
         shape = self._is_metal.shape
         whole = tuple(np.array([[0, n] for n in shape]).ravel())
         new = np.empty(shape)
@@ -601,7 +620,8 @@ class _Watcher:
             if len(here):
                 heat.append((here, values[:, begin : begin + len(here)]))
         hottest = old.max() + sum(values.max() for _, values in heat)
-        if self._hot is None and hottest < self.liquidus:
+        hottest *= _MOST_BETWEEN_TIMES
+        if self._hot is None and hottest < _HOT * float(self.liquidus):
             return
         curve = _get_curve(len(old) - 1, number)
         curves = [_get_curve(len(values) - 1, number) for _, values in heat]
@@ -623,7 +643,7 @@ class _Watcher:
     def _step(self, rise, start, step):
         """See which points cooled to the liquidus in a time step."""
         window = None
-        low, high = _find_hot(rise, self._is_metal, float(self.liquidus))
+        low, high = _find_hot(rise, self._is_metal, _HOT * float(self.liquidus))
         if low[0] <= high[0]:
             window = np.array(
                 [
@@ -722,14 +742,14 @@ def _look_up(values, first, weights, m, places, total):
 
 
 @njit(cache=True)
-def _find_hot(rise, is_metal, liquidus):
-    """The lowest and the highest place along x, y and z of metal that is liquid. Without
-    any, the lowest is above the highest."""
+def _find_hot(rise, is_metal, enough):
+    """The lowest and the highest place along x, y and z of metal that is hot enough.
+    Without any, the lowest is above the highest."""
     low, high = np.array(rise.shape), np.full(3, -1)
     for i in range(rise.shape[0]):
         for j in range(rise.shape[1]):
             for k in range(rise.shape[2]):
-                if rise[i, j, k] >= liquidus and is_metal[i, j, k]:
+                if rise[i, j, k] >= enough and is_metal[i, j, k]:
                     for axis, place in enumerate((i, j, k)):
                         low[axis] = min(low[axis], place)
                         high[axis] = max(high[axis], place)

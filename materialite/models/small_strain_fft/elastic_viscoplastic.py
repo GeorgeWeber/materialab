@@ -15,6 +15,7 @@ import logging
 import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Vector
+from materialite.tensor import Order2Tensor
 
 from .hardening_laws import recover_hardening, taylor_stored_energy
 from .temperature_dependence import TemperatureDependentModel
@@ -43,6 +44,24 @@ class ElasticViscoplastic(TemperatureDependentModel):
     resistance. ``taylor_constant`` is Taylor's constant for the resolved shear stress.
     ``shear_modulus`` is by default the average of the crystal's shear moduli over all
     orientations (Voigt), at room temperature if the stiffness depends on temperature.
+
+    Give ``burgers_vector`` and smaller grains are stronger. Where slip varies in space,
+    the lattice bends, which takes more dislocations: their density is the norm of Nye's
+    tensor (curl of the plastic distortion) over the Burgers vector. By Taylor's relation
+    they add to every slip resistance,
+
+        resistance**2 = own**2 + (taylor_constant * shear_modulus)**2 * b**2 * density,
+
+    where "own" is the state variable "slip_resistances", which ``hardening_function``
+    gives and is not changed. This is the strain gradient crystal plasticity of Haouala
+    et al. (J. Mech. Phys. Solids 134, 2020, 103755) without their effect on the mean
+    free path. The only length to give is the Burgers vector, in the units of the
+    Material's spacing; bending is measured over no less than the distance between
+    dislocations, which follows from it. Each load step is hardened by the bending
+    expected at its end. It gives "geometric_dislocation_density" (per length squared),
+    and its energy is part of "stored_energy". It has no effect on first yield, only on
+    hardening, and the model has no back stress. In Multiphase, every phase that deforms
+    plastically needs a burgers_vector.
     """
 
     memory = [
@@ -64,8 +83,10 @@ class ElasticViscoplastic(TemperatureDependentModel):
         thermal_expansion_coefficients=None,
         taylor_constant=0.3,
         shear_modulus=None,
+        burgers_vector=None,
     ):
         self.stiffness = stiffness
+        self.burgers_vector = burgers_vector
         self._find_functions(
             hardening_properties,
             stiffness=stiffness,
@@ -109,6 +130,8 @@ class ElasticViscoplastic(TemperatureDependentModel):
             "slip_system_shear_strains",
             "stored_energy",
         ]
+        if burgers_vector is not None:
+            self.available_state_variables.append("geometric_dislocation_density")
         self._state_variable_info = None
         self._orientations = None
         self._logger = logging.getLogger("ElasticViscoplastic")
@@ -125,9 +148,16 @@ class ElasticViscoplastic(TemperatureDependentModel):
                     (Order2SymmetricTensor, 0),
                     (Scalar, num_slip_systems),
                     (Scalar, 0),
+                    (Scalar, 0),
                 ],
             )
         )
+        # What lattice bending adds to the square of every slip resistance
+        self.state_variables["_bending"] = Scalar(np.zeros(num_points), "p")
+        if self.burgers_vector is not None:
+            self.state_variables["geometric_dislocation_density"] = Scalar(
+                np.zeros(num_points), "p"
+            )
         self._orientations = orientations
         self._forget_temperature()
         slip_resistances = Scalar.zero().repeat((num_points, num_slip_systems))
@@ -240,7 +270,9 @@ class ElasticViscoplastic(TemperatureDependentModel):
         else:
             stress_limits = Scalar(np.full(len(guess_stress_norms), 1.0e100), "p")
         excess = (
-            stresses * schmid_tensors / (stress_limits * old_slip_resistances)
+            stresses
+            * schmid_tensors
+            / (stress_limits * self._with_bending(old_slip_resistances, self._bending))
         ).abs.max("s")
         stresses = stresses * excess.apply(lambda x: 1.0 / np.maximum(x, 1.0))
 
@@ -280,6 +312,7 @@ class ElasticViscoplastic(TemperatureDependentModel):
                     old_accumulated_slip[not_converged],
                     old_slip_resistances[not_converged],
                     stress_limits[not_converged],
+                    self._bending[not_converged],
                 )
             else:
                 if iteration > 1:
@@ -303,6 +336,7 @@ class ElasticViscoplastic(TemperatureDependentModel):
                     old_accumulated_slip,
                     old_slip_resistances,
                     stress_limits,
+                    self._bending,
                 )
 
             # Check convergence
@@ -365,8 +399,10 @@ class ElasticViscoplastic(TemperatureDependentModel):
         old_accumulated_slip,
         old_slip_resistances,
         stress_limits,
+        bending,
     ):
         prev_stresses = stresses.copy()
+        resistances = self._with_bending(slip_resistances, bending)
 
         # Resolved shear stress
         resolved_shear_stresses = stresses * schmid_tensors
@@ -374,8 +410,8 @@ class ElasticViscoplastic(TemperatureDependentModel):
         # Plastic slip rate
         prefactor = (
             reference_slip_rate
-            * (resolved_shear_stresses / slip_resistances).abs ** (rate_exponent - 1)
-            / slip_resistances
+            * (resolved_shear_stresses / resistances).abs ** (rate_exponent - 1)
+            / resistances
         )
 
         plastic_slip_rates = prefactor * resolved_shear_stresses
@@ -413,8 +449,11 @@ class ElasticViscoplastic(TemperatureDependentModel):
         # slip system past what the solution can have, and then only up to there.
         changes = steps * schmid_tensors
         # Softening within the step leaves the limit where the step started
-        largest = stress_limits * slip_resistances.apply(
-            lambda g: np.maximum(g, old_slip_resistances.components)
+        largest = stress_limits * self._with_bending(
+            slip_resistances.apply(
+                lambda g: np.maximum(g, old_slip_resistances.components)
+            ),
+            bending,
         )
         room = (largest - changes.apply(np.sign) * resolved_shear_stresses) / (
             changes.abs + np.finfo(float).eps * largest
@@ -453,6 +492,12 @@ class ElasticViscoplastic(TemperatureDependentModel):
             slip_increments,
             jacobians,
         )
+
+    def _with_bending(self, resistances, bending):
+        """The slip resistances where the lattice is bent."""
+        if self.burgers_vector is None:
+            return resistances
+        return (resistances**2 + bending).apply(np.sqrt)
 
     def _limit_stresses(
         self, stiffnesses, trial_strains, weakest_resistances, time_increment
@@ -516,9 +561,71 @@ class ElasticViscoplastic(TemperatureDependentModel):
             self.taylor_constant,
             self.shear_modulus,
         ).mean("s")
+        self._add_energy_of_bending()
+
+    @property
+    def _bending(self):
+        # state, so that a step that is not kept takes it back
+        return self.state_variables["_bending"]
+
+    def _energy_of_bending(self):
+        # Taylor's relation and energy of stored_energy, for the dislocations that bending
+        # takes. Recovery does not remove them: they are part of the shape of the crystal
+        return self._bending / (2.0 * self.taylor_constant**2 * self.shear_modulus)
+
+    def _add_energy_of_bending(self):
+        if self.burgers_vector is not None:
+            self.state_variables["stored_energy"] = (
+                self.state_variables["stored_energy"] + self._energy_of_bending()
+            )
+
+    def plastic_distortion(self):
+        """
+        The plastic distortion of each point, sum of slip * direction (x) normal, in the
+        sample frame. None without a burgers_vector: nothing then needs it.
+        """
+        if self.burgers_vector is None:
+            return None
+        slips = self.state_variables["slip_system_shear_strains"]
+        systems = self.slip_systems.schmid_tensor
+        distortion = Order2Tensor(
+            np.einsum("ps,sij->pij", slips.components, systems.components), "p"
+        )
+        return distortion.rotate(self.state_variables["orientations"])
+
+    def dislocation_spacing(self):
+        """
+        The distance between dislocations at each point, by Taylor's relation
+        resistance = taylor_constant * shear_modulus * burgers_vector / distance,
+        with the mean of the resistances of the slip systems (without what bending
+        adds). Bending is measured over no less.
+        """
+        resistances = self.state_variables["slip_resistances"].components.mean(axis=1)
+        strength = self.taylor_constant * self.shear_modulus * self.burgers_vector
+        return strength / np.maximum(resistances, 1.0e-12 * self.shear_modulus)
+
+    def harden_by_bending(self, bending):
+        """
+        Take the norm of Nye's tensor at each point (1 / length), which hardens what
+        follows, until the next one.
+        """
+        strength = self.taylor_constant * self.shear_modulus
+        old = self._energy_of_bending()
+        self.state_variables["_bending"] = Scalar(
+            strength**2 * self.burgers_vector * bending, "p"
+        )
+        self.state_variables["geometric_dislocation_density"] = Scalar(
+            bending / self.burgers_vector, "p"
+        )
+        self.state_variables["stored_energy"] = self.state_variables[
+            "stored_energy"
+        ] + (self._energy_of_bending() - old)
 
     def recover(self, left):
-        """Keep the fraction ``left`` of the stored energy at each point."""
+        """
+        Keep the fraction ``left`` of the stored energy of hardening at each point. The
+        energy of lattice bending (burgers_vector) stays: heat can't unbend a crystal.
+        """
         # Of new metal, a state variable if it depends on temperature
         initial = self.state_variables.get(
             "_initial_slip_resistances", self.initial_slip_resistance
@@ -570,6 +677,7 @@ class ElasticViscoplastic(TemperatureDependentModel):
             + f"initial_slip_resistance={self.initial_slip_resistance}, "
             + f"hardening_function={self.hardening_function.__name__}, "
             + f"hardening_properties={self.hardening_properties}, "
+            + f"burgers_vector={self.burgers_vector}, "
             + f"taylor_constant={self.taylor_constant}, "
             + f"shear_modulus={self.shear_modulus})"
         )

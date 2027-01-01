@@ -194,14 +194,14 @@ def grain_grid(material, grain_label, model_name):
 
 
 def point_values(material, label):
-    """One finite number at each point, from a field. A field with several times, as after
-    output_times, gives its last."""
+    """The values of a field that is one finite number at each point. A series in time is
+    refused: its last output may be from before the end of the simulation."""
     values = material.extract(label)
     values = np.array(getattr(values, "components", values), dtype=float)
-    if values.ndim == 2:
-        values = values[:, -1]
     if values.shape != (material.num_points,) or not np.all(np.isfinite(values)):
-        raise ValueError(f"{label} must be one finite number at each point")
+        raise ValueError(
+            f"{label} must be one finite number at each point, at one time"
+        )
     return values
 
 

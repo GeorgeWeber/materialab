@@ -253,14 +253,11 @@ def test_empty_points_are_walls():
     assert_array_equal(material.extract("grain")[(y < 4).ravel()], 2)
 
 
-def test_a_field_with_several_times_gives_its_last():
+def test_stored_energy_in_time_is_refused():
     grain = (np.arange(16) >= 8).astype(int).reshape(16, 1, 1)
-    last = make_material(grain, energy=2.0 * grain)
-    energy = np.outer(last.extract("stored_energy"), [0.0, 1.0])
-    timed = last.create_fields({"stored_energy": Scalar(energy, "pt")})
-    model = BoundaryMigrationModel(M, GAMMA, 0.1)
+    material = make_material(grain)
+    energy = Scalar(np.ones((16, 2)), "pt")
+    material = material.create_fields({"stored_energy": energy})
 
-    assert_array_equal(
-        model.run(timed).extract("grain_fractions").components,
-        model.run(last).extract("grain_fractions").components,
-    )
+    with pytest.raises(ValueError, match="at one time"):
+        material.run(BoundaryMigrationModel(M, GAMMA, 0.1))

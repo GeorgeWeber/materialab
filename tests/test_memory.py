@@ -508,3 +508,20 @@ def test_error_if_constitutive_model_does_not_fit(material):
     material.run(pull(NoMemory(STIFFNESS), 0.001))
     with pytest.raises(ValueError, match="NoMemory can't be remembered"):
         material.run(pull(NoMemory(STIFFNESS), 0.001), remember=True)
+
+
+def test_new_material_has_no_stored_energy():
+    energy = np.linspace(1.0, 2.0, 216)
+    material = Material([6, 6, 6]).create_fields({"stored_energy": energy})
+    points = np.arange(216) < 100
+
+    left = forget(material, points).extract("stored_energy")
+
+    assert_array_equal(left[points], 0.0)
+    assert_array_equal(left[~points], energy[~points])
+
+
+def test_a_measured_strain_is_not_taken_for_an_earlier_simulation(material):
+    strain = Order2SymmetricTensor.zero().repeat(216)
+    with quiet():
+        material.create_fields({"strain": strain}).run(pull(crystal(), 0.001))

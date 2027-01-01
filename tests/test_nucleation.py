@@ -263,9 +263,9 @@ def test_empty_points_are_walls():
     assert np.all(material.extract("solid")[seeded] > 0)
 
 
-def test_a_field_with_several_times_gives_its_last():
+def test_stored_energy_in_time_is_refused():
     material = grains(2.0)
-    energy = np.outer(material.extract("stored_energy"), [0.0, 1.0])
-    timed = material.create_fields({"stored_energy": Scalar(energy, "pt")})
+    energy = Scalar(np.ones((material.num_points, 2)), "pt")
 
-    assert nucleation().expected_number(timed) == nucleation().expected_number(material)
+    with pytest.raises(ValueError, match="at one time"):
+        material.create_fields({"stored_energy": energy}).run(nucleation())

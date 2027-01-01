@@ -374,14 +374,9 @@ def test_recovery_with_properties_that_depend_on_temperature():
     )
 
 
-def test_a_field_with_several_times_gives_its_last():
-    energy = np.array([0.0, 0.1, 0.4])
-    timed = points(energy).create_fields(
-        {"stored_energy": Scalar(np.outer(energy, [0.0, 1.0]), "pt")}
-    )
-    model = RecoveryModel(0.5, 20.0, 2.0, 0.5)
+def test_stored_energy_in_time_is_refused():
+    energy = Scalar(np.ones((3, 2)), "pt")
+    timed = points([0.1, 0.1, 0.1]).create_fields({"stored_energy": energy})
 
-    assert_allclose(
-        timed.run(model).extract("stored_energy").components,
-        points(energy).run(model).extract("stored_energy"),
-    )
+    with pytest.raises(ValueError, match="at one time"):
+        timed.run(RecoveryModel(0.5, 20.0, 2.0, 0.5))

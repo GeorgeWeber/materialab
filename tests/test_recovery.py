@@ -266,3 +266,11 @@ def test_recovery_keeps_the_strain_that_the_metal_has_seen():
         before.extract("eq_plastic_strains").components,
         rtol=1.0e-2,
     )
+
+
+def test_stored_energy_in_time_is_refused():
+    energy = Scalar(np.ones((3, 2)), "pt")
+    timed = points([0.1, 0.1, 0.1]).create_fields({"stored_energy": energy})
+
+    with pytest.raises(ValueError, match="at one time"):
+        timed.run(RecoveryModel(0.5, 20.0, 2.0, 0.5))

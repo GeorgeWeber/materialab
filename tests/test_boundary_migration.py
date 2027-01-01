@@ -232,3 +232,13 @@ def test_walls_are_mirrors(axis):
     # dA/dt of a whole disc is -2 pi M gamma
     lost = half_disc.sum() - fraction(material, 1) * grain.size
     assert_allclose(lost, np.pi * M * GAMMA * 200.0, rtol=0.05)
+
+
+def test_stored_energy_in_time_is_refused():
+    grain = (np.arange(16) >= 8).astype(int).reshape(16, 1, 1)
+    material = make_material(grain)
+    energy = Scalar(np.ones((16, 2)), "pt")
+    material = material.create_fields({"stored_energy": energy})
+
+    with pytest.raises(ValueError, match="at one time"):
+        material.run(BoundaryMigrationModel(M, GAMMA, 0.1))

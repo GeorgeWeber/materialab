@@ -869,78 +869,59 @@ def _find_changed_presence(xp, temperature, grain):
     """Points that have a temperature and are absent, or the other way around."""
     if xp is not np:
         return xp.flatnonzero(xp.isfinite(temperature) == (grain == ABSENT))
-    if len(grain) < _FEWEST_FOR_THREADS:
-        return _find_changed_presence_on_cpu(temperature, grain)
-    with threads_for(len(grain)):
-        return _find_changed_presence_on_threads(temperature, grain)
-
-
-@njit(cache=True)
-def _find_changed_presence_on_cpu(temperature, grain):
-    num = 0
-    for i in range(len(grain)):
-        num += np.isfinite(temperature[i]) == (grain[i] == ABSENT)
-    found, place = np.empty(num, np.intp), 0
-    for i in range(len(grain) if num else 0):
-        if np.isfinite(temperature[i]) == (grain[i] == ABSENT):
-            found[place] = i
-            place += 1
-    return found
-
-
-@njit(cache=True, parallel=True)
-def _find_changed_presence_on_threads(temperature, grain):
-    ends = np.zeros((len(grain) + _BLOCK - 1) // _BLOCK + 1, np.intp)
-    for block in prange(len(ends) - 1):
-        part = slice(block * _BLOCK, (block + 1) * _BLOCK)
-        found = _find_changed_presence_on_cpu(temperature[part], grain[part])
-        ends[block + 1] = len(found)
-    ends = np.cumsum(ends)
-    all_found = np.empty(ends[-1], np.intp)
-    for block in prange(len(ends) - 1):
-        if ends[block + 1] > ends[block]:
-            part = slice(block * _BLOCK, (block + 1) * _BLOCK)
-            found = _find_changed_presence_on_cpu(temperature[part], grain[part])
-            all_found[ends[block] : ends[block + 1]] = found + block * _BLOCK
-    return all_found
+    return _find(temperature, None, grain)
 
 
 def _find_melting(xp, temperature, liquidus, grain):
     """Solid points that are at or above the liquidus."""
     if xp is not np:
         return xp.flatnonzero((temperature >= liquidus) & (grain >= 0))
+    return _find(temperature, float(liquidus), grain)
+
+
+def _find(temperature, liquidus, grain):
+    """What the two above look for, the first of them with a liquidus of None."""
     if len(grain) < _FEWEST_FOR_THREADS:
-        return _find_melting_on_cpu(temperature, float(liquidus), grain)
+        return _find_on_one_thread(temperature, liquidus, grain)
     with threads_for(len(grain)):
-        return _find_melting_on_threads(temperature, float(liquidus), grain)
+        return _find_on_threads(temperature, liquidus, grain)
+
+
+@njit(cache=True, inline="always")
+def _is_sought(temperature, liquidus, grain):
+    # Numba compiles only the case that it needs, as None has a type of its own. Put into
+    # the loops by Numba itself, it is faster there
+    if liquidus is None:
+        return np.isfinite(temperature) == (grain == ABSENT)
+    return (temperature >= liquidus) & (grain >= 0)
 
 
 @njit(cache=True)
-def _find_melting_on_cpu(temperature, liquidus, grain):
+def _find_on_one_thread(temperature, liquidus, grain):
     num = 0
     for i in range(len(grain)):
-        num += (temperature[i] >= liquidus) & (grain[i] >= 0)
+        num += _is_sought(temperature[i], liquidus, grain[i])
     found, place = np.empty(num, np.intp), 0
     for i in range(len(grain) if num else 0):
-        if temperature[i] >= liquidus and grain[i] >= 0:
+        if _is_sought(temperature[i], liquidus, grain[i]):
             found[place] = i
             place += 1
     return found
 
 
 @njit(cache=True, parallel=True)
-def _find_melting_on_threads(temperature, liquidus, grain):
+def _find_on_threads(temperature, liquidus, grain):
     ends = np.zeros((len(grain) + _BLOCK - 1) // _BLOCK + 1, np.intp)
     for block in prange(len(ends) - 1):
         part = slice(block * _BLOCK, (block + 1) * _BLOCK)
-        found = _find_melting_on_cpu(temperature[part], liquidus, grain[part])
+        found = _find_on_one_thread(temperature[part], liquidus, grain[part])
         ends[block + 1] = len(found)
     ends = np.cumsum(ends)
     all_found = np.empty(ends[-1], np.intp)
     for block in prange(len(ends) - 1):
         if ends[block + 1] > ends[block]:
             part = slice(block * _BLOCK, (block + 1) * _BLOCK)
-            found = _find_melting_on_cpu(temperature[part], liquidus, grain[part])
+            found = _find_on_one_thread(temperature[part], liquidus, grain[part])
             all_found[ends[block] : ends[block + 1]] = found + block * _BLOCK
     return all_found
 

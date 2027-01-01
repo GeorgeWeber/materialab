@@ -16,6 +16,7 @@ import warnings
 import numba as nb
 import numpy as np
 from materialite.models.beam_shape import check_column_of_shape, get_beam_radius
+from materialite.models.convolution_steps import threads_for
 from materialite.models.device import check_device, get_array_module, get_cupy
 from materialite.models.keyhole import check_column_share, get_column_depths
 from materialite.models.metal_and_beam import (
@@ -27,8 +28,6 @@ from scipy.special import ndtr
 
 # Outside of the Material each gap between two points is this much longer than the last
 _STRETCH = 1.3
-# With fewer points of the body for each, a thread costs more than it saves
-_POINTS_PER_THREAD = 20_000
 
 
 class FiniteDifferenceTemperature:
@@ -641,14 +640,10 @@ class _Body:
 
 
 def _share_out(loop, heat, *args):
-    """Run a loop over the body on as many threads as pay for its number of points, and
-    never on more than Numba is set to use. The results do not depend on how many."""
-    most = nb.get_num_threads()
-    nb.set_num_threads(min(most, 1 + heat.size // _POINTS_PER_THREAD))
-    try:
+    """Run a loop over the body on as many threads as pay for its number of points. The
+    results do not depend on how many."""
+    with threads_for(heat.size):
         loop(heat, *args)
-    finally:
-        nb.set_num_threads(most)
 
 
 @nb.njit(cache=True, parallel=True)

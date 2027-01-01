@@ -13,14 +13,13 @@ import numba as nb
 import numpy as np
 import pytest
 from gpu_check import needs_gpu
-from materialite.hot_swap import finite_difference
 from materialite.hot_swap import (
     FiniteDifferenceTemperature,
     HotSwap,
     PottsCoarsening,
     RodgersSolidification,
 )
-from materialite.models import LaserPath
+from materialite.models import LaserPath, convolution_steps
 from materialite.models.device import to_host
 from process_theory import moving_gaussian_rise
 from scipy.optimize import brentq
@@ -420,16 +419,12 @@ def test_the_compiled_temperature_gives_the_numbers_of_the_array_one(
     # Solid, partly liquid and liquid points
     heat = np.random.default_rng(0).uniform(2.8e9, 5.2e9, body.heat.shape)
     body.heat[:] = body.xp.asarray(heat)
-    latent, solidus = LATENT_HEAT["heat_of_fusion"], LATENT_HEAT["solidus_temperature"]
-    at_solidus = source.volumetric_specific_heat * solidus
-    melting = source.volumetric_specific_heat * (LIQUIDUS - solidus) + latent
-    taken_up = np.clip((heat - at_solidus) * (latent / melting), 0, latent)
-    expected = (heat - taken_up) / source.volumetric_specific_heat
+    expected = get_temperature_in_arrays(source, heat)
     temperature = to_host(body._update_temperature())
     assert temperature.shape[2] == num_layers
     np.testing.assert_allclose(temperature, expected[:, :, :num_layers], rtol=1e-14)
-    partly = (taken_up > 0) & (taken_up < latent)
-    assert partly.any() and (taken_up == 0).any() and (taken_up == latent).any()
+    solidus = LATENT_HEAT["solidus_temperature"]
+    assert np.all(np.histogram(expected, [0, solidus, LIQUIDUS, np.inf])[0] > 0)
     assert np.all(body._temperature[:, :, num_layers:] == 0)
 
 
@@ -453,13 +448,15 @@ def test_threads_do_not_change_the_heat(latent, monkeypatch):
     )
     used, set_threads = [], nb.set_num_threads
     monkeypatch.setattr(
-        nb, "set_num_threads", lambda number: used.append(number) or set_threads(number)
+        convolution_steps,
+        "set_num_threads",
+        lambda number: used.append(number) or set_threads(number),
     )
     # Bodies of earlier tests are small, and could have left Numba on one thread
     most, heats = nb.config.NUMBA_NUM_THREADS, []
     set_threads(most)
     for points_per_thread in (10**9, 1):
-        monkeypatch.setattr(finite_difference, "_POINTS_PER_THREAD", points_per_thread)
+        monkeypatch.setattr(convolution_steps, "_POINTS_PER_THREAD", points_per_thread)
         body = source._make_body(material)
         body.add_layers_up_to(25e-6)
         rng = np.random.default_rng(0)

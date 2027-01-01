@@ -698,14 +698,15 @@ def test_threads_start_at_the_number_of_points_that_pays(more, monkeypatch):
             driver, name, lambda *args: calls.append(name) or loop(*args)
         )
 
-    names = ["_find_melting", "_find_changed_presence", "_go_part_of_the_way", "_copy"]
+    names = ["_find_on_threads", "_go_part_of_the_way_on_threads", "_copy_on_threads"]
     for name in names:
-        count(f"{name}_on_threads")
+        count(name)
     driver._find_melting(np, temperature, LIQUIDUS, grain)
     driver._find_changed_presence(np, temperature, grain)
     driver._go_part_of_the_way(temperature, temperature, 0.5, out)
     driver._copy(temperature.reshape(-1, 1, 1), out.reshape(-1, 1, 1))
-    assert calls == ([] if more < 0 else [f"{name}_on_threads" for name in names])
+    # Two of them look for points
+    assert calls == ([] if more < 0 else [names[0], *names])
 
 
 def test_points_that_change_in_one_block_only_are_found(threads):

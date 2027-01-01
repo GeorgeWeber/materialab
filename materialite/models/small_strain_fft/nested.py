@@ -84,6 +84,11 @@ class Nested:
         self.materials = (
             [material] if isinstance(material, Material) else list(material)
         )
+        if hasattr(constitutive_model, "get_own_memory"):
+            raise NotImplementedError(
+                f"{type(constitutive_model).__name__} can't be used inside a point yet. "
+                "Wrap the Nested model instead."
+            )
         self.constitutive_model = constitutive_model
         self.orientation_label = orientation_label
         self.tolerance = tolerance

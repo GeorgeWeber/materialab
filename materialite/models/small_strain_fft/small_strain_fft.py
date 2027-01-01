@@ -16,12 +16,14 @@
 # [3]: T.W.J. de Geus, J. Vondrejc. FFT-based non-linear solvers made simple (v0.1.0). Zenodo, 2019. doi:10.5281/zenodo.3550748. url:https://github.com/tdegeus/GooseFFT
 
 import logging
+import warnings
 
 import numpy as np
 
 from scipy.sparse.linalg import LinearOperator
 from materialite.models import Model
 from materialite.models.coupled import Coupled
+from materialite.models.damage import heal
 from materialite.models.memory import read_memory, write_memory
 from materialite.models.small_strain_fft.green_jacobi import GreenJacobiSolver
 from materialite.models.small_strain_fft.minres import minres
@@ -212,6 +214,8 @@ class SmallStrainFFT(Model):
         self._temperature = None
         self._accepted = True
         self._time_increment = None
+        self._melted = np.zeros(self._num_points, bool)
+        self._warn_of_cracks(material, model)
 
         self._control = None
         if stress_error_tolerance is not None:
@@ -223,6 +227,17 @@ class SmallStrainFFT(Model):
             )
         self.judges_steps = self._control is not None
         return self._send()
+
+    def _warn_of_cracks(self, material, model):
+        if hasattr(model, "receive") or "damage" not in material.get_fields():
+            return
+        damage = material.extract("damage")
+        if np.any(np.asarray(getattr(damage, "components", damage)) > 0):
+            warnings.warn(
+                "This Material is cracked (field damage). Without Damageable the crack is "
+                "not felt, and the history that grows it is not carried on. Wrap the "
+                "constitutive model in Damageable, or remove the field."
+            )
 
     def _check_starting_temperature(self, remembered):
         """A jump in temperature happens in the first load step however short it is, so
@@ -438,6 +453,7 @@ class SmallStrainFFT(Model):
         if hasattr(model, "new_material"):
             new = model.new_material()
             if np.any(new):
+                self._melted |= new
                 birth_strain = birth_strain.copy()
                 shape = (self._strain - self._thermal_strain).components
                 birth_strain.components[new] = shape[new]
@@ -460,6 +476,7 @@ class SmallStrainFFT(Model):
 
     def finish(self, material):
         """The Material with what later simulations need, if it remembers."""
+        material = heal(material, self._melted)  # a crack that froze is closed
         if self._memory is None:
             return material
         identities, orientations, solid = self._memory

@@ -13,7 +13,8 @@
 """
 The phase field of damage, for Coupled.
 
-A Material keeps the damage that it has: a later run starts from it.
+A Material keeps the damage that it has: a later run starts from it, until the metal melts.
+With output_times, it has the damage of the last of them, so let them end at end_time.
 
 Given the largest energy H that each point has stored (the field "driving_energy"), the
 damage d, from 0 (intact) to 1 (broken), solves [1, 2]
@@ -44,6 +45,17 @@ def damage_of(material):
     if not np.all((damage >= 0) & (damage <= 1)):
         raise ValueError('The field "damage" must have values from 0 to 1.')
     return damage
+
+
+def heal(material, points):
+    """A Material without damage at points, such as those that melted."""
+    if "damage" not in material.get_fields():
+        return material
+    damage = damage_of(material)
+    if not np.any(damage[points] > 0):
+        return material
+    damage[points] = 0.0
+    return material.create_fields({"damage": Scalar(damage, "p")})
 
 
 class Damage:

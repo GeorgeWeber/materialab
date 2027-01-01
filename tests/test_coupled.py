@@ -13,14 +13,17 @@ from materialite.models import Coupled, Damage, HeatConduction, solve_field
 from materialite.models.small_strain_fft import (
     Damageable,
     Elastic,
+    Meltable,
     ElasticViscoplastic,
     IsotropicElasticPlastic,
     LoadSchedule,
     Multiphase,
+    Nested,
     SmallStrainFFT,
     perfect_plasticity,
     voce,
 )
+from materialite.models.memory import forget
 from materialite.models.small_strain_fft.green_jacobi import GreenJacobiSolver
 from materialite.models.small_strain_fft.temperature_history import TemperatureHistory
 
@@ -781,3 +784,77 @@ def test_stress_error_tolerance_needs_the_solver_alone():
     solver = SmallStrainFFT(PULL, constitutive_model=Damageable(Elastic(STIFFNESS)))
     with pytest.raises(ValueError, match="state_variables"):
         material.run(solver, stress_error_tolerance=0.01)
+
+
+# ------------------------------------------- continuing what cracked, harder cases
+
+
+def damaged_pull(model, start, end, toughness=1.0e6, beta=1.0):
+    return cracking(
+        PULL,
+        model,
+        toughness,
+        0.5,
+        beta,
+        start_time=start,
+        end_time=end,
+        initial_time_increment=300.0 / E / 4,
+    )
+
+
+def test_wrapper_state_is_found_when_the_models_change_width():
+    strain = 300.0 / E
+    material = uniform_material([4, 4, 4])
+    both = Multiphase(
+        ["a", "b"], [isotropic(), crystal()], [np.arange(60), np.arange(60, 64)], 64
+    )
+    history = material.run(damaged_pull(isotropic(), 0.0, 3 * strain), remember=True)
+    same = history.run(damaged_pull(isotropic(), 3 * strain, 3.25 * strain))
+    with pytest.warns(UserWarning, match="new crystal or constitutive model"):
+        changed = history.run(damaged_pull(both, 3 * strain, 3.25 * strain))
+    # The energy history of the points that did not change is still theirs. It is the
+    # first of the 14 columns that Damageable adds at the end of the memory
+    expected, got = (m.extract("memory").components[:60, -14] for m in (same, changed))
+    assert np.all(expected > 0)
+    assert np.allclose(got, expected, rtol=0.5)
+
+
+def test_melting_closes_cracks():
+    expansion = Order2SymmetricTensor([1.0e-5] * 3 + [0.0] * 3)
+    material = uniform_material([4, 4, 1])
+    cracked = material.run(
+        damaged_pull(Elastic(STIFFNESS, expansion), 0.0, 3.0e-3, toughness=0.6),
+        remember=True,
+    )
+    assert cracked.extract("damage").components.min() > 0.1
+    forgotten = forget(cracked, np.arange(8), melted=True)
+    damage = forgotten.extract("damage").components
+    assert np.all(damage[:8] == 0.0) and np.all(damage[8:] > 0.1)
+    # New crystals that did not melt stay cracked
+    assert np.all(forget(cracked, np.arange(8)).extract("damage").components > 0.1)
+
+    zero = Order2SymmetricTensor.zero()
+    melt = SmallStrainFFT(
+        LoadSchedule.from_constant_rates(zero, zero, np.ones(6)),
+        temperature_history=TemperatureHistory([300.0, 1800.0, 300.0], [0, 1, 2]),
+        constitutive_model=Meltable(Elastic(STIFFNESS, expansion), 1600.0),
+        end_time=2.0,
+        initial_time_increment=0.1,
+    )
+    with pytest.warns(UserWarning, match="This Material is cracked"):
+        frozen = cracked.run(melt)
+    assert np.all(frozen.extract("damage").components == 0.0)
+
+
+def test_a_model_that_does_not_feel_cracks_warns():
+    cracked = uniform_material([4, 4, 1]).run(
+        damaged_pull(Elastic(STIFFNESS), 0.0, 3.0e-3, toughness=0.6), remember=True
+    )
+    with pytest.warns(UserWarning, match="This Material is cracked"):
+        cracked.run(SmallStrainFFT(PULL, constitutive_model=Elastic(STIFFNESS)))
+
+
+def test_damage_inside_a_point_is_refused():
+    inside = uniform_material([2, 2, 2])
+    with pytest.raises(NotImplementedError, match="inside a point"):
+        Nested(inside, Damageable(Elastic(STIFFNESS)))

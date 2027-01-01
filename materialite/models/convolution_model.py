@@ -421,7 +421,7 @@ class ConvolutionModel(Model):
         return None
 
     def _finalize_material(self, material, temperature_label):
-        material = forget(material, np.ravel(self._has_melted))
+        material = forget(material, np.ravel(self._has_melted), melted=True)
         new_material = material.create_fields(
             {"phase": self._phase.original_set.reshape(material.num_points)}
         )

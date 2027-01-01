@@ -55,11 +55,13 @@ class ElasticViscoplastic(TemperatureDependentModel):
     where "own" is the state variable "slip_resistances", which ``hardening_function``
     gives and is not changed. This is the strain gradient crystal plasticity of Haouala
     et al. (J. Mech. Phys. Solids 134, 2020, 103755) without their effect on the mean
-    free path. The only length is the Burgers vector, in the units of the Material's
-    spacing. The bending of a load step hardens from the next step on, so take enough
-    steps through yield. It gives "geometric_dislocation_density" (per length squared),
+    free path. The only length to give is the Burgers vector, in the units of the
+    Material's spacing; bending is measured over no less than the distance between
+    dislocations, which follows from it. Each load step is hardened by the bending
+    expected at its end. It gives "geometric_dislocation_density" (per length squared),
     and its energy is part of "stored_energy". It has no effect on first yield, only on
-    hardening, and the model has no back stress.
+    hardening, and the model has no back stress. In Multiphase, every phase that deforms
+    plastically needs a burgers_vector.
     """
 
     memory = [

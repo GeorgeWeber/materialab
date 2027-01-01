@@ -15,9 +15,32 @@ import logging
 import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Vector
+from materialite.tensor import Order2Tensor
 
 
 class ElasticViscoplastic:
+    """
+    Rate-dependent crystal plasticity with elastic and plastic strains.
+
+    Give ``burgers_vector`` and smaller grains are stronger. Where slip varies in space,
+    the lattice bends, which takes more dislocations: their density is the norm of Nye's
+    tensor (curl of the plastic distortion) over the Burgers vector. By Taylor's relation
+    they add to every slip resistance,
+
+        resistance**2 = own**2 + (taylor_constant * shear_modulus)**2 * b**2 * density,
+
+    where "own" is what ``hardening_function`` gives, which is not changed. This is the
+    strain gradient crystal plasticity of Haouala et al. (J. Mech. Phys. Solids 134,
+    2020, 103755) without their effect on the mean free path. The only length is the
+    Burgers vector, in the units of the Material's spacing. ``shear_modulus`` is by
+    default the average of the crystal's shear moduli over all orientations (Voigt).
+
+    The bending of a load step hardens from the next step on, so take enough steps
+    through yield. It gives an output variable "geometric_dislocation_density"
+    (per length squared). It has no effect on the stress at first yield, only on
+    hardening, and the model has no back stress.
+    """
+
     def __init__(
         self,
         stiffness,
@@ -28,8 +51,16 @@ class ElasticViscoplastic:
         hardening_function,
         hardening_properties,
         thermal_expansion_coefficients=None,
+        burgers_vector=None,
+        taylor_constant=0.3,
+        shear_modulus=None,
     ):
         self.stiffness = stiffness
+        self.burgers_vector = burgers_vector
+        self.taylor_constant = taylor_constant
+        self.shear_modulus = (
+            _voigt_shear_modulus(stiffness) if shear_modulus is None else shear_modulus
+        )
         self._ref_modulus = float(
             stiffness.directional_modulus(Vector([1, 0, 0])).components
         )
@@ -47,6 +78,8 @@ class ElasticViscoplastic:
             "plastic_strains",
             "slip_system_shear_strains",
         ]
+        if burgers_vector is not None:
+            self.available_state_variables.append("geometric_dislocation_density")
         self._state_variable_info = None
         self._orientations = None
         self._logger = logging.getLogger("ElasticViscoplastic")
@@ -62,9 +95,16 @@ class ElasticViscoplastic:
                     (Scalar, num_slip_systems),
                     (Order2SymmetricTensor, 0),
                     (Scalar, num_slip_systems),
+                    (Scalar, 0),
                 ],
             )
         )
+        # What lattice bending adds to the square of every slip resistance
+        self._bending = Scalar(np.zeros(num_points), "p")
+        if self.burgers_vector is not None:
+            self.state_variables["geometric_dislocation_density"] = Scalar(
+                np.zeros(num_points), "p"
+            )
         slip_resistances = (
             Scalar.zero().repeat((num_points, num_slip_systems))
             + self.initial_slip_resistance
@@ -140,6 +180,7 @@ class ElasticViscoplastic:
                     strains[not_converged],
                     old_accumulated_slip[not_converged],
                     old_slip_resistances[not_converged],
+                    self._bending[not_converged],
                 )
             else:
                 if iteration > 1:
@@ -162,6 +203,7 @@ class ElasticViscoplastic:
                     strains,
                     old_accumulated_slip,
                     old_slip_resistances,
+                    self._bending,
                 )
 
             # Check convergence
@@ -206,8 +248,12 @@ class ElasticViscoplastic:
         strains,
         old_accumulated_slip,
         old_slip_resistances,
+        bending,
     ):
         prev_stresses = stresses.copy()
+        resistances = slip_resistances
+        if self.burgers_vector is not None:
+            resistances = (slip_resistances**2 + bending).apply(np.sqrt)
 
         # Resolved shear stress
         resolved_shear_stresses = stresses * schmid_tensors
@@ -215,9 +261,8 @@ class ElasticViscoplastic:
         # Plastic slip rate
         prefactor = (
             self.reference_slip_rate
-            * (resolved_shear_stresses / slip_resistances).abs
-            ** (self.rate_exponent - 1)
-            / slip_resistances
+            * (resolved_shear_stresses / resistances).abs ** (self.rate_exponent - 1)
+            / resistances
         )
 
         plastic_slip_rates = prefactor * resolved_shear_stresses
@@ -275,6 +320,31 @@ class ElasticViscoplastic:
             "accumulated_slip"
         ].copy()
 
+    def plastic_distortion(self):
+        """
+        The plastic distortion of each point, sum of slip * direction (x) normal, in the
+        sample frame. None without a burgers_vector: nothing then needs it.
+        """
+        if self.burgers_vector is None:
+            return None
+        slips = self.state_variables["slip_system_shear_strains"]
+        systems = self.slip_systems.schmid_tensor
+        distortion = Order2Tensor(
+            np.einsum("ps,sij->pij", slips.components, systems.components), "p"
+        )
+        return distortion.rotate(self.state_variables["orientations"])
+
+    def harden_by_bending(self, bending):
+        """
+        Take the norm of Nye's tensor at each point (1 / length), which hardens from the
+        next load step on.
+        """
+        strength = self.taylor_constant * self.shear_modulus
+        self._bending = Scalar(strength**2 * self.burgers_vector * bending, "p")
+        self.state_variables["geometric_dislocation_density"] = Scalar(
+            bending / self.burgers_vector, "p"
+        )
+
     def postprocess(self, output_variables=None):
         outputs = self.generate_outputs(output_variables)
         self.state_variables = dict()
@@ -304,5 +374,15 @@ class ElasticViscoplastic:
             + f"rate_exponent={self.rate_exponent.components}, "
             + f"initial_slip_resistance={self.initial_slip_resistance}, "
             + f"hardening_function={self.hardening_function.__name__}, "
-            + f"hardening_properties={self.hardening_properties})"
+            + f"hardening_properties={self.hardening_properties}, "
+            + f"burgers_vector={self.burgers_vector}, "
+            + f"taylor_constant={self.taylor_constant}, "
+            + f"shear_modulus={self.shear_modulus})"
         )
+
+
+def _voigt_shear_modulus(stiffness):
+    """The shear modulus of the isotropic average of a stiffness."""
+    identity = Order2SymmetricTensor.identity()
+    trace = np.trace(stiffness.components)  # C_ijij
+    return float((trace - ((stiffness @ identity) * identity).components / 3.0) / 10.0)

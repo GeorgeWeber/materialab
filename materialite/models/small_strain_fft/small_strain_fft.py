@@ -22,6 +22,7 @@ import numpy as np
 
 from scipy.sparse.linalg import LinearOperator
 from materialite.models import Model
+from materialite.models.small_strain_fft.lattice_bending import lattice_bending
 from materialite.models.small_strain_fft.minres import minres
 from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor
 from scipy.fft import fftfreq, rfftfreq, rfftn, irfftn
@@ -111,6 +112,8 @@ class SmallStrainFFT(Model):
         summed_von_mises_stress = 0.0
         time_step_id = 0
         time_increment = self.initial_time_increment
+        self._spacing = material.spacing
+        self._distortion = None
 
         while time < (self.end_time - time_tolerance):
             self._logger.info(f"New increment: time {time} + {time_increment}")
@@ -242,6 +245,7 @@ class SmallStrainFFT(Model):
 
             if converged:
                 self._constitutive_model.update_state_variables()
+                self._harden_by_bending()
                 old_stress = stress.copy()
                 old_strain = strain.copy()
                 old_tangent = tangent.copy()
@@ -300,6 +304,23 @@ class SmallStrainFFT(Model):
 
         return new_material
     
+    def _harden_by_bending(self):
+        """
+        Tell a constitutive model how much its lattice is bent, if it wants to know. Any
+        model takes part that gives plastic_distortion(), an Order2Tensor at each point,
+        and takes harden_by_bending(bending), the norm of Nye's tensor at each point.
+        """
+        model = self._constitutive_model
+        distortion = getattr(model, "plastic_distortion", lambda: None)()
+        if distortion is None:
+            return
+        # The latest change says which way each point is going
+        going = distortion if self._distortion is None else distortion - self._distortion
+        self._distortion = distortion
+        model.harden_by_bending(
+            lattice_bending(distortion, going, self._dimensions, self._spacing)
+        )
+
     def _get_stress_normalizer(self, mean_von_mises_stress, summed_von_mises_stress, ref_stress, time_step_id):
         time_avg_von_mises_stress = (
             summed_von_mises_stress + mean_von_mises_stress

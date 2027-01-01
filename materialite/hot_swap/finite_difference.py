@@ -16,7 +16,7 @@ import warnings
 import numba as nb
 import numpy as np
 from materialite.models.beam_shape import check_column_of_shape, get_beam_radius
-from materialite.models.device import check_device, get_array_module
+from materialite.models.device import check_device, get_array_module, get_cupy
 from materialite.models.keyhole import check_column_share, get_column_depths
 from materialite.models.metal_and_beam import (
     BEAM_ARGUMENTS,
@@ -560,46 +560,31 @@ class _Body:
 
     def _update_temperature(self):
         source = self.source
-        heat = self.heat[:, :, : self.num_layers]
-        temperature = self._temperature[:, :, : self.num_layers]
         low, high = 0.0, np.inf
         if source.heat_of_fusion > 0:
             low = self._get_heat(source.solidus_temperature)
             high = self._get_heat(source.liquidus_temperature)
-        if self.xp is np:
-            _share_out(
-                _get_temperature_of,
-                self.heat,
-                self._temperature,
-                self.num_layers,
-                float(low),
-                float(source.heat_of_fusion / (high - low)),
-                float(source.heat_of_fusion),
-                float(source.volumetric_specific_heat),
-            )
-            return temperature
-        if source.heat_of_fusion > 0:
-            self.xp.subtract(heat, low, out=temperature)
-            temperature *= source.heat_of_fusion / (high - low)
-            self.xp.clip(temperature, 0, source.heat_of_fusion, out=temperature)
-            self.xp.subtract(heat, temperature, out=temperature)
-        else:
-            temperature[:] = heat
-        temperature /= source.volumetric_specific_heat
-        return temperature
+        run = _share_out if self.xp is np else _run_on_gpu
+        run(
+            _get_temperature_of,
+            self.heat,
+            self._temperature,
+            self.num_layers,
+            float(low),
+            float(source.heat_of_fusion / (high - low)),
+            float(source.heat_of_fusion),
+            float(source.volumetric_specific_heat),
+        )
+        return self._temperature[:, :, : self.num_layers]
 
     def take_step(self, duration, position=None, power=0.0, column=None):
         """Let heat flow for a time, and add that of a laser at a position, a share of
         it in a column of some depth."""
         self._update_temperature()
-        if self.xp is np:
-            across = [duration * each.ravel() for each in self._conductances]
-            per_width = [each.ravel() for each in self._per_width]
-            _share_out(
-                _let_heat_flow, self.heat, self._temperature, *across, *per_width
-            )
-        else:
-            self._let_heat_flow_in_arrays(duration)
+        across = [duration * each.ravel() for each in self._conductances]
+        per_width = [each.ravel() for each in self._per_width]
+        run = _share_out if self.xp is np else _run_on_gpu
+        run(_let_heat_flow, self.heat, self._temperature, *across, *per_width)
         if position is not None and power != 0:
             source = self.source
             energy = duration * power * source.absorptivity
@@ -609,22 +594,6 @@ class _Body:
                 self._add_beam(share * energy, position, column)
                 energy *= 1 - share
             self._add_beam(energy, position, source.beam_depth)
-
-    def _let_heat_flow_in_arrays(self, duration):
-        """The same as _let_heat_flow in whole arrays, as the GPU needs it."""
-        temperature = self._temperature[:, :, : self.num_layers]
-        heat = self.heat[:, :, : self.num_layers]
-        for axis in range(3):
-            if len(self._gaps[axis]) == 0:
-                continue
-            before = tuple(slice(None, -1 if a == axis else None) for a in range(3))
-            after = tuple(slice(1 if a == axis else None, None) for a in range(3))
-            # What flows down over each gap, in J/m^2
-            flow = temperature[after] - temperature[before]
-            flow *= duration * self._conductances[axis]
-            per_width = self._per_width[axis]
-            heat[before] += flow * per_width[before]
-            heat[after] -= flow * per_width[after]
 
     def _add_beam(self, energy, position, depth):
         """Each point gets the heat that falls into the volume around it."""
@@ -689,8 +658,7 @@ def _get_temperature_of(
     """Fill in the temperature for each heat content, with latent heat.
 
     A point has taken up the part ``share`` of its heat above that at the solidus, up to
-    the whole heat of fusion. The steps are those of _update_temperature in whole
-    arrays, so rounding is the same.
+    the whole heat of fusion.
     """
     num_x, num_y, _ = heat.shape
     for i in nb.prange(num_x):
@@ -710,7 +678,7 @@ def _let_heat_flow(
 
     over_x, over_y and over_z are what flows over each gap for 1 K between its two
     points, in J/m^2. There are as many layers as there are widths along z. The terms
-    are added in the order of _let_heat_flow_in_arrays, so rounding is the same.
+    are added in the order x, y, z, as on the GPU, so rounding is the same.
     """
     num_x, num_y, num_z = len(per_width_x), len(per_width_y), len(per_width_z)
     for i in nb.prange(num_x):
@@ -743,6 +711,68 @@ def _let_heat_flow(
                 total[k] += (here[k + 1] - here[k]) * over_z[k] * per_width_z[k]
             for k in range(1, num_z):
                 total[k] -= (here[k] - here[k - 1]) * over_z[k - 1] * per_width_z[k]
+
+
+# The two loops above for a GPU, one thread for each point. They do the same operations in
+# the same order, without fused multiply-add, so the numbers are the same
+_GPU_CODE = r"""
+#define POINT(num_z) \
+    const long long at = (long long)blockIdx.x * blockDim.x + threadIdx.x; \
+    const int k = at % (num_z); \
+    const int j = at / (num_z) % num_y; \
+    const long long i = at / (num_z) / num_y; \
+    if (i >= num_x) return; \
+    const long long here = (i * num_y + j) * pitch + k;
+
+extern "C" __global__ void _get_temperature_of(
+    const double* heat, double* temperature, int num_x, int num_y, int pitch,
+    int num_layers, double solidus_heat, double share, double heat_of_fusion,
+    double heat_capacity)
+{
+    POINT(num_layers)
+    double latent = (heat[here] - solidus_heat) * share;
+    latent = latent > 0.0 ? latent : 0.0;
+    latent = latent < heat_of_fusion ? latent : heat_of_fusion;
+    temperature[here] = (heat[here] - latent) / heat_capacity;
+}
+
+extern "C" __global__ void _let_heat_flow(
+    double* heat, const double* temperature, int num_x, int num_y, int pitch, int num_z,
+    const double* over_x, const double* over_y, const double* over_z,
+    const double* per_width_x, const double* per_width_y, const double* per_width_z)
+{
+    POINT(num_z)
+    const double* t = temperature + here;
+    const long long x = (long long)num_y * pitch, y = pitch;
+    double total = heat[here];
+    if (i < num_x - 1) total += (t[x] - t[0]) * over_x[i] * per_width_x[i];
+    if (i > 0) total -= (t[0] - t[-x]) * over_x[i - 1] * per_width_x[i];
+    if (j < num_y - 1) total += (t[y] - t[0]) * over_y[j] * per_width_y[j];
+    if (j > 0) total -= (t[0] - t[-y]) * over_y[j - 1] * per_width_y[j];
+    if (k < num_z - 1) total += (t[1] - t[0]) * over_z[k] * per_width_z[k];
+    if (k > 0) total -= (t[0] - t[-1]) * over_z[k - 1] * per_width_z[k];
+    heat[here] = total;
+}
+"""
+_GPU_BLOCK = 256
+_compiled = {}
+
+
+def _run_on_gpu(loop, heat, temperature, *args):
+    """Run one of the two loops on the GPU that the heat is on."""
+    cp = get_cupy()
+    name = loop.__name__
+    if name not in _compiled:
+        module = cp.RawModule(code=_GPU_CODE, options=("--fmad=false",))
+        _compiled[name] = module.get_function(name)
+    num_x, num_y, pitch = heat.shape
+    if name == "_let_heat_flow":
+        num_z = len(args[-1])
+    else:
+        num_z, *args = args
+    num_blocks = -(-num_x * num_y * num_z // _GPU_BLOCK)
+    sizes = (np.int32(n) for n in (num_x, num_y, pitch, num_z))
+    _compiled[name]((num_blocks,), (_GPU_BLOCK,), (heat, temperature, *sizes, *args))
 
 
 def _extend(positions, spacing, margins):

@@ -43,6 +43,16 @@ class HeatConduction(FieldModel):
         Heat added per volume and time.
     tolerance : float, default 1.0e-3
         The temperature is settled when it changes by less than this from turn to turn.
+    end_time, initial_time_increment : float
+        Used when the model runs alone, as in FieldModel.
+
+    Examples
+    --------
+    Let a hot spot spread, without stresses::
+
+        material = material.run(
+            HeatConduction(1.0, initial_temperature="temperature", end_time=0.1)
+        )
     """
 
     solver_tolerance = 1.0e-10
@@ -54,6 +64,8 @@ class HeatConduction(FieldModel):
         initial_temperature=0.0,
         source=0.0,
         tolerance=1.0e-3,
+        end_time=1.0,
+        initial_time_increment=None,
     ):
         super().__init__(
             "temperature",
@@ -62,6 +74,8 @@ class HeatConduction(FieldModel):
             source=source,
             initial=initial_temperature,
             tolerance=tolerance,
+            end_time=end_time,
+            initial_time_increment=initial_time_increment,
         )
 
     def start(self, material):

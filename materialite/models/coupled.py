@@ -97,7 +97,7 @@ class Coupled(Model):
         for model in self.models:
             # 1 is the default of a model: then nothing was said
             ignored = getattr(model, "end_time", 1)
-            if ignored not in (1, end_time):
+            if ignored != 1 and not np.isclose(ignored, end_time):
                 warnings.warn(
                     f"Coupled runs to its own end_time, {end_time}, and not to that of "
                     f"{type(model).__name__}, {ignored}. Give the times to Coupled."

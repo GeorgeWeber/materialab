@@ -572,4 +572,4 @@ def test_warning_if_a_model_has_an_end_time_that_coupled_ignores():
         Coupled([solver])
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        Coupled([solver], end_time=0.002)
+        Coupled([solver], end_time=0.001 + 0.001)

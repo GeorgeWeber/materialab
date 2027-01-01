@@ -9,6 +9,8 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from cupy_stand_in import load_gpu_model
@@ -25,7 +27,9 @@ from materialite.hot_swap import (
 )
 from materialite.hot_swap.driver import ABSENT, LIQUID
 from materialite.models import FieldTemperature, LaserPath, RosenthalTemperature
+from materialite.models import convolution_steps
 from materialite.models.convolution_model import ConvolutionModel, LaserBeam
+from numba import get_num_threads, set_num_threads
 
 from materialite import Material, Orientation, Scalar
 
@@ -640,17 +644,29 @@ def test_a_rule_must_copy_the_temperatures_that_it_keeps(longest):
     assert not np.any(np.isclose(first[np.isfinite(first)], keep.expected[0]))
 
 
+@pytest.fixture(params=[1, 3])
+def threads(request, monkeypatch):
+    """Runs on one thread and on up to three, with any number of points."""
+    most = get_num_threads()
+    monkeypatch.setattr(convolution_steps, "_POINTS_PER_THREAD", 1)
+    set_num_threads(min(request.param, most))
+    yield
+    set_num_threads(most)
+
+
+# Less than a block, whole blocks and a part of one more
+@pytest.mark.parametrize("num", [0, 5000, 2 * driver._BLOCK, 2 * driver._BLOCK + 9])
 @pytest.mark.parametrize("share", [0.0, 0.05, 1.0])
-def test_compiled_looks_at_every_point_find_what_numpy_finds(share):
+def test_compiled_looks_at_every_point_find_what_numpy_finds(threads, share, num):
     rng = np.random.default_rng(0)
-    temperature = rng.uniform(1400.0, 1800.0, 5000)
-    other = rng.uniform(1400.0, 1800.0, 5000)
-    grain = np.where(rng.random(5000) < 0.5, 3, LIQUID)
+    temperature = rng.uniform(1400.0, 1800.0, num)
+    other = rng.uniform(1400.0, 1800.0, num)
+    grain = np.where(rng.random(num) < 0.5, 3, LIQUID)
     temperature[::7] = LIQUIDUS
-    changed = rng.random(5000) < share
-    changed[[0, -1]] = share > 0
+    changed = rng.random(num) < share
+    changed[:1] = changed[-1:] = share > 0
     temperature[changed] = rng.choice([np.nan, np.inf, -np.inf], np.sum(changed))
-    grain[rng.random(5000) < share] = ABSENT
+    grain[rng.random(num) < share] = ABSENT
 
     found = driver._find_changed_presence(np, temperature, grain)
     is_there, is_absent = np.isfinite(temperature), grain == ABSENT
@@ -661,9 +677,32 @@ def test_compiled_looks_at_every_point_find_what_numpy_finds(share):
     expected = np.flatnonzero((temperature >= LIQUIDUS) & (grain >= 0))
     np.testing.assert_array_equal(found, expected)
 
-    found = np.empty(5000)
+    found = np.empty(num)
     driver._go_part_of_the_way(other, temperature, 0.3, found)
     np.testing.assert_array_equal(found, 0.3 * (temperature - other) + other)
+
+
+def test_points_that_change_in_one_block_only_are_found(threads):
+    num = 3 * driver._BLOCK
+    temperature, grain = np.full(num, 300.0), np.zeros(num, dtype=int)
+    places = np.array([driver._BLOCK, driver._BLOCK + 5, 2 * driver._BLOCK - 1])
+    temperature[places] = 1700.0
+    found = driver._find_melting(np, temperature, LIQUIDUS, grain)
+    np.testing.assert_array_equal(found, places)
+    temperature[places] = np.nan
+    found = driver._find_changed_presence(np, temperature, grain)
+    np.testing.assert_array_equal(found, places)
+
+
+@pytest.mark.parametrize("dimensions", [(1, 1, 1), (7, 5, 3)])
+def test_the_rim_around_the_temperatures_stays_as_it_is(threads, dimensions):
+    given = np.random.default_rng(0).random(np.prod(dimensions))
+    wide = [n + 2 * driver.RIM for n in dimensions]
+    state = SimpleNamespace(dimensions=dimensions)
+    new = np.full(np.prod(wide), np.nan)
+    HotSwap(rosenthal(), LIQUIDUS)._add_rim(state, given, new)
+    expected = np.pad(given.reshape(dimensions), driver.RIM, constant_values=np.nan)
+    np.testing.assert_array_equal(new.reshape(wide), expected)
 
 
 def test_recorded_history_gives_the_same_grains_as_the_live_source():

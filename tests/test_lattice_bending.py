@@ -34,18 +34,27 @@ def single_slip_distortion(slip, direction=0, normal=1):
 
 @pytest.mark.parametrize("varying_along, bends", [(0, True), (2, True), (1, False)])
 def test_only_slip_varying_in_the_slip_plane_bends_the_lattice(varying_along, bends):
-    dimensions, spacing = [32, 32, 32], [0.5, 0.5, 0.5]
     length = 16.0
-    x = np.indices(dimensions)[varying_along] * 0.5
-    distortion = single_slip_distortion(np.sin(2 * np.pi * x / length))
 
-    bending = lattice_bending(distortion, distortion, dimensions, spacing)
+    def bending_and_exact(points):
+        dimensions, spacing = [1, 1, 1], [length / points] * 3
+        dimensions[varying_along] = points
+        x = np.indices(dimensions)[varying_along] * length / points
+        distortion = single_slip_distortion(np.sin(2 * np.pi * x / length))
+        exact = np.abs(2 * np.pi / length * np.cos(2 * np.pi * x / length)).ravel()
+        return lattice_bending(distortion, distortion, dimensions, spacing), exact
 
-    expected = np.abs(2 * np.pi / length * np.cos(2 * np.pi * x / length)).ravel()
-    if bends:
-        assert_allclose(bending.mean(), expected.mean(), rtol=0.01)
-    else:
-        assert_allclose(bending, 0.0, atol=1e-14)
+    errors = []
+    for points in (32, 64):
+        bending, exact = bending_and_exact(points)
+        if not bends:
+            assert_allclose(bending, 0.0, atol=1e-14)
+            return
+        errors.append(abs(bending.mean() / exact.mean() - 1))
+
+    # upwind differences are first order
+    assert errors[0] < 0.1
+    assert errors[1] < 0.6 * errors[0]
 
 
 def test_a_jump_keeps_its_burgers_vector_on_any_grid():
@@ -58,6 +67,21 @@ def test_a_jump_keeps_its_burgers_vector_on_any_grid():
 
         # two jumps of one, so the line across them collects two
         assert_allclose(bending.sum() * spacing[0], 2.0)
+
+
+def test_no_difference_is_taken_over_less_than_the_shortest_distance():
+    # a jump of one is spread over that distance, on any grid
+    for points in (100, 400):
+        spacing = [10.0 / points, 1.0, 1.0]
+        slip = (np.arange(points) < points // 2).astype(float)
+        distortion = single_slip_distortion(slip)
+
+        bending = lattice_bending(
+            distortion, distortion, [points, 1, 1], spacing, shortest=1.0
+        )
+
+        assert_allclose(bending.max(), 1.0)
+        assert_allclose(bending.sum() * spacing[0], 2.0, rtol=0.11)
 
 
 def test_a_uniform_distortion_does_not_bend_the_lattice():

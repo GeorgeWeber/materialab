@@ -461,9 +461,11 @@ class SmallStrainFFT(Model):
         Keep the plastic distortion of a load step, for a constitutive model that wants
         to know how much its lattice is bent. Any model takes part that gives
         plastic_distortion(), an Order2Tensor at each point (or None), and takes
-        harden_by_bending(bending), the norm of Nye's tensor at each point. Wrappers
-        name the model inside them in "wrapped". Without a time_increment, the
-        distortion is what an earlier run left.
+        harden_by_bending(bending), the norm of Nye's tensor at each point. It may
+        give dislocation_spacing(), the shortest distance that bending means
+        anything over, for all points or for each. Wrappers name the model inside
+        them in "wrapped". Without a time_increment, the distortion is what an
+        earlier run left.
         """
         model = unwrapped(self._constitutive_model)
         distortion = getattr(model, "plastic_distortion", lambda: None)()
@@ -487,10 +489,16 @@ class SmallStrainFFT(Model):
             return
         distortion, change, last_increment = self._bent
         expected = distortion + change * (time_increment / last_increment)
-        empty = self._empty.components > 0
-        unwrapped(self._constitutive_model).harden_by_bending(
-            lattice_bending(expected, change, self._dimensions, self._spacing, empty)
+        model = unwrapped(self._constitutive_model)
+        bending = lattice_bending(
+            expected,
+            change,
+            self._dimensions,
+            self._spacing,
+            getattr(model, "dislocation_spacing", lambda: 0.0)(),
+            self._empty.components > 0,
         )
+        model.harden_by_bending(bending)
 
     def accept(self):
         model = self._constitutive_model

@@ -586,6 +586,18 @@ class ElasticViscoplastic(TemperatureDependentModel):
         )
         return distortion.rotate(self.state_variables["orientations"])
 
+    def dislocation_spacing(self):
+        """
+        The distance between dislocations at each point, by Taylor's relation
+        resistance = taylor_constant * shear_modulus * burgers_vector / distance,
+        with the mean of the slip systems' resistances. Bending is measured over no
+        less.
+        """
+        own = self.state_variables["slip_resistances"].components
+        resistances = np.sqrt(own**2 + self._bending.components[:, None]).mean(axis=1)
+        strength = self.taylor_constant * self.shear_modulus * self.burgers_vector
+        return strength / np.maximum(resistances, 1.0e-12 * self.shear_modulus)
+
     def harden_by_bending(self, bending):
         """
         Take the norm of Nye's tensor at each point (1 / length), which hardens from the

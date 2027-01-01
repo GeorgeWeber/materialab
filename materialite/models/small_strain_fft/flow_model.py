@@ -374,6 +374,14 @@ class FlowModel(TemperatureDependentModel):
             strains.rotate(self.state_variables["orientations"]).cartesian, "p"
         )
 
+    def dislocation_spacing(self):
+        """
+        A flow rule does not say how far apart its dislocations are. 300 Burgers
+        vectors is typical of a worked metal (0.08 um in copper), and matters only
+        to points closer than that.
+        """
+        return 300.0 * self.burgers_vector
+
     def harden_by_bending(self, bending):
         """Take the norm of Nye's tensor at each point (1 / length), for what follows."""
         self._density = bending / self.burgers_vector

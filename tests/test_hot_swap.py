@@ -592,6 +592,32 @@ def test_a_part_of_your_own_gets_short_steps_and_the_liquid():
     np.testing.assert_allclose(new.extract("capture_time"), 0.6)
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=needs_gpu)])
+def test_a_part_of_your_own_gets_all_liquid_points_in_order(device):
+    class FreezeSome(Rule):
+        def longest_step(self, state, step):
+            check(state, step)
+            return 0.3
+
+        def advance(self, state, step):
+            check(state, step)
+            state.grain[step.undercooled[::3]] = 0
+
+    def check(state, step):
+        expected = state.xp.flatnonzero(state.grain == LIQUID)
+        assert step.liquid.tolist() == expected.tolist()
+        numbers.append(len(expected))
+
+    numbers, rng = [], np.random.default_rng(0)
+    fields = rng.uniform(1400.0, 1800.0, (6, 216))
+    # Some points go away and come back, some are powder, and time stands still once
+    fields[rng.random(fields.shape) < 0.1] = np.nan
+    material = grains([6, 6, 6], 8).create_fields({"solid": rng.integers(2, size=216)})
+    source = Recorded([0, 1, 2, 2, 3, 4], fields)
+    HotSwap(source, LIQUIDUS, FreezeSome(), melt_powder=True, device=device)(material)
+    assert min(numbers) > 0 and len(set(numbers)) > 5
+
+
 def test_a_point_that_appears_has_its_temperature_in_every_piece_of_the_step():
     class Watch(Rule):
         def longest_step(self, state, step):

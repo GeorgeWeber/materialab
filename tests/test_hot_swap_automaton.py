@@ -233,6 +233,20 @@ def test_metal_that_melts_again_grows_from_metal_that_froze_before():
     assert np.all(once.extract("capture_time")[column] < 1.1e-3)
 
 
+@pytest.mark.filterwarnings("ignore:1 points were still liquid")
+def test_metal_that_gets_hot_in_no_time_grows_from_metal_that_froze_before():
+    # The upper half gets hot in a jump, so that no step ends with it above the liquidus
+    tops = [1700.0, 1500.0, 1400.0, 1700.0, 1500.0, 1400.0]
+    material, source, column, z = column_beside_a_hot_spot(tops)
+    source.times = 1e-3 * np.array([0, 1, 2, 2, 3, 4])
+    new = HotSwap(source, LIQUIDUS, automaton())(material)
+    capture_time = new.extract("capture_time")
+    lower, upper = column & (z < 4), column & (z >= 4)
+    assert np.all((capture_time[lower] > 0) & (capture_time[lower] < 1.1e-3))
+    assert np.all((capture_time[upper] > 2e-3) & (capture_time[upper] < 3.1e-3))
+    assert np.all(new.extract("grain")[column] == 7)
+
+
 @pytest.mark.filterwarnings("ignore:4 points were still liquid")
 def test_metal_that_melts_again_and_stays_liquid_gets_the_grain_in_between():
     material, source, column, z = column_beside_a_hot_spot([1700.0, 1500.0, 1700.0])

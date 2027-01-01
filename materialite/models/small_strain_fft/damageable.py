@@ -42,12 +42,12 @@ from materialite.models.damage import damage_of
 from materialite.models.field import field_values
 from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor, Scalar
 
-from .meltable import Meltable
+from .wrapper import Wrapper
 
 IDENTITY = Order2SymmetricTensor.identity()
 
 
-class Damageable:
+class Damageable(Wrapper):
     """
     A constitutive model that can be damaged: any other one, wrapped.
 
@@ -57,7 +57,7 @@ class Damageable:
 
     It continues a Material that remembers, whether the earlier run had Damageable or only
     the model inside it, and starts from the damage that the Material has. Properties of the
-    model may depend on temperature.
+    model may depend on temperature. It stacks with Meltable in either order.
 
     Where a load is given as a stress, a broken body still carries it, on the little
     stiffness left in the crack: watch the strain.
@@ -80,19 +80,11 @@ class Damageable:
     def __init__(
         self, model, plastic_fraction=0.0, threshold=0.0, residual_stiffness=1.0e-3
     ):
-        self.model = model
+        super().__init__(model)
         self.plastic_fraction = plastic_fraction
         self.threshold = threshold
         self.residual_stiffness = residual_stiffness
         self._fraction, self._threshold = plastic_fraction, threshold
-
-    @property
-    def wrapped(self):
-        return self.model
-
-    @property
-    def depends_on_temperature(self):
-        return getattr(self.model, "depends_on_temperature", False)
 
     def set_material(self, material):
         self._damage_at_start = damage_of(material)
@@ -162,6 +154,8 @@ class Damageable:
 
     def begin_step(self):
         """A new try at a load step, from what was kept."""
+        if hasattr(self.model, "begin_step"):
+            self.model.begin_step()
         self._anchor = self._kept["anchor"]
         self._closed = self._history_now = None
 
@@ -188,22 +182,47 @@ class Damageable:
         Take the damage. Returns the stress and tangent of the last strain with it, or
         None if nothing changed.
         """
+        # A wrapper inside may take fields too, and then has a new answer
+        inside = getattr(self.model, "receive", None)
+        answer = None if inside is None else inside(fields)
+        if answer is not None:
+            self._anchor = (self._anchor[0], *answer)
+            self._closed = self._history_now = None
         damage = fields.get("damage")
         if damage is None or np.array_equal(damage.components, self.damage.components):
-            return None
-        self.damage = damage
+            if answer is None:
+                return None
+        else:
+            self.damage = damage
         return None if self._anchor is None else self._degraded()
 
     def send(self):
         """The fields that this model provides to the others."""
-        if self._anchor is None:
-            return {"driving_energy": self._kept["history"]}
-        return {"driving_energy": self._history()[0]}
+        history = self._kept["history"]
+        if self._anchor is not None:
+            history = self._history()[0]
+        return {**getattr(self.model, "send", dict)(), "driving_energy": history}
 
     @property
     def softened(self):
         """True if the stiffness varies so much that the solver should precondition."""
-        return self.damage.components.max() > 0.2
+        return self.damage.components.max() > 0.2 or getattr(
+            self.model, "softened", False
+        )
+
+    def forget(self, points):
+        """New material has no damage and has stored nothing."""
+        kept = Scalar(1.0 - points, "p")
+        self.damage = self.damage * kept
+        if self._kept["anchor"] is not None:
+            strain, stress, tangent = self._kept["anchor"]
+            self._kept["anchor"] = self._anchor = (
+                strain * kept,
+                stress * kept,
+                tangent,
+            )
+        self._closed = self._history_now = None
+        super().forget(points)
 
     def update_state_variables(self):
         history, plastic_work, plastic_strain = self._history()
@@ -218,8 +237,6 @@ class Damageable:
         self.model.update_state_variables()
 
     def set_temperature(self, temperature):
-        if isinstance(self.model, Meltable):
-            raise NotImplementedError("Damageable doesn't work with Meltable yet")
         set_temperature = getattr(self.model, "set_temperature", None)
         if set_temperature is None or not set_temperature(temperature):
             return False
@@ -227,15 +244,6 @@ class Damageable:
         self._set_stiffness(self.model.stiffness_now())
         self._closed = self._history_now = None
         return True
-
-    def calculate_thermal_strain(self, temperature_increment):
-        return self.model.calculate_thermal_strain(temperature_increment)
-
-    def postprocess(self, output_variables=None):
-        return self.model.postprocess(output_variables)
-
-    def generate_outputs(self, output_variables=None):
-        return self.model.generate_outputs(output_variables)
 
     def _pressure(self, stress):
         """I : S : stress / (I : S : I) where negative, else zero."""

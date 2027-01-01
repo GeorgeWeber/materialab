@@ -47,7 +47,10 @@ change in the next run. Changing the fields ``strain`` and ``stress`` has no eff
 
 A wrapper with state of its own, as Damageable has, adds the methods ``get_own_memory``, which
 returns arrays with a row for each point, and ``set_own_memory``, which takes them side by side.
-Where it gets NaN, the earlier run did not have the wrapper, and it starts as it can.
+The state is found again by the class of the wrapper, so wrappers may change places between runs.
+Where set_own_memory gets NaN, the earlier run did not have the wrapper, and it starts as it can.
+New material has none of that state: it gets zeros. See
+``materialite.models.small_strain_fft.wrapper``.
 
 Heat can remove stored energy in between (see RecoveryModel). A constitutive model that supports
 this has a method ``recover(left)``, which keeps that fraction of it at each point.
@@ -70,7 +73,7 @@ from materialite.tensor import Order2SymmetricTensor, Scalar
 # (see ``identify``), solid share, temperature (NaN if there was none), the number of columns for
 # state variables of the model, the fraction of stored energy that heat has left (see
 # ``soften``), those state variables, followed by NaN if others have more, and the state of any
-# wrappers
+# wrappers: for each, a number for its class, the number of its columns and the columns
 _ENDS = [6, 12, 18, 24, 33, 35, 36, 37, 38, 39]
 _ROTATION = slice(24, 33)
 _LEFT = 38
@@ -156,12 +159,12 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
 
     # New material has none of a wrapper's state, and NaN stands for what an earlier
     # run without the wrapper did not write
-    end = 0
+    blocks = _split_own_state(own_state)
     for wrapper in _get_wrappers(constitutive_model):
         size = _get_own_state(wrapper, material.num_points).shape[1]
-        stored = _columns(own_state, end, size)
+        found = blocks.get(_tag(wrapper), [])
+        stored = _columns(found.pop(0) if found else own_state[:, :0], 0, size)
         wrapper.set_own_memory(np.where(old > 0, old * stored, 0.0))
-        end += size
 
     changed = ~is_same & ~forgotten  # what no model made new on purpose
     if np.any(changed):
@@ -190,7 +193,8 @@ def _get_wrappers(constitutive_model):
     """The wrappers that have state of their own, from the outside in."""
     wrappers = []
     while hasattr(constitutive_model, "wrapped"):
-        if hasattr(constitutive_model, "get_own_memory"):
+        # Of its own class: a wrapper also has what the models inside it have
+        if hasattr(type(constitutive_model), "get_own_memory"):
             wrappers.append(constitutive_model)
         constitutive_model = constitutive_model.wrapped
     return wrappers
@@ -199,6 +203,28 @@ def _get_wrappers(constitutive_model):
 def _get_own_state(wrapper, num_points):
     values = [v.reshape(num_points, -1) for v in wrapper.get_own_memory()]
     return np.hstack(values)
+
+
+def _tag(wrapper):
+    """A number for the class of a wrapper, by which its state is found again."""
+    return float(zlib.crc32(type(wrapper).__name__.encode()))
+
+
+def _split_own_state(own_state):
+    """The state of each wrapper, as a list of blocks for each tag."""
+    blocks = dict()
+    start = 0
+    while start < own_state.shape[1]:
+        tag, size = own_state[0, start : start + 2]
+        if not (tag >= 1000 and tag == int(tag) and size >= 1 and size == int(size)):
+            raise ValueError(
+                "The Material remembers a wrapper, such as Damageable, in an older way. "
+                "Remove its field 'memory' to start from undeformed material."
+            )
+        end = start + 2 + int(size)
+        blocks.setdefault(tag, []).append(own_state[:, start + 2 : end])
+        start = end
+    return blocks
 
 
 def identify(constitutive_model, num_points):
@@ -300,7 +326,11 @@ def get_state(constitutive_model, num_points):
     and then by the state of any wrappers.
     """
     model_state = _get_model_state(constitutive_model, num_points)
-    own = [_get_own_state(w, num_points) for w in _get_wrappers(constitutive_model)]
+    own = []
+    for wrapper in _get_wrappers(constitutive_model):
+        values = _get_own_state(wrapper, num_points)
+        label = [_tag(wrapper), values.shape[1]]
+        own += [np.tile(label, (num_points, 1)), values]
     return np.hstack([model_state, *own])
 
 

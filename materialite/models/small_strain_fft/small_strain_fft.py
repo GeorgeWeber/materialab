@@ -29,6 +29,7 @@ from materialite.models.small_strain_fft.green_jacobi import GreenJacobiSolver
 from materialite.models.small_strain_fft.lattice_bending import lattice_bending
 from materialite.models.small_strain_fft.minres import minres
 from materialite.models.small_strain_fft.step_control import StepErrorControl
+from materialite.models.small_strain_fft.wrapper import forget
 from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor, Scalar
 from scipy.fft import fftfreq, rfftfreq, rfftn, irfftn
 
@@ -513,16 +514,18 @@ class SmallStrainFFT(Model):
     def accept(self):
         model = self._constitutive_model
         model.update_state_variables()
-        self._keep_distortion(self._time_increment)
-        # New metal, such as what froze, has no stress in the shape it has now
+        # New metal, such as what froze, has the state of new material and no stress in
+        # the shape it has now
         birth_strain = self._kept["birth_strain"]
         if hasattr(model, "new_material"):
             new = model.new_material()
             if np.any(new):
+                forget(model, new)
                 self._melted |= new
                 birth_strain = birth_strain.copy()
                 shape = (self._strain - self._thermal_strain).components
                 birth_strain.components[new] = shape[new]
+        self._keep_distortion(self._time_increment)
         self._kept = dict(
             birth_strain=birth_strain,
             stress=self._stress.copy(),

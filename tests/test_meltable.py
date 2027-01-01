@@ -9,7 +9,6 @@ from materialite import (
 )
 from materialite.models import Coupled, RecordedTemperature
 from materialite.models.small_strain_fft import (
-    Damageable,
     Elastic,
     ElasticViscoplastic,
     FlowModel,
@@ -264,11 +263,6 @@ def test_it_needs_the_temperature():
         material.run(solver)
 
 
-def test_damage_inside_is_refused():
-    with pytest.raises(NotImplementedError, match="Damageable"):
-        Meltable(Damageable(isotropic()), MELTING)
-
-
 def test_a_history_is_not_stepped_over():
     # The melting is shorter than the first step asked for
     material = block()
@@ -313,6 +307,37 @@ def test_steps_grow_back_after_a_sample():
         )
     )
     assert counter.steps < 15
+
+
+def test_rounding_takes_no_step_of_its_own():
+    # The last sample is one rounding error after the time of the first step
+    steps = []
+
+    class Recorder:
+        def start(self, material):
+            return {}
+
+        def begin_step(self, time, time_increment, fields):
+            steps.append(time_increment)
+
+        def iterate(self, fields, settled):
+            return {}, True
+
+        def accept(self):
+            return 1.0
+
+        def outputs(self, output_variables, final):
+            return {}
+
+    source = Samples([0.0, np.nextafter(1.0, 2.0)], [ROOM, 500.0])
+    block().run(
+        Coupled(
+            [RecordedTemperature(source), Recorder()],
+            end_time=2.0,
+            initial_time_increment=1.0,
+        )
+    )
+    assert min(steps) > 0.5
 
 
 def test_the_first_sample_is_at_the_start():

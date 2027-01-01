@@ -18,15 +18,14 @@ from materialite import Order2SymmetricTensor, Order4SymmetricTensor
 from materialite.models.memory import unwrap
 from materialite.tensor import Order2Tensor
 
-from .meltable import Meltable
-
 
 class Multiphase:
     def __init__(self, phases, models, indices, num_points):
-        if any(isinstance(m, Meltable) for m in models):
+        # Wrappers, such as Meltable or Damageable, and what else makes material new
+        if any(hasattr(m, "wrapped") or hasattr(m, "new_material") for m in models):
             raise NotImplementedError(
-                "Wrap the whole model, as Meltable(Multiphase(...), melting_temperature), "
-                "rather than its phases"
+                "Wrap the whole model, as Damageable(Multiphase(...)), rather than its "
+                "phases"
             )
         self.phases = phases
         # A model holds the state of its own points, so phases cannot share one

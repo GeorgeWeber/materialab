@@ -66,7 +66,9 @@ class Coupled(Model):
         after it, with judges_steps True.
 
         A model may also have needs, the labels of fields that another model has to
-        provide, and two dicts by the label of a field that it provides: tolerances,
+        provide, a method change(fields, kept) that returns, for fields of max_changes,
+        the change at each point to hold against it (by default, how much the field
+        changed either way), and two dicts by the label of a field that it provides: tolerances,
         how close two turns must agree, and max_changes, how much the field may change
         in one load step.
     end_time, initial_time_increment, max_time_increment, min_time_increment, start_time
@@ -190,7 +192,7 @@ class Coupled(Model):
                     )
                 continue
 
-            growth = _growth(new_fields, fields, max_changes)
+            growth = self._growth(new_fields, fields, max_changes)
             if growth > 1.0:
                 self._logger.warning(
                     f"A field changed by {growth:.1f} times its limit in one load step "
@@ -273,7 +275,7 @@ class Coupled(Model):
                 fields.update(provided)
             # The first turn is only a prediction
             if turn > 1 and time_increment > floor:
-                if _growth(fields, kept, max_changes) > 1.0:
+                if self._growth(fields, kept, max_changes) > 1.0:
                     self._logger.info("The fields grew too much in this step")
                     return None
             if all(held) and _settled(changes, tolerances):
@@ -304,6 +306,19 @@ class Coupled(Model):
                     "from another model"
                 )
         return fields
+
+    def _growth(self, fields, kept, max_changes):
+        """The change of the fields in this load step, as a multiple of what is
+        accepted."""
+        changes = {
+            label: np.abs((fields[label] - kept[label]).components)
+            for label in max_changes
+        }
+        for model in self.models:
+            if hasattr(model, "change"):
+                changes.update(model.change(fields, kept))
+        limits = max_changes.items()
+        return max((np.max(changes[k]) / limit for k, limit in limits), default=0.0)
 
     def _collect(self, name):
         collected = {}
@@ -336,14 +351,3 @@ def _settled(changes, tolerances):
         if remaining > tolerances[label]:
             return False
     return True
-
-
-def _growth(fields, kept, max_changes):
-    """The change of the fields in this load step, as a multiple of what is accepted."""
-    return max(
-        (
-            np.max(np.abs((fields[label] - kept[label]).components)) / limit
-            for label, limit in max_changes.items()
-        ),
-        default=0.0,
-    )

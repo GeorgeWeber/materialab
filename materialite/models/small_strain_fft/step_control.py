@@ -158,10 +158,12 @@ class StepErrorControl:
 
 def _parts_with_history(model):
     """The models that hold history, looking inside composites such as Multiphase."""
-    if hasattr(model, "models"):
+    # A wrapper, such as Damageable, may keep state that can't be put back
+    wrapper = hasattr(model, "wrapped")
+    if hasattr(model, "models") and not wrapper:
         for part in model.models:
             yield from _parts_with_history(part)
-    elif hasattr(model, "state_variables"):
+    elif hasattr(model, "state_variables") and not wrapper:
         yield model
     else:
         raise ValueError(

@@ -21,16 +21,22 @@ additive manufacturing analysis, here for points of a grid.
 
 The mechanics never sees a temperature above the melting temperature, so the metal
 expands and shrinks only as a solid.
+
+Melting erases the past, cracks included: liquid fills them. So with Damageable, which
+may be inside or outside Meltable, no crack is in the liquid or passes through it, and
+what froze has no damage and has stored nothing.
 """
 
 from copy import deepcopy
 
 import numpy as np
-from materialite.models.memory import get_state, set_state
+from materialite.models.memory import get_state, set_state, unwrap
 from materialite.tensor import Scalar
 
+from .wrapper import Wrapper
 
-class Meltable:
+
+class Meltable(Wrapper):
     """
     A constitutive model that can melt: any other one, wrapped.
 
@@ -44,6 +50,9 @@ class Meltable:
     sample of RecordedTemperature. Without the crystals of the metal before it melted,
     give the crystals that it ends up with, such as from SolidificationModel: what a
     point was before it melted leaves almost no trace.
+
+    It stacks with Damageable in either order. In Coupled it provides the field "liquid",
+    which Damage takes.
 
     There is one melting temperature for all points. Wrap a Multiphase as a whole, not
     its phases. stress_error_tolerance doesn't work with Meltable yet. With
@@ -86,24 +95,12 @@ class Meltable:
     depends_on_temperature = True
 
     def __init__(self, model, melting_temperature):
-        if hasattr(model, "receive"):
-            raise NotImplementedError(
-                f"Meltable doesn't work with {type(model).__name__} yet"
-            )
-        self.model = model
+        super().__init__(model)
         self.melting_temperature = melting_temperature
-
-    @property
-    def wrapped(self):
-        return self.model
-
-    def set_material(self, material):
-        if hasattr(self.model, "set_material"):
-            self.model.set_material(material)
 
     def initialize(self, orientations):
         # A second model that is never strained holds the state that new metal starts from
-        self._new = deepcopy(self.model)
+        self._new = deepcopy(unwrap(self.model))
         self._new.initialize(orientations)
         stiffness = self.model.initialize(orientations)
         self._num_points = len(orientations)
@@ -115,10 +112,11 @@ class Meltable:
             np.broadcast_to(temperature.components, self._num_points), dtype=float
         )
         solid = Scalar(np.minimum(self._temperature, self.melting_temperature), "p")
-        for model in (self.model, self._new):
+        dependent = False
+        for model in (self._new, self.model):
             if hasattr(model, "set_temperature"):
-                model.set_temperature(solid)
-        return True
+                dependent = model.set_temperature(solid)
+        return dependent
 
     def calculate_thermal_strain(self, temperature_increment):
         before = self._temperature - temperature_increment.components
@@ -140,24 +138,34 @@ class Meltable:
             )
         if not iterations:
             return stress, tangent, iterations
-        return stress * solid, tangent * solid, iterations
+        return (*self.respond(stress, tangent), iterations)
+
+    def respond(self, stress, tangent):
+        """Liquid carries no stress."""
+        solid = Scalar(1.0 - self._get_liquid(), "p")
+        return stress * solid, tangent * solid
 
     @property
     def softened(self):
         # Liquid beside solid is a contrast that the preconditioned solver is made for
-        return self._temperature is not None and bool(np.any(self._get_liquid()))
+        liquid = self._temperature is not None and bool(np.any(self._get_liquid()))
+        return liquid or getattr(self.model, "softened", False)
 
-    def begin_step(self):
-        if hasattr(self.model, "begin_step"):
-            self.model.begin_step()
+    def send(self):
+        """Which points are liquid, for fields that can't be in a liquid, as damage."""
+        liquid = np.zeros(self._num_points)
+        if self._temperature is not None:
+            liquid = 1.0 * self._get_liquid()
+        inside = getattr(self.model, "send", dict)()
+        return {**inside, "liquid": Scalar(liquid, "p")}
 
-    def update_state_variables(self):
-        self.model.update_state_variables()
-        liquid = self._get_liquid()
-        if np.any(liquid):
-            state = get_state(self.model, self._num_points)
-            state[liquid] = get_state(self._new, self._num_points)[liquid]
-            set_state(self.model, state)
+    def forget(self, points):
+        """The innermost model starts again at points, and wrappers inside drop theirs."""
+        model = unwrap(self.model)
+        state = get_state(model, self._num_points)
+        state[points] = get_state(self._new, self._num_points)[points]
+        set_state(model, state)
+        super().forget(points)
 
     def solid_temperature(self, temperature):
         """The temperature that the shape of the metal goes with: never above melting."""
@@ -167,13 +175,8 @@ class Meltable:
     def new_material(self):
         """The points whose metal is new at the end of the step: those that are liquid.
         The solver takes the shape that they then have as free of stress."""
-        return self._get_liquid()
-
-    def postprocess(self, output_variables=None):
-        return self.model.postprocess(output_variables)
-
-    def generate_outputs(self, output_variables=None):
-        return self.model.generate_outputs(output_variables)
+        inside = getattr(self.model, "new_material", None)
+        return self._get_liquid() | (False if inside is None else inside())
 
     def _get_liquid(self):
         if self._temperature is None:

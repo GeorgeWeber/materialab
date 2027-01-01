@@ -315,6 +315,37 @@ def test_steps_grow_back_after_a_sample():
     assert counter.steps < 15
 
 
+def test_rounding_takes_no_step_of_its_own():
+    # The last sample is one rounding error after the time of the first step
+    steps = []
+
+    class Recorder:
+        def start(self, material):
+            return {}
+
+        def begin_step(self, time, time_increment, fields):
+            steps.append(time_increment)
+
+        def iterate(self, fields, settled):
+            return {}, True
+
+        def accept(self):
+            return 1.0
+
+        def outputs(self, output_variables, final):
+            return {}
+
+    source = Samples([0.0, np.nextafter(1.0, 2.0)], [ROOM, 500.0])
+    block().run(
+        Coupled(
+            [RecordedTemperature(source), Recorder()],
+            end_time=2.0,
+            initial_time_increment=1.0,
+        )
+    )
+    assert min(steps) > 0.5
+
+
 def test_the_first_sample_is_at_the_start():
     source = Samples([0, 1], [ROOM, 500.0])
     solver = SmallStrainFFT(

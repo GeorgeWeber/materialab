@@ -929,3 +929,12 @@ def test_heat_conduction_runs_alone_with_its_own_times():
     assert np.allclose(
         result.extract("temperature").components, np.repeat(expected, 16), atol=1.0e-6
     )
+
+
+def test_heat_conduction_starts_from_the_temperature_that_is_there():
+    material = uniform_material([4, 4, 4]).create_fields(
+        {"temperature": Scalar(np.full(64, 800.0), "p")}
+    )
+    result = material.run(HeatConduction(1.0))
+
+    assert np.allclose(result.extract("temperature").components, 800.0)

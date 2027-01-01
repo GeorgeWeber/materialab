@@ -1350,6 +1350,19 @@ def _turn(x, y, z, rotations, crystal):
 
 
 @_compile()
+def _look_from(captor, point, points):
+    """A point seen from the center of an envelope, in the axes of its crystal."""
+    ids, spacing, centers = points.ids, points.spacing, points.centers
+    return _turn(
+        ids[point, 0] * spacing[0] - centers[captor, 0],
+        ids[point, 1] * spacing[1] - centers[captor, 1],
+        ids[point, 2] * spacing[2] - centers[captor, 2],
+        points.rotations,
+        points.crystal[captor],
+    )
+
+
+@_compile()
 def _sort_axes(x, y, z):
     """The axes from the largest of three numbers to the smallest."""
     if x >= y:
@@ -1495,7 +1508,6 @@ def _find_reached_in_block(front, time, soon, points, reached, first_row):
             num = _write_covered(point, size, slow, tip, soon, num, points, reached)
             continue
         quiet_size, quiet_time, later = np.inf, np.inf, kept[point, _LATER]
-        x, y, z = centers[point, 0], centers[point, 1], centers[point, 2]
         slope = slopes[point, 0], slopes[point, 1], slopes[point, 2]
         along = _turn(slope[0], slope[1], slope[2], rotations, crystal[point])
 
@@ -1557,13 +1569,7 @@ def _find_reached_in_block(front, time, soon, points, reached, first_row):
             if sign == 0 and _is_held_back(point, neighbor, soon, points):
                 quiet_size = -1.0
                 continue
-            a, b, c = _turn(
-                ids[neighbor, 0] * spacing[0] - x,
-                ids[neighbor, 1] * spacing[1] - y,
-                ids[neighbor, 2] * spacing[2] - z,
-                rotations,
-                crystal[point],
-            )
+            a, b, c = _look_from(point, neighbor, points)
             captors[num], captured[num] = point, neighbor
             depth[num] = passed / slow
             cover[num] = size - (abs(a) + abs(b) + abs(c))
@@ -1577,13 +1583,7 @@ def _find_reached_in_block(front, time, soon, points, reached, first_row):
             if liquidus_time[neighbor] > time + soon:
                 quiet_time = min(quiet_time, liquidus_time[neighbor])
                 continue
-            a, b, c = _turn(
-                ids[neighbor, 0] * spacing[0] - x,
-                ids[neighbor, 1] * spacing[1] - y,
-                ids[neighbor, 2] * spacing[2] - z,
-                rotations,
-                crystal[point],
-            )
+            a, b, c = _look_from(point, neighbor, points)
             distance = abs(a) + abs(b) + abs(c)
             if size - distance > 0:
                 covered[point] |= np.uint32(1 << n)
@@ -1604,20 +1604,13 @@ def _write_covered(point, size, slow, tip, soon, num, points, reached):
 
     Returns the number of rows with these.
     """
-    ids, spacing, centers = points.ids, points.spacing, points.centers
     left = np.uint32(points.covered[point] & points.neighbors[point])
     while left != 0:
         n, left = _take_lowest(left)
         neighbor = point + points.jumps[n]
         if slow != 0 and _is_held_back(point, neighbor, soon, points):
             continue
-        a, b, c = _turn(
-            ids[neighbor, 0] * spacing[0] - centers[point, 0],
-            ids[neighbor, 1] * spacing[1] - centers[point, 1],
-            ids[neighbor, 2] * spacing[2] - centers[point, 2],
-            points.rotations,
-            points.crystal[point],
-        )
+        a, b, c = _look_from(point, neighbor, points)
         inside = size - (abs(a) + abs(b) + abs(c))
         reached.captors[num], reached.captured[num] = point, neighbor
         # In a thermal gradient, the envelope whose tip is furthest ahead wins
@@ -1683,7 +1676,7 @@ def _capture(num, time, reach, nearly, origin, best, points, reached):
 
     Returns the points, each once and in order, with the undercooling of each.
     """
-    ids, spacing, centers = points.ids, points.spacing, points.centers
+    ids, centers = points.ids, points.centers
     captured = reached.captured[:num]
     places = np.empty((6, num), np.int64)
     for row in range(num):
@@ -1701,13 +1694,7 @@ def _capture(num, time, reach, nearly, origin, best, points, reached):
     local, corners = np.empty((len(chosen), 3)), np.zeros((len(chosen), 3))
     for row in range(len(chosen)):
         captor, point = captors[row], captured[row]
-        local[row] = _turn(
-            ids[point, 0] * spacing[0] - centers[captor, 0],
-            ids[point, 1] * spacing[1] - centers[captor, 1],
-            ids[point, 2] * spacing[2] - centers[captor, 2],
-            points.rotations,
-            points.crystal[captor],
-        )
+        local[row] = _look_from(captor, point, points)
         corner = reached.corner[chosen[row]]
         if corner != 0:
             corners[row, abs(corner) - 1] = np.sign(corner) * points.sizes[captor]

@@ -278,10 +278,11 @@ along the track: 0.6 GPa
 ```
 
 `RecordedTemperature` plays the heat to the solver, and `Meltable` makes metal that freezes new
-and free of stress. `TemperatureForStress` adds what Hot Swap knows: powder, and metal of
-later layers, carries nothing until it has melted. It needs the block from `before` the run
-for that. With `largest_change` the solver skips times at which no point has changed by more
-than that many kelvin, which saves steps while the metal cools.
+and free of stress. `TemperatureForStress` adds what Hot Swap knows: what the laser melts out
+of powder or a later layer carries nothing until then. It needs the block from `before` the
+run for that. Metal of a later layer that never melts is there from the start. With
+`largest_change` the solver skips times at which no point has changed by more than that many
+kelvin, which saves steps while the metal cools.
 
 *What to know.* The stress run has the final grains from its start. It takes much longer than
 the heat and the grains, so begin with a small block. For crystals, take `ElasticViscoplastic`

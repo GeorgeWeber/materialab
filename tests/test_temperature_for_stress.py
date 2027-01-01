@@ -75,6 +75,44 @@ def test_a_layer_to_come_is_liquid_only_if_it_melts():
     np.testing.assert_array_equal(given[:, 3], [np.nan, np.nan, COLD, 1500, COLD])
 
 
+def test_metal_that_is_liquid_again_at_the_end_was_powder_too():
+    plate = powder_on_a_plate()
+    source = recorded([0, 1e-3, 2e-3, 3e-3], COLD, HOT, COLD, HOT)
+    with pytest.warns(UserWarning, match="still liquid"):
+        printed = print_on(plate, source)
+    assert np.isnan(printed.extract("capture_time")[2])
+    _, given = get_all(TemperatureForStress(source, plate, LIQUIDUS), printed)
+    np.testing.assert_array_equal(given[:, 2], [ABOVE, 1700, COLD, 1700])
+
+    # And so it is for a layer to come, which was metal
+    layers = plate.create_uniform_field("solid", 1)
+    early = np.array([COLD, COLD, np.nan, np.nan])
+    source = recorded([0, 1e-3, 2e-3], early, COLD, HOT)
+    with pytest.warns(UserWarning, match="still liquid"):
+        printed = print_on(layers, source)
+    _, given = get_all(TemperatureForStress(source, layers, LIQUIDUS), printed)
+    np.testing.assert_array_equal(given[:, 2], [ABOVE, ABOVE, 1700])
+
+
+def test_metal_of_an_earlier_run_is_not_a_layer_to_come():
+    plate = powder_on_a_plate()
+    first = print_on(plate, recorded([0, 1e-3, 2e-3], COLD, HOT, COLD))
+    early = np.array([COLD, COLD, np.nan, np.nan])
+    source = recorded([0, 1e-3, 2e-3], early, HOT, COLD)
+    second = print_on(first, source)
+    _, given = get_all(TemperatureForStress(source, first, LIQUIDUS), second)
+    np.testing.assert_array_equal(given[:, 2], [np.nan, 1700, COLD])
+
+
+def test_a_point_melts_at_the_liquidus_itself():
+    plate = powder_on_a_plate()
+    hot = np.where(np.arange(4) == 2, LIQUIDUS, COLD)
+    source = recorded([0, 1e-3, 2e-3], COLD, hot, COLD)
+    printed = print_on(plate, source)
+    _, given = get_all(TemperatureForStress(source, plate, LIQUIDUS), printed)
+    np.testing.assert_array_equal(given[:, 2], [ABOVE, LIQUIDUS, COLD])
+
+
 def test_the_temperatures_of_the_source_are_not_written_over():
     plate = powder_on_a_plate()
     frames = [np.full(4, COLD), HOT.copy(), np.full(4, COLD)]
@@ -88,10 +126,11 @@ def test_the_temperatures_of_the_source_are_not_written_over():
     np.testing.assert_array_equal(frames[0], COLD)
 
 
-def thin(times, values, largest_change):
+def thin(times, values, largest_change, solidus=None):
     """What is left of the temperatures of one point that was always metal."""
     block = Material(dimensions=[1, 1, 1]).create_uniform_field("capture_time", np.nan)
     source = recorded(times, *values)
+    source.solidus_temperature = solidus
     wrapped = TemperatureForStress(source, block, LIQUIDUS, largest_change)
     times, given = get_all(wrapped, block)
     return np.array(times), given[:, 0]
@@ -127,6 +166,20 @@ def test_changes_of_liquid_and_of_empty_points_are_left_out():
     frames = [np.array([COLD, COLD, other, np.nan]) for other in (300.0, 900, 300, 900)]
     wrapped = TemperatureForStress(recorded(range(4), *frames), plate, LIQUIDUS, 50.0)
     assert get_all(wrapped, plate)[0] == [0, 3]
+
+
+@pytest.mark.parametrize(
+    "peak, solidus, is_kept",
+    [
+        (LIQUIDUS, None, True),
+        (LIQUIDUS - 1, None, False),
+        (LIQUIDUS - 1, LIQUIDUS - 1, True),
+    ],
+)
+def test_no_melting_is_left_out(peak, solidus, is_kept):
+    values = [300, peak - 40, peak, peak - 40, 300]
+    kept, _ = thin(np.arange(5.0), values, 50.0, solidus)
+    assert (2 in kept) == is_kept
 
 
 def test_a_point_that_appears_is_a_change():
@@ -184,6 +237,13 @@ def test_what_cannot_be_is_an_error():
         TemperatureForStress(source, plate, LIQUIDUS, largest_change=0)
     with pytest.raises(ValueError, match="Run Hot Swap first"):
         get_all(TemperatureForStress(source, plate, LIQUIDUS), plate)
-    other = Material(dimensions=[1, 1, 3])
-    with pytest.raises(ValueError, match="has 3 points, but this one has 4"):
+    with pytest.raises(TypeError, match="not a NoneType"):
+        TemperatureForStress(source, None, LIQUIDUS)
+    other = Material(dimensions=[1, 4, 1])  # as many points
+    with pytest.raises(ValueError, match=r"has \(1, 4, 1\) points"):
         get_all(TemperatureForStress(source, other, LIQUIDUS), printed)
+    colder = recorded([0, 1e-3, 2e-3], COLD, 1500.0, COLD)
+    with pytest.raises(ValueError, match="1 points of powder became metal"):
+        get_all(TemperatureForStress(colder, plate, LIQUIDUS), printed)
+    with pytest.raises(ValueError, match="gave no temperatures"):
+        get_all(TemperatureForStress(recorded([]), plate, LIQUIDUS), printed)

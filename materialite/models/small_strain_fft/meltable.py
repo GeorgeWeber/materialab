@@ -47,7 +47,9 @@ class Meltable:
 
     There is one melting temperature for all points. Wrap a Multiphase as a whole, not
     its phases. stress_error_tolerance doesn't work with Meltable yet. With
-    remember=True, a later run can use the model with or without Meltable.
+    remember=True, a later run can use the model with or without Meltable. Metal that
+    was liquid at the end is remembered at the melting temperature, as if it had just
+    frozen, which is how a run without Meltable takes it.
 
     Parameters
     ----------
@@ -156,6 +158,11 @@ class Meltable:
             state = get_state(self.model, self._num_points)
             state[liquid] = get_state(self._new, self._num_points)[liquid]
             set_state(self.model, state)
+
+    def solid_temperature(self, temperature):
+        """The temperature that the shape of the metal goes with: never above melting."""
+        solid = np.minimum(temperature.components, self.melting_temperature)
+        return Scalar(solid, temperature.dims_str)
 
     def new_material(self):
         """The points whose metal is new at the end of the step: those that are liquid.

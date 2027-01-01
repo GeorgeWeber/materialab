@@ -371,3 +371,28 @@ def test_a_later_run_can_drop_or_add_meltable(model):
     again = heat(second, Meltable(model(), MELTING), [0, 1], [ROOM, ROOM])
     plain = heat(second, model(), [0, 1], [ROOM, ROOM])
     np.testing.assert_allclose(stress_of(again), stress_of(plain), rtol=1e-9, atol=1e-6)
+
+
+def test_metal_still_liquid_is_remembered_as_just_frozen():
+    material = block()
+    model = isotropic(yield_stress=1.0e9)
+    times, temperatures = [0, 1, 2], [ROOM, 2000.0, ROOM]
+    one = heat(material, Meltable(model, MELTING), times, temperatures)
+    liquid = heat(
+        material, Meltable(model, MELTING), [0, 1], temperatures[:2], remember=True
+    )
+    for later in (model, Meltable(model, MELTING)):
+        two = heat(liquid, later, [0, 1], temperatures[1:])
+        np.testing.assert_allclose(stress_of(two), stress_of(one), rtol=1e-6, atol=1e-6)
+
+
+def test_a_temperature_jump_can_not_be_refined():
+    first = heat(block(), isotropic(), [0, 1], [ROOM, 500.0], remember=True)
+    with pytest.raises(ValueError, match="starts away from the temperature"):
+        heat(
+            first,
+            isotropic(),
+            [0, 1],
+            [900.0, 900.0],
+            stress_error_tolerance=0.01,
+        )

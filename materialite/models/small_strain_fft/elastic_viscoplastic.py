@@ -108,17 +108,15 @@ class ElasticViscoplastic(TemperatureDependentModel):
         )
         self._orientations = orientations
         self._forget_temperature()
-        initial_slip_resistance = self._at_start("initial_slip_resistance")
-        slip_resistances = (
-            Scalar.zero().repeat((num_points, num_slip_systems))
-            + initial_slip_resistance
-        )
+        slip_resistances = Scalar.zero().repeat((num_points, num_slip_systems))
         if "initial_slip_resistance" in self._tables:
-            self.state_variables["_initial_slip_resistances"] = Scalar(
-                initial_slip_resistance
-            ).repeat(num_points)
-        self._reference_slip_rate = self._at_start("reference_slip_rate")
-        self._rate_exponent = self._at_start("rate_exponent")
+            # The strength of new metal is added once the temperature is known
+            self.state_variables["_initial_slip_resistances"] = slip_resistances.copy()
+        else:
+            slip_resistances = slip_resistances + self.initial_slip_resistance
+        # Replaced, if they depend on temperature, once it is known
+        self._reference_slip_rate = self.reference_slip_rate
+        self._rate_exponent = self.rate_exponent
         self._hardening_properties = self.hardening_properties
         plastic_strains = Order2SymmetricTensor.zero().repeat(num_points)
         slip_system_shear_strains = Scalar.zero().repeat((num_points, num_slip_systems))
@@ -159,6 +157,7 @@ class ElasticViscoplastic(TemperatureDependentModel):
             # The resistance is that of new metal plus what hardening has added,
             # which stays as the temperature changes
             initial = self._property("initial_slip_resistance")
+            initial = initial + 0.0 * self.state_variables["_initial_slip_resistances"]
             shift = initial - self.state_variables["_initial_slip_resistances"]
             for name in ("slip_resistances", "old_slip_resistances"):
                 self.state_variables[name] = self.state_variables[name] + shift

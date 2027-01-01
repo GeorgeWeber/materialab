@@ -17,10 +17,13 @@ Wherever a constitutive model takes a number or a tensor as a property, it also 
 a function of the temperature. The function is called with one temperature, a float,
 and returns what would be given otherwise. The solver tells the model the temperature
 of every point, from its temperature_history or from the field "temperature", and the
-model uses the value of the property at each point.
+model uses the value of the property at each point. This holds for the hardening
+properties too: a function among them is taken to be a function of temperature.
 
 The functions are asked at multiples of SPACING and interpolated linearly in between,
-so they need no code for arrays.
+so they need no code for arrays. They are only asked about temperatures between the
+lowest and the highest of the points, so a law need not hold elsewhere. The one
+exception is the stiffness, which is also asked at ROOM_TEMPERATURE to scale the solver.
 """
 
 import numpy as np
@@ -36,28 +39,49 @@ ROOM_TEMPERATURE = 293.15
 class PropertyTable:
     """A property given as a function of temperature, for many temperatures at once."""
 
-    def __init__(self, function):
+    def __init__(self, function, name):
         self.function = function
+        self.name = name
         self._values = dict()
 
     def __call__(self, temperatures):
         """The property at each temperature of a 1D array, with the dimension "p"."""
-        position = temperatures / SPACING
-        if not np.all(np.isfinite(position)):
+        if not np.all(np.isfinite(temperatures)):
             raise ValueError("the temperature is not finite at some points")
-        below = np.floor(position).astype(int)
-        nodes = np.unique([below, below + 1]).tolist()
-        for node in nodes:
-            if node not in self._values:
-                self._values[node] = self.function(node * SPACING)
-        values = [self._values[node] for node in nodes]
+        below = np.floor(temperatures / SPACING)
+        grid = np.concatenate([below, below + 1]) * SPACING
+        nodes = np.unique(np.clip(grid, temperatures.min(), temperatures.max()))
+        values = [self.at(node) for node in nodes.tolist()]
         tensor_type = type(values[0]) if hasattr(values[0], "dims_str") else Scalar
+        dims = "p" + getattr(values[0], "dims_str", "")
         values = np.array([getattr(v, "components", v) for v in values], dtype=float)
-        index = np.searchsorted(nodes, below)
-        weight = (position - below).reshape(-1, *[1] * (values.ndim - 1))
+
+        lower = np.searchsorted(nodes, temperatures, side="right") - 1
+        lower = np.clip(lower, 0, max(len(nodes) - 2, 0))
+        upper = np.minimum(lower + 1, len(nodes) - 1)
+        width = nodes[upper] - nodes[lower]
+        weight = (temperatures - nodes[lower]) / np.where(width > 0, width, 1.0)
+        weight = weight.reshape(-1, *[1] * (values.ndim - 1))
         return tensor_type(
-            (1.0 - weight) * values[index] + weight * values[index + 1], "p"
+            (1.0 - weight) * values[lower] + weight * values[upper], dims
         )
+
+    def at(self, temperature):
+        """The property at one temperature, as the function gives it."""
+        if temperature not in self._values:
+            value = self.function(temperature)
+            array = np.asarray(getattr(value, "components", value))
+            if np.iscomplexobj(array) or not np.all(np.isfinite(array.astype(float))):
+                raise ValueError(
+                    f"{self.name} is not a finite real number at {temperature:.6g} K"
+                )
+            if array.ndim and not hasattr(value, "dims_str"):
+                raise ValueError(
+                    f"{self.name} must return a number or a tensor, such as "
+                    'Scalar(values, "s") for one value for each slip system'
+                )
+            self._values[temperature] = value
+        return self._values[temperature]
 
 
 class TemperatureDependentModel:
@@ -71,14 +95,19 @@ class TemperatureDependentModel:
     """
 
     def _find_functions(self, hardening_properties=None, **properties):
-        for name, value in (hardening_properties or {}).items():
-            properties[f"hardening_properties.{name}"] = value
+        if isinstance(hardening_properties, dict):
+            for name, value in hardening_properties.items():
+                properties[f"hardening_properties.{name}"] = value
         self._tables = {
-            name: PropertyTable(value)
+            name: PropertyTable(value, name)
             for name, value in properties.items()
             if callable(value)
         }
         self._temperature = None
+
+    @property
+    def depends_on_temperature(self):
+        return bool(self._tables)
 
     def _forget_temperature(self):
         self._temperature = None
@@ -112,12 +141,14 @@ class TemperatureDependentModel:
     def _at_start(self, name):
         """A property before the temperature is known."""
         if name in self._tables:
-            return self._tables[name].function(ROOM_TEMPERATURE)
+            return self._tables[name].at(ROOM_TEMPERATURE)
         return getattr(self, name)
 
     def _get_hardening_properties(self):
         """The hardening properties, with those that are functions at each point."""
-        properties = dict(self.hardening_properties or {})
+        properties = self.hardening_properties
+        if isinstance(properties, dict):
+            properties = dict(properties)
         for name, table in self._tables.items():
             if name.startswith("hardening_properties."):
                 properties[name.split(".", 1)[1]] = table(self._temperature)

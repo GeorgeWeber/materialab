@@ -82,7 +82,7 @@ class RecordedTemperature:
                 )
             self._first_time = None
         self._advance(time + self._rounding(time))
-        if self._after[0] > time:
+        if self._after[0] > time + self._rounding(time):
             return min(time_increment, self._after[0] - time)
         return time_increment
 

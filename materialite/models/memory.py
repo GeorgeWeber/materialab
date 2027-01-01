@@ -20,8 +20,9 @@ its memory. Remove the field to start from undeformed material.
 
 There is one rule. Where the crystal or its constitutive model changed since the last run, the
 point is new material: it has no stress in its present shape, and the starting values of its
-constitutive model, such as its yield stress. A model that makes new material without changing the
-crystal, such as one that melts it, says so with ``forget``.
+constitutive model, such as its yield stress. A model that makes new material, such as one that
+grows or melts grains, says so with ``forget``. The next run warns only of other changes, such as
+new orientations that you gave by hand.
 
 A constitutive model is the same if it is of the same class, starts from the same values and
 belongs to the same phase. Its other properties may change, such as the stiffness if the next run
@@ -78,7 +79,8 @@ def read_memory(material, constitutive_model, orientations, remember):
     what ``identify`` says about the model, or None if there is nothing to remember.
     """
     if "memory" not in material.get_fields():
-        if "strain" in material.get_fields():
+        # Both are left by a simulation. A strain alone may be measured, as by Registration
+        if {"strain", "stress"} <= set(material.get_fields()):
             warnings.warn(
                 "This Material was deformed before, but doesn't remember it, so this simulation starts from "
                 "undeformed material. To start where the earlier one ended, run that one with remember=True."
@@ -107,9 +109,10 @@ def read_memory(material, constitutive_model, orientations, remember):
             "Remove its field 'memory' to start from undeformed material. A constitutive model is the same if "
             "it is of the same class, starts from the same values and belongs to the same phase."
         )
-    if not np.all(is_same):
+    changed = ~is_same & ~forgotten  # what no model made new on purpose
+    if np.any(changed):
         warnings.warn(
-            f"{np.sum(~is_same)} of {len(is_same)} points have a new crystal or constitutive model. "
+            f"{np.sum(changed)} of {len(is_same)} points have a new crystal or constitutive model. "
             "They start as new material, without stress or hardening. If they are the same crystals, give them "
             "the orientations of the last simulation."
         )
@@ -139,7 +142,18 @@ def identify(constitutive_model, num_points):
 
 
 def forget(material, points):
-    """Make points new material, which starts without stress or hardening in its present shape."""
+    """
+    Make points new material, which starts without stress or hardening in its present shape,
+    and with no stored energy.
+    """
+    if "stored_energy" in material.get_fields():
+        stored = material.extract("stored_energy")
+        energy = np.array(getattr(stored, "components", stored), dtype=float)
+        if energy.ndim == 1 and np.any(energy[points]):
+            energy[points] = 0.0
+            if isinstance(stored, Scalar):
+                energy = Scalar(energy, "p")
+            material = material.create_fields({"stored_energy": energy})
     if "memory" not in material.get_fields():
         return material
     memory = material.extract("memory").copy()

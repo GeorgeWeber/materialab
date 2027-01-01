@@ -39,7 +39,11 @@ import warnings
 
 import numpy as np
 from materialite.models import Model
-from materialite.models.boundary_migration_model import grain_grid, set_point_fields
+from materialite.models.boundary_migration_model import (
+    grain_grid,
+    point_values,
+    set_point_fields,
+)
 from materialite.models.memory import forget
 from materialite.tensor import Orientation, Scalar
 
@@ -229,12 +233,7 @@ class NucleationModel(Model):
         """The spacing, shape, grain numbers, stored energy and expected new grains at each point."""
         self.verify_material(material, [grain_label, stored_energy_label])
         a, shape, grain = grain_grid(material, grain_label, type(self).__name__)
-        energy = material.extract(stored_energy_label)
-        energy = np.array(getattr(energy, "components", energy), dtype=float)
-        if energy.shape != grain.shape or not np.all(np.isfinite(energy)):
-            raise ValueError(
-                f"{stored_energy_label} must be one finite number at each point, at one time"
-            )
+        energy = point_values(material, stored_energy_label)
 
         # Across a 2D or 1D Material, faces are as wide as its spacing there
         face = np.prod(material.spacing) / a

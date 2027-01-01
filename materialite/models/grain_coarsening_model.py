@@ -14,6 +14,7 @@ import random
 
 import numpy as np
 from materialite.models import Model
+from materialite.models.memory import forget
 from numba import jit
 from scipy import spatial
 
@@ -73,6 +74,7 @@ class GrainCoarseningModel(Model):
         if callable(self.temperature_mobility_relationship):
             mobility_field = self.temperature_mobility_relationship(temperature_field)
 
+        grains_at_start = spin_field.copy()  # the flips change spin_field in place
         if self.only_neighbors:
             new_spin_field, successful_flip_attempts, recorded_energy = (
                 self._do_neighbor_flips(
@@ -108,6 +110,8 @@ class GrainCoarseningModel(Model):
                 temperature_label: temperature_field,
             }
         )
+        # A point that another grain takes is a new crystal
+        new_material = forget(new_material, new_spin_field != grains_at_start)
 
         new_material.state["successful_flip_attempts"] = successful_flip_attempts
 

@@ -161,7 +161,7 @@ def test_evp_with_voce_hardening(material_no_defect, evp_voce, load_schedule):
         initial_time_increment=1.0e-3,
         constitutive_model=evp_voce,
     )
-    material = model(material_no_defect, global_tolerance=1.0e-7)
+    material = model(material_no_defect, global_tolerance=1.0e-8)
     mean_stress_norm = material.extract("stress").mean().norm.components
     assert_allclose(mean_stress_norm, expected_mean_stress_norm)
     mean_strain = material.extract("strain").mean().components

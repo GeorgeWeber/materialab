@@ -32,18 +32,27 @@ def single_slip_distortion(slip, direction=0, normal=1):
 
 @pytest.mark.parametrize("varying_along, bends", [(0, True), (2, True), (1, False)])
 def test_only_slip_varying_in_the_slip_plane_bends_the_lattice(varying_along, bends):
-    dimensions, spacing = [32, 32, 32], [0.5, 0.5, 0.5]
     length = 16.0
-    x = np.indices(dimensions)[varying_along] * 0.5
-    distortion = single_slip_distortion(np.sin(2 * np.pi * x / length))
 
-    bending = lattice_bending(distortion, distortion, dimensions, spacing)
+    def bending_and_exact(points):
+        dimensions, spacing = [1, 1, 1], [length / points] * 3
+        dimensions[varying_along] = points
+        x = np.indices(dimensions)[varying_along] * length / points
+        distortion = single_slip_distortion(np.sin(2 * np.pi * x / length))
+        exact = np.abs(2 * np.pi / length * np.cos(2 * np.pi * x / length)).ravel()
+        return lattice_bending(distortion, distortion, dimensions, spacing), exact
 
-    expected = np.abs(2 * np.pi / length * np.cos(2 * np.pi * x / length)).ravel()
-    if bends:
-        assert_allclose(bending.mean(), expected.mean(), rtol=0.01)
-    else:
-        assert_allclose(bending, 0.0, atol=1e-14)
+    errors = []
+    for points in (32, 64):
+        bending, exact = bending_and_exact(points)
+        if not bends:
+            assert_allclose(bending, 0.0, atol=1e-14)
+            return
+        errors.append(abs(bending.mean() / exact.mean() - 1))
+
+    # upwind differences are first order
+    assert errors[0] < 0.1
+    assert errors[1] < 0.6 * errors[0]
 
 
 def test_a_jump_keeps_its_burgers_vector_on_any_grid():
@@ -56,6 +65,21 @@ def test_a_jump_keeps_its_burgers_vector_on_any_grid():
 
         # two jumps of one, so the line across them collects two
         assert_allclose(bending.sum() * spacing[0], 2.0)
+
+
+def test_no_difference_is_taken_over_less_than_the_shortest_distance():
+    # a jump of one is spread over that distance, on any grid
+    for points in (100, 400):
+        spacing = [10.0 / points, 1.0, 1.0]
+        slip = (np.arange(points) < points // 2).astype(float)
+        distortion = single_slip_distortion(slip)
+
+        bending = lattice_bending(
+            distortion, distortion, [points, 1, 1], spacing, shortest=1.0
+        )
+
+        assert_allclose(bending.max(), 1.0)
+        assert_allclose(bending.sum() * spacing[0], 2.0, rtol=0.11)
 
 
 def test_a_uniform_distortion_does_not_bend_the_lattice():
@@ -186,8 +210,8 @@ def pulled(points, grain_size, model, strain=0.01, **kwargs):
     )
 
 
-def stress_of(material):
-    return material.extract("stress").components[:, 2].mean()
+def stress_of(material, direction="z"):
+    return material.extract("stress").components[:, "xyz".index(direction)].mean()
 
 
 def test_smaller_grains_are_stronger_at_either_spacing():
@@ -221,7 +245,8 @@ def test_without_a_burgers_vector_nothing_changes():
 
 
 def test_smaller_hard_particles_strengthen_more():
-    # The same volume fraction of elastic particles, spaced more finely
+    # The same volume fraction of elastic particles (fibers along z, pulled across),
+    # spaced more finely
     def strength(size, burgers_vector):
         points = 24
         x, y = np.indices([points, points]) - points / 2
@@ -247,13 +272,14 @@ def test_smaller_hard_particles_strengthen_more():
         return stress_of(
             material.run(
                 SmallStrainFFT(
-                    LoadSchedule.from_constant_uniaxial_strain_rate(1.0),
+                    LoadSchedule.from_constant_uniaxial_strain_rate(1.0, "x"),
                     end_time=0.01,
                     initial_time_increment=0.00025,
                     max_time_increment=0.0005,
                     constitutive_model=model,
                 )
-            )
+            ),
+            "x",
         )
 
     assert strength(2.0, BURGERS) > strength(20.0, BURGERS) > strength(20.0, None)

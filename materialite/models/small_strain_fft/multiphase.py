@@ -78,6 +78,14 @@ class Multiphase:
                 distortion[i] = d
         return distortion
 
+    def dislocation_spacing(self):
+        """The distance between dislocations at each point, in the phases that bend."""
+        spacing = np.zeros(self.num_points)
+        for m, i in zip(self.models, self.indices):
+            if getattr(m, "burgers_vector", None) is not None:
+                spacing[i] = m.dislocation_spacing()
+        return spacing
+
     def harden_by_bending(self, bending):
         for m, i in zip(self.models, self.indices):
             if getattr(m, "burgers_vector", None) is not None:

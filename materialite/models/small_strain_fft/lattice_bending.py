@@ -17,18 +17,20 @@ into account, has dislocations through it. Their Burgers vector per unit area is
 Nye's tensor, curl H. Its norm, divided by the length of one Burgers vector, is the
 density of dislocations that the bending requires.
 
-The grid differences are one-sided, averaged over every choice of side. A point that
-both of its neighbours along an axis are ahead of, in the direction it is going, takes
-no difference along that axis. Without this exception a point that lags is hardened
-for lagging, falls further behind, and the fields blow up.
-"""
+The grid differences are upwind: each component of H is compared with the neighbour
+that it is furthest ahead of, in the direction it is going, and with none if it is
+ahead of neither (Godunov's rule for fronts). A point is hardened for running ahead,
+never for lagging, which keeps the fields smooth and lets the answer settle as the
+points get finer.
 
-import itertools
+A density of dislocations has no meaning over less than the distance between them.
+Where the points are closer than that, the differences are taken over that distance.
+"""
 
 import numpy as np
 
 
-def lattice_bending(distortion, going, dimensions, spacing):
+def lattice_bending(distortion, going, dimensions, spacing, shortest=0.0, empty=None):
     """
     Norm of Nye's tensor at each point of a periodic grid.
 
@@ -37,9 +39,16 @@ def lattice_bending(distortion, going, dimensions, spacing):
     distortion : Order2Tensor
         Plastic distortion of each point, in the sample frame.
     going : Order2Tensor
-        Its latest change, which says which way each point is going.
+        Its latest change, which says which way each component is going. Where it is
+        at rest, the way it has come says it.
     dimensions, spacing : array-like
         Points, and distance between them, along x, y and z.
+    shortest : float or numpy.ndarray, optional
+        The shortest distance over which to take a difference, for all points or for
+        each: the distance between dislocations.
+    empty : numpy.ndarray of bool, optional
+        Points without metal, such as pores. Nothing is bent against a free surface,
+        so no difference is taken into or across one.
 
     Returns
     -------
@@ -48,31 +57,41 @@ def lattice_bending(distortion, going, dimensions, spacing):
     """
     field = distortion.components.reshape(*dimensions, 3, 3)
     going = going.components.reshape(field.shape)
-    axes = [i for i in range(3) if dimensions[i] > 1]
-    sides = dict()
-    for i in axes:
-        ahead = (np.roll(field, -1, i) - field) / spacing[i]
-        behind = np.roll(ahead, 1, i)
-        lagging = (np.einsum("...ij,...ij", ahead, going) > 0) & (
-            np.einsum("...ij,...ij", behind, going) < 0
-        )
-        keep = ~lagging[..., None, None]
-        sides[i] = (ahead * keep, behind * keep)
+    way = np.where(np.where(going != 0.0, going, field) < 0.0, -1.0, 1.0)
+    num_points = int(np.prod(dimensions))
+    shortest = np.broadcast_to(shortest, (num_points,)).reshape(*dimensions, 1, 1)
+    metal = np.ones((*dimensions, 1, 1), dtype=bool)
+    if empty is not None:
+        metal = ~empty.reshape(*dimensions, 1, 1)
 
-    norms = 0.0
-    flat = np.zeros_like(field)
-    for choice in itertools.product((0, 1), repeat=len(axes)):
-        derivatives = [flat, flat, flat]
-        for i, side in zip(axes, choice):
-            derivatives[i] = sides[i][side]
-        x, y, z = derivatives
-        nye = np.stack(
-            [
-                y[..., :, 2] - z[..., :, 1],
-                z[..., :, 0] - x[..., :, 2],
-                x[..., :, 1] - y[..., :, 0],
-            ],
-            axis=-1,
-        )
-        norms = norms + np.sqrt(np.einsum("...ij,...ij", nye, nye))
-    return (norms / 2 ** len(axes)).ravel()
+    derivatives = [np.zeros_like(field)] * 3
+    for i in range(3):
+        if dimensions[i] == 1:
+            continue
+        reach = int(np.ceil(shortest.max() / spacing[i]))
+        reach = min(max(reach, 1), dimensions[i] // 2)
+        # How far ahead of the points behind it and before it each component is
+        back, fore = 0.0, 0.0
+        open_back, open_fore = metal, metal
+        for k in range(1, reach + 1):
+            distance = np.maximum(k * spacing[i], shortest)
+            # The neighbour, and any further point that is within the shortest distance
+            near = (k == 1) | ((k - 1) * spacing[i] < shortest)
+            open_back = open_back & np.roll(metal, k, i)
+            open_fore = open_fore & np.roll(metal, -k, i)
+            lead = (field - np.roll(field, k, i)) * way / distance
+            back = np.maximum(back, lead * (open_back & near))
+            lead = (field - np.roll(field, -k, i)) * way / distance
+            fore = np.maximum(fore, lead * (open_fore & near))
+        derivatives[i] = np.where(back >= fore, back, -fore) * way
+
+    x, y, z = derivatives
+    nye = np.stack(
+        [
+            y[..., :, 2] - z[..., :, 1],
+            z[..., :, 0] - x[..., :, 2],
+            x[..., :, 1] - y[..., :, 0],
+        ],
+        axis=-1,
+    )
+    return np.sqrt(np.einsum("...ij,...ij", nye, nye)).ravel()

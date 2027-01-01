@@ -31,15 +31,16 @@ class ElasticViscoplastic:
 
     where "own" is what ``hardening_function`` gives, which is not changed. This is the
     strain gradient crystal plasticity of Haouala et al. (J. Mech. Phys. Solids 134,
-    2020, 103755) without their effect on the mean free path. The only length is the
-    Burgers vector, in the units of the Material's spacing. ``shear_modulus`` is by
-    default the average of the crystal's shear moduli over all orientations (Voigt).
+    2020, 103755) without their effect on the mean free path. The only length to give is
+    the Burgers vector, in the units of the Material's spacing; bending is measured over
+    no less than the distance between dislocations, which follows from it.
+    ``shear_modulus`` is by default the average of the crystal's shear moduli over all
+    orientations (Voigt).
 
-    Each load step hardens by the bending that the steps before it point to, so take
-    enough steps through yield: halving max_time_increment should change little. It
-    gives an output variable "geometric_dislocation_density" (per length squared). It
-    has no effect on first yield, only on hardening, and the model has no back
-    stress.
+    Each load step is hardened by the bending expected at its end. It gives an output
+    variable "geometric_dislocation_density" (per length squared). It has no effect on
+    first yield, only on hardening, and the model has no back stress. In Multiphase,
+    every phase that deforms plastically needs a burgers_vector.
     """
 
     def __init__(
@@ -339,11 +340,10 @@ class ElasticViscoplastic:
         """
         The distance between dislocations at each point, by Taylor's relation
         resistance = taylor_constant * shear_modulus * burgers_vector / distance,
-        with the mean of the slip systems' resistances. Bending is measured over no
-        less.
+        with the mean of the resistances of the slip systems (without what bending
+        adds). Bending is measured over no less.
         """
-        own = self.state_variables["slip_resistances"].components
-        resistances = np.sqrt(own**2 + self._bending.components[:, None]).mean(axis=1)
+        resistances = self.state_variables["slip_resistances"].components.mean(axis=1)
         strength = self.taylor_constant * self.shear_modulus * self.burgers_vector
         return strength / np.maximum(resistances, 1.0e-12 * self.shear_modulus)
 

@@ -38,9 +38,11 @@ def test_only_slip_varying_in_the_slip_plane_bends_the_lattice(varying_along, be
         dimensions, spacing = [1, 1, 1], [length / points] * 3
         dimensions[varying_along] = points
         x = np.indices(dimensions)[varying_along] * length / points
-        distortion = single_slip_distortion(np.sin(2 * np.pi * x / length))
-        exact = np.abs(2 * np.pi / length * np.cos(2 * np.pi * x / length)).ravel()
-        return lattice_bending(distortion, distortion, dimensions, spacing), exact
+        distortion = single_slip_distortion(np.sin(2 * np.pi * x / length + 0.1))
+        exact = np.abs(
+            2 * np.pi / length * np.cos(2 * np.pi * x / length + 0.1)
+        ).ravel()
+        return lattice_bending(distortion, dimensions, spacing), exact
 
     errors = []
     for points in (32, 64):
@@ -61,7 +63,7 @@ def test_a_jump_keeps_its_burgers_vector_on_any_grid():
         slip = (np.arange(points) < points // 2).astype(float)
         distortion = single_slip_distortion(slip)
 
-        bending = lattice_bending(distortion, distortion, [points, 1, 1], spacing)
+        bending = lattice_bending(distortion, [points, 1, 1], spacing)
 
         # two jumps of one, so the line across them collects two
         assert_allclose(bending.sum() * spacing[0], 2.0)
@@ -74,17 +76,45 @@ def test_no_difference_is_taken_over_less_than_the_shortest_distance():
         slip = (np.arange(points) < points // 2).astype(float)
         distortion = single_slip_distortion(slip)
 
-        bending = lattice_bending(
-            distortion, distortion, [points, 1, 1], spacing, shortest=1.0
-        )
+        bending = lattice_bending(distortion, [points, 1, 1], spacing, shortest=1.0)
 
         assert_allclose(bending.max(), 1.0)
         assert_allclose(bending.sum() * spacing[0], 2.0, rtol=0.11)
 
 
+def test_the_curl_of_any_distortion_on_any_grid():
+    sides = np.array([8.0, 6.0, 10.0])
+    wave = 2 * np.pi / sides * [1, 1, 1]
+    amplitude = np.random.default_rng(0).standard_normal((3, 3))
+
+    def error(points):
+        dimensions = [points, points + 4, points + 8]
+        spacing = sides / dimensions
+        x = np.stack(np.indices(dimensions), axis=-1) * spacing
+        phase = (x @ wave).ravel() + 0.1
+        distortion = Order2Tensor(amplitude * np.sin(phase)[:, None, None], "p")
+        # curl of H sin(k.x) is the cross product of k with each row of H, times cos
+        exact = np.linalg.norm(np.cross(wave, amplitude)) * np.abs(np.cos(phase))
+        bending = lattice_bending(distortion, dimensions, spacing)
+        return np.abs(bending - exact).mean() / exact.mean()
+
+    assert error(16) < 0.2
+    assert error(32) < 0.6 * error(16)
+
+
+def test_nothing_is_bent_against_a_pore_or_a_liquid():
+    distortion = Order2Tensor(np.tile(np.arange(9.0).reshape(3, 3), (36, 1, 1)), "p")
+    empty = np.zeros(36, bool)
+    empty[14:17] = True
+    distortion[empty] = Order2Tensor(np.zeros((3, 3, 3)), "p")
+
+    assert lattice_bending(distortion, [6, 6, 1], [1, 1, 1]).max() > 1.0
+    assert_allclose(lattice_bending(distortion, [6, 6, 1], [1, 1, 1], empty=empty), 0.0)
+
+
 def test_a_uniform_distortion_does_not_bend_the_lattice():
     distortion = Order2Tensor(np.tile(np.arange(9.0).reshape(3, 3), (64, 1, 1)), "p")
-    bending = lattice_bending(distortion, distortion, [4, 4, 4], [1, 1, 1])
+    bending = lattice_bending(distortion, [4, 4, 4], [1, 1, 1])
     assert_allclose(bending, 0.0)
 
 
@@ -106,7 +136,7 @@ def test_the_scheme_finds_the_tent_at_any_spacing(spacing):
     free = np.arange(points) * spacing < WIDTH
     slip = np.zeros(points)
     resistance = np.full(points, RESISTANCE)
-    mean_slip, going = 0.0, None
+    mean_slip = 0.0
     while mean_slip < 0.02 - 1e-12:
         weakest = resistance[free].min()
         rate = np.where(free, (weakest / resistance) ** exponent, 0.0)
@@ -116,7 +146,7 @@ def test_the_scheme_finds_the_tent_at_any_spacing(spacing):
         change = single_slip_distortion(step * rate * free.sum() / rate.sum())
         slip += change.components[:, 0, 1]
         bending = lattice_bending(
-            single_slip_distortion(slip), change, [points, 1, 1], [spacing, 1, 1]
+            single_slip_distortion(slip), [points, 1, 1], [spacing, 1, 1]
         )
         resistance = np.sqrt(RESISTANCE**2 + (0.3 * MU) ** 2 * BURGERS * bending)
         mean_slip += step
@@ -188,17 +218,20 @@ def copper(**kwargs):
     )
 
 
-def pulled(points, grain_size, model, strain=0.01, **kwargs):
+def grains(points, grain_size):
     rng = np.random.default_rng(1)
     side = grain_size * 3.0
     seeds = rng.random((9, 3)) * [side, side, 0]
     spacing = side / points
-    material = (
+    return (
         Material(dimensions=[points, points, 1], spacing=[spacing] * 3)
         .create_voronoi(seeds=seeds, periodic=True, label="grain")
         .assign_random_orientations(region_label="grain", rng=rng)
     )
-    return material.run(
+
+
+def pulled(points, grain_size, model, strain=0.01, **kwargs):
+    return grains(points, grain_size).run(
         SmallStrainFFT(
             LoadSchedule.from_constant_uniaxial_strain_rate(1.0),
             end_time=strain,
@@ -224,6 +257,17 @@ def test_smaller_grains_are_stronger_at_either_spacing():
     assert small[0] > 1.2 * plain
     assert plain < large < 1.1 * plain
     assert_allclose(small[0], small[1], rtol=0.07)
+
+
+def test_every_phase_that_deforms_must_say_how():
+    phases = np.arange(8) % 2
+    with pytest.raises(ValueError, match="burgers_vector"):
+        Multiphase(
+            [0, 1],
+            [copper(burgers_vector=BURGERS), copper()],
+            [np.flatnonzero(phases == i) for i in (0, 1)],
+            8,
+        )
 
 
 def test_dislocation_density_is_an_output():

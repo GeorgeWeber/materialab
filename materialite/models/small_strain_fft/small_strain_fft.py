@@ -309,19 +309,19 @@ class SmallStrainFFT(Model):
 
     def _keep_distortion(self, time_increment):
         """
-        Keep the plastic distortion of a load step, for a constitutive model that wants
-        to know how much its lattice is bent. Any model takes part that gives
-        plastic_distortion(), an Order2Tensor at each point (or None), and takes
-        harden_by_bending(bending), the norm of Nye's tensor at each point. It may
-        give dislocation_spacing(), the shortest distance that bending means
-        anything over, for all points or for each.
+        Keep the plastic distortion of a load step and how fast it changes, for a
+        constitutive model that wants to know how much its lattice is bent. Any model
+        takes part that gives plastic_distortion(), an Order2Tensor at each point (or
+        None), and takes harden_by_bending(bending), the norm of Nye's tensor at each
+        point. It may give dislocation_spacing(), the shortest distance that bending
+        means anything over, for all points or for each.
         """
         model = self._constitutive_model
         distortion = getattr(model, "plastic_distortion", lambda: None)()
         if distortion is None:
             return
         before = distortion * 0.0 if self._bent is None else self._bent[0]
-        self._bent = distortion, distortion - before, time_increment
+        self._bent = distortion, (distortion - before) * (1.0 / time_increment)
         self._harden_by_bending(0.0)
 
     def _harden_by_bending(self, time_increment):
@@ -333,12 +333,10 @@ class SmallStrainFFT(Model):
         """
         if self._bent is None:
             return
-        distortion, change, last_increment = self._bent
-        expected = distortion + change * (time_increment / last_increment)
+        distortion, rate = self._bent
         model = self._constitutive_model
         bending = lattice_bending(
-            expected,
-            change,
+            distortion + rate * time_increment,
             self._dimensions,
             self._spacing,
             getattr(model, "dislocation_spacing", lambda: 0.0)(),

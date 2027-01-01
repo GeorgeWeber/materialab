@@ -22,6 +22,16 @@ class Multiphase:
         self.models = models
         self.indices = indices
         self.num_points = num_points
+        # Bending is felt from neighbor to neighbor, across phases too: a phase that
+        # deforms without saying how much would pass for one that stays rigid
+        bends = [getattr(m, "burgers_vector", None) is not None for m in self.models]
+        if any(bends):
+            for m, bend in zip(self.models, bends):
+                if not bend and m.available_state_variables is not None:
+                    raise ValueError(
+                        "with a burgers_vector in one phase, every phase that deforms "
+                        f"plastically needs one, and {type(m).__name__} has none"
+                    )
         self.available_state_variables = []
         for m in self.models:
             new_state_variables = m.available_state_variables

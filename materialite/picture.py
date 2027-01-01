@@ -109,34 +109,47 @@ def plot(
     if suffix in (".mp4", ".mov", ".avi"):
         raise ValueError("Save a movie as .gif or .webp")
     movie = suffix in (".gif", ".webp")
+
+    # Which voxels are there: not pores, not cracks, not masked or cut away
+    dims = tuple(int(n) for n in material.dimensions)
+    names = material.get_fields().columns
+    notes = []  # what the picture must say besides its colors
+    hidden = []  # (which voxels are there, what to say about the others)
+    if "solid" in names and label != "solid" and "temperature" not in label:
+        solid = _numbers(column, "solid") >= 0.5
+        hidden.append((solid, "not drawn: points that are not solid"))
+    if "damage" in names and label != "damage":
+        whole = _numbers(column, "damage") < _BROKEN  # cracks may grow in time
+        hidden.append((whole, f"not drawn: cracks (damage ≥ {_BROKEN})"))
+    if mask is not None:
+        hidden.append((_numbers(column, mask).astype(bool), None))
+    corners = _corners(material)
+    shift, factor = None, None
+    if deformed not in (None, False):
+        shift, factor = _displacement(material, column, names, deformed)
+
+    # The field drawn sets the clock; if it was kept once, the others may set it
     num_times = values.shape[1]
+    if num_times == 1:
+        lengths = [flags.shape[1] for flags, _ in hidden]
+        num_times = max(lengths + [1 if shift is None else len(shift)])
     if movie and num_times == 1:
         raise ValueError(
             f"{label} has one time. Make a movie of a field that a run kept with "
             "output_times."
         )
     times = range(num_times) if movie else [range(num_times)[time]]
-
-    # Which voxels are there: not pores, not cracks, not masked or cut away
-    dims = tuple(int(n) for n in material.dimensions)
-    present = np.ones((material.num_points, 1), bool)
-    names = material.get_fields().columns
-    notes = []  # what the picture must say besides its colors
-    if "solid" in names and label != "solid" and "temperature" not in label:
-        solid = _numbers(column, "solid") >= 0.5
-        present = present & solid
-        if not solid[:, times].all():
-            notes.append("not drawn: points that are not solid")
-    if "damage" in names and label != "damage":
-        whole = _numbers(column, "damage") < _BROKEN  # cracks may grow in time
-        present = present & whole
-        if not whole[:, times if whole.shape[1] > 1 else 0].all():
-            notes.append(f"not drawn: cracks (damage ≥ {_BROKEN})")
-    if mask is not None:
-        present = present & _numbers(column, mask).astype(bool)
+    present = np.ones((material.num_points, num_times), bool)
+    for flags, note in hidden:
+        flags = _at(flags, np.arange(num_times))
+        present &= flags
+        if note and not flags[:, times].all():
+            notes.append(note)
+    if (present == present[:, :1]).all():
+        present = present[:, :1]  # then one surface serves all times
     # One color scale for all the times that are drawn
     paint, key = _paint(
-        values[present.any(1)][:, times], what, label, colormap, color_lims,
+        _at(values[present.any(1)], times), what, label, colormap, color_lims,
         unit_cell, direction, kind,
     )  # fmt: skip
 
@@ -149,7 +162,7 @@ def plot(
 
     def surface(t):
         """Faces and their voxels at a time."""
-        t = t if present.shape[1] > 1 else 0
+        t = min(t, present.shape[1] - 1)
         if t not in surfaces:
             if not present[:, t].any():
                 raise ValueError("There is nothing to show: every point is hidden.")
@@ -159,12 +172,8 @@ def plot(
     ids = _line_ids(column, names, label, values, what, boundaries, present, dims)
     if boundaries not in (None, False, True) and not isinstance(boundaries, str):
         notes.append(f"line: {name} = {boundaries:g}")
-    if what == "label" and label.startswith("spin") and np.any(values[:, times] == 0):
+    if what == "label" and label.startswith("spin") and np.any(_at(values, times) == 0):
         notes.append("black: liquid (spin 0)")
-    corners = _corners(material)
-    shift, factor = None, None
-    if deformed not in (None, False):
-        shift, factor = _displacement(material, column, names, deformed)
     frames = [
         corners if shift is None else corners + factor * shift[min(t, len(shift) - 1)]
         for t in times
@@ -174,7 +183,7 @@ def plot(
     if interactive:
         faces, owner = surface(times[0])
         return _turnable(
-            frames[0], faces, paint(values[:, times[0]])[owner], show_edges,
+            frames[0], faces, paint(_at(values, times[0]))[owner], show_edges,
             show_grid, toward, up,
         )  # fmt: skip
 
@@ -198,7 +207,7 @@ def plot(
         faces, owner = surface(t)
         line_ids = ids(t)
         return _render(
-            frames[i], faces, paint(values[:, t])[owner],
+            frames[i], faces, paint(_at(values, t))[owner],
             None if line_ids is None else line_ids[owner],
             to_pixels, (height, width), toward,
             shaded=not flat,
@@ -293,6 +302,11 @@ def _save_movie(path, frame, count):
         loop=0,
         lossless=True,  # of use to WebP
     )
+
+
+def _at(array, times):
+    """Values at a time or times of the picture. A field kept once stays as it is."""
+    return array[:, np.minimum(times, array.shape[1] - 1)]
 
 
 def _columns(material):
@@ -508,13 +522,13 @@ def _line_ids(column, names, label, values, what, boundaries, present, dims):
     def ids(t):
         if source is None:
             return None
-        now = source[:, t if source.shape[1] > 1 else 0]
+        now = _at(source, t)
         if now.dtype.kind == "f":
             now = np.nan_to_num(now)
         now = np.unique(now, return_inverse=True)[1]
         if boundaries is None:
             # Noise has no grains, and lines would hide all of it
-            there = present[:, t if present.shape[1] > 1 else 0].reshape(dims)
+            there = _at(present, t).reshape(dims)
             changed = [
                 np.diff(now.reshape(dims), axis=a)[np.diff(there * 1, axis=a) == 0]
                 for a in range(3)

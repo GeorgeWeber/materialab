@@ -115,10 +115,13 @@ class RosenthalSolidificationModel(Model):
         - "K_0" (float, default 0.2994): Reference mobility constant
         - "K_MC" (float, default 0.27695): Monte Carlo mobility constant
 
-        With these defaults coarsening is nearly off: a solid voxel gets about
-        5 flip attempts per second at the melt temperature (one Monte Carlo sweep
-        takes 0.19 s), and fewer where it is colder, so a scan that lasts
-        milliseconds changes few voxels. A lower Q or a higher K_0 gives more.
+        With these defaults and points 5 um apart coarsening is nearly off: a solid
+        voxel gets about 5 flip attempts per second at the melt temperature (one
+        Monte Carlo sweep takes 0.19 s), and fewer where it is colder, so a scan that
+        lasts milliseconds changes few voxels. A lower Q or a higher K_0 gives more,
+        and so does a finer Material: the attempts go with one over the square of
+        its spacing, so points 10 um apart get about 1.3 per second and points
+        2.5 um apart about 21.
 
         In the metal, grains grow as size**2 = size_0**2 + K_0 * exp(-Q / (R * T)) *
         time. K_MC is the same constant for the Potts model, in voxels squared per

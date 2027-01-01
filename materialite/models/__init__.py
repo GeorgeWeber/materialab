@@ -22,6 +22,7 @@ from .memory import forget
 from .metal_and_beam import Beam, Metal
 from .cycle_jump import CycleJump
 from .nucleation_model import NucleationModel
+from .recovery_model import RecoveryModel
 from .rosenthal_solidification_model import RosenthalSolidificationModel
 from .taylor_model import TaylorModel
 from .registration import Registration, SolidStrain

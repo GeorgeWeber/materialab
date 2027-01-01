@@ -290,6 +290,7 @@ def test_a_field_kept_once_is_drawn_on_the_last_state_of_the_run(material, tmp_p
     material.plot("grain", deformed=True, save=tmp_path / "grain.gif")
     with Image.open(tmp_path / "grain.gif") as movie:
         assert movie.n_frames == 2
+        assert movie.convert("RGB").getpixel((1, 1)) == (255, 255, 255)
 
 
 def test_a_line_at_a_value_that_is_only_reached(material):

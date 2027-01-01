@@ -291,9 +291,10 @@ def _save_movie(path, frame, count):
         frame(i).savefig(page, format="png", dpi=130)
         still = Image.open(page).convert("RGB")
         if Path(path).suffix.lower() == ".gif":  # 256 colors: dither, and keep white
-            colors = still.quantize(255).getpalette()[: 255 * 3] + [255, 255, 255]
+            colors = np.reshape(still.quantize(255).getpalette(), (-1, 3))[:255]
+            colors[(colors > 247).all(1)] = 255  # or the page turns faintly gray
             palette = Image.new("P", (1, 1))
-            palette.putpalette(colors)
+            palette.putpalette([*colors.ravel().tolist(), 255, 255, 255])
             still = still.quantize(palette=palette, dither=Image.Dither.FLOYDSTEINBERG)
         stills.append(still)
     stills[0].save(

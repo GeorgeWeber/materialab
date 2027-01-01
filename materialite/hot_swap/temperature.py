@@ -182,6 +182,9 @@ class ConvolutionTemperature:
     Notes
     -----
     Points above the layer that is being built are not there yet (NaN).
+
+    On a CPU it runs on the threads of Numba. To run two at once in one Python process,
+    Numba needs its threading layer "tbb" or "omp": with "workqueue" it ends Python.
     """
 
     # The path of ``from_path``, which becomes a laser when the Material is known

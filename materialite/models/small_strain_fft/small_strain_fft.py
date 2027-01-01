@@ -442,7 +442,10 @@ class SmallStrainFFT(Model):
             stress, tangent = received
             self._stress, self._tangent = stress * self._solid, tangent * self._solid
             self._check_equilibrium()
-        if self._solves > 0 and settled and self._holds():
+        # Wait for the other fields to settle only while they change the stress. A
+        # solution that holds is not solved again for a field that it doesn't use
+        changed = heated or received is not None
+        if self._solves > 0 and (settled or not changed) and self._holds():
             return self._send(), True
         # With fields that are solved along with the stress, such as damage, a step
         # takes many more iterations, and Coupled limits the turns

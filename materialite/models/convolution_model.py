@@ -30,6 +30,12 @@ from materialite.models.convolution_checks import (
     warn_if_z_range_is_shallow,
 )
 from materialite.models.convolution_grid import extend_sideways
+from materialite.models.convolution_steps import (
+    find_phases,
+    heat_points,
+    heat_points_with_enthalpy,
+    melt_points,
+)
 from materialite.models.discrete_gaussian import (
     discrete_gaussian_weights,
     smooth_window,
@@ -113,6 +119,9 @@ class ConvolutionModel(Model):
     that changes of 1 part in 10^13 moved no point in the cases tried. Larger ones can
     still move points in runs with several tracks, as its notes say. Compare such runs
     by averages, not point by point.
+
+    It runs on the threads of Numba. To run two models at once in one Python process,
+    Numba needs its threading layer "tbb" or "omp": with "workqueue" it ends Python.
 
     ``heat_of_fusion`` and ``heat_of_vapor`` in ``enthalpy_props`` are per volume, in
     J/m^3: a value per kg times the density in kg/m^3. A ``heat_of_fusion`` above 0 and
@@ -388,12 +397,13 @@ class ConvolutionModel(Model):
     def _take_temperature_time_step(self, laser):
 
         if self.dt != 0:
-            temperature = self._conduct(self._temperature.sub_set)
-            temperature += self._get_beam_heating(laser)
-            self._temperature.sub_set[:, :, :] = temperature
+            conducted = self._conduct(self._temperature.sub_set)
+            heat_points(
+                self._temperature.sub_set, conducted, self._get_beam_heating(laser)
+            )
 
-        self._phase.sub_set[:, :, :] = self._update_phase_field(
-            self._temperature.sub_set[:, :, :], self.melt_temperature
+        melt_points(
+            self._temperature.sub_set, self.melt_temperature, self._phase.sub_set
         )
 
         return None
@@ -401,20 +411,22 @@ class ConvolutionModel(Model):
     def _take_enthalpy_time_step(self, laser):
 
         if self.dt != 0:
-            dtemp = self._conduct(self._temperature.sub_set)
-            dtemp -= self._temperature.sub_set
-            dtemp += self._get_beam_heating(laser)
-            dtemp *= self.volumetric_specific_heat
-
-            self._enthalpy.sub_set[:, :, :] += dtemp
-            self._temperature.sub_set[:, :, :] = np.interp(
-                self._enthalpy.sub_set[:, :, :], self.enth_interp, self.temp_interp
+            conducted = self._conduct(self._temperature.sub_set)
+            heat_points_with_enthalpy(
+                self._temperature.sub_set,
+                self._enthalpy.sub_set,
+                conducted,
+                self._get_beam_heating(laser),
+                self.volumetric_specific_heat,
+                self.enth_interp,
+                self.temp_interp,
             )
 
-        self._phase.sub_set[:, :, :] = self._update_enthalpy_phase_field(
-            self._temperature.sub_set[:, :, :],
-            self.phase_interp,
+        find_phases(
+            self._temperature.sub_set,
             self.temp_interp,
+            self.phase_interp,
+            self._phase.sub_set,
         )
 
         return None
@@ -457,13 +469,6 @@ class ConvolutionModel(Model):
     @numba.jit(nopython=True)
     def _update_phase_field(temperature_field, melt_temperature):
         updated_phase_field = np.where(temperature_field < melt_temperature, 0, 1)
-        return updated_phase_field
-
-    @staticmethod
-    @numba.jit(nopython=True)
-    def _update_enthalpy_phase_field(temperature_field, phase_interp, temp_interp):
-        updated_phase_field = np.interp(temperature_field, temp_interp, phase_interp)
-        updated_phase_field = np.floor(updated_phase_field)
         return updated_phase_field
 
     def plot_temperature_enthalpy_relationship(self):

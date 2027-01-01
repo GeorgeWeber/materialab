@@ -16,39 +16,11 @@ import warnings
 from types import SimpleNamespace
 
 import numpy as np
-import pandas as pd
 import pytest
 from gpu_check import needs_gpu
-from materialite import Material
+from laser_scans import MODELS, POINTS, SPACING, scan_block
 from materialite.models.convolution_checks import warn_if_laser_is_below
-from materialite.tensor import Orientation
 from numpy.testing import assert_array_equal
-
-MODELS = [
-    pytest.param(("convolution_model", "ConvolutionModel"), id="cpu"),
-    pytest.param(
-        ("convolution_gpu_model", "ConvolutionGPUModel"), id="gpu", marks=needs_gpu
-    ),
-    pytest.param(
-        ("convolution_microstructure_model", "ConvolutionMicrostructureGPUModel"),
-        id="microstructure",
-        marks=needs_gpu,
-    ),
-]
-SPACING = 5e-6
-POINTS = [30, 21, 12]
-NUM_SPINS = 50
-
-
-def block():
-    material = Material(dimensions=POINTS, spacing=[SPACING] * 3)
-    orientations = Orientation.random(NUM_SPINS, rng=np.random.default_rng(1))
-    spins = pd.DataFrame({"spin": np.arange(NUM_SPINS), "orientation": orientations})
-    return (
-        material.create_uniform_field("temperature", 300.0)
-        .create_random_integer_field("spin", low=1, high=NUM_SPINS)
-        .create_regional_fields(region_label="spin", regional_fields=spins)
-    )
 
 
 def temperature_after_two_scans(
@@ -58,19 +30,9 @@ def temperature_after_two_scans(
     Two scans along x, with a change of layer between them. The first is at the given
     height in points, the second on the top of the block with 120 W.
     """
-    module_name, class_name = names
-    module = importlib.import_module("materialite.models." + module_name)
-    material = block()
     time = np.arange(61) * 2.5e-6
     late = time > 7.5e-5
-    x = 2e-5 + np.where(late, time - 7.5e-5, time)
-    y = np.full(time.size, 5e-5)
-    z = np.where(late, POINTS[2], first_height) * SPACING
-    power = np.where(late, 120.0, first_power)
-    laser = module.LaserBeam(material, 3e-5, 3e-5, 3e-5)
-    laser.import_beam_path(x, y, z, time, power, 1 * late, 1 * late)
-    laser.dt_step = np.diff(time, prepend=0.0)
-    options = dict(time_steps=time.size - 2, z_range=POINTS[2])
+    options = {}
     if enthalpy:
         options["enthalpy_props"] = {
             "vapor_temperature": 3000.0,
@@ -79,17 +41,16 @@ def temperature_after_two_scans(
             "melt_range": 25.0,
             "vapor_range": 10.0,
         }
-    labels = dict(temperature_label="temperature")
-    if "microstructure" in module_name:
-        options["orientations"] = Orientation.random(
-            NUM_SPINS, rng=np.random.default_rng(1)
-        )
-        options["seed"] = 0
-        labels["spin_label"] = "spin"
-    model = getattr(module, class_name)(**options)
-    if watch is not None:
-        watch(model)
-    ran = material.run(model, laser=laser, **labels)
+    _, ran = scan_block(
+        names,
+        time,
+        x=2e-5 + np.where(late, time - 7.5e-5, time),
+        z=np.where(late, POINTS[2], first_height) * SPACING,
+        power=np.where(late, 120.0, first_power),
+        is_late=1 * late,
+        watch=watch,
+        **options,
+    )
     return np.asarray(ran.extract("temperature")).reshape(POINTS)
 
 

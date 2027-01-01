@@ -110,7 +110,8 @@ def pick_spots(part, number, layers=(4, 4, 3), taken=()):
     The first is the one with the most ordinary conditions. Each of the others is as
     different as can be from those before it, among the spots that are not in the outer
     2 % of the part in any condition. So the spots cover the range, and rare conditions
-    are not left out as in a random choice.
+    are not left out as in a random choice. No spot comes twice, and none is one of
+    ``taken``, also where many points of the part have the same conditions.
 
     Parameters
     ----------
@@ -141,26 +142,39 @@ def pick_spots(part, number, layers=(4, 4, 3), taken=()):
     spread = np.std(values[is_usable], axis=0)
     values = values / np.where(spread > 0, spread, 1)
     low, high = np.percentile(values[is_usable], [2, 98], axis=0)
-    is_inner = is_usable & np.all((values >= low) & (values <= high), axis=1)
+    # A spot is not chosen twice, and a taken one not again
+    old_points = [_find_point(part, place) for place in np.reshape(taken, (-1, 3))]
+    is_free = is_usable.copy()
+    is_free[old_points] = False
+    if is_free.sum() < number:
+        raise ValueError(
+            f"Only {is_free.sum()} points of the part with known conditions and "
+            "room for the layers of a box are not taken yet."
+        )
+    is_inner = is_free & np.all((values >= low) & (values <= high), axis=1)
     if is_inner.sum() < number:
-        is_inner = is_usable
+        is_inner = is_free
     spots = np.flatnonzero(is_inner)
 
     def get_distance(conditions):
         return np.sum((values[spots] - conditions) ** 2, axis=1)
 
     distance = np.full(len(spots), np.inf)
-    for place in np.reshape(taken, (-1, 3)):
-        old = values[_find_point(part, place)]
+    for old in values[old_points]:
         if np.all(np.isfinite(old)):
             distance = np.minimum(distance, get_distance(old))
+    # A chosen spot is at no distance from itself, as are all others with its
+    # conditions. It is marked, so that it is not the farthest among those
+    is_left = np.ones(len(spots), dtype=bool)
     chosen = []
-    if np.all(np.isinf(distance)):
+    if number > 0 and np.all(np.isinf(distance)):
         middle = np.median(values[is_usable], axis=0)
         chosen.append(np.argmin(get_distance(middle)))
         distance = get_distance(values[spots[chosen[0]]])
+        is_left[chosen[0]] = False
     while len(chosen) < number:
-        chosen.append(np.argmax(distance))
+        chosen.append(np.argmax(np.where(is_left, distance, -np.inf)))
+        is_left[chosen[-1]] = False
         distance = np.minimum(distance, get_distance(values[spots[chosen[-1]]]))
     return positions[spots[chosen]]
 

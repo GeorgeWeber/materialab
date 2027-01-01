@@ -34,6 +34,7 @@ from materialite.core_sample.boxes import (
     CONDITIONS,
     _find_hot,
     _find_liquid,
+    _have_room,
     _follow_box,
     _get_curves,
     _look_up,
@@ -194,6 +195,51 @@ def test_spots_cover_the_conditions_and_leave_room():
     assert abs(spots[0, 0] - 5e-4) < 1.01e-4
     assert np.ptp(spots[:, 0]) > 7e-4
     assert np.min(np.abs(spots[:, 0] - fourth[0, 0])) > 1e-4
+
+
+def part_with_conditions(front_speed):
+    part = Material(dimensions=[12, 12, 14], spacing=[30e-6] * 3)
+    gradient = np.tile([0.0, 0.0, 1e6], (part.num_points, 1))
+    speed = np.broadcast_to(front_speed, part.num_points)
+    return part.create_fields(
+        {
+            "thermal_gradient": Vector(gradient, "p"),
+            "front_speed": speed,
+            "preheat": np.full(part.num_points, 500.0),
+        }
+    )
+
+
+@pytest.mark.parametrize("kinds", [1, 2, 3], ids=lambda k: f"{k} conditions")
+def test_no_spot_comes_twice_where_conditions_are_equal(kinds):
+    # With fewer conditions than spots, every point left is as far as the chosen ones
+    part = part_with_conditions(0.5)
+    x = np.asarray(part.extract("x"))
+    part = part_with_conditions(0.5 + 0.1 * np.floor(kinds * x / (x.max() + 1e-9)))
+
+    spots = pick_spots(part, 6)
+    more = pick_spots(part, 5, taken=spots)
+
+    assert len(spots) == 6 and len(more) == 5
+    assert len(np.unique(np.vstack([spots, more]), axis=0)) == 11
+
+
+def test_no_spots_for_a_number_of_0():
+    part = part_with_conditions(0.5)
+    assert pick_spots(part, 0).shape == (0, 3)
+    assert pick_spots(part, 0, taken=pick_spots(part, 2)).shape == (0, 3)
+
+
+def test_spots_that_are_all_taken_are_an_error():
+    part = part_with_conditions(0.5)
+    values = get_conditions(part, layers=4)
+    positions = np.asarray(part.extract(["x", "y", "z"]), dtype=float)
+    is_known = np.all([np.isfinite(values[label]) for label in CONDITIONS], axis=0)
+    usable = positions[_have_room(part, positions, (4, 4, 3)) & is_known]
+
+    assert len(pick_spots(part, 1, taken=usable[:-1])) == 1
+    with pytest.raises(ValueError, match="Only 1 points .* not taken yet"):
+        pick_spots(part, 2, taken=usable[:-1])
 
 
 def test_spots_need_room():

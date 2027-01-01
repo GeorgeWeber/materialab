@@ -24,12 +24,14 @@ MODELS = [
 PER_KG = r"The heat of fusion is per volume, in J/m\^3.*looks like one in J/kg"
 
 
-def make_model(names, heat_of_fusion):
+def make_model(names, heat_of_fusion=None):
     module_name, class_name = names
     if module_name == "convolution_model":
         import materialite.models.convolution_model as module
     else:
         module = load_gpu_model(module_name)
+    if heat_of_fusion is None:
+        return getattr(module, class_name)()
     return getattr(module, class_name)(
         enthalpy_props={
             "vapor_temperature": 3200.0,
@@ -65,11 +67,6 @@ def test_no_warning_without_latent_heat_or_with_one_per_volume(names, heat_of_fu
 
 @pytest.mark.parametrize("names", MODELS, ids=["cpu", "gpu", "microstructure"])
 def test_the_default_model_does_not_warn(names):
-    module_name, class_name = names
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        if module_name == "convolution_model":
-            import materialite.models.convolution_model as module
-        else:
-            module = load_gpu_model(module_name)
-        getattr(module, class_name)()
+        make_model(names)

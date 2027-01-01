@@ -1,15 +1,17 @@
 import numpy as np
 import pytest  # Includes: tmp_path, mocker
 from materialite.models.small_strain_fft import (
+    Elastic,
     IsotropicElasticPlastic,
     LoadSchedule,
     SmallStrainFFT,
     Multiphase,
     linear,
+    perfect_plasticity,
 )
 from numpy.testing import assert_allclose
 
-from materialite import Box, Material, Orientation, Scalar
+from materialite import Box, Material, Order4SymmetricTensor, Orientation, Scalar
 
 
 @pytest.fixture
@@ -79,3 +81,46 @@ def test_with_linear_hardening(material, constitutive_model):
         mean_eq_plastic_strains, (len(eq_plastic_strains), 1)
     )
     assert_allclose(eq_plastic_strains.components, mean_eq_plastic_strains)
+
+
+def test_plasticity_beside_empty_points_converges_in_one_large_step():
+    # Newton's whole correction overshoots here, and without a shorter one the
+    # iterations never converge.
+    phase = np.zeros(27, dtype=int)
+    phase[[2, 13, 18, 22, 25]] = 1
+    material = (
+        Material(dimensions=[3, 3, 3])
+        .create_uniform_field("orientation", Orientation.identity())
+        .create_fields({"phase": phase})
+    )
+    metal = IsotropicElasticPlastic(200000.0, 76923.0, 300.0, perfect_plasticity, {})
+    empty = Elastic(Order4SymmetricTensor.zero())
+    constitutive_model = Multiphase.from_material(
+        material,
+        phase_label="phase",
+        phases=[0, 1],
+        constitutive_models=[metal, empty],
+    )
+
+    def final_stress(time_increment):
+        model = SmallStrainFFT(
+            load_schedule=LoadSchedule.from_constant_uniaxial_strain_rate(
+                direction="z"
+            ),
+            end_time=0.01,
+            initial_time_increment=time_increment,
+            min_time_increment=time_increment,
+            constitutive_model=constitutive_model,
+        )
+        return model(material).extract("stress")
+
+    one_step = final_stress(0.01)
+    small_steps = final_stress(0.01 / 20)
+
+    assert_allclose(one_step.components[phase == 1], 0.0)
+    assert_allclose(one_step.mean("p").components[[0, 1, 3, 4, 5]], 0.0, atol=0.05)
+    assert_allclose(
+        one_step.mean("p").components[2],
+        small_steps.mean("p").components[2],
+        rtol=5.0e-3,
+    )

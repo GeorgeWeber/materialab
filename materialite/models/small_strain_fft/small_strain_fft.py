@@ -180,14 +180,19 @@ class SmallStrainFFT(Model):
                 fluctuation_strain = self._get_fluctuation_strain(
                     tangent, ndof, b, linear_solver_tolerance
                 )
-                strain += fluctuation_strain
-                old_fluctuation_strain += fluctuation_strain
-
-                stress, tangent, constit_iters = (
-                    self._constitutive_model.calculate_stress_and_tangent(
-                        strain - thermal_strain, guess_stress, time_increment
-                    )
+                fraction, (stress, tangent, constit_iters) = self._line_search(
+                    lambda trial_strain: (
+                        self._constitutive_model.calculate_stress_and_tangent(
+                            trial_strain - thermal_strain, guess_stress, time_increment
+                        )
+                    ),
+                    strain,
+                    stress,
+                    fluctuation_strain,
+                    mean_applied_stress,
                 )
+                strain += fraction * fluctuation_strain
+                old_fluctuation_strain += fraction * fluctuation_strain
                 if not constit_iters:
                     tangent = old_tangent.copy()
                     break
@@ -300,6 +305,45 @@ class SmallStrainFFT(Model):
 
         return new_material
     
+    def _line_search(self, evaluate, strain, stress, correction, applied_stress):
+        """Take the whole Newton correction, or less of it if it overshoots.
+
+        A time step of associative plasticity minimizes a convex energy. Its slope
+        along the correction is the sum over points of (stress - applied stress) :
+        correction, negative at the start. If it is clearly positive at the end, the
+        correction has passed the minimum, which can repeat without end where
+        plastic points meet points without stiffness. Then the fraction of the
+        correction with nearly zero slope is found by the method of false position.
+
+        Returns the fraction and the constitutive model's answer at that fraction.
+        """
+
+        def slope(stress):
+            return np.sum((stress - applied_stress).components * correction.components)
+
+        fraction, answer = 1.0, evaluate(strain + correction)
+        if not answer[2]:
+            return fraction, answer
+        start, end = slope(stress), slope(answer[0])
+        if start >= 0.0 or end <= -0.2 * start:
+            return fraction, answer
+        low, slope_low, high, slope_high = 0.0, start, 1.0, end
+        for _ in range(12):
+            root = low - slope_low * (high - low) / (slope_high - slope_low)
+            margin = 0.1 * (high - low)
+            fraction = np.clip(root, low + margin, high - margin)
+            answer = evaluate(strain + fraction * correction)
+            if not answer[2]:
+                break
+            middle = slope(answer[0])
+            if abs(middle) <= -0.2 * start:
+                break
+            if middle > 0.0:
+                high, slope_high = fraction, middle
+            else:
+                low, slope_low = fraction, middle
+        return fraction, answer
+
     def _get_stress_normalizer(self, mean_von_mises_stress, summed_von_mises_stress, ref_stress, time_step_id):
         time_avg_von_mises_stress = (
             summed_von_mises_stress + mean_von_mises_stress

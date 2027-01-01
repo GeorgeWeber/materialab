@@ -13,7 +13,7 @@
 import numpy as np
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar
 
-from .hardening_laws import taylor_stored_energy
+from .hardening_laws import recover_hardening, taylor_stored_energy
 
 
 class IsotropicElasticPlastic:
@@ -201,6 +201,20 @@ class IsotropicElasticPlastic:
             self.taylor_constant,
             self.shear_modulus,
         )
+
+    def recover(self, left):
+        """Keep the fraction ``left`` of the stored energy at each point."""
+        stresses, strains = recover_hardening(
+            self.hardening_function,
+            self.hardening_properties,
+            self.yield_stress.components,
+            self.state_variables["yield_stresses"].components,
+            self.state_variables["eq_plastic_strains"].components,
+            left,
+        )
+        self.state_variables["yield_stresses"] = Scalar(stresses, "p")
+        self.state_variables["eq_plastic_strains"] = Scalar(strains, "p")
+        self.update_state_variables()
 
     def postprocess(self, output_variables=None):
         outputs = self.generate_outputs(output_variables)

@@ -120,3 +120,47 @@ def taylor_stored_energy(hardening, taylor_constant, shear_modulus):
     """
     rise = hardening.apply(lambda s: np.maximum(s, 0.0))
     return rise**2 / (2.0 * taylor_constant**2 * shear_modulus)
+
+
+def recover_hardening(
+    hardening_function, properties, start, strengths, accumulated_slip, left
+):
+    """
+    Strengths and accumulated slip after recovery, which leaves the fraction ``left`` of the
+    stored energy: each rise of a strength above its start shrinks by sqrt(left). The
+    accumulated slip goes back to where the metal, hardened from the start, had that much less
+    rise, so that it hardens again as fast as it did there. Strengths are a number per point, or
+    per point and slip system.
+    """
+    share = np.sqrt(left)
+    start = np.broadcast_to(start, strengths.shape)
+    by_system = strengths.ndim == 2
+    rise = np.maximum(strengths - start, 0.0)
+    strengths = strengths - (1.0 - (share[:, None] if by_system else share)) * rise
+
+    def hardened(slip):
+        """The mean rise after hardening from the start by this much slip."""
+        if by_system:
+            number = start.shape[1]
+            rates, dims = np.tile(slip[:, None] / number, (1, number)), "ps"
+        else:
+            rates, dims = slip, "p"
+        result = hardening_function(
+            properties,
+            Scalar(np.zeros_like(slip), "p"),
+            Scalar(np.array(start), dims),
+            Scalar(rates, dims),
+            1.0,
+        )
+        result = getattr(result, "components", result) - start
+        return result.mean(axis=1) if by_system else result
+
+    now = hardened(accumulated_slip)
+    target = now * share
+    low, high = np.zeros_like(accumulated_slip), accumulated_slip.copy()
+    for _ in range(50):
+        middle = 0.5 * (low + high)
+        below = hardened(middle) < target
+        low, high = np.where(below, middle, low), np.where(below, high, middle)
+    slip = np.where((now > 0) & (left < 1), 0.5 * (low + high), accumulated_slip)
+    return strengths, slip

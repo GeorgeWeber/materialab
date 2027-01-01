@@ -16,7 +16,7 @@ import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Vector
 
-from .hardening_laws import taylor_stored_energy
+from .hardening_laws import recover_hardening, taylor_stored_energy
 
 
 class ElasticViscoplastic:
@@ -308,6 +308,21 @@ class ElasticViscoplastic:
             self.taylor_constant,
             self.shear_modulus,
         ).mean("s")
+
+    def recover(self, left):
+        """Keep the fraction ``left`` of the stored energy at each point."""
+        initial = self.initial_slip_resistance
+        strengths, slip = recover_hardening(
+            self.hardening_function,
+            self.hardening_properties,
+            getattr(initial, "components", initial),
+            self.state_variables["slip_resistances"].components,
+            self.state_variables["accumulated_slip"].components,
+            left,
+        )
+        self.state_variables["slip_resistances"] = Scalar(strengths, "ps")
+        self.state_variables["accumulated_slip"] = Scalar(slip, "p")
+        self.update_state_variables()
 
     def postprocess(self, output_variables=None):
         outputs = self.generate_outputs(output_variables)

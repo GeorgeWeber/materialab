@@ -23,10 +23,10 @@ added up over the boundaries. The boundary area is estimated from the neighbors 
 other grains [3], so the number depends on the size of the boundaries and not on the spacing of
 the points. A 2D Material is a sheet as thick as its spacing across it.
 
-The rule has no temperature, and subgrains don't grow during heating as they do in [2]. Compared
-with measured critical strains of copper (three grain sizes and three temperatures, [4], Table 2),
-a subgrain_radius fitted to one of them gives a critical strain that hardly depends on the grain
-size and not at all on the temperature, unlike the measurements.
+This model has no temperature and no time. Run RecoveryModel first to let subgrains grow while the
+metal is hot, as in [2]: it writes the field subgrain_radius, which is used here where it holds.
+Compared with measured critical strains of copper (three grain sizes and three temperatures, [4],
+Table 2), that gives how they depend on temperature, but not how they depend on grain size.
 
 [1]: J. E. Bailey, P. B. Hirsch. The recrystallization process in some polycrystalline metals. Proceedings of the Royal Society A, 1962, 267:11-30. doi: 10.1098/rspa.1962.0080
 [2]: H. S. Zurob, Y. Brechet, J. Dunlop. Quantitative criterion for recrystallization nucleation in single-phase alloys: prediction of critical strains and incubation times. Acta Materialia, 2006, 54:3983-3990. doi: 10.1016/j.actamat.2006.04.028
@@ -41,6 +41,7 @@ import numpy as np
 from materialite.models import Model
 from materialite.models.boundary_migration_model import grain_grid, set_point_fields
 from materialite.models.memory import forget
+from materialite.models.recovery_model import subgrain_radii
 from materialite.tensor import Orientation, Scalar
 
 _SMALLEST = 2.5  # radius of a new grain in spacings, the least that grows as it should
@@ -84,7 +85,8 @@ class NucleationModel(Model):
         Fit it to a measured number of new grains.
     subgrain_radius : float
         Mean radius of the subgrains (m in SI). The number of new grains depends strongly on
-        it: fit it to a measured grain size or critical strain.
+        it: fit it to a measured grain size or critical strain. Where RecoveryModel recorded a
+        radius (the field subgrain_radius), that one is used.
     periodic : bool, default False
         Whether the Material repeats itself, as for SmallStrainFFT.
     rng : numpy.random.Generator, optional
@@ -126,7 +128,7 @@ class NucleationModel(Model):
         self, material, grain_label="grain", stored_energy_label="stored_energy"
     ):
         """The mean number of new grains that a run would start."""
-        _, _, _, _, expected = self._read(material, grain_label, stored_energy_label)
+        *_, expected = self._read(material, grain_label, stored_energy_label)
         return float(expected.sum())
 
     def run(
@@ -154,7 +156,7 @@ class NucleationModel(Model):
         Material
             With the new grains.
         """
-        a, shape, grain, energy, expected = self._read(
+        a, shape, grain, energy, radii, expected = self._read(
             material, grain_label, stored_energy_label
         )
         tables = material._regional_fields
@@ -177,7 +179,7 @@ class NucleationModel(Model):
         # Rayleigh radii above the critical one
         radius = np.sqrt(
             critical**2
-            + 4.0 / np.pi * self.subgrain_radius**2 * self.rng.exponential(size=number)
+            + 4.0 / np.pi * radii[centers] ** 2 * self.rng.exponential(size=number)
         )
         radius = np.maximum.reduce(
             [radius, _ABOVE_CRITICAL * critical, np.full(number, _SMALLEST * a)]
@@ -226,7 +228,8 @@ class NucleationModel(Model):
         return forget(set_point_fields(material, new_fields), seeded)
 
     def _read(self, material, grain_label, stored_energy_label):
-        """The spacing, shape, grain numbers, stored energy and expected new grains at each point."""
+        """The spacing, shape, grain numbers, stored energy, subgrain radius and expected new
+        grains at each point."""
         self.verify_material(material, [grain_label, stored_energy_label])
         a, shape, grain = grain_grid(material, grain_label, type(self).__name__)
         energy = material.extract(stored_energy_label)
@@ -241,9 +244,10 @@ class NucleationModel(Model):
         area = _boundary_area(grain.reshape(shape), self.periodic).ravel() * face
         chance = np.zeros(grain.size)
         stores = energy > 0
-        ratio = self.boundary_energy / (energy[stores] * self.subgrain_radius)
+        radii = subgrain_radii(material, energy, self.subgrain_radius)
+        ratio = self.boundary_energy / (energy[stores] * radii[stores])
         chance[stores] = np.exp(-np.pi * ratio**2)
-        return a, shape, grain, energy, self.sites_per_area * area * chance
+        return a, shape, grain, energy, radii, self.sites_per_area * area * chance
 
 
 def _boundary_area(grain, periodic):

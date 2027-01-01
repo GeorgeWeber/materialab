@@ -32,6 +32,9 @@ solver may need shorter steps in the second run, because it starts without the l
 first guess. A cropped Material is out of balance with its new surroundings, so its stresses
 change in the next run. Changing the fields ``strain`` and ``stress`` has no effect.
 
+Heat can remove stored energy in between (see RecoveryModel). A constitutive model that supports
+this has a method ``recover(left)``, which keeps that fraction of it at each point.
+
 A constitutive model needs one line to be remembered: ``memory = [...]``, with the names of the
 state variables that a time step starts from. ``update_state_variables`` must set all others that
 change, such as old values.
@@ -68,7 +71,10 @@ def write_memory(
     tensors = [t.components for t in (strain, stress, thermal_strain, birth_strain)]
     rotations = orientations.rotation_matrix.reshape(-1, 9)
     memory = np.hstack([*tensors, rotations, identities, state])
-    return material.create_fields({"memory": Scalar(memory, "ps")})
+    material = material.create_fields({"memory": Scalar(memory, "ps")})
+    if "unrecovered" in material.get_fields():  # what is remembered has recovered
+        material = material.remove_field("unrecovered")
+    return material
 
 
 def read_memory(material, constitutive_model, orientations, remember):
@@ -99,6 +105,8 @@ def read_memory(material, constitutive_model, orientations, remember):
         if np.any(same):
             new_state[same] = state[points[same], : new_state.shape[1]]
         _set_state(model, new_state)
+    if "unrecovered" in material.get_fields():
+        _recover(constitutive_model, np.asarray(material.extract("unrecovered")))
 
     forgotten = np.all(np.isnan(rotations), axis=1)  # made new on purpose
     if not np.any(is_same) and not np.all(forgotten):
@@ -138,8 +146,25 @@ def identify(constitutive_model, num_points):
     return identities
 
 
+def soften(material, left):
+    """
+    Heat removed stored energy: of what is remembered at each point, the fraction ``left``
+    remains. The next simulation starts from that.
+    """
+    fields = material.get_fields()
+    if "memory" not in fields:
+        return material
+    if "unrecovered" in fields:
+        left = left * np.asarray(material.extract("unrecovered"))
+    return material.create_fields({"unrecovered": left})
+
+
 def forget(material, points):
     """Make points new material, which starts without stress or hardening in its present shape."""
+    if "subgrain_radius" in material.get_fields():
+        radius = np.array(material.extract("subgrain_radius"), dtype=float)
+        radius[points] = 0.0
+        material = material.create_fields({"subgrain_radius": radius})
     if "memory" not in material.get_fields():
         return material
     memory = material.extract("memory").copy()
@@ -164,6 +189,17 @@ def _get_parts(constitutive_model, num_points):
                 f"{type(model).__name__} can't be remembered: it has no list 'memory' of state variables."
             )
     return [(m, np.asarray(i)) for m, i in zip(models, indices)]
+
+
+def _recover(constitutive_model, left):
+    for model, points in _get_parts(constitutive_model, len(left)):
+        if not model.memory or np.all(left[points] == 1.0):
+            continue
+        if not hasattr(model, "recover"):
+            raise ValueError(
+                f"{type(model).__name__} can't recover: it has no method 'recover'."
+            )
+        model.recover(left[points])
 
 
 def _get_variables(model, num_points):

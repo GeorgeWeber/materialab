@@ -151,14 +151,14 @@ def test_melting_and_damage_stack_in_either_order(make):
     assert values(damage_outside, "damage").mean() > values(material, "damage").mean()
 
 
-def test_wrappers_are_refused_in_phases_at_any_depth():
+@pytest.mark.parametrize(
+    "wrapped",
+    [Damageable(elastic()), Meltable(elastic(), MELTING)],
+    ids=["damage", "melting"],
+)
+def test_wrappers_are_refused_in_phases(wrapped):
     with pytest.raises(NotImplementedError, match="Wrap the whole model"):
-        Multiphase(
-            [0, 1],
-            [Damageable(Meltable(elastic(), MELTING)), elastic()],
-            [[0], [1]],
-            2,
-        )
+        Multiphase([0, 1], [wrapped, elastic()], [[0], [1]], 2)
 
 
 def test_step_control_is_refused_with_any_wrapper():
@@ -345,8 +345,9 @@ def test_a_third_wrapper_stacks_without_special_cases():
         run(material, model, history, toughness=50.0, remember=True) for model in orders
     ]
     assert_same(*results, atol=1e-3)
-    # its state, the last but 14 columns here, starts again where the metal froze
-    age = values(results[0], "memory")[:, -15]
+    # its state, before the label and 14 columns of Damageable, starts again where the
+    # metal froze
+    age = values(results[0], "memory")[:, -17]
     assert np.all(age[molten] < age[~molten].min())
 
 
@@ -356,3 +357,72 @@ def test_melting_a_crack_does_not_shorten_the_load_steps(caplog):
     history = uniform_history(material, [ROOM, HOT, ROOM])
     run(material, Damageable(Meltable(elastic(), MELTING)), history, 1.0e4, load=FREE)
     assert "times its limit" not in caplog.text
+
+
+def test_wrappers_find_their_own_state_when_they_change_places():
+    material = notched(4)
+    still = uniform_history(material, [ROOM, ROOM, ROOM])
+    strain = Order2SymmetricTensor([6.0e-3, 0, 0, 0, 0, 0])
+    mask = np.array([0, 1, 1, 1, 1, 1])
+    pull = LoadSchedule.from_constant_rates(strain, ZERO, mask)
+    stop = LoadSchedule.from_constant_rates(ZERO, ZERO, mask)
+    first = run(material, Tiring(Damageable(isotropic())), still, load=pull,
+                remember=True, end_time=1.0)  # fmt: skip
+    # Damageable keeps 14 columns, the first of them the history of the energy,
+    # and Tiring one, its age
+    history = values(first, "memory")[:, -14]
+    age = values(first, "memory")[:, -17]
+    assert np.all(history > 0) and np.all(age > 10)
+
+    def later(model):
+        solver = SmallStrainFFT(
+            stop, temperature_history=still, constitutive_model=model
+        )
+        together = Coupled(
+            [solver, Damage(6.0, 2.0)],
+            start_time=1.0,
+            end_time=1.5,
+            initial_time_increment=0.05,
+        )
+        return values(first.run(together, remember=True), "memory")
+
+    memory = later(Damageable(isotropic()))
+    np.testing.assert_allclose(memory[:, -14], history, rtol=1e-3)
+    memory = later(Damageable(Tiring(isotropic())))  # the other way around
+    np.testing.assert_allclose(memory[:, -17], history, rtol=1e-3)
+    np.testing.assert_allclose(memory[:, -1], age + 10)
+    # and a wrapper that is new starts as it can
+    plain = first.create_fields(
+        {"memory": Scalar(values(first, "memory")[:, :-19], "ps")}
+    )
+    first = plain
+    memory = later(Tiring(Damageable(isotropic())))
+    np.testing.assert_allclose(memory[:, -17], 10.0)
+
+
+def test_memory_of_a_wrapper_in_the_old_layout_is_refused():
+    material = plate(4)
+    temperatures = uniform_history(material, [ROOM, ROOM])
+    first = run(material, Damageable(isotropic()), temperatures, remember=True)
+    memory = values(first, "memory")
+    old = np.hstack([memory[:, :-16], memory[:, -14:]])  # without the label
+    first = first.create_fields({"memory": Scalar(old, "ps")})
+    with pytest.raises(ValueError, match="in an older way"):
+        run(first, Damageable(isotropic()), temperatures)
+
+
+def test_a_wrapper_that_hides_the_inside_is_named():
+    class Hiding:
+        def __init__(self, model):
+            self.model = model
+            self.wrapped = model
+
+        def __getattr__(self, name):
+            if name in ("forget", "model"):
+                raise AttributeError(name)
+            return getattr(self.model, name)
+
+    material = plate(4)
+    history = uniform_history(material, [ROOM, HOT, ROOM])
+    with pytest.raises(TypeError, match="subclass of Wrapper"):
+        run(material, Hiding(Meltable(isotropic(), MELTING)), history, toughness=None)

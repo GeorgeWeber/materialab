@@ -21,12 +21,26 @@ new, the innermost model starts again and every wrapper drops what it keeps.
 import numpy as np
 
 
+def forget(model, points):
+    """Make points new material in a constitutive model and in every wrapper inside it."""
+    method = getattr(model, "forget", None)
+    if method is not None:
+        method(points)
+    elif hasattr(model, "wrapped"):  # it would hide what is inside, silently
+        raise TypeError(
+            f"{type(model).__name__} wraps another constitutive model, so to make "
+            "material new it has to be a subclass of Wrapper"
+        )
+
+
 class Wrapper:
     """
     What is shared by constitutive models that wrap another one.
 
     A wrapper has every method and attribute of the model inside it, so it only writes
-    those that it changes, and then calls the inside. What follows from that:
+    those that it changes, and then calls the inside. Reading an attribute of the inside
+    works from outside, but set it on the model inside, such as ``wrapper.model``. What
+    follows from that:
 
     - If it changes the stress and tangent, it does so in respond(stress, tangent), which
       also applies to those that receive(fields) of a wrapper inside gives.
@@ -73,6 +87,4 @@ class Wrapper:
             own = np.hstack([v.reshape(len(points), -1) for v in self.get_own_memory()])
             own[points] = 0.0
             self.set_own_memory(own)
-        forget = getattr(self.model, "forget", None)
-        if forget is not None:
-            forget(points)
+        forget(self.model, points)

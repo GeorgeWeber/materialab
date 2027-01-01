@@ -29,6 +29,7 @@ from materialite.models.small_strain_fft.green_jacobi import GreenJacobiSolver
 from materialite.models.small_strain_fft.lattice_bending import lattice_bending
 from materialite.models.small_strain_fft.minres import minres
 from materialite.models.small_strain_fft.step_control import StepErrorControl
+from materialite.models.small_strain_fft.wrapper import forget
 from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor, Scalar
 from scipy.fft import fftfreq, rfftfreq, rfftn, irfftn
 
@@ -519,8 +520,7 @@ class SmallStrainFFT(Model):
         if hasattr(model, "new_material"):
             new = model.new_material()
             if np.any(new):
-                if hasattr(model, "forget"):
-                    model.forget(new)
+                forget(model, new)
                 self._melted |= new
                 birth_strain = birth_strain.copy()
                 shape = (self._strain - self._thermal_strain).components

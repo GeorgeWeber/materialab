@@ -21,10 +21,11 @@ from materialite.tensor import Order2Tensor
 
 class Multiphase:
     def __init__(self, phases, models, indices, num_points):
-        if any(hasattr(m, "new_material") for m in models):  # Meltable, at any depth
+        # Wrappers, such as Meltable or Damageable, and what else makes material new
+        if any(hasattr(m, "wrapped") or hasattr(m, "new_material") for m in models):
             raise NotImplementedError(
-                "Wrap the whole model, as Meltable(Multiphase(...), melting_temperature), "
-                "rather than its phases"
+                "Wrap the whole model, as Damageable(Multiphase(...)), rather than its "
+                "phases"
             )
         self.phases = phases
         # A model holds the state of its own points, so phases cannot share one

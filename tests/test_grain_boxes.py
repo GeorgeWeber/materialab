@@ -47,10 +47,35 @@ from materialite.tensor import Orientation, Vector
 SPACING = np.array([50e-6, 50e-6, 40e-6])
 SPOT = [2.75e-4, 2.25e-4, 6e-5]
 LAYERS = 1, 1, 1
+THERMAL = dict(
+    liquidus_temperature=1609.0,
+    conductivity=26.0,
+    heat_capacity=5.6e6,
+    absorptivity=0.4,
+    beam_radius=50e-6,
+    beam_depth=60e-6,
+    plate_margin=0.0,
+    plate_thickness=1e-3,
+    end_time=0.02,
+)
 
 
 def growth_law(undercooling):
     return 2e-6 * np.maximum(undercooling, 0) ** 2
+
+
+def simulate(
+    part, model, spots, width=1.5e-4, layers=LAYERS, spacing=5e-6, threads=None
+):
+    """``simulate_heat`` without its warnings, and on a number of threads."""
+    threads_before = get_num_threads()
+    set_num_threads(threads or threads_before)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return simulate_heat(part, model, spots, width, layers, spacing)
+    finally:
+        set_num_threads(threads_before)
 
 
 @pytest.fixture(scope="module")
@@ -62,23 +87,11 @@ def build():
     part = part.create_fields({"solid": solid.ravel()})
     # The short turns leave some metal liquid until the next pass has started
     path = scan_layers(part, power=200.0, speed=1.0, hatch_spacing=1e-4, turn_time=1e-4)
-    model = ThermalMap(
-        path,
-        liquidus_temperature=1609.0,
-        conductivity=26.0,
-        heat_capacity=5.6e6,
-        absorptivity=0.4,
-        beam_radius=50e-6,
-        beam_depth=60e-6,
-        plate_margin=0.0,
-        plate_thickness=1e-3,
-        end_time=0.02,
-    )
+    model = ThermalMap(path, **THERMAL)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         result = model.run(part)
-        spots = [SPOT, [4.25e-4, 2.25e-4, 6e-5]]
-        boxes = simulate_heat(part, model, spots, 1.5e-4, LAYERS, 5e-6)
+    boxes = simulate(part, model, [SPOT, [4.25e-4, 2.25e-4, 6e-5]])
     return part, model, result, boxes
 
 
@@ -205,9 +218,7 @@ def test_following_boxes_does_not_change_the_map(build, monkeypatch):
         return results[-1]
 
     monkeypatch.setattr(ThermalMap, "run", keep)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        simulate_heat(part, model, [SPOT], 1.5e-4, LAYERS, 1e-5)
+    simulate(part, model, [SPOT], spacing=1e-5)
 
     assert model._watchers == ()
     for label in ("front_speed", "preheat", "time_hot", "melt_count", "reheat_count"):
@@ -240,17 +251,7 @@ def assert_same_passes(boxes, others):
 
 def test_boxes_hang_on_neither_the_threads_nor_each_other(build):
     part, model, _, boxes = build
-    threads = get_num_threads()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        set_num_threads(1)
-        try:
-            alone = [
-                simulate_heat(part, model, [box.spot], 1.5e-4, LAYERS, 5e-6)[0]
-                for box in boxes
-            ]
-        finally:
-            set_num_threads(threads)
+    alone = [simulate(part, model, [box.spot], threads=1)[0] for box in boxes]
     assert_same_passes(boxes, alone)
 
 
@@ -260,13 +261,11 @@ def test_stretches_side_by_side_are_as_one_after_the_other(build, monkeypatch):
 
     def follow_all(self, stretch, last):
         layer = id(self), self._layer
-        state = kept.get(layer)
         found = []
         shape = self.box.metal.shape
-        if state is None:
-            state = np.full((3, 2), -1), np.zeros(shape, np.float32), np.zeros(shape[:2], bool)  # fmt: skip
-            kept[layer] = state
-        hot, rises, was_liquid = state
+        if layer not in kept:
+            kept[layer] = np.full((3, 2), -1), np.zeros(shape, np.float32), np.zeros(shape[:2], bool)  # fmt: skip
+        hot, rises, was_liquid = kept[layer]
         known = stretch.get_rises(self._get_old)
         for number in range(1, stretch.number + 1):
             end = stretch.time + number * stretch.times[1]
@@ -279,16 +278,8 @@ def test_stretches_side_by_side_are_as_one_after_the_other(build, monkeypatch):
         return found
 
     monkeypatch.setattr(_Watcher, "_follow", follow_all)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        # One thread, so that they come one after the other
-        threads = get_num_threads()
-        set_num_threads(1)
-        try:
-            spots = [box.spot for box in boxes]
-            expected = simulate_heat(part, model, spots, 1.5e-4, LAYERS, 5e-6)
-        finally:
-            set_num_threads(threads)
+    # One thread, so that they come one after the other
+    expected = simulate(part, model, [box.spot for box in boxes], threads=1)
     assert_same_passes(boxes, expected)
 
 
@@ -506,23 +497,9 @@ def test_nothing_stays_liquid_at_the_side_of_a_part():
     solid[5:] = 0
     part = part.create_fields({"solid": solid.ravel()})
     path = scan_layers(part, power=160.0, speed=1.0, hatch_spacing=1.3e-4)
-    model = ThermalMap(
-        path,
-        liquidus_temperature=1609.0,
-        conductivity=26.0,
-        heat_capacity=5.6e6,
-        absorptivity=0.4,
-        beam_radius=50e-6,
-        beam_depth=60e-6,
-        plate_margin=0.0,
-        plate_thickness=1e-3,
-        end_time=0.02,
-        initial_temperature=700.0,
-    )
+    model = ThermalMap(path, initial_temperature=700.0, **THERMAL)
     spots = [[2.25e-4, 2.25e-4, 6e-5], [1.25e-4, 1.75e-4, 6e-5]]
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        boxes = simulate_heat(part, model, spots, 1e-4, (1, 1, 0), 5e-6)
+    boxes = simulate(part, model, spots, width=1e-4, layers=(1, 1, 0))
     for box in boxes:
         layers = [each[0] for each in box.passes]
         assert set(layers) == {0, 1}
@@ -618,10 +595,7 @@ def test_an_empty_layer_on_top_changes_nothing(build):
     solid = part.extract("solid").reshape(14, 9, 3)
     higher = Material(dimensions=[14, 9, 4], spacing=SPACING, origin=SPACING / 2)
     higher = higher.create_fields({"solid": np.pad(solid, [(0, 0), (0, 0), (0, 1)]).ravel()})  # fmt: skip
-    spots = [box.spot for box in boxes]
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        others = simulate_heat(higher, model, spots, 1.5e-4, LAYERS, 5e-6)
+    others = simulate(higher, model, [box.spot for box in boxes])
     assert max(layer for box in boxes for layer, *_ in box.passes) == 2
     assert_same_passes(boxes, others)
 

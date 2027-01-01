@@ -22,17 +22,21 @@ say which growth form and length scale to expect.
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+from materialite.models.convolution_steps import threads_for
 from materialite.models.device import RunsOnDevice, check_device, get_array_module
 from materialite.models.metal_and_beam import takes_metal_and_beam
 from materialite.models.model import Model
 from materialite.models.shared_elements import share_elements
 from materialite.tensor import Scalar, Vector
-from numba import get_num_threads, njit
+from numba import get_num_threads, njit, prange
 
 # Points that are worked out at a time, few enough for their arrays to stay in cache
 _BLOCK = 2**14
 # The same, for a thread that has fewer arrays
 _BLOCK_PER_THREAD = 2**16
+# With fewer points than this, the look for those that melt or freeze takes less time than
+# it takes to start threads for it
+_FEWEST_FOR_THREADS = 200_000
 
 
 class RosenthalTemperature(RunsOnDevice):
@@ -494,6 +498,10 @@ class SolidificationConditions(Model):
     so flat that rounding decides which time is hottest: seen at 1e-4 m/s with steps of
     1 ns, and not at 1e-3 m/s.
 
+    With 200,000 points or more, a source that is followed time by time is followed on the
+    threads of Numba. To run two at once in one Python process, Numba then needs its
+    threading layer "tbb" or "omp": with "workqueue" it ends Python.
+
     Examples
     --------
     A single track with the liquidus temperature of In718, 1609 K. The thermal
@@ -692,7 +700,6 @@ class ConditionsRecorder:
         return self._record.get_fields()
 
 
-@njit(cache=True)
 def _copy_and_find_changes(given, copy, liquidus, can_melt, liquid, changed):
     """
     Copy the temperatures, and find the points that melt or freeze with them.
@@ -700,6 +707,38 @@ def _copy_and_find_changes(given, copy, liquidus, can_melt, liquid, changed):
     Brings ``liquid`` up to date, writes the numbers of these points in ``changed``, and
     returns how many they are.
     """
+    arrays = given, copy, liquidus, can_melt, liquid, changed
+    if len(given) < _FEWEST_FOR_THREADS:
+        return _copy_and_find_on_one_thread(*arrays)
+    with threads_for(len(given)):
+        return _copy_and_find_on_threads(*arrays)
+
+
+@njit(cache=True, parallel=True)
+def _copy_and_find_on_threads(given, copy, liquidus, can_melt, liquid, changed):
+    counts = np.zeros((len(given) + _BLOCK - 1) // _BLOCK, np.intp)
+    for block in prange(len(counts)):
+        # Each block writes what it finds at its own place, where there is room for all of it
+        start = block * _BLOCK
+        part = slice(start, start + _BLOCK)
+        here = changed[part]
+        num_here = _copy_and_find_on_one_thread(
+            given[part], copy[part], liquidus, can_melt[part], liquid[part], here
+        )
+        for i in range(num_here):
+            here[i] += start
+        counts[block] = num_here
+    # Move them together, in the order of the points
+    num_changed = 0
+    for block in range(len(counts)):
+        for i in range(block * _BLOCK, block * _BLOCK + counts[block]):
+            changed[num_changed] = changed[i]
+            num_changed += 1
+    return num_changed
+
+
+@njit(cache=True)
+def _copy_and_find_on_one_thread(given, copy, liquidus, can_melt, liquid, changed):
     num_changed = 0
     # In blocks, because in most of them nothing changes
     for start in range(0, len(given), 4096):

@@ -17,6 +17,7 @@ from materialite.model_laws import check_model
 from materialite.models import (
     LaserPath,
     SolidificationModel,
+    convolution_steps,
     solidification_conditions,
 )
 from materialite.models.solidification_conditions import (
@@ -27,6 +28,7 @@ from materialite.models.solidification_conditions import (
     _get_gradient,
 )
 from materialite.tensor import Scalar
+from numba import get_num_threads, set_num_threads
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.optimize import brentq
 
@@ -978,6 +980,61 @@ def test_no_conductivity_gives_no_error():
     with np.errstate(divide="ignore", invalid="ignore"):
         expected = source._work_out_temperature(points, 0, 1e-5, 1e-12)
     assert_array_equal(source._get_temperature(points, 0, 1e-5, 1e-12), expected)
+
+
+POINTS = solidification_conditions._BLOCK  # of one piece for a thread
+
+
+# Without threads, and with blocks of points on one thread and on up to three
+@pytest.mark.parametrize("threads", [None, 1, 3])
+@pytest.mark.parametrize("num", [0, 5000, 2 * POINTS, 2 * POINTS + 9])
+def test_points_that_melt_or_freeze_are_those_that_numpy_finds(
+    num, threads, monkeypatch
+):
+    most = get_num_threads()
+    if threads is not None:
+        monkeypatch.setattr(solidification_conditions, "_FEWEST_FOR_THREADS", 0)
+        monkeypatch.setattr(convolution_steps, "_POINTS_PER_THREAD", 1)
+        set_num_threads(min(threads, most))
+    rng = np.random.default_rng(0)
+    can_melt, liquid = rng.random(num) < 0.9, np.zeros(num, dtype=bool)
+    copy, changed = np.empty(num), np.empty(num, dtype=np.intp)
+    given = rng.uniform(1000.0, 1600.0, num)
+    try:
+        # Few points, all points, no points, and points in one block only
+        for share in (0.01, 1.0, 0.0, None):
+            new = given.copy()
+            if share is None:
+                new[POINTS : POINTS + 7] = LIQUIDUS
+            else:
+                moves = rng.random(num) < share
+                new[moves] = rng.uniform(1400.0, 1800.0, moves.sum())
+                new[moves & (rng.random(num) < 0.1)] = np.nan
+            expected = (new >= LIQUIDUS) & can_melt
+            places = np.flatnonzero(expected != liquid)
+            num_changed = solidification_conditions._copy_and_find_changes(
+                new, copy, LIQUIDUS, can_melt, liquid, changed
+            )
+            assert_array_equal(changed[:num_changed], places)
+            assert_array_equal(liquid, expected)
+            assert_array_equal(copy, new)
+            given = new
+    finally:
+        set_num_threads(most)
+
+
+@pytest.mark.parametrize("more", [-1, 0])
+def test_threads_start_at_the_number_of_points_that_pays(more, monkeypatch):
+    num = solidification_conditions._FEWEST_FOR_THREADS + more
+    loop, calls = solidification_conditions._copy_and_find_on_threads, []
+    monkeypatch.setattr(
+        solidification_conditions,
+        "_copy_and_find_on_threads",
+        lambda *args: calls.append(len(args[0])) or loop(*args),
+    )
+    recorder = ConditionsRecorder(Material([num, 1, 1], spacing=[1e-6] * 3), LIQUIDUS)
+    recorder.follow(0.0, np.full(num, 300.0))
+    assert calls == ([] if more < 0 else [num])
 
 
 def test_a_source_may_write_its_temperatures_into_one_array():

@@ -23,9 +23,15 @@ added up over the boundaries. The boundary area is estimated from the neighbors 
 other grains [3], so the number depends on the size of the boundaries and not on the spacing of
 the points.
 
+The rule has no temperature, and subgrains don't grow during heating as they do in [2]. Compared
+with measured critical strains of copper (three grain sizes and three temperatures, [4], Table 2),
+a subgrain_radius fitted to one of them gives a critical strain that hardly depends on the grain
+size and not at all on the temperature, unlike the measurements.
+
 [1]: J. E. Bailey, P. B. Hirsch. The recrystallization process in some polycrystalline metals. Proceedings of the Royal Society A, 1962, 267:11-30. doi: 10.1098/rspa.1962.0080
 [2]: H. S. Zurob, Y. Brechet, J. Dunlop. Quantitative criterion for recrystallization nucleation in single-phase alloys: prediction of critical strains and incubation times. Acta Materialia, 2006, 54:3983-3990. doi: 10.1016/j.actamat.2006.04.028
 [3]: J. Ohser, F. Muecklich. Statistical Analysis of Microstructures in Materials Science. Wiley, 2000.
+[4]: Y. Brechet, G. Martin. Nucleation problems in metallurgy of the solid state: recent developments and open questions. Comptes Rendus Physique, 2006, 7:959-976. doi: 10.1016/j.crhy.2006.10.014
 """
 
 import itertools
@@ -38,8 +44,8 @@ from materialite.tensor import Orientation, Scalar
 
 _SMALLEST = 2.5  # radius of a new grain in spacings, the least that grows as it should
 _ABOVE_CRITICAL = 1.2  # least radius over the critical one: nearer, the grid decides
-# The share of the area for each neighbor that differs, by number of dimensions and of steps to
-# the neighbor (Crofton's formula with the weights of [3])
+# The area that each differing neighbor stands for, by number of dimensions and of steps to the
+# neighbor: Crofton's formula, each direction weighted by its share of all directions [3]
 _AREA = {
     1: {1: 0.5},
     2: {1: np.pi / 16.0, 2: np.pi / 16.0 / np.sqrt(2.0)},

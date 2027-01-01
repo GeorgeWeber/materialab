@@ -181,10 +181,11 @@ class SmallStrainFFT(Model):
         stress = strain = thermal_strain = birth_strain = zero
         summed_von_mises_stress = 0.0
         steps = 0
+        temperature = None
         last, identities = read_memory(material, model, orientations, solid, remember)
         if last is not None:
             # The last simulation counts as the first time step
-            strain, stress, thermal_strain, birth_strain = last
+            strain, stress, thermal_strain, birth_strain, temperature = last
             summed_von_mises_stress = stress.dev.norm.mean().components * np.sqrt(1.5)
             steps = 1
         self._memory = None
@@ -195,7 +196,7 @@ class SmallStrainFFT(Model):
             stress=stress,
             strain=strain,
             thermal_strain=thermal_strain,
-            temperature=None,
+            temperature=temperature,
             tangent=tangent.copy(),
             max_strain_increment=0.0,
             summed_von_mises_stress=summed_von_mises_stress,
@@ -330,30 +331,33 @@ class SmallStrainFFT(Model):
                 pass
         self._strain = strain
         self._thermal_strain = kept["thermal_strain"]
+        # The temperature that goes with the thermal strain that was kept
+        self._temperature = kept["temperature"]
         if self.temperature_history is not None:
             if "temperature" in fields:
                 raise ValueError(
                     "give the temperature as a history or as a model, not both"
                 )
-            # Models with properties that depend on temperature need the temperature
-            # itself, at the end of the step
+            # The change is from the temperature that the metal has, which may be that
+            # of an earlier simulation, to that of the history at the end of the step
+            start = self._temperature
+            if start is None:
+                start = self.temperature_history.temperature(time)
+            self._temperature = self.temperature_history.temperature(
+                time + time_increment
+            )
+            # Models with properties that depend on temperature need it itself
             if hasattr(model, "set_temperature"):
-                model.set_temperature(
-                    self.temperature_history.temperature(time + time_increment)
-                )
-            delta_temperature = self.temperature_history.temperature_increment(
-                time, time_increment
-            )
+                model.set_temperature(self._temperature)
             self._thermal_strain = self._thermal_strain + (
-                model.calculate_thermal_strain(delta_temperature)
+                model.calculate_thermal_strain(self._temperature - start)
             )
-        # The temperature that goes with the thermal strain that was kept
-        self._temperature = kept["temperature"]
-        if self._temperature is None:
-            self._temperature = fields.get("temperature")
-        self._start_temperature = self._temperature
-        if self._temperature is not None and hasattr(model, "set_temperature"):
-            model.set_temperature(self._temperature)
+        else:
+            if self._temperature is None:
+                self._temperature = fields.get("temperature")
+            self._start_temperature = self._temperature
+            if self._temperature is not None and hasattr(model, "set_temperature"):
+                model.set_temperature(self._temperature)
         if kept["steps"] == 0:
             # Avoid possibility of zero guess stress
             self._guess_stress = stress_increment + self._tangent @ strain_increment
@@ -456,6 +460,7 @@ class SmallStrainFFT(Model):
             self._thermal_strain,
             self._kept["birth_strain"] * (1.0 - empty)
             + (self._strain - self._thermal_strain) * empty,
+            self._kept["temperature"],
         )
 
     def outputs(self, output_variables, final):

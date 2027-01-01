@@ -238,6 +238,32 @@ def test_heat_after_new_material(material):
     assert np.abs(stresses[1]).max() < 0.2 * np.abs(stresses[0]).min()
 
 
+def test_the_temperature_is_remembered():
+    expansion = Order2SymmetricTensor.identity() * 1.2e-5
+    model = Elastic(STIFFNESS, expansion)
+    material = Material([4, 4, 4]).create_uniform_field(
+        "orientation", Orientation.identity()
+    )
+    zero = Order2SymmetricTensor.zero()
+    free = LoadSchedule.from_constant_rates(zero, zero, np.ones(6))
+
+    def heated(start, end):
+        history = TemperatureHistory([start, end], [0.0, 1.0])
+        return SmallStrainFFT(
+            free, constitutive_model=model, temperature_history=history
+        )
+
+    hot = material.run(heated(300.0, 900.0), remember=True)
+    # A history that starts elsewhere shrinks the metal from where it was
+    cooled = hot.run(heated(500.0, 300.0))
+    assert_allclose(cooled.extract("strain").components, 0.0, atol=1.0e-12)
+    # Without a history the metal stays hot, and keeps its shape
+    still = hot.run(SmallStrainFFT(free, constitutive_model=model)).run(
+        heated(900.0, 300.0)
+    )
+    assert_allclose(still.extract("strain").components, 0.0, atol=1.0e-12)
+
+
 @pytest.mark.parametrize("make_model", [crystal, isotropic])
 def test_unload_and_pull_again(material, make_model):
     model, zero = make_model(), Order2SymmetricTensor.zero()

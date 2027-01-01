@@ -18,6 +18,10 @@ After ``material.run(model, remember=True)``, the Material has one more field, `
 later run of ``SmallStrainFFT`` starts from it and updates it. If the Material is cropped, so is
 its memory. Remove the field to start from undeformed material.
 
+The temperature is remembered too, if the run had one. A later run starts from it: a
+temperature_history or temperature field that begins elsewhere expands or shrinks the metal by
+the difference, and without either, the metal stays at the temperature it has.
+
 There is one rule. Where the crystal or its constitutive model changed since the last run, the
 point is new material: it has no stress in its present shape, and the starting values of its
 constitutive model, such as its yield stress. A model that makes new material without changing the
@@ -54,9 +58,9 @@ from materialite.tensor import Order2SymmetricTensor, Scalar
 
 # The memory of a point: strain, stress, thermal strain, birth strain (the strain, without the
 # thermal strain, at which the point became new material), rotation matrix, constitutive model
-# (see ``identify``), solid share, and the state variables of that model, followed by NaN if
-# others have more
-_ENDS = [6, 12, 18, 24, 33, 35, 36]
+# (see ``identify``), solid share, temperature (NaN if there was none), and the state variables
+# of that model, followed by NaN if others have more
+_ENDS = [6, 12, 18, 24, 33, 35, 36, 37]
 _ROTATION = slice(24, 33)
 
 
@@ -70,19 +74,26 @@ def write_memory(
     stress,
     thermal_strain,
     birth_strain,
+    temperature=None,
 ):
     state = get_state(constitutive_model, material.num_points)
     tensors = [t.components for t in (strain, stress, thermal_strain, birth_strain)]
     rotations = orientations.rotation_matrix.reshape(-1, 9)
-    memory = np.hstack([*tensors, rotations, identities, solid[:, np.newaxis], state])
+    heat = np.broadcast_to(
+        np.nan if temperature is None else temperature.components, material.num_points
+    )
+    memory = np.hstack(
+        [*tensors, rotations, identities, np.stack([solid, heat], axis=1), state]
+    )
     return material.create_fields({"memory": Scalar(memory, "ps")})
 
 
 def read_memory(material, constitutive_model, orientations, solid, remember):
     """
     Give an initialized constitutive model the state that the Material remembers. Returns the last
-    strain, stress, thermal strain and birth strain, or None if the Material has no memory, and
-    what ``identify`` says about the model, or None if there is nothing to remember.
+    strain, stress, thermal strain, birth strain and temperature (None if it isn't known), or None
+    if the Material has no memory, and what ``identify`` says about the model, or None if there is
+    nothing to remember.
     """
     if "memory" not in material.get_fields():
         if "strain" in material.get_fields():
@@ -94,10 +105,11 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
         return None, identify(constitutive_model, num_points) if remember else None
     identities = identify(constitutive_model, material.num_points)
     memory = material.extract("memory").components
-    *last, rotations, last_identities, last_solid, state = np.split(
+    *last, rotations, last_identities, last_solid, temperature, state = np.split(
         memory, _ENDS, axis=1
     )
     last_solid = last_solid[:, 0]
+    temperature = temperature[:, 0]
     changes = np.abs(rotations - orientations.rotation_matrix.reshape(-1, 9))
     is_same = np.all(changes < 1.0e-6, axis=1)
     # NaN fits everything: a model without phases can become one of several phases
@@ -132,7 +144,9 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
     # Stress is an average over the point, so it only drops if metal was removed
     stress *= (kept / np.where(last_solid > 0, last_solid, 1.0))[:, np.newaxis]
     birth_strain[:] = old * birth_strain + (1.0 - old) * (strain - thermal_strain)
-    return [Order2SymmetricTensor(t, "p") for t in last], identities
+    last = [Order2SymmetricTensor(t, "p") for t in last]
+    known = not np.any(np.isnan(temperature))
+    return [*last, Scalar(temperature, "p") if known else None], identities
 
 
 def unwrap(constitutive_model):

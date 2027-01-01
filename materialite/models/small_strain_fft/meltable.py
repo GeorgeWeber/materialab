@@ -47,9 +47,7 @@ class Meltable:
 
     There is one melting temperature for all points. Wrap a Multiphase as a whole, not
     its phases. stress_error_tolerance doesn't work with Meltable yet. With
-    remember=True, a later run can use the model with or without Meltable. It counts
-    temperatures from its own start, so begin it at the temperature where the last one
-    ended.
+    remember=True, a later run can use the model with or without Meltable.
 
     Parameters
     ----------

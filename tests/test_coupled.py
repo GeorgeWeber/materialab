@@ -606,3 +606,28 @@ def test_a_field_the_stress_does_not_use_costs_no_solves(monkeypatch):
     assert np.array_equal(
         together.extract("stress").components, alone.extract("stress").components
     )
+
+
+def test_heat_conduction_runs_alone_with_its_own_times():
+    material, initial = cosine_material()
+    model = HeatConduction(
+        0.02,
+        2.0,
+        "initial_temperature",
+        end_time=0.5,
+        initial_time_increment=0.1,
+    )
+    result = material.run(model)
+    expected = decayed(initial, 0.02, 2.0, 0.1, 5, 0.25)
+    assert np.allclose(
+        result.extract("temperature").components, np.repeat(expected, 16), atol=1.0e-6
+    )
+
+
+def test_heat_conduction_starts_from_the_temperature_that_is_there():
+    material = uniform_material([4, 4, 4]).create_fields(
+        {"temperature": Scalar(np.full(64, 800.0), "p")}
+    )
+    result = material.run(HeatConduction(1.0))
+
+    assert np.allclose(result.extract("temperature").components, 800.0)

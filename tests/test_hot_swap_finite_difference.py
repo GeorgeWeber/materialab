@@ -21,6 +21,7 @@ from materialite.hot_swap import (
     RodgersSolidification,
 )
 from materialite.models import LaserPath
+from materialite.models.device import to_host
 from process_theory import moving_gaussian_rise
 from scipy.optimize import brentq
 from scipy.special import erf, erfc
@@ -326,54 +327,96 @@ def test_gpu_gives_the_temperature_of_the_cpu():
         np.testing.assert_allclose(on_gpu.get(), on_cpu, rtol=1e-9)
 
 
+def let_heat_flow_in_arrays(body, heat, duration):
+    """What a step without a laser does, in whole arrays of NumPy."""
+    source, across = body.source, [slice(None)] * 3
+    top = body.num_layers
+    conductances = [to_host(each) for each in body._conductances]
+    per_width = [to_host(each) for each in body._per_width]
+    temperature, heat = get_temperature_in_arrays(source, heat[:, :, :top]), heat.copy()
+    metal = heat[:, :, :top]
+    for axis in range(3):
+        before, after = list(across), list(across)
+        before[axis], after[axis] = slice(None, -1), slice(1, None)
+        before, after = tuple(before), tuple(after)
+        flow = temperature[after] - temperature[before]
+        flow *= duration * conductances[axis]
+        metal[before] += flow * per_width[axis][before]
+        metal[after] -= flow * per_width[axis][after]
+    return heat
+
+
+def get_temperature_in_arrays(source, heat):
+    """The temperature for a heat content, with the heat of fusion, in NumPy."""
+    capacity, latent = source.volumetric_specific_heat, source.heat_of_fusion
+    if latent == 0:
+        return heat / capacity
+    at_solidus = float(capacity * source.solidus_temperature)
+    at_liquidus = float(capacity * source.liquidus_temperature + latent)
+    taken_up = np.clip(
+        (heat - at_solidus) * (latent / (at_liquidus - at_solidus)), 0, latent
+    )
+    return (heat - taken_up) / capacity
+
+
+DEVICES = ["cpu", pytest.param("gpu", marks=needs_gpu)]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("latent", [{}, LATENT_HEAT])
 @pytest.mark.parametrize("num_layers", [1, 2, 6])
 @pytest.mark.parametrize(
     "dimensions, margin",
     [([7, 6, 6], 2e-5), ([7, 6, 6], 0.0), ([2, 1, 6], 0.0), ([1, 5, 6], 0.0)],
 )
 def test_the_compiled_step_gives_the_numbers_of_the_array_step(
-    dimensions, margin, num_layers
+    dimensions, margin, num_layers, latent, device
 ):
     # The CPU and the GPU let heat flow with different code, which has to stay the same
     # to the last digit. The margin makes the gaps unequal
     material = Material(dimensions, spacing=[5e-6, 4e-6, 3e-6])
+    path = line([0, 0, 0], [3e-5, 0, 0])
     source = FiniteDifferenceTemperature(
-        line([0, 0, 0], [3e-5, 0, 0]), 1e-6, 2e-5, margin=margin, **LATENT_HEAT
+        path, 1e-6, 2e-5, margin=margin, device=device, **latent
     )
-    compiled, arrays = source._make_body(material), source._make_body(material)
-    height = compiled._nodes[2][-dimensions[2] :][num_layers - 1]
+    body = source._make_body(material)
+    body.add_layers_up_to(body._nodes[2][-dimensions[2] :][num_layers - 1])
     rng = np.random.default_rng(0)
-    heat = source.volumetric_specific_heat * rng.uniform(300, 2500, compiled.heat.shape)
-    for body in (compiled, arrays):
-        body.add_layers_up_to(height)
-        body.heat[:] = heat
-    duration = 0.7 * compiled.longest_step
+    heat = source.volumetric_specific_heat * rng.uniform(300, 2500, body.heat.shape)
+    body.heat[:] = body.xp.asarray(heat)
+    duration, expected = 0.7 * body.longest_step, heat
     for _ in range(3):
-        compiled.take_step(duration)
-        arrays._update_temperature()
-        arrays._let_heat_flow_in_arrays(duration)
-    assert np.array_equal(compiled.heat, arrays.heat)
-    assert not np.array_equal(compiled.heat, heat)
+        body.take_step(duration)
+        expected = let_heat_flow_in_arrays(body, expected, duration)
+    np.testing.assert_array_equal(to_host(body.heat), expected)
+    assert not np.array_equal(expected, heat)
 
 
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("num_layers", [2, 6])
-def test_the_compiled_temperature_gives_the_numbers_of_the_array_one(num_layers):
+def test_the_compiled_temperature_gives_the_numbers_of_the_array_one(
+    num_layers, device
+):
     material = Material([7, 6, 6], spacing=[5e-6] * 3)
     source = FiniteDifferenceTemperature(
-        line([0, 0, 0], [3e-5, 0, 0]), 1e-6, 2e-5, margin=0.0, **LATENT_HEAT
+        line([0, 0, 0], [3e-5, 0, 0]),
+        1e-6,
+        2e-5,
+        margin=0.0,
+        device=device,
+        **LATENT_HEAT,
     )
     body = source._make_body(material)
     body.add_layers_up_to((num_layers - 1) * 5e-6)
     # Solid, partly liquid and liquid points
     heat = np.random.default_rng(0).uniform(2.8e9, 5.2e9, body.heat.shape)
-    body.heat[:] = heat
+    body.heat[:] = body.xp.asarray(heat)
     latent, solidus = LATENT_HEAT["heat_of_fusion"], LATENT_HEAT["solidus_temperature"]
     at_solidus = source.volumetric_specific_heat * solidus
     melting = source.volumetric_specific_heat * (LIQUIDUS - solidus) + latent
-    # As _update_temperature does it for the GPU
     taken_up = np.clip((heat - at_solidus) * (latent / melting), 0, latent)
     expected = (heat - taken_up) / source.volumetric_specific_heat
-    temperature = body._update_temperature()
+    temperature = to_host(body._update_temperature())
     assert temperature.shape[2] == num_layers
     np.testing.assert_allclose(temperature, expected[:, :, :num_layers], rtol=1e-14)
     partly = (taken_up > 0) & (taken_up < latent)

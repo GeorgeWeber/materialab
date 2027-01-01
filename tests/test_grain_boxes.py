@@ -590,6 +590,28 @@ def test_heat_of_a_narrow_part_is_taken_from_its_own_points(num_x):
         np.testing.assert_allclose(found + found[::-1], 100 * (num_x + 1), atol=1e-9)
 
 
+@pytest.mark.parametrize("num_plate", [1, 2, 3])
+def test_heat_goes_on_evenly_to_the_bottom_of_a_thin_base_plate(num_plate):
+    # The bottom keeps its temperature, and from there the heat rises by 100 K a point
+    part = Material(dimensions=[9, 9, 5], spacing=SPACING, origin=SPACING / 2)
+    # In the layer with which there are four points of metal, as a curve needs
+    spot = [2.25e-4, 2.25e-4, (3.5 - num_plate) * SPACING[2]]
+    watcher = _Watcher(part, spot, 1e-4, (0, 1, 0), 5e-6)
+    num_z = num_plate + 5
+    heights = 100.0 * (np.arange(num_z) + 0.5)
+    grid = SimpleNamespace(
+        spacing=SPACING, offset=np.array([0, 0, num_plate]), top=4,
+        solid=np.ones([9, 9, num_z], dtype=bool), rise=np.tile(heights, (9, 9, 1)),
+    )  # fmt: skip
+    assert watcher.start_layer(grid, np.array([3, 3, 3]), np.zeros(1), None)
+    watcher.add_old(grid)
+    rise = watcher._get_old(watcher._old[0])
+    places = (watcher._places[:, 2] + 0.5) / 3
+    lowest = watcher._is_metal.ravel() & (places < 1)
+    assert places[lowest].min() < 0.2
+    np.testing.assert_allclose(rise[lowest], 100 * places[lowest], atol=1e-9)
+
+
 def test_an_empty_layer_on_top_changes_nothing(build):
     # Then the grid of the part ends higher up, but the metal is the same
     part, model, _, boxes = build

@@ -88,7 +88,9 @@ class TemperatureForStress:
 
     The steps that it saves are the easy ones, so the time falls by less than their
     number. With a longer cooling after one track, 50 K took 95 steps and not 328, and
-    about a third less time.
+    about a third less time. Where tracks follow each other closely, some metal is
+    always melting or freezing, and less is left out: with four tracks 0.2 ms apart,
+    100 K left out 10 % of the temperatures, and with one track and its cooling 40 %.
 
     Examples
     --------

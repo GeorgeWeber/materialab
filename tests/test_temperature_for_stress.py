@@ -14,15 +14,21 @@
 
 import numpy as np
 import pytest
-from materialite.hot_swap import HotSwap, RodgersSolidification, TemperatureForStress
-from materialite.models import Coupled, RecordedTemperature
+from gpu_check import needs_gpu
+from materialite.hot_swap import (
+    FiniteDifferenceTemperature,
+    HotSwap,
+    RodgersSolidification,
+    TemperatureForStress,
+)
+from materialite.models import Coupled, LaserPath, RecordedTemperature
 from materialite.models.small_strain_fft import (
     Elastic,
     LoadSchedule,
     Meltable,
     SmallStrainFFT,
 )
-from test_hot_swap import LIQUIDUS, powder_on_a_plate, recorded
+from test_hot_swap import LIQUIDUS, grains, powder_on_a_plate, recorded
 
 from materialite import (
     Material,
@@ -182,6 +188,20 @@ def test_no_melting_is_left_out(peak, solidus, is_kept):
     assert (2 in kept) == is_kept
 
 
+@pytest.mark.parametrize(
+    "middle, solidus, is_kept",
+    [
+        (LIQUIDUS, None, True),
+        (LIQUIDUS - 100, None, False),
+        (LIQUIDUS - 100, LIQUIDUS - 100, True),
+    ],
+)
+def test_no_freezing_is_left_out(middle, solidus, is_kept):
+    values = [300, middle + 20, middle - 20, middle + 20, 300]
+    kept, _ = thin(np.arange(5.0), values, 50.0, solidus)
+    assert (2 in kept) == is_kept
+
+
 def test_a_point_that_appears_is_a_change():
     kept, _ = thin(np.arange(5.0), [np.nan, np.nan, 300, 300, 300], 50.0)
     np.testing.assert_array_equal(kept, [0, 1, 2, 4])
@@ -223,6 +243,32 @@ def test_powder_carries_no_stress_until_it_freezes():
     # Without it the powder is held as metal is
     warm, _ = get_stress(source)
     np.testing.assert_allclose(warm, [-100 * per_kelvin] * 3 + [0], atol=1e-3)
+
+
+@needs_gpu
+def test_a_source_on_the_gpu_gives_the_same():
+    plate = grains([10, 10, 8], 20, spacing=1e-5)
+    plate = plate.create_fields({"solid": 1.0 * (plate.extract("z") < 45e-6)})
+    path = LaserPath.single_line_scan(
+        start=[0, 5e-5, 7e-5], end=[1e-4, 5e-5, 7e-5], velocity=0.5, power=25
+    )
+
+    def get(device):
+        source = FiniteDifferenceTemperature(
+            path,
+            time_step=1e-5,
+            beam_radius=3e-5,
+            liquidus_temperature=LIQUIDUS,
+            cooling_time=1e-3,
+            device=device,
+        )
+        printed = print_on(plate, source)
+        return get_all(TemperatureForStress(source, plate, largest_change=50), printed)
+
+    (times, given), (gpu_times, gpu_given) = get("cpu"), get("gpu")
+    assert np.any(given[0] == ABOVE) and not np.any(given[-1] == ABOVE)
+    np.testing.assert_allclose(gpu_times, times)
+    np.testing.assert_allclose(gpu_given, given, rtol=1e-9)
 
 
 def test_what_cannot_be_is_an_error():

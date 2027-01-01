@@ -16,10 +16,9 @@ from copy import deepcopy
 
 import numpy as np
 import pandas as pd
-import pyvista as pv
+from materialite import picture
 from materialite.tensor import Order2SymmetricTensor, Orientation, Scalar, Vector
 from materialite.util import cartesian_grid, power_of_two_below, repeat_data
-from matplotlib import pyplot as plt
 from scipy import spatial
 
 
@@ -893,284 +892,121 @@ class Material:
         label,
         component=None,
         kind="voxel",
-        colormap="coolwarm",
+        colormap=None,
         show_grid=False,
         show_edges=False,
         color_lims=None,
         opacity=1.0,
         mask=None,
+        *,
+        cut=False,
+        deformed=None,
+        boundaries=None,
+        view="corner",
+        time=-1,
+        direction=(0, 0, 1),
+        unit_cell=None,
+        save=None,
+        ax=None,
+        interactive=False,
     ):
         """
-        Plot a field using PyVista visualization.
+        Draw a picture of a field. The same call suits blocks and 2D maps.
+
+        The picture is a matplotlib figure, drawn without a display; interactive=True
+        opens a window in which the block can be turned instead. Identities, which are
+        True and False, words, and whole numbers of fields named grain, phase, spin,
+        region or feature, get a calm color each, the same in every picture, with lines
+        where they change. Orientations get inverse pole figure colors and a key.
+        Numbers get viridis (plasma for temperature), or a map centered on zero if they
+        have both signs. Points whose field solid is below 0.5 are left empty, and so
+        are points whose damage is 0.9 or more: cracks. Lines of the field grain or
+        spin, if any, are drawn over other fields, unless most neighbors differ.
 
         Parameters
         ----------
         label : str
             Name of the field to plot.
-        component : int or list, optional
-            Component(s) to plot for multi-component fields.
+        component : str, int or list, optional
+            For symmetric tensors "xx", "yy", "zz", "yz", "xz", "xy", "mises" or "mean";
+            without it, von Mises stress or equivalent strain. For vectors "x", "y" or
+            "z"; without it, the magnitude. Otherwise an index.
         kind : str, default "voxel"
-            Plot type: "voxel", "voxelnode", "point", or "ipf_map".
-        colormap : str, default "coolwarm"
-            Colormap name.
+            "voxel", "ipf_map" (a field of colors), "voxelnode" or "point".
+        colormap : str, optional
+            A matplotlib color map. With it, or with color_lims, identities are drawn
+            as numbers.
         show_grid : bool, default False
-            Whether to show grid lines.
+            Write the ranges of the coordinates.
         show_edges : bool, default False
-            Whether to show voxel edges.
+            Draw the edges of all voxels.
         color_lims : tuple, optional
             Color scale limits (min, max).
         opacity : float, default 1.0
-            Transparency level.
-        """
-        if len(np.where(self.dimensions == 1)[0]) == 1:
-            return self._plot_slice(
-                label,
-                component=component,
-                colormap=colormap,
-                color_lims=color_lims,
-            )
-
-        fields = self.get_fields().sort_values(by=["z", "y", "x"])
-
-        # Determine slices to grab components of the field
-        slices = [slice(None)]
-        if component is not None:
-            component = [component] if not isinstance(component, list) else component
-            for c in component:
-                slices.append(slice(c, c + 1))
-        slices = tuple(slices)
-
-        if label not in list(fields):
-            raise TypeError(f"{label} not found in fields")
-
-        data = fields[label].to_list()
-        if isinstance(data[0], Order2SymmetricTensor):
-            tensor = type(data[0]).from_list(data)
-            if "t" in tensor.dims_str:
-                result = tensor[:, -1].stress_voigt
-            else:
-                result = tensor.stress_voigt
-        elif isinstance(data[0], Scalar) or isinstance(data[0], Vector):
-            tensor = type(data[0]).from_list(data)
-            if "t" in tensor.dims_str:
-                result = tensor[:, -1].components
-            else:
-                result = tensor.components
-        else:
-            result = np.array(data)
-        plot_array = np.squeeze(result[slices])
-        if len(plot_array.shape) > 1 and kind.lower() != "ipf_map":
-            raise ValueError(
-                "Tried to plot a field with multiple dimensions. "
-                + "You may need to specify a component."
-            )
-
-        if mask is not None:
-            if mask not in list(fields):
-                raise TypeError(f"{mask} not found in fields")
-
-            mask_array = np.bool_(fields[mask].values)
-
-        # Material points are displayed as voxel centroid (cell) values
-        if kind.lower() == "voxel":
-            grid = pv.ImageData()
-            grid.dimensions = self.dimensions + 1
-            grid.origin = list(self.origin - self.spacing / 2)
-            grid.spacing = self.spacing
-            grid.cell_data[label] = plot_array
-            if mask is not None:
-                grid = grid.extract_cells(mask_array)
-            grid.plot(
-                cmap=colormap,
-                clim=color_lims,
-                show_edges=show_edges,
-                show_grid=show_grid,
-                scalar_bar_args=dict(vertical=True, interactive=True),
-                opacity=opacity,
-            )
-
-        # Material points are displayed as voxel node values
-        elif kind.lower() == "voxelnode":
-            grid = pv.ImageData()
-            grid.dimensions = self.dimensions
-            grid.origin = self.origin
-            grid.spacing = self.spacing
-            grid.point_data[label] = plot_array
-            grid.plot(
-                cmap=colormap,
-                clim=color_lims,
-                show_edges=show_edges,
-                show_grid=show_grid,
-                scalar_bar_args=dict(vertical=True, interactive=True),
-                opacity=opacity,
-            )
-
-        # Material points are displayed as a point cloud
-        elif kind.lower() == "point":
-            point_cloud = pv.PolyData(
-                fields[["x", "y", "z"]].to_numpy(dtype=np.float32)
-            )
-            point_cloud[label] = plot_array
-            point_cloud.plot(
-                render_points_as_spheres=True,
-                cmap=colormap,
-                clim=color_lims,
-                show_grid=show_grid,
-                scalar_bar_args=dict(vertical=True, interactive=True),
-                opacity=opacity,
-            )
-
-        elif kind.lower() == "ipf_map":
-            grid = pv.ImageData()
-            grid.dimensions = self.dimensions + 1
-            grid.origin = list(self.origin - self.spacing / 2)
-            grid.spacing = self.spacing
-            grid["colors"] = plot_array
-            grid.plot(scalars="colors", rgb=True)
-        else:
-            raise ValueError(f"{kind} is not a valid plot kind")
-
-    def _plot_slice(
-        self,
-        label,
-        component=None,
-        colormap="coolwarm",
-        color_lims=None,
-        figsize=(10, 8),
-        title=None,
-        ax=None,
-        by_id=False,
-    ):
-        """
-        Plot 2D slice from Material with one singleton dimension.
-
-        Parameters
-        ----------
-        label : str
-            Field name to plot
-        component : int or list, optional
-            Component(s) to plot for multi-component fields
-        colormap : str, default "coolwarm"
-            Colormap name
-        color_lims : tuple, optional
-            Color scale limits (min, max)
-        figsize : tuple, default (10, 8)
-            Figure size (only used if ax is None)
-        title : str, optional
-            Plot title
+            Below 1, a see-through block in a PyVista window.
+        mask : str, optional
+            Name of a field; only the points where it is true are drawn.
+        cut : bool or sequence, default False
+            True cuts out the corner nearest to you, to show the inside. A point
+            (x, y, z) cuts it out at that point; None for an axis does not limit the
+            cut along it, so (None, 8, None) takes off the part in front of y = 8.
+        deformed : bool or float, optional
+            Deform the block by the field displacement, or else by the displacement of
+            the field strain of a periodic block, such as that of SmallStrainFFT. It is
+            exaggerated by this factor (True chooses one), which is written in the
+            picture.
+        boundaries : str, float or False, optional
+            Name of the field whose changes are drawn as lines; or a value, to draw
+            the line where the plotted numbers cross it, such as the melting
+            temperature; or False for no lines.
+        view : str or sequence, default "corner"
+            "corner", "x", "y", "z" or the direction from the block to the viewer.
+        time : int, default -1
+            Which output to draw of a field that a run kept with output_times.
+        direction : sequence, default (0, 0, 1)
+            Sample direction of the inverse pole figure colors.
+        unit_cell : str, optional
+            "cubic" (default) or "hcp".
+        save : str, optional
+            Write the picture to this file (png, pdf, svg) and show no window. A name
+            ending in .gif or .webp makes a movie of all outputs of the field.
         ax : matplotlib.axes.Axes, optional
-            Axis to plot on. If None, creates new figure and axis.
-        by_id : bool, default False
-            Whether to plot by material point ID
+            Draw into these axes, for figures with several panels.
+        interactive : bool, default False
+            Open a PyVista window in which the block can be turned.
 
         Returns
         -------
         fig, ax : matplotlib Figure and Axes
-            If ax was provided, fig will be None
+            None for the PyVista windows.
+
+        Examples
+        --------
+        >>> material.plot("grain", cut=True)
+        >>> material.plot("stress", component="zz", deformed=True, save="pull.png")
         """
-        fields = self.get_fields()
-
-        # Determine slices to grab components of the field
-        slices = [slice(None)]
-        if component is not None:
-            component = [component] if not isinstance(component, list) else component
-            for c in component:
-                slices.append(slice(c, c + 1))
-        slices = tuple(slices)
-
-        if label not in list(fields):
-            raise TypeError(f"{label} not found in fields")
-
-        # Handle different data types (tensors, scalars, vectors)
-        data = fields[label].to_list()
-        if isinstance(data[0], Order2SymmetricTensor):
-            tensor = type(data[0]).from_list(data)
-            result = (
-                tensor[:, -1].stress_voigt
-                if "t" in tensor.dims_str
-                else tensor.stress_voigt
-            )
-        elif isinstance(data[0], Scalar) or isinstance(data[0], Vector):
-            tensor = type(data[0]).from_list(data)
-            result = (
-                tensor[:, -1].components
-                if "t" in tensor.dims_str
-                else tensor.components
-            )
-        else:
-            result = np.array(data)
-
-        plot_array = np.squeeze(result[slices])
-
-        if len(plot_array.shape) != 1:
-            raise ValueError(
-                "Tried to plot a field with multiple dimensions. "
-                "You may need to specify a component."
-            )
-
-        # Reshape to 2D based on material dimensions
-        plot_data = plot_array.reshape([d for d in self.dimensions if d != 1])
-
-        # Determine active axes
-        axis_names = ["x", "y", "z"]
-        active_indices = [i for i in range(3) if self.dimensions[i] != 1]
-        active_axes = [axis_names[i] for i in active_indices]
-
-        # Get coordinate extents for active axes (cell-centered like plot() voxel mode)
-        extent = (
-            [
-                self.origin[active_indices[0]] - self.spacing[active_indices[0]] / 2,
-                self.origin[active_indices[0]]
-                + self.sizes[active_indices[0]]
-                + self.spacing[active_indices[0]] / 2,
-                self.origin[active_indices[1]] - self.spacing[active_indices[1]] / 2,
-                self.origin[active_indices[1]]
-                + self.sizes[active_indices[1]]
-                + self.spacing[active_indices[1]] / 2,
-            ]
-            if not by_id
-            else None
+        return picture.plot(
+            self,
+            label,
+            component,
+            kind,
+            colormap,
+            show_grid,
+            show_edges,
+            color_lims,
+            opacity,
+            mask,
+            cut,
+            deformed,
+            boundaries,
+            view,
+            time,
+            direction,
+            unit_cell,
+            save,
+            ax,
+            interactive,
         )
-
-        # Determine color limits
-        color_lims = (
-            color_lims if color_lims is not None else (plot_data.min(), plot_data.max())
-        )
-
-        # Create figure/axis if not provided
-        if ax is None:
-            fig, ax = plt.subplots(figsize=figsize)
-            show_plot = True
-        else:
-            fig = None
-            show_plot = False
-
-        # Plot with extent (transpose to match [y, x] for imshow)
-        im = ax.imshow(
-            plot_data.T,
-            cmap=colormap,
-            vmin=color_lims[0],
-            vmax=color_lims[1],
-            origin="lower",
-            aspect="auto",
-            extent=extent,
-        )
-
-        xlabel = f"{active_axes[0]} (ID)" if by_id else f"{active_axes[0]}"
-        ylabel = f"{active_axes[1]} (ID)" if by_id else f"{active_axes[1]}"
-
-        ax.set_xlabel(xlabel)
-        ax.set_ylabel(ylabel)
-
-        if title is not None:
-            ax.set_title(title)
-
-        plt.colorbar(im, ax=ax, label=label)
-        plt.tight_layout()
-        if show_plot:
-            plt.show()
-
-        return fig, ax
 
     def apply(self, func, *func_args, return_=None, format_="auto", **func_kwargs):
         """

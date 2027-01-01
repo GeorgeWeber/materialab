@@ -68,15 +68,15 @@ def grow_melt(
     around = np.where(is_metal & ~melted, grains, 0)
     used, local = np.unique(around, return_inverse=True)
     material = Material(
-        dimensions=list(melted.shape), spacing=[spacing] * 3, origin=origin
-    )
-    material = material.create_fields(
-        {
+        dimensions=list(melted.shape),
+        spacing=[spacing] * 3,
+        origin=origin,
+        fields={
             "grain": local.ravel(),
             "solid": np.where(is_metal | melted, 1.0, 0.0).ravel(),
             "liquidus_time": liquidus_time.ravel(),
             "cooling_rate": np.where(melted, cooling_rate, np.nan).ravel(),
-        }
+        },
     ).create_regional_fields(
         "grain",
         {

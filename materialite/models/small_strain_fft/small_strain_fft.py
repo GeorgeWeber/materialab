@@ -539,12 +539,18 @@ class SmallStrainFFT(Model):
             self._logger.info("Runaway correction in macroloading loop")
             self._tangent = self._kept["tangent"].copy()
             return False
-        self._strain += correction
-        self._fluctuation += correction
-        # Start the constitutive model near the stress this strain leads to
-        self._guess_stress = self._guess_stress + self._tangent @ correction
+        strain, fluctuation = self._strain, self._fluctuation
+        stress, guess, tangent = self._stress, self._guess_stress, self._tangent
 
-        if not self._evaluate():
+        def evaluate(fraction):
+            step = fraction * correction
+            self._strain = strain + step
+            self._fluctuation = fluctuation + step
+            # Start the constitutive model near the stress this strain leads to
+            self._guess_stress = guess + tangent @ step
+            return self._evaluate()
+
+        if not self._line_search(evaluate, stress, correction):
             return False
         self._solves += 1
         self._check_equilibrium()
@@ -565,6 +571,44 @@ class SmallStrainFFT(Model):
         self._logger.debug(
             f"projected scaled strain error: {self._projected_strain_error}"
         )
+        return True
+
+    def _line_search(self, evaluate, stress, correction):
+        """Take the whole Newton correction, or less of it if it overshoots.
+
+        A time step of associative plasticity minimizes a convex energy. Its slope
+        along the correction is the sum over points of (stress - applied stress) :
+        correction, negative at the start. If it is clearly positive at the end, the
+        correction has passed the minimum, which can repeat without end where
+        plastic points meet points without stiffness. Then the fraction of the
+        correction with nearly zero slope is found by the method of false position.
+
+        False if the constitutive model failed.
+        """
+
+        def slope(stress):
+            excess = stress - self._mean_applied_stress
+            return np.sum(excess.components * correction.components)
+
+        if not evaluate(1.0):
+            return False
+        start, end = slope(stress), slope(self._stress)
+        if start >= 0.0 or end <= -0.2 * start:
+            return True
+        low, slope_low, high, slope_high = 0.0, start, 1.0, end
+        for _ in range(12):
+            root = low - slope_low * (high - low) / (slope_high - slope_low)
+            margin = 0.1 * (high - low)
+            fraction = np.clip(root, low + margin, high - margin)
+            if not evaluate(fraction):
+                return False
+            middle = slope(self._stress)
+            if abs(middle) <= -0.2 * start:
+                break
+            if middle > 0.0:
+                high, slope_high = fraction, middle
+            else:
+                low, slope_low = fraction, middle
         return True
 
     def _holds(self):

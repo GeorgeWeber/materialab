@@ -45,15 +45,19 @@ def stresses_and_strains(result):
 def test_a_runaway_step_is_halved_at_once(caplog):
     # One correction of the first attempt is thousands of times the load
     material = block([2, 1, 1, 1, 1, 1, 1, 1])
-    load = LoadSchedule.from_constant_uniaxial_strain_rate()
+    shear = LoadSchedule.from_constant_rates(
+        Order2SymmetricTensor(np.array([0, 0, 0, 0, 0, 1.0])),
+        Order2SymmetricTensor.zero(),
+        np.zeros(6),
+    )
 
     with caplog.at_level(logging.DEBUG, logger="SmallStrainFFT"):
-        result = run(material, [300.0, 1000.0], load, 0.01)
-    iterations = sum(
-        r.getMessage().startswith("global iteration") for r in caplog.records
-    )
-    halves = run(material, [300.0, 1000.0], load, 0.01, initial_time_increment=0.005)
+        result = run(material, [300.0, 1000.0], shear, 0.02)
+    messages = [r.getMessage() for r in caplog.records]
+    iterations = sum(m.startswith("global iteration") for m in messages)
+    halves = run(material, [300.0, 1000.0], shear, 0.02, initial_time_increment=0.01)
 
+    assert "Runaway correction in macroloading loop" in messages
     assert iterations < 30
     for ours, expected in zip(
         stresses_and_strains(result), stresses_and_strains(halves)

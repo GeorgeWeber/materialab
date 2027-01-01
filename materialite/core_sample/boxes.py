@@ -576,14 +576,19 @@ class _Watcher:
             slice(max(i[0] - 2, 0), min(i[-1] + 3, n))
             for i, n in zip(self._ids, grid.solid.shape)
         )
-        # The curves need four points. Where the part has fewer, a rim around them takes
-        # the heat of the nearest metal
-        nums = [part.stop - part.start for part in self._window]
-        self._rim = [(0, 0) if n > 3 else (1, max(3 - n, 1)) for n in nums]
+        # Where the grid of the part ends, a rim takes the heat of the nearest metal, as no
+        # heat passes. So the curves never go on past the last points that they know
+        self._rim = [
+            (2 * (part.start == 0), 2 * (part.stop == n))
+            for part, n in zip(self._window, grid.solid.shape)
+        ]
         self._old_curves = [
-            _get_curves((f + 0.5) / n - 0.5 + o - part.start + rim[0], num + sum(rim))
-            for f, n, o, part, num, rim in zip(
-                fine, parts, grid.offset, self._window, nums, self._rim
+            _get_curves(
+                (f + 0.5) / n - 0.5 + o - part.start + rim[0],
+                part.stop - part.start + sum(rim),
+            )
+            for f, n, o, part, rim in zip(
+                fine, parts, grid.offset, self._window, self._rim
             )
         ]
         self._places = np.stack(np.meshgrid(*fine, indexing="ij"), axis=-1)
@@ -605,7 +610,7 @@ class _Watcher:
         return places[here]
 
     def _add_rim(self, values):
-        """Values in the window on the grid of the part, with a rim of zeros if needed."""
+        """Values in the window on the grid of the part, with zeros where that ends."""
         return np.pad(values, self._rim) if np.any(self._rim) else values
 
     def add_old(self, grid):

@@ -68,7 +68,8 @@ class BoundaryMigrationModel(Model):
         How long the boundaries move.
     periodic : bool, default False
         Whether the Material repeats itself, as for SmallStrainFFT. Otherwise boundaries meet the
-        faces of the Material at right angles.
+        faces of the Material at right angles. They meet empty points (the field "solid" is 0),
+        such as pores, in the same way.
 
     Examples
     --------
@@ -144,6 +145,8 @@ class BoundaryMigrationModel(Model):
             if not np.all(np.isfinite(energy)):
                 raise ValueError(f"{stored_energy_label} must be finite at every point")
 
+        solid = self.get_solid(material) > 0
+
         ids = np.full((grain.size, _SLOTS), -1, np.int64)
         fractions = np.zeros((grain.size, _SLOTS))
         ids[:, 0] = grain
@@ -168,11 +171,11 @@ class BoundaryMigrationModel(Model):
         steps = int(max(1, np.ceil(spread / 0.15), np.ceil(push * contrast / 0.25)))
 
         carried = np.empty_like(fractions)
-        _extend(ids, grain, energy, shape, self.periodic, carried)
+        _extend(ids, grain, energy, shape, self.periodic, solid, carried)
         now = (ids, fractions, carried, grain, energy)
         new = tuple(x.copy() for x in now)
         for _ in range(steps):
-            _step(now, new, shape, self.periodic, spread / steps, push / steps)
+            _step(now, new, shape, self.periodic, solid, spread / steps, push / steps)
             now, new = new, now
         ids, fractions, _, grain, energy = now
 
@@ -193,8 +196,9 @@ class BoundaryMigrationModel(Model):
 
 
 @jit(nopython=True)
-def _neighbors(x, shape, periodic, near):
-    """The 27 points around x, itself in the middle. Beyond a face there is the face again."""
+def _neighbors(x, shape, periodic, solid, near):
+    """The 27 points around x, itself in the middle. Beyond a face there is the face again, and
+    where a point is empty there is x again."""
     nx, ny, nz = shape
     i, j, k = x // (ny * nz), (x // nz) % ny, x % nz
     n = 0
@@ -204,12 +208,13 @@ def _neighbors(x, shape, periodic, near):
             jj = (j + dj) % ny if periodic else min(max(j + dj, 0), ny - 1)
             for dk in (-1, 0, 1):
                 kk = (k + dk) % nz if periodic else min(max(k + dk, 0), nz - 1)
-                near[n] = (ii * ny + jj) * nz + kk
+                y = (ii * ny + jj) * nz + kk
+                near[n] = y if solid[y] else x
                 n += 1
 
 
 @jit(nopython=True)
-def _extend(ids, grain, energy, shape, periodic, carried):
+def _extend(ids, grain, energy, shape, periodic, solid, carried):
     """The stored energy of each grain at each point that has some of it: the point's own for its
     main grain, and for the others the value carried out from the grain's own points."""
     near = np.empty(27, np.int64)
@@ -224,7 +229,7 @@ def _extend(ids, grain, energy, shape, periodic, carried):
             for s in range(_SLOTS):
                 if ids[x, s] < 0 or not np.isnan(carried[x, s]):
                     continue
-                _neighbors(x, shape, periodic, near)
+                _neighbors(x, shape, periodic, solid, near)
                 total = 0.0
                 number = 0
                 for y in near:
@@ -243,7 +248,7 @@ def _extend(ids, grain, energy, shape, periodic, carried):
 
 
 @jit(nopython=True)
-def _step(now, new, shape, periodic, spread, push):
+def _step(now, new, shape, periodic, solid, spread, push):
     """One time step, from the arrays in now to those in new. spread is mobility * boundary_energy
     * dt / spacing^2 (over _CURVATURE) and push is mobility * dt / spacing."""
     ids, fractions, carried, grain, energy = now
@@ -274,11 +279,11 @@ def _step(now, new, shape, periodic, spread, push):
     near = np.empty(27, np.int64)
 
     for x in range(grain.size):
-        _neighbors(x, shape, periodic, near)
+        _neighbors(x, shape, periodic, solid, near)
         boundary = pure[x] < 0
         for y in near:
             boundary = boundary or pure[y] != pure[x]
-        if not boundary:
+        if not (boundary and solid[x]):
             new_ids[x] = ids[x]
             new_fractions[x] = fractions[x]
             new_carried[x] = energy[x]

@@ -232,3 +232,22 @@ def test_walls_are_mirrors(axis):
     # dA/dt of a whole disc is -2 pi M gamma
     lost = half_disc.sum() - fraction(material, 1) * grain.size
     assert_allclose(lost, np.pi * M * GAMMA * 200.0, rtol=0.05)
+
+
+def test_empty_points_are_walls():
+    # Half a disc on an empty layer shrinks as it does on a face, and the layer keeps its numbers
+    x, y = np.indices((32, 20)) + 0.5
+    grain = (((x - 16) ** 2 + (y - 4) ** 2 < 10**2) & (y > 4)).astype(int)
+    grain[y < 4] = 2
+    material = make_material(grain[:, :, None])
+    material = material.create_fields({"solid": (y >= 4).astype(float).ravel()})
+    before = (grain == 1).sum()
+    for _ in range(2):
+        material = material.run(BoundaryMigrationModel(M, GAMMA, 100.0))
+
+    assert_allclose(
+        before - fraction(material, 1) * grain.size,
+        np.pi * M * GAMMA * 200.0,
+        rtol=0.05,
+    )
+    assert_array_equal(material.extract("grain")[(y < 4).ravel()], 2)

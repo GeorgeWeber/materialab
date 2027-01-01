@@ -353,3 +353,68 @@ def test_gpu_without_a_device_says_so(monkeypatch):
 
 def test_model_runs_on_the_cpu_unless_asked():
     assert SolidificationModel(tip_speed).use_gpu is False
+
+
+def melt_with_one_seed_given(undercoolings, cooling_rate=1e5):
+    dimensions = (8, 8, 8)
+    ids = get_ids(dimensions)
+    seed = int(np.ravel_multi_index((5, 4, 4), dimensions))
+    melt = dict(
+        dimensions=dimensions,
+        spacing=[1e-6] * 3,
+        melted=ids[:, 2] > 0,
+        liquidus_time=1e-5 * ids[:, 2],
+        cooling_rate=np.full(len(ids), cooling_rate),
+        rotations=Rotation.random(len(ids), random_state=1).as_matrix(),
+        tip_speed=lambda undercooling: 1e-5 * undercooling**2,
+        seeds=[seed] * len(undercoolings),
+        seed_undercoolings=undercoolings,
+    )
+    return melt, seed
+
+
+# Entries far apart start in different time steps, those close together in the same one
+REPEATED = [
+    [5.0, 30.0],
+    [30.0, 5.0],
+    [30.0, 5.0, 12.0],
+    [5.0, 5.01],
+    [5.01, 5.0],
+    [5.0, 5.000001],
+    [5.000001, 5.0],
+    [5.01, 5.0, 5.005, 30.0],
+    [5.0, 5.0],
+    [30.0],
+]
+
+
+@pytest.mark.parametrize("undercoolings", REPEATED)
+@pytest.mark.parametrize("cooling_rate", [1e5, 3.4e4])
+def test_seed_given_twice_starts_once_at_its_smallest_undercooling(
+    undercoolings, cooling_rate
+):
+    melt, seed = melt_with_one_seed_given(undercoolings, cooling_rate)
+    once, _ = melt_with_one_seed_given([min(undercoolings)], cooling_rate)
+
+    given_twice, given_once = grow_grains(**melt), grow_grains(**once)
+
+    assert given_twice[2][seed] == min(undercoolings)
+    # A much later entry is skipped too, but the loop still stops at its time, so only
+    # entries of one time step give every number of a seed that is given once
+    if max(undercoolings) - min(undercoolings) < 1.0:
+        for each, other in zip(given_twice, given_once):
+            assert_array_equal(each, other)
+
+
+@needs_gpu
+@pytest.mark.parametrize("undercoolings", REPEATED)
+@pytest.mark.parametrize("cooling_rate", [1e5, 3.4e4])
+def test_seed_given_twice_grows_on_the_gpu_as_on_the_cpu(undercoolings, cooling_rate):
+    melt, seed = melt_with_one_seed_given(undercoolings, cooling_rate)
+
+    on_cpu = grow_grains(**melt, use_gpu=False)
+    on_gpu = grow_grains(**melt, use_gpu=True)
+
+    assert on_gpu[2][seed] == on_cpu[2][seed] == min(undercoolings)
+    for each, other in zip(on_gpu, on_cpu):
+        assert_array_equal(each, other)

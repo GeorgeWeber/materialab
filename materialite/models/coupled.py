@@ -49,9 +49,10 @@ class Coupled(Model):
         iterate(fields, settled)
             Check the equations with these fields. If they hold, change nothing; if
             not, improve once. Returns (the fields it provides, whether they held), or
-            None if it failed. settled is False while some field still moves. A model
-            that solves its field outright may say True, and then has to give that
-            field a tolerance.
+            None if it failed. settled is False while some field still moves: one has
+            not met its tolerance, or another model did not hold. A model that solves
+            its field outright may say True, and then has to give that field a
+            tolerance.
         accept()
             Keep the step. Returns how much longer the next one may be, as a factor.
         outputs(output_variables, final)
@@ -211,14 +212,16 @@ class Coupled(Model):
             model.begin_step(time, time_increment, dict(kept))
         fields = dict(kept)
         changes = {label: [] for label in tolerances}
+        held = [False] * len(self.models)
         for turn in range(1, self.max_turns + 1):
-            held = True
-            for model in self.models:
-                result = model.iterate(fields, _settled(changes, tolerances))
+            for i, model in enumerate(self.models):
+                others_held = all(held[:i] + held[i + 1 :])
+                result = model.iterate(
+                    fields, others_held and _settled(changes, tolerances)
+                )
                 if result is None:
                     return None
-                provided, model_held = result
-                held = held and model_held
+                provided, held[i] = result
                 for label in changes.keys() & provided.keys():
                     difference = provided[label] - fields[label]
                     changes[label].append(np.max(np.abs(difference.components)))
@@ -228,7 +231,7 @@ class Coupled(Model):
                 if _growth(fields, kept, max_changes) > 1.0:
                     self._logger.info("The fields grew too much in this step")
                     return None
-            if held and _settled(changes, tolerances):
+            if all(held) and _settled(changes, tolerances):
                 return fields
         self._logger.info("Too many turns in this step")
         return None

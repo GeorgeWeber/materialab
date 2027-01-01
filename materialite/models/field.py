@@ -30,12 +30,16 @@ symmetric: conjugate gradients solve it, whatever K and U. Each load step is imp
 (backward Euler).
 
 On the grid, the flow between neighboring points is that of the two half points in series,
-fitted to the exponential of the potential [1], so that the rest state above and the
-total of the field are exact on any grid. The off-diagonal components of K act through
-the gradients of each point, averaged over its two sides.
+fitted to the exponential of the potential [1], so that on any grid the rest state above
+and the total of the field are kept to the tolerance of the solve. The off-diagonal
+components of K act through the gradients of each point, averaged over its two sides.
+Where they jump, at a boundary between grains or beside a pore, they converge with first
+order only, and strong anisotropy can leave small values of the wrong sign.
 
 [1]: D.L. Scharfetter, H.K. Gummel. Large-signal analysis of a silicon Read diode oscillator. IEEE Trans. Electron Devices, 1969, 16:64-77. doi: 10.1109/T-ED.1969.16566
 """
+
+import warnings
 
 import numpy as np
 from materialite.models.coupled import Coupled
@@ -64,9 +68,10 @@ class FieldModel(Model):
     name : str
         Label of the field.
     conductivity : number, Order2SymmetricTensor, str or function
-        How readily it flows. One tensor for all points is a property of the crystal,
-        like a stiffness: it is turned with the field "orientation" of the Material. A
-        tensor for each point is used as it is.
+        How readily it flows. A tensor, given here or returned by a function, is a
+        property of the crystal, like a stiffness: it is turned with the field
+        "orientation" of the Material, if it has one. A tensor field of the Material,
+        named by its label, is used as it is.
     capacity : number, str or function, default 1.0
         Held per unit of the field and volume. 0 for a field that is at rest in every
         load step, such as damage. A capacity that depends on the field itself keeps
@@ -79,15 +84,14 @@ class FieldModel(Model):
     initial : number or str, optional
         Value at the start. By default the field of the Material with this name, if it
         has one, or 0.
-    irreversible : bool, default False
-        The field never decreases.
     bounds : pair of float, optional
         Smallest and largest value. What goes beyond is cut off, which does not keep
-        the total.
+        the total. A source that removes faster the less there is can take a field
+        below zero: bound a concentration with (0, np.inf).
     tolerance : float, optional
-        In Coupled, the field is settled when it is expected to change by less than this
-        from turn to turn. By default, when a turn changes it by less than one part in
-        ten thousand of its largest value.
+        In Coupled, the field is settled when what is left to change is expected to be
+        below this. By default, one part in a million of the largest change in the load
+        step.
     max_change : float, optional
         Largest change of the field at any point in one load step. A step that changes
         it more is redone shorter.
@@ -125,7 +129,6 @@ class FieldModel(Model):
         source=0.0,
         potential=0.0,
         initial=None,
-        irreversible=False,
         bounds=(-np.inf, np.inf),
         tolerance=None,
         max_change=None,
@@ -138,10 +141,8 @@ class FieldModel(Model):
         self.source = source
         self.potential = potential
         self.initial = initial
-        self.irreversible = irreversible
         self.bounds = bounds
         self.tolerance = tolerance
-        self.tolerances = {} if tolerance is None else {name: tolerance}
         self.max_changes = {} if max_change is None else {name: max_change}
         self.end_time = end_time
         self.initial_time_increment = initial_time_increment
@@ -157,8 +158,12 @@ class FieldModel(Model):
 
     def start(self, material):
         # The Material's fields don't change in a run, so each is extracted once
-        labels = material.get_fields()
-        self._of_material = {label: material.extract(label) for label in labels}
+        self._of_material = dict()
+        for label in material.get_fields():
+            value = material.extract(label)
+            if "t" in getattr(value, "dims_str", ""):  # a field in time: its last
+                value = value[:, -1]
+            self._of_material[label] = value
         self._dimensions = material.dimensions
         self._spacing = material.spacing
         initial = self.initial
@@ -166,30 +171,27 @@ class FieldModel(Model):
             initial = self.name if self.name in self._of_material else 0.0
         values = field_values(material, initial)
         self._field = Scalar(values.copy(), "p")
-        self._conductivity = self.conductivity
-        tensor = isinstance(self.conductivity, Order2SymmetricTensor)
-        if tensor and not self.conductivity.dims_str:
-            if "orientation" in self._of_material:
-                orientations = self._of_material["orientation"]
-                self._conductivity = self.conductivity.rotate(orientations)
         return {self.name: self._field}
 
     def begin_step(self, time, time_increment, fields):
         self._kept = fields[self.name].components
         self._time_increment = time_increment
+        self._changes = []  # from turn to turn, in this step
 
     def iterate(self, fields, settled):
         given = u = fields[self.name].components
         # those of the other models come before those of the Material
         fields = {**self._of_material, **fields}
-        parameters = (self._conductivity, self.capacity, self.source, self.potential)
+        parameters = (self.conductivity, self.capacity, self.source, self.potential)
         # Without functions the equation is linear, and one solve is enough
         functions = any(callable(p) for p in parameters)
         for iteration in range(self.max_iterations):
             fields[self.name] = Scalar(u, "p")
-            conductivity = self._value(self._conductivity, fields)
+            conductivity = self._value(self.conductivity, fields)
             if not isinstance(conductivity, Order2SymmetricTensor):
                 conductivity = self._points(conductivity)
+            elif not isinstance(self.conductivity, str) and "orientation" in fields:
+                conductivity = conductivity.rotate(fields["orientation"])
             capacity = self._points(self._value(self.capacity, fields))
             stored = capacity / self._time_increment
             source = self._points(self._value(self.source, fields))
@@ -201,44 +203,66 @@ class FieldModel(Model):
             # What the source loses as the field grows is taken implicitly
             loss = 0.0
             if callable(self.source):
-                nudge = 1.0e-7 * (np.abs(u).max() or 1.0)
+                nudge = 1.0e-7 * (np.abs(u) + 1.0e-7 * (np.abs(u).max() or 1.0))
                 fields[self.name] = Scalar(u + nudge, "p")
                 nudged = self._points(self.source(fields))
                 loss = np.maximum((source - nudged) / nudge, 0.0)
                 source = source + loss * u
-            if not np.any(stored + loss):
+            reaction, right_side = stored + loss, stored * self._kept + source
+            if not np.all(np.isfinite(reaction) & np.isfinite(right_side)):
+                raise ValueError(
+                    f"the equation of {self.name!r} has values that are not numbers"
+                )
+            if not np.any(reaction):
                 raise ValueError(
                     f"nothing fixes {self.name!r}: with capacity 0, its source has to "
                     "fall somewhere as it grows"
                 )
             try:
                 new = solve_field(
-                    stored + loss,
+                    reaction,
                     conductivity,
-                    stored * self._kept + source,
+                    right_side,
                     self._dimensions,
                     self._spacing,
                     guess=u,
                     tolerance=self.solver_tolerance,
                     potential=potential,
+                    reference=self._kept,
                 )
-            except RuntimeError:
+            except RuntimeError as error:
+                warnings.warn(f"{self.name!r}: {error}")
                 return None
             change = np.abs(new - u).max()
             u = new
-            if not functions or (iteration and change <= 1.0e-6 * np.abs(u).max()):
+            # small next to what the load step changes, not next to the field itself
+            small = 1.0e-6 * np.abs(u - self._kept).max() + 1.0e-14 * np.abs(u).max()
+            if not functions or (iteration and change <= small):
                 break
         else:
             return None
-        lowest, highest = self.bounds
-        if self.irreversible:
-            lowest = np.maximum(lowest, self._kept)
-        u = np.clip(u, lowest, highest)
+        u = np.clip(u, *self.bounds)
         self._field = Scalar(u, "p")
-        held = self.tolerance is not None
-        if not held:
-            held = np.abs(u - given).max() <= 1.0e-4 * np.abs(u).max()
-        return {self.name: self._field}, held
+        return {self.name: self._field}, self._held(u, given)
+
+    def _held(self, u, given):
+        """
+        Whether what is left to change from turn to turn is expected to be small. Fields
+        that depend strongly on each other creep towards their values: each change is
+        small long before what is left of them all is.
+        """
+        change = np.abs(u - given).max()
+        self._changes.append(change)
+        if change <= 1.0e-9 * np.abs(u - self._kept).max() + 1.0e-14 * np.abs(u).max():
+            return True
+        turns = min(len(self._changes) - 1, 3)
+        if not turns:
+            return False
+        ratio = (change / max(self._changes[-1 - turns], 1.0e-300)) ** (1.0 / turns)
+        limit = self.tolerance
+        if limit is None:
+            limit = 1.0e-6 * np.abs(u - self._kept).max()
+        return change / (1.0 - min(ratio, 0.9999)) <= limit
 
     def accept(self):
         return np.inf
@@ -280,6 +304,7 @@ def solve_field(
     guess=None,
     tolerance=1.0e-8,
     potential=None,
+    reference=None,
 ):
     """
     Solve ``reaction * u - div(diffusion (grad u + u grad potential)) = source`` on a
@@ -305,7 +330,12 @@ def solve_field(
         Largest remainder of the equation, relative to the source.
     potential : array, optional
         One number for each point. Without source and reaction, u would be
-        proportional to exp(-potential).
+        proportional to exp(-potential). It can't vary by more than 40 (times kT), and
+        u is resolved to about the tolerance times its largest value.
+    reference : array, optional
+        A u that the solution is close to, such as that at the start of a load step.
+        The remainder is then also small next to that of reference, so that a small
+        change of a large value is not lost.
 
     Returns
     -------
@@ -345,8 +375,8 @@ def solve_field(
     if potential is not None:
         potential = np.asarray(potential, dtype=float).reshape(grid)
         potential = potential - potential.min()
-        if not potential.max() <= 200.0:
-            raise ValueError("the potential can't vary by more than 200 (times kT)")
+        if not potential.max() <= 40.0:
+            raise ValueError("the potential can't vary by more than 40 (times kT)")
         weight = np.exp(-potential)
 
     axes = [a for a in range(3) if grid[a] > 1]
@@ -399,19 +429,23 @@ def solve_field(
                 result += behind * flux - np.roll(behind * flux, -1, axis)
         return result.ravel()
 
-    # Preconditioner: the same equation with average coefficients, solved by FFT
+    # Preconditioner: the same equation with average coefficients, solved by FFT.
+    # With a potential, for u / sqrt(weight), whose coefficients don't vary with it
+    scale = np.broadcast_to(np.sqrt(weight), grid)
     angles = np.meshgrid(
         2.0 * np.pi * np.fft.fftfreq(grid[0]),
         2.0 * np.pi * np.fft.fftfreq(grid[1]),
         2.0 * np.pi * np.fft.rfftfreq(grid[2]),
         indexing="ij",
     )
-    symbol = reaction.mean() + sum(
-        face.mean() * (2.0 - 2.0 * np.cos(angles[axis])) for axis, face in faces.items()
+    symbol = (reaction / scale**2).mean() + sum(
+        (face / (scale * np.roll(scale, -1, axis))).mean()
+        * (2.0 - 2.0 * np.cos(angles[axis]))
+        for axis, face in faces.items()
     )
     if coupled:
         cross = sum(
-            weighted[..., a, b].mean()
+            tensor[..., a, b].mean()
             * np.sin(angles[a])
             * np.sin(angles[b])
             / (spacing[a] * spacing[b])
@@ -422,14 +456,22 @@ def solve_field(
         symbol = np.maximum(symbol + cross, 0.1 * symbol)
 
     def precondition(r):
-        return irfftn(rfftn(r.reshape(grid)) / symbol, grid, axes=(0, 1, 2)).ravel()
+        r = r.reshape(grid) / scale
+        return (irfftn(rfftn(r) / symbol, grid, axes=(0, 1, 2)) / scale).ravel()
 
     weight = np.broadcast_to(weight, grid).ravel()
     start = None
     if guess is not None:
         start = np.asarray(guess, dtype=float).ravel() / weight
+    source = source.ravel()
+    limit = None
+    if reference is not None:
+        size = np.linalg.norm(source)
+        left = np.linalg.norm(source - matvec(np.asarray(reference) / weight))
+        # not below what rounding leaves of the equation
+        limit = max(min(tolerance * size, 1.0e-6 * left), 1.0e-13 * size)
     solution = conjugate_gradient(
-        matvec, precondition, source.ravel(), tolerance, start
+        matvec, precondition, source, tolerance, start, limit=limit
     )
     return solution * weight
 
@@ -440,17 +482,20 @@ def _bernoulli(x):
 
 
 def conjugate_gradient(
-    matvec, precondition, b, tolerance, guess=None, max_iterations=5000
+    matvec, precondition, b, tolerance, guess=None, max_iterations=5000, limit=None
 ):
     """
     Preconditioned conjugate gradients for a symmetric positive definite operator.
-    Stops when the remainder is below tolerance times the norm of b.
+    Stops when the remainder is below tolerance times the norm of b, or below limit.
     """
     if not np.any(b):
         return np.zeros_like(b)
     x = np.zeros_like(b) if guess is None else guess.copy()
     r = b - matvec(x) if guess is not None else b.copy()
-    limit = tolerance * np.linalg.norm(b)
+    if limit is None:
+        limit = tolerance * np.linalg.norm(b)
+    if not np.isfinite(limit):  # any guess would pass
+        raise RuntimeError("conjugate gradients: the numbers overflow")
     z = precondition(r)
     p = z
     rz = r @ z

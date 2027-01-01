@@ -175,10 +175,11 @@ class SmallStrainFFT(Model):
         elif self._accepted:
             fluctuation = self._fluctuation * time_increment / self._time_increment
         else:
-            # With fields, leave out the corrections of the failed try: they can
-            # hold the broken state that a too long step jumped to
+            # With fields of other models, leave out the corrections of the failed
+            # try: they can hold the broken state that a too long step jumped to
+            coupled = self._takes_fields or self._temperature is not None
             fluctuation = (
-                self._first_fluctuation if self._takes_fields else self._fluctuation
+                self._first_fluctuation if coupled else self._fluctuation
             ) * (time_increment / self._time_increment)
         # Check for load path change to reset initial guess for fluctuation strains
         max_strain_increment_idx = np.argmax(np.abs(strain_increment.components))

@@ -61,13 +61,13 @@ class Damage(FieldModel):
             lambda fields: self._toughness * self.length,
             capacity=0.0,
             source=self._growth,
-            irreversible=True,
-            bounds=(0.0, 1.0),
             tolerance=tolerance,
             max_change=max_damage_increment,
         )
         self.toughness = toughness
         self.length = length
+        # Coupled estimates when damage is settled, as for the stress it acts on
+        self.tolerances = {"damage": tolerance}
 
     def start(self, material):
         self._toughness = field_values(material, self.toughness)
@@ -77,6 +77,13 @@ class Damage(FieldModel):
             raise ValueError("length must be positive")
         self.initial = 0.0
         return super().start(material)
+
+    def begin_step(self, time, time_increment, fields):
+        super().begin_step(time, time_increment, fields)
+        self.bounds = (self._kept, 1.0)  # damage can't decrease
+
+    def _held(self, damage, given):
+        return True
 
     def iterate(self, fields, settled):
         result = super().iterate(fields, settled)

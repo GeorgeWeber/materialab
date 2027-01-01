@@ -130,22 +130,31 @@ def test_a_wave_decays_as_the_continuum_says_in_a_tilted_tensor():
     assert errors[0] > 3.5 * errors[1]  # second order in the spacing
 
 
-def test_one_tensor_is_a_property_of_the_crystal():
+def test_a_tensor_is_a_property_of_the_crystal_unless_it_is_a_field():
     rng = np.random.default_rng(1)
     material = Material(dimensions=[8, 8, 1], spacing=[1 / 8] * 3)
     material = material.create_voronoi(
         5, label="grain", rng=rng
     ).assign_random_orientations(region_label="grain", rng=rng)
-    material = material.create_fields({"u": Scalar(rng.random(64), "p")})
     crystal = tensor(np.diag([1.0, 1.0, 0.1]))
-    turned = crystal.rotate(material.extract("orientation"))
+    material = material.create_fields(
+        {
+            "u": Scalar(rng.random(64), "p"),
+            "turned": crystal.rotate(material.extract("orientation")),
+            "unturned": crystal.repeat(64),
+        }
+    )
 
-    one = material.run(FieldModel("u", crystal, end_time=0.01))
-    each = material.run(FieldModel("u", turned, end_time=0.01))
-    unturned = material.run(FieldModel("u", crystal.repeat(64), end_time=0.01))
+    def run(conductivity):
+        model = FieldModel("u", conductivity, end_time=0.01)
+        return values(material.run(model), "u")
 
-    assert np.allclose(values(one, "u"), values(each, "u"))
-    assert not np.allclose(values(one, "u"), values(unturned, "u"), atol=1.0e-3)
+    given = run(crystal)
+
+    assert np.allclose(given, run("turned"))
+    assert np.allclose(given, run(lambda fields: crystal))
+    assert np.allclose(given, run(crystal.repeat(64)))
+    assert not np.allclose(given, run("unturned"), atol=1.0e-3)
 
 
 def test_a_conductivity_that_depends_on_the_field():
@@ -278,6 +287,38 @@ def test_a_solute_gathers_where_a_loaded_polycrystal_is_stretched():
 # ------------------------------------------------------------------------- its use
 
 
+def test_fields_that_push_each_other_hard_are_solved_in_shorter_steps():
+    # Heating that falls as the stress grows compressive. Turn by turn, the long step
+    # grows without limit, so the run has to shorten it and forget what it tried
+    rng = np.random.default_rng(3)
+    material = (
+        Material(dimensions=[8, 8, 1], spacing=[1 / 8] * 3)
+        .create_voronoi(4, label="grain", rng=rng)
+        .assign_random_orientations(region_label="grain", rng=rng)
+    )
+    material = material.create_fields(
+        {"q": Scalar(1.0e4 * rng.random(material.num_points), "p")}
+    )
+    model = Elastic(
+        Order4SymmetricTensor.from_cubic_constants(243300, 156700, 117800),
+        tensor(1.0e-5 * np.eye(3)),
+    )
+    load_schedule = LoadSchedule.from_constant_uniaxial_strain_rate(direction="x")
+
+    def heating(fields):
+        return fields["q"] + 1.0e3 * fields["stress"].trace
+
+    def temperature(time_increment):
+        solver = SmallStrainFFT(load_schedule, constitutive_model=model)
+        heat = HeatConduction(1.0, initial_temperature=300.0, source=heating)
+        coupled = Coupled(
+            [solver, heat], end_time=0.002, initial_time_increment=time_increment
+        )
+        return values(material.run(coupled), "temperature")
+
+    np.testing.assert_allclose(temperature(1.0e-3), temperature(6.25e-5), rtol=1e-4)
+
+
 def test_heat_conduction_is_a_field_model():
     material = line(16)
     material = material.create_fields({"T0": Scalar(x_of(material), "p")})
@@ -314,20 +355,62 @@ def test_output_times_give_the_field_in_time():
     )
 
 
-def test_a_field_that_never_decreases_stays_in_bounds():
+def test_a_field_stays_in_its_bounds():
     material = line(4).create_fields({"push": Scalar([5.0, -5.0, 0.2, 0.0], "p")})
-    model = FieldModel(
-        "d",
-        0.0,
-        source="push",
-        initial=0.5,
-        irreversible=True,
-        bounds=(0.0, 1.0),
-    )
+    model = FieldModel("d", 0.0, source="push", initial=0.5, bounds=(0.0, 1.0))
 
     d = values(material.run(model), "d")
 
-    assert np.allclose(d, [1.0, 0.5, 0.7, 0.5])
+    assert np.allclose(d, [1.0, 0.0, 0.7, 0.5])
+
+
+@pytest.mark.parametrize("rate", [10.0, 1000.0])
+def test_fields_that_exchange_quickly_keep_their_total(rate):
+    # Taken in turns, each turn moves them only a little towards each other
+    def side(name, other, initial):
+        return FieldModel(
+            name,
+            0.0,
+            source=lambda fields: rate * (fields[other] - fields[name]),
+            initial=initial,
+        )
+
+    material = line(2).run(
+        Coupled(
+            [side("a", "b", 1.0), side("b", "a", 0.0)],
+            end_time=1.0,
+            initial_time_increment=0.1,
+        )
+    )
+
+    total = values(material, "a") + values(material, "b")
+    assert np.allclose(total, 1.0, rtol=1.0e-4)
+    assert np.allclose(values(material, "a"), 0.5, atol=0.04)
+
+
+def test_a_small_change_of_a_large_value_is_not_lost():
+    model = FieldModel(
+        "temperature",
+        1.0,
+        source=2.0e-3,
+        initial=300.0,
+        initial_time_increment=1.0e-2,
+    )
+
+    temperature = values(line(4).run(model), "temperature")
+
+    assert np.allclose(temperature - 300.0, 2.0e-3, rtol=1.0e-3)
+
+
+def test_a_function_can_use_a_field_in_time():
+    material = line(8).create_fields({"u": Scalar(np.arange(8.0), "p")})
+    first = FieldModel("u", 0.1, end_time=0.1, initial_time_increment=0.05)
+    material = material.run(first, output_times=[0.05, 0.1])
+    model = FieldModel("v", 0.0, source=lambda fields: fields["u"] * 1.0, end_time=1.0)
+
+    v = values(material.run(model), "v")
+
+    assert np.allclose(v, values(material, "u")[:, -1])
 
 
 @pytest.mark.parametrize(
@@ -336,7 +419,8 @@ def test_a_field_that_never_decreases_stays_in_bounds():
         (FieldModel("u", -1.0), "can't be negative"),
         (FieldModel("u", tensor(np.diag([1.0, 1.0, -1.0]))), "negative eigenvalues"),
         (FieldModel("u", 1.0, capacity=0.0), "nothing fixes"),
-        (FieldModel("u", 1.0, potential=lambda f: 1000 * f["x"]), "vary by more"),
+        (FieldModel("u", 1.0, potential=lambda f: 100 * f["x"]), "vary by more"),
+        (FieldModel("u", 1.0, source=np.nan), "not numbers"),
     ],
 )
 def test_what_can_not_be_solved_is_refused(model, message):

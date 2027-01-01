@@ -312,12 +312,13 @@ def test_cropping_crops_the_memory(material):
     assert_allclose(result.extract("strain").mean().cartesian[2, 2], expected_strain)
 
 
-def test_new_crystals_are_new_material(material):
+@pytest.mark.parametrize("in_groups", [False, True])
+def test_new_crystals_are_new_material(material, in_groups):
     first = material.run(pull(crystal(), 0.004), remember=True)
-    grown = first.run(
-        GrainCoarseningModel(num_flip_attempts=2000, seed=0), grain_label="region"
-    )
+    growth = GrainCoarseningModel(num_flip_attempts=2000, seed=0, in_groups=in_groups)
+    grown = first.run(growth, grain_label="region")
     is_new = grown.extract("region") != first.extract("region")
+    assert np.any(is_new)
     zero = Order2SymmetricTensor.zero()
     hold = change_stress(crystal(), zero, zero)
     with quiet():  # the model made them new on purpose

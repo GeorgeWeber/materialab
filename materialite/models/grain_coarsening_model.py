@@ -145,6 +145,8 @@ class GrainCoarseningModel(RunsOnDevice, Model):
                     temperature_label: temperature_field,
                 }
             )
+            # As below: a point that another grain takes is a new crystal
+            new_material = forget(new_material, new_spin_field.ravel() != spin_field)
             new_material.state["successful_flip_attempts"] = None
             new_material.recorded_energy = []
             new_material.successful_flip_attempts = None

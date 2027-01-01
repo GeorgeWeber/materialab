@@ -12,9 +12,11 @@
 import copy
 import re
 import warnings
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from numba import get_num_threads, set_num_threads
 from scipy.interpolate import RegularGridInterpolator
 
 from materialite import Material
@@ -26,7 +28,18 @@ from materialite.core_sample import (
     scan_layers,
     simulate_heat,
 )
-from materialite.core_sample.boxes import CONDITIONS, _find_hot, _look_up
+from materialite.core_sample.boxes import (
+    _HOT,
+    _MOST_BETWEEN_TIMES,
+    CONDITIONS,
+    _find_hot,
+    _find_liquid,
+    _follow_box,
+    _get_curves,
+    _look_up,
+    _Stretch,
+    _Watcher,
+)
 from materialite.core_sample.thermal_map import _get_curve
 from materialite.models import SolidificationModel
 from materialite.tensor import Orientation, Vector
@@ -47,7 +60,8 @@ def build():
     solid = np.ones([14, 9, 3], dtype=int)
     solid[9:11] = 0
     part = part.create_fields({"solid": solid.ravel()})
-    path = scan_layers(part, power=200.0, speed=1.0, hatch_spacing=1e-4)
+    # The short turns leave some metal liquid until the next pass has started
+    path = scan_layers(part, power=200.0, speed=1.0, hatch_spacing=1e-4, turn_time=1e-4)
     model = ThermalMap(
         path,
         liquidus_temperature=1609.0,
@@ -202,6 +216,80 @@ def test_following_boxes_does_not_change_the_map(build, monkeypatch):
         results[0].extract("thermal_gradient").components,
         result.extract("thermal_gradient").components,
     )
+
+
+def test_what_a_pass_leaves_liquid_freezes_later(build):
+    num_left = 0
+    for box in build[3]:
+        for number, (layer, points, _, _, liquid) in enumerate(box.passes):
+            assert not np.isin(liquid, points).any()
+            num_left += len(liquid)
+            # In the passes of the same layer that follow
+            later = [each[1] for each in box.passes[number + 1 :] if each[0] == layer]
+            assert np.isin(liquid, np.concatenate([[-1], *later])).all()
+    assert num_left > 1000
+
+
+def assert_same_passes(boxes, others):
+    for box, other in zip(boxes, others, strict=True):
+        assert len(box.passes) == len(other.passes) > 0
+        for one, two in zip(box.passes, other.passes):
+            for values, expected in zip(one, two, strict=True):
+                np.testing.assert_array_equal(values, expected)
+
+
+def test_boxes_hang_on_neither_the_threads_nor_each_other(build):
+    part, model, _, boxes = build
+    threads = get_num_threads()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        set_num_threads(1)
+        try:
+            alone = [
+                simulate_heat(part, model, [box.spot], 1.5e-4, LAYERS, 5e-6)[0]
+                for box in boxes
+            ]
+        finally:
+            set_num_threads(threads)
+    assert_same_passes(boxes, alone)
+
+
+def test_stretches_side_by_side_are_as_one_after_the_other(build, monkeypatch):
+    part, model, _, boxes = build
+    kept = {}
+
+    def follow_all(self, stretch, last):
+        layer = id(self), self._layer
+        state = kept.get(layer)
+        found = []
+        shape = self.box.metal.shape
+        if state is None:
+            state = np.full((3, 2), -1), np.zeros(shape, np.float32), np.zeros(shape[:2], bool)  # fmt: skip
+            kept[layer] = state
+        hot, rises, was_liquid = state
+        known = stretch.get_rises(self._get_old)
+        for number in range(1, stretch.number + 1):
+            end = stretch.time + number * stretch.times[1]
+            falls = _follow_box(
+                number, number, *stretch.times, known, self._is_metal, self._fill,
+                tuple(self._curves), self._can_melt, self.liquidus, hot, rises, was_liquid,
+            )  # fmt: skip
+            liquid = _find_liquid(rises, was_liquid, self._can_melt, self.liquidus)
+            found.append((np.sum(end > self._starts[1:] + 1e-9), *falls, liquid))
+        return found
+
+    monkeypatch.setattr(_Watcher, "_follow", follow_all)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        # One thread, so that they come one after the other
+        threads = get_num_threads()
+        set_num_threads(1)
+        try:
+            spots = [box.spot for box in boxes]
+            expected = simulate_heat(part, model, spots, 1.5e-4, LAYERS, 5e-6)
+        finally:
+            set_num_threads(threads)
+    assert_same_passes(boxes, expected)
 
 
 def test_boxes_freeze_as_the_map_does(build):
@@ -410,6 +498,97 @@ def test_measure_leaves_out_the_sides():
         box.measure(grown, edge=40e-6)
 
 
+def test_nothing_stays_liquid_at_the_side_of_a_part():
+    # Beside a side, points of the box can be over the liquidus while none of the points
+    # of the heat is. Once the part is cold, all that melted has to be solid again
+    part = Material(dimensions=[8, 8, 2], spacing=SPACING, origin=SPACING / 2)
+    solid = np.ones([8, 8, 2], dtype=int)
+    solid[5:] = 0
+    part = part.create_fields({"solid": solid.ravel()})
+    path = scan_layers(part, power=160.0, speed=1.0, hatch_spacing=1.3e-4)
+    model = ThermalMap(
+        path,
+        liquidus_temperature=1609.0,
+        conductivity=26.0,
+        heat_capacity=5.6e6,
+        absorptivity=0.4,
+        beam_radius=50e-6,
+        beam_depth=60e-6,
+        plate_margin=0.0,
+        plate_thickness=1e-3,
+        end_time=0.02,
+        initial_temperature=700.0,
+    )
+    spots = [[2.25e-4, 2.25e-4, 6e-5], [1.25e-4, 1.75e-4, 6e-5]]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        boxes = simulate_heat(part, model, spots, 1e-4, (1, 1, 0), 5e-6)
+    for box in boxes:
+        layers = [each[0] for each in box.passes]
+        assert set(layers) == {0, 1}
+        for layer in (0, 1):
+            last = len(layers) - 1 - layers[::-1].index(layer)
+            assert len(box.passes[last][4]) == 0
+
+
+def test_nothing_between_points_that_are_not_hot_can_be_liquid():
+    # The most that the curves make of values from 0 to 1, along three axes and in time
+    _, between = _get_curves(np.linspace(1, 2, 21), 4)
+    products = np.einsum("ai,bj,ck->abcijk", between, between, between)
+    most = np.maximum(products, 0).sum(axis=(3, 4, 5)).max()
+    np.testing.assert_allclose(most, 1.125**3 + 3 * 1.125 * 0.125**2)
+    assert _HOT * most < 1
+    for number in (4, 7):
+        _, in_time = _get_curve(number, 200)
+        assert np.maximum(in_time, 0).sum(axis=1).max() < _MOST_BETWEEN_TIMES
+
+
+def test_a_stretch_counts_as_cold_only_if_it_is_so_between_the_known_times():
+    # Two points of a patch, and the first is hottest shortly before the end
+    heat = np.array([[1.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.5]]).T * 1000
+    old = [np.full((1, 1, 2), 100.0)] * 2
+    stretch = _Stretch(0.0, 1.0, 50, old, [(1, np.array([0]), np.pad(heat, [(0, 0), (1, 0)]))])  # fmt: skip
+    known = stretch.get_rises(np.ravel)
+    first, weights = known[5][0]
+    steps = [100 + w @ heat[a : a + 4, 0] for a, w in zip(first, weights)]
+    assert max(steps) > 1350
+    assert max(steps) <= stretch.get_hottest(known) < 1.1 * max(steps)
+
+
+@pytest.mark.parametrize("num_x", [1, 2, 3, 4, 5])
+def test_heat_of_a_narrow_part_is_taken_from_its_own_points(num_x):
+    # The heat rises along x by 100 K a point, and the curves between the points need four
+    part = Material(dimensions=[num_x, 9, 5], spacing=SPACING, origin=SPACING / 2)
+    spot = [num_x * 25e-6, 2.25e-4, 1e-4]
+    watcher = _Watcher(part, spot, 1e-4, (1, 1, 1), 5e-6)
+    parts = np.array([3, 3, 3])
+    grid = SimpleNamespace(
+        spacing=SPACING, offset=np.zeros(3, dtype=int), top=3,
+        solid=np.ones([num_x, 9, 5], dtype=bool),
+        rise=np.tile(100.0 * np.arange(1, num_x + 1)[:, None, None], (1, 9, 5)),
+    )  # fmt: skip
+    assert watcher.start_layer(grid, parts, np.zeros(1), None)
+    watcher.add_old(grid)
+    rise = watcher._get_old(watcher._old[0])
+
+    # The points of the grids that are three times as fine
+    x = (watcher._places[:, 0] + 0.5) / 3 - 0.5
+    inside = watcher._is_metal.ravel()
+    x, rise = x[inside], rise[inside]
+    places = np.unique(x)
+    found = np.array([rise[x == place].mean() for place in places])
+    for place, value in zip(places, found):
+        np.testing.assert_allclose(rise[x == place], value, atol=1e-9)
+    assert len(places) >= 3
+    straight = 100 * (places + 1) if num_x > 1 else np.full(len(places), 100)
+    np.testing.assert_allclose(found, straight, atol=18)
+    is_point = np.isclose(places, np.rint(places))
+    np.testing.assert_allclose(found[is_point], straight[is_point], atol=1e-9)
+    # From the other side the heat falls in the same way
+    if num_x < 4:
+        np.testing.assert_allclose(found + found[::-1], 100 * (num_x + 1), atol=1e-9)
+
+
 @pytest.mark.parametrize("number", [7, 12])
 @pytest.mark.parametrize("number_type", [np.float32, np.float64])
 def test_heat_between_known_times_is_added_at_its_places(number, number_type):
@@ -430,6 +609,87 @@ def test_heat_between_known_times_is_added_at_its_places(number, number_type):
     found = np.zeros(80)
     _look_up(line, first, weights, 3, places, found)
     np.testing.assert_allclose(found[places], 3 * 7 / number)
+
+
+@pytest.mark.parametrize("width", [0.5, 0.8, 2.0, 4.0])
+def test_points_of_a_box_freeze_when_the_curves_through_the_heat_say_so(width):
+    # A hot spot moves through a box whose points lie three times as close as those of the
+    # heat, gets hotter, and fades. The narrow ones are over the liquidus between points
+    # that are not. The wide ones are just over it along many lines of points
+    shape, number, liquidus = (12, 11, 10), 40, 1309.0
+    ids = np.stack(np.indices(shape), axis=-1).reshape(-1, 3)
+    times = np.arange(number + 1)
+    places = np.array([3.5, 5.5, 4.5]) + times[:, None] * [0.12, 0.0, 0.01]
+    away = np.linalg.norm(ids - places[:, None], axis=2)
+    heights = 1350 + 1000 * np.sin(np.pi * times / number)
+    if width == 0.5:
+        heights = 2.5 * heights
+    rises = heights[:, None] * np.exp(-0.5 * (away / width) ** 2)
+    curves = [_get_curves(np.arange(1.5, n - 2.5, 1 / 3), n) for n in shape]
+    # Half of the heat is on the grid of the part and half on a patch
+    known = (
+        rises / 2, _get_curve(number, number), (0, 0, 0),
+        (np.arange(len(ids)), np.empty(0, int), np.empty(0, int)),
+        ((rises / 2).astype(np.float32), *[np.empty((4, 0), np.float32)] * 2),
+        (_get_curve(number, number), *[_get_curve(3, number)] * 2),
+    )  # fmt: skip
+    box = tuple(len(first) for first, _ in curves)
+    can_melt = np.random.default_rng(0).random(box) < 0.9
+    new, was_liquid = np.zeros(box, np.float32), np.zeros(box[:2], bool)
+    points, found_times, rates = _follow_box(
+        1, number, 2.0, 0.5, known, np.ones(shape, bool),
+        np.arange(len(ids)).reshape(shape), tuple(curves), can_melt,
+        np.float32(liquidus), np.full((3, 2), -1), new, was_liquid,
+    )  # fmt: skip
+
+    matrices = []
+    for (first, weights), n in zip(curves, shape):
+        matrix = np.zeros((len(first), n))
+        for i in range(4):
+            matrix[np.arange(len(first)), first + i] = weights[:, i]
+        matrices.append(matrix)
+    values = np.einsum(
+        "tijk,ai,bj,ck->tabc", rises.reshape(-1, *shape), *matrices, optimize=True
+    )
+    # Nothing is known to be liquid before the first step
+    values[0] = 0
+    before, after = values[:-1], values[1:]
+    fell = (before >= liquidus) & (after < liquidus) & can_melt
+    step, *where = np.nonzero(fell)
+    share = ((before - liquidus) / (before - after))[fell]
+    assert len(step) > 50
+    np.testing.assert_array_equal(points, np.ravel_multi_index(where, box))
+    np.testing.assert_allclose(found_times, 2.0 + 0.5 * (step + share), rtol=1e-4)
+    np.testing.assert_allclose(rates, ((before - after) / 0.5)[fell], rtol=1e-3)
+    liquid = np.flatnonzero((values[-1] >= liquidus) & can_melt)
+    found = _find_liquid(new, was_liquid, can_melt, np.float32(liquidus))
+    np.testing.assert_array_equal(found, liquid)
+    if width < 1:
+        # At times no point of the heat is over the liquidus, but points of the box are
+        is_over = (values[1:] >= liquidus).any(axis=(1, 2, 3))
+        assert np.any(is_over & (rises[1:].max(axis=1) < liquidus))
+
+
+@pytest.mark.parametrize("peak", [1.0001, 1.01, 1.1])
+def test_points_that_are_just_liquid_for_one_step_freeze(peak):
+    # The whole box has one temperature, so a line of points is as hot as it may be
+    liquidus, shape = 1309.0, (8, 9, 10)
+    size = int(np.prod(shape))
+    heights = liquidus * np.array([0.5, 0.8, peak, 0.9, 0.6])
+    none = np.empty(0, int), np.empty((4, 0), np.float32), _get_curve(3, 4)
+    known = (
+        np.tile(heights[:, None], size), _get_curve(4, 4), (0,), none[:1], none[1:2],
+        none[2:],
+    )  # fmt: skip
+    curves = tuple(_get_curves(np.arange(1.5, n - 2.5, 1 / 3), n) for n in shape)
+    box = tuple(len(first) for first, _ in curves)
+    points, times, _ = _follow_box(
+        1, 4, 0.0, 1.0, known, np.ones(shape, bool), np.arange(size).reshape(shape),
+        curves, np.ones(box, bool), np.float32(liquidus), np.full((3, 2), -1),
+        np.zeros(box, np.float32), np.zeros(box[:2], bool),
+    )  # fmt: skip
+    np.testing.assert_array_equal(np.sort(points), np.arange(np.prod(box)))
+    np.testing.assert_allclose(times, 2 + (peak - 1) / (peak - 0.9), rtol=1e-4)
 
 
 @pytest.mark.parametrize("share", [0.0, 0.004, 0.5])

@@ -22,11 +22,11 @@ and freezes, layer by layer and pass by pass, and ``GrainBox.grow`` grows the gr
 import copy
 
 import numpy as np
-from numba import njit, prange
+from numba import njit
 from scipy.ndimage import convolve, distance_transform_edt
 from scipy.spatial import cKDTree
 
-from materialite.core_sample.thermal_map import _get_curve
+from materialite.core_sample.thermal_map import ThermalMap, _get_curve
 from materialite.material import Material
 from materialite.models.melt_by_melt import GatheredWarnings, grow_melt
 from materialite.tensor import Orientation, Vector
@@ -35,6 +35,16 @@ from materialite.tensor import Orientation, Vector
 CONDITIONS = "log_gradient", "log_speed", "tilt", "preheat"
 # Points of the box that are looked at beside the hot ones, on the grid of the heat
 _MARGIN = 3
+# Share of the liquidus above which those count as hot. Between points that are not below
+# zero, curves of third order along x, y and z can reach 1.477 times the largest of them:
+# 9/8 along each, and a little more where two of the numbers that count them are negative.
+# So where all of them are below 0.677 of the liquidus nothing is liquid
+_HOT = 0.67
+# The same for the curves in time, which can reach 1.32 times the largest value near the
+# ends of a stretch
+_MOST_BETWEEN_TIMES = 1.32
+# Patches of the map whose heat is there at one time
+_MOST_PATCHES = ThermalMap._STAY
 
 
 def get_conditions(part, width=200e-6, layers=4):
@@ -491,7 +501,15 @@ class _Watcher:
     of the part. Both go onto the points of the fine grids inside the box, whose
     temperatures are those of the map, and from there with curves of third order onto the
     points of the box. All temperatures here are rises above the initial temperature.
+
+    The map gives each stretch of time to ``follow`` and goes on. The stretches go side by
+    side on the threads of a pool: what a stretch needs to know of the one before is how
+    hot the box was at its end, which it works out again. Nothing there may call a function
+    that Numba runs in parallel (see ``ThermalMap``).
     """
+
+    # Stretches that may wait or run before the map waits for them, for the memory
+    _MOST_WAITING = 32
 
     def __init__(self, part, spot, width, layers, spacing):
         size, corner = np.asarray(part.spacing, float), np.asarray(part.origin, float)
@@ -515,7 +533,7 @@ class _Watcher:
         )  # fmt: skip
         self._is_ready = False
 
-    def start_layer(self, grid, parts, starts):
+    def start_layer(self, grid, parts, starts, pool):
         """Get ready for a layer. Returns whether it is one of the box."""
         self._layer = grid.top - grid.offset[2] - 1
         if not self.first <= self._layer <= self.last:
@@ -529,14 +547,14 @@ class _Watcher:
         self._fill = _find_nearest(self._is_metal, grid.spacing / parts)
         metal = grid.solid[self._window].copy()
         metal[:, :, max(grid.top - self._window[2].start, 0) :] = False
-        self._old_fill = _find_nearest(metal, grid.spacing)
+        self._old_fill = _find_nearest(self._add_rim(metal), grid.spacing)
         height = grid.top - grid.offset[2]
         top = self._corner[2] + height * grid.spacing[2]
         self._can_melt = self.box.metal & (self.box.axes[2] < top)
-        self._rise = np.zeros(self.box.metal.shape, dtype=np.float32)
         self._time = np.full(self.box.metal.shape, np.nan)
         self._rate = np.zeros(self.box.metal.shape, dtype=np.float32)
-        self._hot, self._old = None, []
+        self._liquid = np.empty(0, dtype=np.int32)
+        self._pool, self._jobs, self._last, self._old = pool, [], None, []
         return True
 
     def _prepare(self, grid, parts):
@@ -558,9 +576,15 @@ class _Watcher:
             slice(max(i[0] - 2, 0), min(i[-1] + 3, n))
             for i, n in zip(self._ids, grid.solid.shape)
         )
+        # The curves need four points. Where the part has fewer, a rim around them takes
+        # the heat of the nearest metal
+        nums = [part.stop - part.start for part in self._window]
+        self._rim = [(0, 0) if n > 3 else (1, max(3 - n, 1)) for n in nums]
         self._old_curves = [
-            _get_curves((f + 0.5) / n - 0.5 + o - part.start, part.stop - part.start)
-            for f, n, o, part in zip(fine, parts, grid.offset, self._window)
+            _get_curves((f + 0.5) / n - 0.5 + o - part.start + rim[0], num + sum(rim))
+            for f, n, o, part, num, rim in zip(
+                fine, parts, grid.offset, self._window, nums, self._rim
+            )
         ]
         self._places = np.stack(np.meshgrid(*fine, indexing="ij"), axis=-1)
         self._places = self._places.reshape(-1, 3) + grid.offset * parts
@@ -580,77 +604,71 @@ class _Watcher:
         watched[id(self)] = begin, here
         return places[here]
 
+    def _add_rim(self, values):
+        """Values in the window on the grid of the part, with a rim of zeros if needed."""
+        return np.pad(values, self._rim) if np.any(self._rim) else values
+
     def add_old(self, grid):
         """Take the heat that is on the grid of the part."""
         rise = np.zeros([part.stop - part.start for part in self._window])
         old = grid.rise[self._window]
         rise[:, :, : old.shape[2]] = old
-        shape = self._is_metal.shape
-        whole = tuple(np.array([[0, n] for n in shape]).ravel())
-        new = np.empty(shape)
-        _interpolate(rise, self._old_fill, *self._old_curves, whole, new)
-        self._old.append(new.ravel())
+        self._old.append(self._add_rim(rise))
 
     def follow(self, time, length, number, patches):
-        """Follow the points through a stretch of time. patches: each with what it gave,
-        in which the points of the boxes come one box after the other."""
-        old, self._old = np.array(self._old), []
+        """Have the points followed through a stretch of time. patches: each with what it
+        gave, in which the points of the boxes come one box after the other."""
         heat = []
         for patch, values in patches:
             begin, here = patch.watched[id(self)]
             if len(here):
-                heat.append((here, values[:, begin : begin + len(here)]))
-        hottest = old.max() + sum(values.max() for _, values in heat)
-        if self._hot is None and hottest < self.liquidus:
-            return
-        curve = _get_curve(len(old) - 1, number)
-        curves = [_get_curve(len(values) - 1, number) for _, values in heat]
-        whole = np.arange(old.shape[1])
-        step = length / number
-        for m in range(1, number + 1):
-            now = time + m * step
-            rise = np.zeros(old.shape[1])
-            _look_up(old, *curve, m, whole, rise)
-            for (here, values), each in zip(heat, curves):
-                _look_up(values, *each, m, here, rise)
-            while (
-                self._pass + 1 < len(self._starts)
-                and now > self._starts[self._pass + 1] + 1e-9
-            ):
-                self._end_pass()
-            self._step(rise.reshape(self._is_metal.shape), now - step, step)
+                heat.append((begin, here, values))
+        if len(self._jobs) >= self._MOST_WAITING:
+            self._jobs[-self._MOST_WAITING].result()
+        stretch = _Stretch(time, length, number, self._old, heat)
+        self._jobs.append(self._pool.submit(self._follow, stretch, self._last))
+        self._last, self._old = stretch, []
 
-    def _step(self, rise, start, step):
-        """See which points cooled to the liquidus in a time step."""
-        window = None
-        low, high = _find_hot(rise, self._is_metal, float(self.liquidus))
-        if low[0] <= high[0]:
-            window = np.array(
-                [
-                    np.searchsorted(curve[0], [a - _MARGIN - 1, b + _MARGIN])
-                    for a, b, curve in zip(low, high, self._curves)
-                ]
-            )
-        if window is None and self._hot is None:
-            return
-        # Also where it was hot before
-        both = [each for each in (window, self._hot) if each is not None]
-        both = np.array(both)
-        whole = np.column_stack([both[:, :, 0].min(axis=0), both[:, :, 1].max(axis=0)])
-        self._hot = window
-        new = np.empty([b - a for a, b in whole], dtype=np.float32)
-        _interpolate(rise, self._fill, *self._curves, tuple(whole.ravel()), new)
-        part = tuple(slice(a, b) for a, b in whole)
-        _find_falls(
-            self._rise[part], new, self._can_melt[part], self.liquidus, start, step,
-            self._time[part], self._rate[part],
-        )  # fmt: skip
+    def _follow(self, stretch, last):
+        """
+        What froze in a stretch of time, for each pass of the laser in it: the number of
+        the pass, the points with their times and cooling rates, and the points that were
+        liquid at the end.
+        """
+        shape, liquidus = self.box.metal.shape, self.liquidus
+        known = stretch.get_rises(self._get_old)
+        enough = _HOT * float(liquidus)
+        was_hot = last is not None and last.get_hottest_end(self._get_old) >= enough
+        if not was_hot and stretch.get_hottest(known) < enough:
+            return []
+        box = np.zeros(shape, dtype=np.float32), np.zeros(shape[:2], dtype=bool)
+        # The part of the box around what is hot: from and to, along x, y and z. With
+        # -1 there is none
+        hot = np.full((3, 2), -1)
+        grid = self._is_metal, self._fill, tuple(self._curves), self._can_melt, liquidus
+        if was_hot:
+            # The last step once more
+            number = last.number
+            _follow_box(number, number, *last.times, last.get_rises(self._get_old), *grid, hot, *box)  # fmt: skip
+        ends = stretch.time + np.arange(1, stretch.number + 1) * stretch.times[1]
+        passes = np.searchsorted(self._starts[1:] + 1e-9, ends)
+        found = []
+        for number in np.unique(passes):
+            first, end = np.searchsorted(passes, [number, number + 1])
+            falls = _follow_box(first + 1, end, *stretch.times, known, *grid, hot, *box)
+            found.append((number, *falls, _find_liquid(*box, self._can_melt, liquidus)))
+        return found
+
+    def _get_old(self, rise):
+        """Heat on the grid of the part, at the points of the fine grids."""
+        return _interpolate(rise, self._old_fill, *self._old_curves).ravel()
 
     def _end_pass(self):
         """Write down what froze since the last pass started."""
         froze = np.isfinite(self._time)
         if froze.any():
-            is_liquid = (self._rise >= self.liquidus) & self._can_melt
+            is_liquid = np.zeros(froze.shape, dtype=bool)
+            is_liquid.ravel()[self._liquid] = True
             points = np.flatnonzero(froze & ~is_liquid)
             if len(points):
                 times = self._time.ravel()[points] - self._starts[0]
@@ -660,18 +678,65 @@ class _Watcher:
                         points.astype(np.int32),
                         times,
                         self._rate.ravel()[points],
-                        np.flatnonzero(is_liquid).astype(np.int32),
+                        self._liquid,
                     )
                 )
             self._time[:] = np.nan
         self._pass += 1
 
     def end_layer(self):
+        for job in self._jobs:
+            for number, points, times, rates, liquid in job.result():
+                while self._pass < number:
+                    self._end_pass()
+                # A point that froze twice keeps the last time
+                self._time.ravel()[points] = times
+                self._rate.ravel()[points] = rates
+                self._liquid = liquid
         self._end_pass()
         if self._layer == self.last:
             # Only the box is kept
             box = self.box
             self.__dict__ = {"box": box, "first": self.first, "last": self.last}
+
+
+class _Stretch:
+    """
+    What the map gives to a box for a stretch of time.
+
+    It has the heat on the grid of the part at even times, and for each patch the numbers
+    of the points of the box on it, and where they are in what it gave.
+    """
+
+    def __init__(self, time, length, number, old, heat):
+        self.time, self.number, self._old, self._heat = time, number, old, heat
+        self.times = time, length / number
+
+    def get_rises(self, get_old):
+        """What ``_follow_box`` needs to know: the rises at the points of the fine grids,
+        and how to get them at the time of each step."""
+        old = np.array([get_old(rise) for rise in self._old])
+        # As many patches as there can be, so that Numba compiles the loop once
+        none = 0, np.empty(0, dtype=np.int64), np.empty((4, 0), dtype=np.float32)
+        begins, places, values = zip(*self._heat, *[none] * (_MOST_PATCHES - len(self._heat)))  # fmt: skip
+        curves = tuple(_get_curve(len(each) - 1, self.number) for each in values)
+        curve = _get_curve(len(old) - 1, self.number)
+        return old, curve, begins, places, values, curves
+
+    def get_hottest(self, known):
+        """The largest rise that there may be, also between the times that are known."""
+        hottest = known[0].max() + sum(
+            values[:, begin : begin + len(here)].max()
+            for begin, here, values in self._heat
+        )
+        return hottest * _MOST_BETWEEN_TIMES
+
+    def get_hottest_end(self, get_old):
+        """The largest rise that there may be at the end."""
+        return get_old(self._old[-1]).max() + sum(
+            values[-1, begin : begin + len(here)].max()
+            for begin, here, values in self._heat
+        )
 
 
 def _find_metal(solid, ids):
@@ -706,7 +771,88 @@ def _get_curves(places, number):
     return first, weights
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
+def _follow_box(
+    first, last, time, step, known, is_metal, fill, curves, can_melt, liquidus, hot,
+    rises, was_liquid,
+):  # fmt: skip
+    """
+    See which points cool to the liquidus in each of some time steps.
+
+    Returns their numbers, the times and the cooling rates, one step after the other.
+    hot, rises and was_liquid have what is known of the step before the first, and get
+    what is known of the last. It runs on one thread, and lets others run.
+    """
+    old, old_curve, begins, places, values, new_curves = known
+    falls = np.empty(1000, np.int32), np.empty(1000), np.empty(1000, np.float32)
+    num = 0
+    rise = np.empty(old.shape[1])
+    whole = np.arange(len(rise))
+    grid = rise.reshape(is_metal.shape)
+    room = np.empty(is_metal.shape[0] * rises.shape[1] * rises.shape[2], np.float32)
+    for m in range(first, last + 1):
+        rise[:] = 0.0
+        _look_up(old, *old_curve, m, whole, rise)
+        for n in range(len(places)):
+            if len(places[n]):
+                here = values[n][:, begins[n] : begins[n] + len(places[n])]
+                _look_up(here, *new_curves[n], m, places[n], rise)
+        low, high = _find_hot(grid, is_metal, _HOT * float(liquidus))
+        was_hot, is_hot = hot[0, 0] >= 0, low[0] <= high[0]
+        if not (was_hot or is_hot):
+            continue
+        window = hot.copy()
+        for axis in range(3):
+            if is_hot:
+                starts = curves[axis][0]
+                hot[axis, 0] = np.searchsorted(starts, low[axis] - _MARGIN - 1)
+                hot[axis, 1] = np.searchsorted(starts, high[axis] + _MARGIN)
+            else:
+                hot[axis] = -1
+            # Also where it was hot before
+            if not was_hot:
+                window[axis] = hot[axis]
+            elif is_hot:
+                window[axis, 0] = min(window[axis, 0], hot[axis, 0])
+                window[axis, 1] = max(window[axis, 1], hot[axis, 1])
+        (x0, x1), (y0, y1), (z0, z1) = window
+        planes = _get_planes(grid, fill, *curves, (x0, x1, y0, y1, z0, z1), room)
+        # No point falls twice in a step
+        most = num + (x1 - x0) * (y1 - y0) * (z1 - z0)
+        if most > len(falls[0]):
+            points = _enlarge(falls[0], num, 2 * most)
+            times = _enlarge(falls[1], num, 2 * most)
+            rates = _enlarge(falls[2], num, 2 * most)
+            falls = points, times, rates
+        num = _find_falls(
+            rises, planes, curves[0], (x0, x1, y0, z0), can_melt, liquidus,
+            time + m * step - step, step, was_liquid, falls, num,
+        )  # fmt: skip
+    return falls[0][:num].copy(), falls[1][:num].copy(), falls[2][:num].copy()
+
+
+@njit(cache=True, nogil=True)
+def _enlarge(values, number, room):
+    """The same number of values with room for more."""
+    new = np.empty(room, dtype=values.dtype)
+    new[:number] = values[:number]
+    return new
+
+
+@njit(cache=True, nogil=True)
+def _find_liquid(rises, was_liquid, can_melt, liquidus):
+    """The numbers of the points that are liquid."""
+    found = []
+    for i in range(rises.shape[0]):
+        for j in range(rises.shape[1]):
+            if was_liquid[i, j]:
+                for k in range(rises.shape[2]):
+                    if rises[i, j, k] >= liquidus and can_melt[i, j, k]:
+                        found.append((i * rises.shape[1] + j) * rises.shape[2] + k)
+    return np.array(found, dtype=np.int32)
+
+
+@njit(cache=True, nogil=True)
 def _look_up(values, first, weights, m, places, total):
     """Add the values at one of the times between those that are known, each at its place.
     No place comes twice."""
@@ -721,74 +867,135 @@ def _look_up(values, first, weights, m, places, total):
         total[places[i]] += w0 * a[i] + w1 * b[i] + w2 * c[i] + w3 * d[i]
 
 
-@njit(cache=True)
-def _find_hot(rise, is_metal, liquidus):
-    """The lowest and the highest place along x, y and z of metal that is liquid. Without
-    any, the lowest is above the highest."""
+@njit(cache=True, nogil=True)
+def _find_hot(rise, is_metal, enough):
+    """The lowest and the highest place along x, y and z of metal that is hot enough.
+    Without any, the lowest is above the highest."""
     low, high = np.array(rise.shape), np.full(3, -1)
     for i in range(rise.shape[0]):
         for j in range(rise.shape[1]):
             for k in range(rise.shape[2]):
-                if rise[i, j, k] >= liquidus and is_metal[i, j, k]:
+                if rise[i, j, k] >= enough and is_metal[i, j, k]:
                     for axis, place in enumerate((i, j, k)):
                         low[axis] = min(low[axis], place)
                         high[axis] = max(high[axis], place)
     return low, high
 
 
-@njit(cache=True, parallel=True)
-def _interpolate(values, fill, curve_x, curve_y, curve_z, window, out):
-    """Values on a finer grid, for the part of it in a window, along z, y and x in turn.
-    fill has for each point the number of the one whose value counts there."""
-    (first_x, weights_x), (first_y, weights_y) = curve_x, curve_y
+@njit(cache=True, nogil=True)
+def _interpolate(values, fill, curve_x, curve_y, curve_z):
+    """Values on a finer grid, along z, y and x in turn. fill has for each point the
+    number of the one whose value counts there."""
+    first, weights = curve_x
+    shape = len(first), len(curve_y[0]), len(curve_z[0])
+    out = np.empty(shape)
+    room = np.empty(len(values) * shape[1] * shape[2])
+    window = 0, shape[0], 0, shape[1], 0, shape[2]
+    planes = _get_planes(values, fill, curve_x, curve_y, curve_z, window, room)
+    for i in range(shape[0]):
+        a = first[i] - first.min()
+        w0, w1, w2, w3 = weights[i]
+        for j in range(shape[1]):
+            for k in range(shape[2]):
+                out[i, j, k] = (
+                    w0 * planes[a, j, k]
+                    + w1 * planes[a + 1, j, k]
+                    + w2 * planes[a + 2, j, k]
+                    + w3 * planes[a + 3, j, k]
+                )
+    return out
+
+
+@njit(cache=True, nogil=True)
+def _get_planes(values, fill, curve_x, curve_y, curve_z, window, room):
+    """Values on a grid that is finer along y and z only, for the part of it that a window
+    on the fine grid needs."""
+    first_y, weights_y = curve_y
     first_z, weights_z = curve_z
     x0, x1, y0, y1, z0, z1 = window
     known = values.ravel()
-    begin, end = first_x[x0:x1].min(), first_x[x0:x1].max() + 4
+    begin, end = curve_x[0][x0:x1].min(), curve_x[0][x0:x1].max() + 4
     left, right = first_y[y0:y1].min(), first_y[y0:y1].max() + 4
-    planes = np.empty((end - begin, y1 - y0, z1 - z0), dtype=out.dtype)
-    for i in prange(end - begin):
-        lines = np.empty((right - left, z1 - z0), dtype=out.dtype)
+    shape = end - begin, y1 - y0, z1 - z0
+    planes = room[: shape[0] * shape[1] * shape[2]].reshape(shape)
+    lines = np.empty((right - left, z1 - z0), dtype=room.dtype)
+    for i in range(end - begin):
         for j in range(right - left):
+            points = fill[begin + i, left + j]
             for k in range(z1 - z0):
-                total = 0.0
-                for n in range(4):
-                    point = fill[begin + i, left + j, first_z[z0 + k] + n]
-                    total += weights_z[z0 + k, n] * known[point]
-                lines[j, k] = total
+                n = first_z[z0 + k]
+                lines[j, k] = (
+                    weights_z[z0 + k, 0] * known[points[n]]
+                    + weights_z[z0 + k, 1] * known[points[n + 1]]
+                    + weights_z[z0 + k, 2] * known[points[n + 2]]
+                    + weights_z[z0 + k, 3] * known[points[n + 3]]
+                )
         for j in range(y1 - y0):
             a = first_y[y0 + j] - left
-            w = weights_y[y0 + j]
+            w0, w1, w2, w3 = weights_y[y0 + j]
             for k in range(z1 - z0):
                 planes[i, j, k] = (
-                    w[0] * lines[a, k]
-                    + w[1] * lines[a + 1, k]
-                    + w[2] * lines[a + 2, k]
-                    + w[3] * lines[a + 3, k]
+                    w0 * lines[a, k]
+                    + w1 * lines[a + 1, k]
+                    + w2 * lines[a + 2, k]
+                    + w3 * lines[a + 3, k]
                 )
-    for i in prange(x1 - x0):
-        a = first_x[x0 + i] - begin
-        w = weights_x[x0 + i]
-        for j in range(y1 - y0):
-            for k in range(z1 - z0):
-                out[i, j, k] = (
-                    w[0] * planes[a, j, k]
-                    + w[1] * planes[a + 1, j, k]
-                    + w[2] * planes[a + 2, j, k]
-                    + w[3] * planes[a + 3, j, k]
-                )
+    return planes
 
 
-@njit(cache=True, parallel=True)
-def _find_falls(old, new, can_melt, liquidus, start, step, times, rates):
-    """Write down when points cooled to the liquidus, and how fast. old gets the new
-    temperatures."""
-    for i in prange(old.shape[0]):
-        for j in range(old.shape[1]):
-            for k in range(old.shape[2]):
-                before, after = old[i, j, k], new[i, j, k]
-                old[i, j, k] = after
-                if can_melt[i, j, k] and before >= liquidus and after < liquidus:
+@njit(cache=True, nogil=True)
+def _find_falls(
+    rises, planes, curve, window, can_melt, liquidus, start, step, was_liquid, falls, num
+):  # fmt: skip
+    """
+    Write down which points cooled to the liquidus, when, and how fast.
+
+    The planes along y and z give the new temperatures in a window of the box, and rises
+    gets them. A line of points that was not liquid and cannot be by now is left as
+    it is. Returns how many falls there are by now.
+    """
+    (x0, x1, y0, z0), (first, weights) = window, curve
+    num_planes, num_y, num_z = planes.shape
+    low, high = np.empty((num_planes, num_y)), np.empty((num_planes, num_y))
+    for i in range(num_planes):
+        for j in range(num_y):
+            lowest, highest = planes[i, j, 0], planes[i, j, 0]
+            for k in range(1, num_z):
+                lowest = min(lowest, planes[i, j, k])
+                highest = max(highest, planes[i, j, k])
+            low[i, j], high[i, j] = lowest, highest
+    points, times, rates = falls
+    new = np.empty(num_z, dtype=rises.dtype)
+    for i in range(x0, x1):
+        a = first[i] - first[x0]
+        w0, w1, w2, w3 = weights[i]
+        for j in range(num_y):
+            most = 0.0
+            for n in range(4):
+                w = weights[i, n]
+                most += w * (high[a + n, j] if w > 0 else low[a + n, j])
+            # With room for rounding
+            if not was_liquid[i, y0 + j] and most < liquidus * (1 - 1e-5):
+                continue
+            for k in range(num_z):
+                new[k] = (
+                    w0 * planes[a, j, k]
+                    + w1 * planes[a + 1, j, k]
+                    + w2 * planes[a + 2, j, k]
+                    + w3 * planes[a + 3, j, k]
+                )
+            hottest = -np.inf
+            row = (i * rises.shape[1] + y0 + j) * rises.shape[2] + z0
+            old, may = rises[i, y0 + j, z0 : z0 + num_z], can_melt[i, y0 + j, z0 : z0 + num_z]  # fmt: skip
+            for k in range(num_z):
+                before, after = old[k], new[k]
+                old[k] = after
+                hottest = max(hottest, after)
+                if may[k] and before >= liquidus and after < liquidus:
                     fall = before - after
-                    times[i, j, k] = start + step * (before - liquidus) / fall
-                    rates[i, j, k] = fall / step
+                    points[num] = row + k
+                    times[num] = start + step * (before - liquidus) / fall
+                    rates[num] = fall / step
+                    num += 1
+            was_liquid[i, y0 + j] = hottest >= liquidus
+    return num

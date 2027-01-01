@@ -188,6 +188,8 @@ class SmallStrainFFT(Model):
             strain, stress, thermal_strain, birth_strain, temperature = last
             summed_von_mises_stress = stress.dev.norm.mean().components * np.sqrt(1.5)
             steps = 1
+        if stress_error_tolerance is not None:
+            self._check_starting_temperature(temperature)
         self._memory = None
         if remember or last is not None:
             self._memory = identities, orientations, solid
@@ -221,6 +223,20 @@ class SmallStrainFFT(Model):
             )
         self.judges_steps = self._control is not None
         return self._send()
+
+    def _check_starting_temperature(self, remembered):
+        """A jump in temperature happens in the first load step however short it is, so
+        no step length can bring the error of it down."""
+        history = self.temperature_history
+        if history is None or remembered is None:
+            return
+        start = history.temperature(self.start_time).components
+        if np.max(np.abs(start - remembered.components)) > 1.0:
+            raise ValueError(
+                "the temperature_history starts away from the temperature that the "
+                "Material remembers, and with stress_error_tolerance that jump can't be "
+                "split into steps. Begin the history where the last run ended."
+            )
 
     def plan(self, time, time_increment):
         """The length of the next try. It doesn't pass a time of the temperature history
@@ -447,6 +463,10 @@ class SmallStrainFFT(Model):
         if self._memory is None:
             return material
         identities, orientations, solid = self._memory
+        temperature = self._kept["temperature"]
+        model = self._constitutive_model
+        if temperature is not None and hasattr(model, "solid_temperature"):
+            temperature = model.solid_temperature(temperature)
         # Metal that fills an empty point later has no stress in its present shape
         empty = self._empty
         return write_memory(
@@ -460,7 +480,7 @@ class SmallStrainFFT(Model):
             self._thermal_strain,
             self._kept["birth_strain"] * (1.0 - empty)
             + (self._strain - self._thermal_strain) * empty,
-            self._kept["temperature"],
+            temperature,
         )
 
     def outputs(self, output_variables, final):

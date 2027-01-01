@@ -183,7 +183,7 @@ class NucleationModel(Model):
             distance[points[nearer]] = d[nearer]
             new_grain[points[nearer]] = first + i
         seeded = new_grain != grain
-        if seeded.mean() > 0.1:
+        if seeded.mean() > 0.2:
             warnings.warn(
                 f"The new grains fill {seeded.mean():.0%} of the Material before they grow. "
                 "Use a finer spacing, unless their critical radius is this large."

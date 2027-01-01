@@ -24,16 +24,16 @@ from scipy.sparse.linalg import LinearOperator
 from materialite.models import Model
 from materialite.models.coupled import Coupled
 from materialite.models.damage import heal
-from materialite.models.memory import read_memory, write_memory
+from materialite.models.memory import read_memory, unwrap, write_memory
 from materialite.models.small_strain_fft.green_jacobi import GreenJacobiSolver
-from materialite.models.small_strain_fft.lattice_bending import (
-    lattice_bending,
-    unwrapped,
-)
+from materialite.models.small_strain_fft.lattice_bending import lattice_bending
 from materialite.models.small_strain_fft.minres import minres
 from materialite.models.small_strain_fft.step_control import StepErrorControl
 from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor, Scalar
 from scipy.fft import fftfreq, rfftfreq, rfftn, irfftn
+
+# The field in which a run leaves how fast the plastic distortion was changing
+_DISTORTION_RATE = "plastic_distortion_rate"
 
 
 class SmallStrainFFT(Model):
@@ -190,9 +190,13 @@ class SmallStrainFFT(Model):
         temperature = None
         last, identities = read_memory(material, model, orientations, solid, remember)
         self._bent = None
+        self._temperature = None
         if last is not None:
-            # What is remembered may already bend the lattice
-            self._keep_distortion(None)
+            # What is remembered may already bend the lattice, and was changing
+            rate = None
+            if _DISTORTION_RATE in material.get_fields():
+                rate = material.extract(_DISTORTION_RATE)
+            self._keep_distortion(None, rate)
             # The last simulation counts as the first time step
             strain, stress, thermal_strain, birth_strain, temperature = last
             summed_von_mises_stress = stress.dev.norm.mean().components * np.sqrt(1.5)
@@ -288,6 +292,7 @@ class SmallStrainFFT(Model):
             dict(
                 time=time,
                 kept=kept,
+                bent=self._bent,
                 fluctuation=self._fluctuation,
                 old_stress=kept["stress"],
                 old_strain=kept["strain"],
@@ -314,6 +319,7 @@ class SmallStrainFFT(Model):
             saved = self._control.restore()
             time = saved["time"]
             self._kept = saved["kept"]
+            self._bent = saved["bent"]
             self._tangent = self._kept["tangent"].copy()
             self._fluctuation = saved["fluctuation"]
             self._time_increment = self._control.step
@@ -456,26 +462,27 @@ class SmallStrainFFT(Model):
             return None
         return self._send(), False
 
-    def _keep_distortion(self, time_increment):
+    def _keep_distortion(self, time_increment, rate=None):
         """
-        Keep the plastic distortion of a load step, for a constitutive model that wants
-        to know how much its lattice is bent. Any model takes part that gives
-        plastic_distortion(), an Order2Tensor at each point (or None), and takes
-        harden_by_bending(bending), the norm of Nye's tensor at each point. It may
-        give dislocation_spacing(), the shortest distance that bending means
-        anything over, for all points or for each. Wrappers name the model inside
-        them in "wrapped". Without a time_increment, the distortion is what an
-        earlier run left.
+        Keep the plastic distortion of a load step and how fast it changes, for a
+        constitutive model that wants to know how much its lattice is bent. Any model
+        takes part that gives plastic_distortion(), an Order2Tensor at each point (or
+        None), and takes harden_by_bending(bending), the norm of Nye's tensor at each
+        point. It may give dislocation_spacing(), the shortest distance that bending
+        means anything over, for all points or for each. Wrappers name the model
+        inside them in "wrapped". Without a time_increment, the distortion and the
+        rate are what an earlier run left.
         """
-        model = unwrapped(self._constitutive_model)
+        model = unwrap(self._constitutive_model)
         distortion = getattr(model, "plastic_distortion", lambda: None)()
         if distortion is None:
             return
-        if time_increment is None:
-            self._bent = distortion, distortion * 0.0, 1.0
-        else:
+        if time_increment is not None:
             before = distortion * 0.0 if self._bent is None else self._bent[0]
-            self._bent = distortion, distortion - before, time_increment
+            rate = (distortion - before) * (1.0 / time_increment)
+        elif rate is None:
+            rate = distortion * 0.0
+        self._bent = distortion, rate
         self._harden_by_bending(0.0)
 
     def _harden_by_bending(self, time_increment):
@@ -487,16 +494,19 @@ class SmallStrainFFT(Model):
         """
         if self._bent is None:
             return
-        distortion, change, last_increment = self._bent
-        expected = distortion + change * (time_increment / last_increment)
-        model = unwrapped(self._constitutive_model)
+        distortion, rate = self._bent
+        model = unwrap(self._constitutive_model)
+        empty = self._empty.components > 0
+        # Liquid has no lattice to bend, or to bend against
+        new_material = getattr(self._constitutive_model, "new_material", None)
+        if new_material is not None and self._temperature is not None:
+            empty = empty | new_material()
         bending = lattice_bending(
-            expected,
-            change,
+            distortion + rate * time_increment,
             self._dimensions,
             self._spacing,
             getattr(model, "dislocation_spacing", lambda: 0.0)(),
-            self._empty.components > 0,
+            empty,
         )
         model.harden_by_bending(bending)
 
@@ -533,8 +543,13 @@ class SmallStrainFFT(Model):
     def finish(self, material):
         """The Material with what later simulations need, if it remembers."""
         material = heal(material, self._melted)  # a crack that froze is closed
+        if _DISTORTION_RATE in material.get_fields():
+            material = material.remove_field(_DISTORTION_RATE)
         if self._memory is None:
             return material
+        if self._bent is not None:
+            # A later run looks ahead from it, as this one would have
+            material = material.create_fields({_DISTORTION_RATE: self._bent[1]})
         identities, orientations, solid = self._memory
         temperature = self._kept["temperature"]
         model = self._constitutive_model

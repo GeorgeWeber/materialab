@@ -18,10 +18,10 @@ Nye's tensor, curl H. Its norm, divided by the length of one Burgers vector, is 
 density of dislocations that the bending requires.
 
 The grid differences are upwind: each component of H is compared with the neighbour
-that it is furthest ahead of, in the direction it is going, and with none if it is
-ahead of neither (Godunov's rule for fronts). A point is hardened for running ahead,
-never for lagging, which keeps the fields smooth and lets the answer settle as the
-points get finer.
+that it exceeds most, in size with its own sign, and with none if it exceeds neither
+(Godunov's rule for fronts). A point is hardened for having slipped more than its
+neighbours, never for having slipped less, which keeps the fields smooth and lets the
+answer settle as the points get finer. Metal that never slipped holds no dislocations.
 
 A density of dislocations has no meaning over less than the distance between them.
 Where the points are closer than that, the differences are taken over that distance.
@@ -30,14 +30,7 @@ Where the points are closer than that, the differences are taken over that dista
 import numpy as np
 
 
-def unwrapped(model):
-    """The constitutive model inside wrappers such as Damageable and Meltable."""
-    while hasattr(model, "wrapped"):
-        model = model.wrapped
-    return model
-
-
-def lattice_bending(distortion, going, dimensions, spacing, shortest=0.0, empty=None):
+def lattice_bending(distortion, dimensions, spacing, shortest=0.0, empty=None):
     """
     Norm of Nye's tensor at each point of a periodic grid.
 
@@ -45,16 +38,13 @@ def lattice_bending(distortion, going, dimensions, spacing, shortest=0.0, empty=
     ----------
     distortion : Order2Tensor
         Plastic distortion of each point, in the sample frame.
-    going : Order2Tensor
-        Its latest change, which says which way each component is going. Where it is
-        at rest, the way it has come says it.
     dimensions, spacing : array-like
         Points, and distance between them, along x, y and z.
     shortest : float or numpy.ndarray, optional
         The shortest distance over which to take a difference, for all points or for
         each: the distance between dislocations.
     empty : numpy.ndarray of bool, optional
-        Points without metal, such as pores. Nothing is bent against a free surface,
+        Points without solid metal: pores and liquid. Nothing is bent against them,
         so no difference is taken into or across one.
 
     Returns
@@ -63,8 +53,7 @@ def lattice_bending(distortion, going, dimensions, spacing, shortest=0.0, empty=
         One number per point, in units of 1 / length.
     """
     field = distortion.components.reshape(*dimensions, 3, 3)
-    going = going.components.reshape(field.shape)
-    way = np.where(np.where(going != 0.0, going, field) < 0.0, -1.0, 1.0)
+    way = np.sign(field)
     num_points = int(np.prod(dimensions))
     shortest = np.broadcast_to(shortest, (num_points,)).reshape(*dimensions, 1, 1)
     metal = np.ones((*dimensions, 1, 1), dtype=bool)
@@ -75,9 +64,10 @@ def lattice_bending(distortion, going, dimensions, spacing, shortest=0.0, empty=
     for i in range(3):
         if dimensions[i] == 1:
             continue
+        # no further than where the two directions would meet round the grid
         reach = int(np.ceil(shortest.max() / spacing[i]))
-        reach = min(max(reach, 1), dimensions[i] // 2)
-        # How far ahead of the points behind it and before it each component is
+        reach = max(min(reach, (dimensions[i] - 1) // 2), 1)
+        # How far each component exceeds the points behind it and before it
         back, fore = 0.0, 0.0
         open_back, open_fore = metal, metal
         for k in range(1, reach + 1):

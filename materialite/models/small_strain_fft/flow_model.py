@@ -25,7 +25,6 @@ _TAKEN_NAMES = (
     "plastic_strains",
     "thermal_expansion_coefficients",
     "temperature",
-    "geometric_dislocation_density",
     "stress",
     "strain",
     "thermal_strain",
@@ -106,7 +105,10 @@ class FlowModel(TemperatureDependentModel):
         )
         self.flow_rule = flow_rule
         state = state or {}
-        taken = [k for k in state if k in _TAKEN_NAMES or k.startswith("_")]
+        names = _TAKEN_NAMES
+        if burgers_vector is not None:
+            names = (*names, "geometric_dislocation_density")
+        taken = [k for k in state if k in names or k.startswith("_")]
         if taken:
             raise ValueError(f"the state can't use these names: {taken}")
         self.initial_state = dict()
@@ -154,12 +156,8 @@ class FlowModel(TemperatureDependentModel):
         self._report(self.state_variables)
         self._orientations = orientations
         self._forget_temperature()
-        self._density = None
         if self.burgers_vector is not None:
-            self._density = np.zeros(num_points)
-            self.state_variables["geometric_dislocation_density"] = Scalar(
-                self._density, "p"
-            )
+            self.harden_by_bending(np.zeros(num_points))
         # In the crystal frame: one stiffness, or one for each point
         self._stiffness = self._at_start("stiffness")
         if (
@@ -227,7 +225,8 @@ class FlowModel(TemperatureDependentModel):
                 stress = stresses[active]
                 x = {k: v[active] for k, v in state.items()}
                 at = None if temperature is None else temperature[active]
-                bent = None if self._density is None else self._density[active]
+                bent = self.state_variables.get("geometric_dislocation_density")
+                bent = None if bent is None else bent.components[active]
                 flow, rates = self._evaluate(stress, x, at, bent)
                 if iteration == 1 and np.isnan(flow).any():
                     bad = np.flatnonzero(np.isnan(flow).any(axis=1))[0]
@@ -384,9 +383,8 @@ class FlowModel(TemperatureDependentModel):
 
     def harden_by_bending(self, bending):
         """Take the norm of Nye's tensor at each point (1 / length), for what follows."""
-        self._density = bending / self.burgers_vector
         self.state_variables["geometric_dislocation_density"] = Scalar(
-            self._density, "p"
+            bending / self.burgers_vector, "p"
         )
 
     def _evaluate(self, stresses, state, temperatures=None, densities=None):

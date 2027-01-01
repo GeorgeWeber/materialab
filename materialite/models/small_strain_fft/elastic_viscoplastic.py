@@ -151,7 +151,7 @@ class ElasticViscoplastic(TemperatureDependentModel):
             )
         )
         # What lattice bending adds to the square of every slip resistance
-        self._bending = Scalar(np.zeros(num_points), "p")
+        self.state_variables["_bending"] = Scalar(np.zeros(num_points), "p")
         if self.burgers_vector is not None:
             self.state_variables["geometric_dislocation_density"] = Scalar(
                 np.zeros(num_points), "p"
@@ -561,15 +561,20 @@ class ElasticViscoplastic(TemperatureDependentModel):
         ).mean("s")
         self._add_energy_of_bending()
 
-    def _add_energy_of_bending(self):
+    @property
+    def _bending(self):
+        # state, so that a step that is not kept takes it back
+        return self.state_variables["_bending"]
+
+    def _energy_of_bending(self):
         # Taylor's relation and energy of stored_energy, for the dislocations that bending
         # takes. Recovery does not remove them: they are part of the shape of the crystal
+        return self._bending / (2.0 * self.taylor_constant**2 * self.shear_modulus)
+
+    def _add_energy_of_bending(self):
         if self.burgers_vector is not None:
-            energy = self._bending / (
-                2.0 * self.taylor_constant**2 * self.shear_modulus
-            )
             self.state_variables["stored_energy"] = (
-                self.state_variables["stored_energy"] + energy
+                self.state_variables["stored_energy"] + self._energy_of_bending()
             )
 
     def plastic_distortion(self):
@@ -590,34 +595,35 @@ class ElasticViscoplastic(TemperatureDependentModel):
         """
         The distance between dislocations at each point, by Taylor's relation
         resistance = taylor_constant * shear_modulus * burgers_vector / distance,
-        with the mean of the slip systems' resistances. Bending is measured over no
-        less.
+        with the mean of the resistances of the slip systems (without what bending
+        adds). Bending is measured over no less.
         """
-        own = self.state_variables["slip_resistances"].components
-        resistances = np.sqrt(own**2 + self._bending.components[:, None]).mean(axis=1)
+        resistances = self.state_variables["slip_resistances"].components.mean(axis=1)
         strength = self.taylor_constant * self.shear_modulus * self.burgers_vector
         return strength / np.maximum(resistances, 1.0e-12 * self.shear_modulus)
 
     def harden_by_bending(self, bending):
         """
-        Take the norm of Nye's tensor at each point (1 / length), which hardens from the
-        next load step on.
+        Take the norm of Nye's tensor at each point (1 / length), which hardens what
+        follows, until the next one.
         """
         strength = self.taylor_constant * self.shear_modulus
-        old = self._bending
-        self._bending = Scalar(strength**2 * self.burgers_vector * bending, "p")
+        old = self._energy_of_bending()
+        self.state_variables["_bending"] = Scalar(
+            strength**2 * self.burgers_vector * bending, "p"
+        )
         self.state_variables["geometric_dislocation_density"] = Scalar(
             bending / self.burgers_vector, "p"
         )
-        change = (self._bending - old) / (
-            2.0 * self.taylor_constant**2 * self.shear_modulus
-        )
-        self.state_variables["stored_energy"] = (
-            self.state_variables["stored_energy"] + change
-        )
+        self.state_variables["stored_energy"] = self.state_variables[
+            "stored_energy"
+        ] + (self._energy_of_bending() - old)
 
     def recover(self, left):
-        """Keep the fraction ``left`` of the stored energy at each point."""
+        """
+        Keep the fraction ``left`` of the stored energy of hardening at each point. The
+        energy of lattice bending (burgers_vector) stays: heat can't unbend a crystal.
+        """
         # Of new metal, a state variable if it depends on temperature
         initial = self.state_variables.get(
             "_initial_slip_resistances", self.initial_slip_resistance

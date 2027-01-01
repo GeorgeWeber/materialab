@@ -165,5 +165,70 @@ def test_unequal_spacing_is_refused():
 
     with pytest.raises(ValueError, match="equal spacing"):
         material.run(BoundaryMigrationModel(M, GAMMA, 1.0))
-    with pytest.raises(ValueError, match="negative"):
-        BoundaryMigrationModel(M, GAMMA, -1.0)
+    for bad in [(M, GAMMA, -1.0), (M, GAMMA, np.nan), (M, 0.0, 1.0)]:
+        with pytest.raises(ValueError, match="must be"):
+            BoundaryMigrationModel(*bad)
+
+
+def test_grain_numbers_and_stored_energy_are_checked():
+    material = polycrystal()
+    energy = np.full(material.num_points, 0.1)
+    energy[0] = np.nan
+    model = BoundaryMigrationModel(M, GAMMA, 1.0)
+
+    with pytest.raises(ValueError, match="finite"):
+        material.create_fields({"stored_energy": energy}).run(model)
+    with pytest.raises(ValueError, match="whole"):
+        make_material(np.full((4, 4, 4), 0.5)).run(model)
+
+
+def test_stored_energy_given_per_grain():
+    material = polycrystal()
+    grains = np.unique(material.extract("grain"))
+    material = material.create_regional_fields(
+        "grain", {"grain": grains, "stored_energy": 0.05 * (grains % 3)}
+    )
+
+    result = material.run(BoundaryMigrationModel(M, GAMMA, 20.0, periodic=True))
+
+    again = result.run(BoundaryMigrationModel(M, GAMMA, 1.0, periodic=True))
+    assert (again.extract("stored_energy") == 0).any()
+    assert "orientation" in again.get_fields()
+
+
+def test_large_stored_energy_that_is_nearly_uniform():
+    # Nothing is stored behind a boundary that has moved, so a large energy drives it hard even
+    # where it hardly differs between grains. The time steps must be short enough for that
+    n = 96
+    grain = (np.arange(n) >= 24).astype(int).reshape(n, 1, 1)
+    material = make_material(grain, energy=2.0 - 0.01 * (grain == 0))
+    long = material.run(BoundaryMigrationModel(M, GAMMA, 100.0, periodic=True))
+    short = material
+    for _ in range(200):
+        short = short.run(BoundaryMigrationModel(M, GAMMA, 0.5, periodic=True))
+
+    assert_allclose(fraction(long, 0), fraction(short, 0), rtol=0.03)
+
+
+def test_too_coarse_a_spacing_is_warned_about():
+    grain = (np.arange(16) >= 8).astype(int).reshape(16, 1, 1)
+    material = make_material(grain, energy=40.0 * grain)
+
+    with pytest.warns(UserWarning, match="too slowly"):
+        material.run(BoundaryMigrationModel(M, GAMMA, 0.1))
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_walls_are_mirrors(axis):
+    # Half a disc on a face shrinks as a whole disc does away from faces
+    x, y = np.indices((32, 16)) + 0.5
+    half_disc = ((x - 16) ** 2 + y**2 < 10**2).astype(int)[:, :, None]
+    # the face is the one where the index along axis is 0
+    grain = np.moveaxis(half_disc, (0, 1, 2), ((axis + 1) % 3, axis, (axis + 2) % 3))
+    material = make_material(grain)
+    for _ in range(2):
+        material = material.run(BoundaryMigrationModel(M, GAMMA, 100.0))
+
+    # dA/dt of a whole disc is -2 pi M gamma
+    lost = half_disc.sum() - fraction(material, 1) * grain.size
+    assert_allclose(lost, np.pi * M * GAMMA * 200.0, rtol=0.05)

@@ -23,6 +23,8 @@ flat boundary by exactly M (E_ahead - E_behind) dt.
 [2]: A. Dimokrati, Y. Le Bouar, M. Benyoucef, A. Finel. S-PFM model for ideal grain growth. Acta Materialia, 2020, 201:147-157. doi: 10.1016/j.actamat.2020.09.073
 """
 
+import warnings
+
 import numpy as np
 from materialite.models import Model
 from materialite.tensor import Scalar
@@ -30,11 +32,9 @@ from numba import jit
 
 _SLOTS = 6  # grains that can share a point
 _CUT = 1.0e-8  # smaller fractions are dropped
-_TANH2 = (
-    np.tanh(1.0) ** 2
-)  # of one spacing over the width of the profile, also one spacing
-# On the grid, curvature moves a profile this wide slower than it should, by a factor that follows
-# from the profile and the 27-point Laplacian: (2 + 3 (coth 1 - 1) / sinh(1)^2) / 3
+_TANH2 = np.tanh(1.0) ** 2  # the profile is as wide as the spacing
+# On the grid, curvature moves a profile this narrow more slowly than it should, by a factor
+# that follows from the profile and the 27-point Laplacian
 _CURVATURE = (2.0 + 3.0 * (1.0 / np.tanh(1.0) - 1.0) / np.sinh(1.0) ** 2) / 3.0
 
 
@@ -42,12 +42,18 @@ class BoundaryMigrationModel(Model):
     """Move grain boundaries for a length of time.
 
     A boundary moves at mobility * (stored energy ahead - stored energy behind -
-    boundary_energy * curvature), so a ball of one grain in another obeys
-    R^2 = R0^2 - 4 mobility * boundary_energy * time. A point that changes grain is a new crystal,
-    without stored energy. Any consistent units, for example SI, or micrometres, seconds and MPa.
+    boundary_energy * curvature), so a ball of one grain in another, without stored energy, obeys
+    R^2 = R0^2 - 4 * mobility * boundary_energy * time. Any consistent units, for example SI, or
+    micrometres, seconds and MPa.
+
+    A point that changes grain is a new crystal, without stored energy. So once a boundary has
+    moved, there is nothing behind it and all the stored energy ahead drives it on, also where
+    the grains on its two sides started with the same. Other fields that describe the old
+    crystal, such as dislocation densities or slip resistances, are not reset.
 
     All boundaries have the same mobility and energy. Grains thinner than about six points shrink
-    too fast or vanish. No grains are nucleated.
+    too fast or vanish, and stored energy differences above 5 * boundary_energy / spacing move
+    boundaries too slowly (a warning says so). No grains are nucleated.
 
     Give orientations per grain (assign_random_orientations(region_label="grain")) so that they
     follow the boundaries.
@@ -73,8 +79,14 @@ class BoundaryMigrationModel(Model):
     """
 
     def __init__(self, mobility, boundary_energy, time, periodic=False):
-        if min(mobility, boundary_energy, time) < 0:
-            raise ValueError("mobility, boundary_energy and time can't be negative")
+        if not all(
+            np.isfinite(x) and x >= 0 for x in (mobility, boundary_energy, time)
+        ):
+            raise ValueError("mobility, boundary_energy and time must be 0 or more")
+        if boundary_energy == 0:
+            raise ValueError(
+                "boundary_energy must be more than 0: it holds boundaries together"
+            )
         self.mobility = mobility
         self.boundary_energy = boundary_energy
         self.time = time
@@ -99,8 +111,8 @@ class BoundaryMigrationModel(Model):
             Energy per volume at each point, if the field exists, for example of dislocations.
         fractions_label : str, default "grain_fractions"
             Where the boundaries are between the points. Written by this model, and read by the
-            next run, so that many short runs move boundaries as one long run does. A point
-            whose grain number was changed by something else starts afresh.
+            next run, so that a run can be split into many short ones. A point whose grain
+            number was changed by something else starts afresh.
 
         Returns
         -------
@@ -110,15 +122,18 @@ class BoundaryMigrationModel(Model):
         """
         self.verify_material(material, [grain_label])
         spacing = material.spacing[material.dimensions > 1]
-        if spacing.size and not np.allclose(spacing, spacing[0]):
+        if spacing.size and not np.allclose(spacing, spacing[0], atol=0.0):
             raise ValueError(
                 "BoundaryMigrationModel needs equal spacing along x, y and z"
             )
         a = float(spacing[0]) if spacing.size else float(material.spacing[0])
         shape = tuple(int(n) for n in material.dimensions)
-        grain = np.asarray(material.extract(grain_label)).astype(np.int64)
-        if grain.min() < 0:
-            raise ValueError("grain numbers can't be negative")
+
+        grain = material.extract(grain_label)
+        grain = np.asarray(getattr(grain, "components", grain))
+        if not np.all((grain >= 0) & (grain == np.round(grain))):
+            raise ValueError("grain numbers must be whole and not negative")
+        grain = grain.astype(np.int64)
 
         fields = material.get_fields()
         has_energy = stored_energy_label in fields
@@ -126,6 +141,8 @@ class BoundaryMigrationModel(Model):
         if has_energy:
             stored = material.extract(stored_energy_label)
             energy = np.array(getattr(stored, "components", stored), dtype=float)
+            if not np.all(np.isfinite(energy)):
+                raise ValueError(f"{stored_energy_label} must be finite at every point")
 
         ids = np.full((grain.size, _SLOTS), -1, np.int64)
         fractions = np.zeros((grain.size, _SLOTS))
@@ -137,12 +154,18 @@ class BoundaryMigrationModel(Model):
             ids[same] = kept[same, :_SLOTS].astype(np.int64)
             fractions[same] = kept[same, _SLOTS:]
 
-        # What the boundaries can cover in one step of an explicit scheme
+        # How far the boundaries can go in one step of an explicit scheme. Swept points have no
+        # stored energy, so differences of it can come to be as large as its largest value
         spread = self.mobility * self.boundary_energy * self.time / (_CURVATURE * a**2)
         push = self.mobility * self.time / a
-        steps = int(
-            max(1, np.ceil(spread / 0.15), np.ceil(push * np.ptp(energy) / 0.25))
-        )
+        contrast = max(energy.max(), 0.0) - min(energy.min(), 0.0)
+        if contrast * a > 5.0 * self.boundary_energy:
+            warnings.warn(
+                f"Stored energy differences of {contrast:.3g} are large for a spacing of {a:.3g}: "
+                "boundaries will move too slowly. Use a spacing below "
+                f"{5.0 * self.boundary_energy / contrast:.3g}."
+            )
+        steps = int(max(1, np.ceil(spread / 0.15), np.ceil(push * contrast / 0.25)))
 
         carried = np.empty_like(fractions)
         _extend(ids, grain, energy, shape, self.periodic, carried)
@@ -158,7 +181,14 @@ class BoundaryMigrationModel(Model):
             fractions_label: Scalar(np.hstack([ids.astype(float), fractions]), "ps"),
         }
         if has_energy:
-            new_fields[stored_energy_label] = energy
+            new_fields[stored_energy_label] = (
+                Scalar(energy, "p") if isinstance(stored, Scalar) else energy
+            )
+        # A value given per region, such as stored energy per grain, is now one per point
+        for region, table in list(material._regional_fields.items()):
+            for label in new_fields:
+                if label in table.columns and label != region:
+                    material = material.remove_field(label, in_regional_field=region)
         return material.create_fields(new_fields)
 
 
@@ -219,7 +249,7 @@ def _step(now, new, shape, periodic, spread, push):
     ids, fractions, carried, grain, energy = now
     new_ids, new_fractions, new_carried, new_grain, new_energy = new
 
-    laplacian = np.empty(27)
+    laplacian = np.empty(27)  # weights of the 27-point Laplacian
     n = 0
     for di in (-1, 0, 1):
         for dj in (-1, 0, 1):
@@ -238,11 +268,9 @@ def _step(now, new, shape, periodic, spread, push):
     size = 27 * _SLOTS
     local = np.empty(size, np.int64)  # its number
     value = np.empty(size)  # its fraction here
-    spreading = np.empty(size)  # Laplacian of its fraction
-    own_sum, own_weight = np.empty(size), np.empty(
-        size
-    )  # stored energy of its own points
-    sum_, weight = np.empty(size), np.empty(size)  # stored energy carried out from them
+    rate = np.empty(size)  # how its fraction relaxes
+    stored = np.empty(size)  # its stored energy here
+    weight = np.empty(size)
     near = np.empty(27, np.int64)
 
     for x in range(grain.size):
@@ -270,40 +298,33 @@ def _step(now, new, shape, periodic, spread, push):
                     c += 1
                 if c == count:
                     local[c] = g
-                    value[c] = spreading[c] = 0.0
-                    own_sum[c] = own_weight[c] = sum_[c] = weight[c] = 0.0
+                    value[c] = rate[c] = stored[c] = weight[c] = 0.0
                     count += 1
                 fraction = fractions[y, s]
-                spreading[c] += laplacian[n] * fraction
+                rate[c] += laplacian[n] * fraction
                 if n == 13:
                     value[c] = fraction
-                sum_[c] += fraction * carried[y, s]
+                stored[c] += fraction * carried[y, s]
                 weight[c] += fraction
-                if g == grain[y]:
-                    own_sum[c] += fraction * energy[y]
-                    own_weight[c] += fraction
 
         # Relax, keeping the sum of the fractions
         mean = 0.0
         for c in range(count):
             t = 2.0 * value[c] - 1.0
-            spreading[c] += t * _TANH2 * (1.0 - t * t) / (1.0 - t * t * _TANH2)
-            mean += spreading[c]
+            rate[c] += t * _TANH2 * (1.0 - t * t) / (1.0 - t * t * _TANH2)
+            mean += rate[c]
         mean /= count
         for c in range(count):
-            value[c] = min(max(value[c] + spread * (spreading[c] - mean), 0.0), 1.0)
+            value[c] = min(max(value[c] + spread * (rate[c] - mean), 0.0), 1.0)
 
         # Push by the stored energy
         least = np.inf
         for c in range(count):
-            if own_weight[c] > 0.0:
-                sum_[c] = own_sum[c] / own_weight[c]
-            else:
-                sum_[c] /= weight[c]
-            least = min(least, sum_[c])
+            stored[c] /= weight[c]
+            least = min(least, stored[c])
         total = 0.0
         for c in range(count):
-            value[c] *= np.exp(-2.0 * push * (sum_[c] - least))
+            value[c] *= np.exp(-2.0 * push * (stored[c] - least))
             total += value[c]
 
         # Keep the largest fractions, largest first
@@ -318,7 +339,7 @@ def _step(now, new, shape, periodic, spread, push):
                 break
             new_ids[x, s] = local[best]
             new_fractions[x, s] = value[best]
-            new_carried[x, s] = sum_[best]
+            new_carried[x, s] = stored[best]
             kept += value[best]
             value[best] = -1.0
             number += 1

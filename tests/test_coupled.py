@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pytest
 
@@ -902,3 +904,12 @@ def test_a_field_the_stress_does_not_use_costs_no_solves(monkeypatch):
     assert np.array_equal(
         together.extract("stress").components, alone.extract("stress").components
     )
+
+
+def test_warning_if_a_model_has_an_end_time_that_coupled_ignores():
+    solver = SmallStrainFFT(PULL, end_time=0.002, constitutive_model=Elastic(STIFFNESS))
+    with pytest.warns(UserWarning, match="Coupled runs to its own end_time, 1,"):
+        Coupled([solver])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        Coupled([solver], end_time=0.002)

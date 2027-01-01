@@ -371,6 +371,7 @@ def test_recovery_with_properties_that_depend_on_temperature():
         held.extract("stored_energy").components,
         heated.extract("stored_energy").components,
         rtol=2.0e-2,
+    )
 
 
 def test_a_field_with_several_times_gives_its_last():

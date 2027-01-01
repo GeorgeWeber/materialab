@@ -1,0 +1,259 @@
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose
+
+from materialite import (
+    Material,
+    Order2SymmetricTensor,
+    Order4SymmetricTensor,
+    SlipSystem,
+    Vector,
+)
+from materialite.models.small_strain_fft import (
+    Elastic,
+    ElasticViscoplastic,
+    LoadSchedule,
+    Multiphase,
+    SmallStrainFFT,
+    perfect_plasticity,
+    voce,
+)
+from materialite.models.small_strain_fft.lattice_bending import lattice_bending
+from materialite.tensor import Order2Tensor, Orientation
+
+BURGERS = 2.56e-4  # um
+
+
+def single_slip_distortion(slip, direction=0, normal=1):
+    distortion = np.zeros((slip.size, 3, 3))
+    distortion[:, direction, normal] = slip.ravel()
+    return Order2Tensor(distortion, "p")
+
+
+@pytest.mark.parametrize("varying_along, bends", [(0, True), (2, True), (1, False)])
+def test_only_slip_varying_in_the_slip_plane_bends_the_lattice(varying_along, bends):
+    dimensions, spacing = [32, 32, 32], [0.5, 0.5, 0.5]
+    length = 16.0
+    x = np.indices(dimensions)[varying_along] * 0.5
+    distortion = single_slip_distortion(np.sin(2 * np.pi * x / length))
+
+    bending = lattice_bending(distortion, distortion, dimensions, spacing)
+
+    expected = np.abs(2 * np.pi / length * np.cos(2 * np.pi * x / length)).ravel()
+    if bends:
+        assert_allclose(bending.mean(), expected.mean(), rtol=0.01)
+    else:
+        assert_allclose(bending, 0.0, atol=1e-14)
+
+
+def test_a_jump_keeps_its_burgers_vector_on_any_grid():
+    for points in (10, 40):
+        spacing = [10.0 / points, 1.0, 1.0]
+        slip = (np.arange(points) < points // 2).astype(float)
+        distortion = single_slip_distortion(slip)
+
+        bending = lattice_bending(distortion, distortion, [points, 1, 1], spacing)
+
+        # two jumps of one, so the line across them collects two
+        assert_allclose(bending.sum() * spacing[0], 2.0)
+
+
+def test_a_uniform_distortion_does_not_bend_the_lattice():
+    distortion = Order2Tensor(np.tile(np.arange(9.0).reshape(3, 3), (64, 1, 1)), "p")
+    bending = lattice_bending(distortion, distortion, [4, 4, 4], [1, 1, 1])
+    assert_allclose(bending, 0.0)
+
+
+# One slip system in a slab of width 20 between walls that don't slip, sheared along
+# the slip direction, so the stress is the same at every point. Without rate sensitivity
+# the slip is a tent and
+#     stress**2 = resistance**2 + 4 (c mu)**2 b * (mean slip) / width.
+MU, WIDTH, LENGTH, RESISTANCE = 54.6e3, 20.0, 25.0, 16.0
+
+
+def tent_strength(mean_slip):
+    return np.sqrt(RESISTANCE**2 + 4 * (0.3 * MU) ** 2 * BURGERS * mean_slip / WIDTH)
+
+
+@pytest.mark.parametrize("spacing", [1.0, 0.25, 0.0625])
+def test_the_scheme_finds_the_tent_at_any_spacing(spacing):
+    # A scheme that lets a lagging point harden is 75% too high at spacing 0.25
+    points, exponent = round(LENGTH / spacing), 20
+    free = np.arange(points) * spacing < WIDTH
+    slip = np.zeros(points)
+    resistance = np.full(points, RESISTANCE)
+    mean_slip, going = 0.0, None
+    while mean_slip < 0.02 - 1e-12:
+        weakest = resistance[free].min()
+        rate = np.where(free, (weakest / resistance) ** exponent, 0.0)
+        # short enough for an explicit step
+        largest = weakest**2 * spacing / (exponent * (0.3 * MU) ** 2 * BURGERS)
+        step = min(largest * rate.sum() / free.sum(), 0.02 - mean_slip, 1e-4)
+        change = single_slip_distortion(step * rate * free.sum() / rate.sum())
+        slip += change.components[:, 0, 1]
+        bending = lattice_bending(
+            single_slip_distortion(slip), change, [points, 1, 1], [spacing, 1, 1]
+        )
+        resistance = np.sqrt(RESISTANCE**2 + (0.3 * MU) ** 2 * BURGERS * bending)
+        mean_slip += step
+    stress = (free.sum() / (free * resistance**-exponent).sum()) ** (1 / exponent)
+
+    assert 0.92 * tent_strength(0.02) < stress < tent_strength(0.02)
+
+
+def test_slab_between_walls_in_the_solver():
+    mu, length, resistance, spacing = MU, LENGTH, RESISTANCE, 1.0
+    width = WIDTH
+    points = round(length / spacing)
+    stiffness = Order4SymmetricTensor.from_cubic_constants(3 * mu, mu, mu)
+    wall = (np.arange(points) * spacing >= width).astype(int)
+    material = Material(
+        dimensions=[points, 1, 1], spacing=[spacing, spacing, spacing]
+    ).create_fields(
+        {
+            "phase": wall,
+            "orientation": Orientation(np.tile(np.eye(3), (points, 1, 1)), "p"),
+        }
+    )
+    crystal = ElasticViscoplastic(
+        stiffness,
+        SlipSystem(Vector([[0, 1, 0]], "s"), Vector([[1, 0, 0]], "s")),
+        reference_slip_rate=1.0,
+        rate_exponent=20.0,
+        slip_resistance=resistance,
+        hardening_function=perfect_plasticity,
+        hardening_properties={},
+        burgers_vector=BURGERS,
+        shear_modulus=mu,
+    )
+    model = Multiphase.from_material(
+        material, "phase", [0, 1], [crystal, Elastic(stiffness)]
+    )
+    shear = Order2SymmetricTensor([0, 0, 0, 0, 0, np.sqrt(2.0)])
+    load = LoadSchedule.from_constant_rates(
+        shear, Order2SymmetricTensor.zero(), np.array([1, 1, 1, 1, 1, 0])
+    )
+
+    sheared = material.run(
+        SmallStrainFFT(
+            load,
+            end_time=0.0082,
+            initial_time_increment=0.00005,
+            constitutive_model=model,
+        ),
+        output_variables=["slip_system_shear_strains"],
+    )
+
+    stress = sheared.extract("stress").components[:, 5].mean() / np.sqrt(2.0)
+    slip = sheared.extract("slip_system_shear_strains").components[wall == 0].mean()
+    expected = tent_strength(slip)
+    assert expected > 1.3 * resistance
+    assert 0.92 * expected < stress < expected
+
+
+def copper(**kwargs):
+    return ElasticViscoplastic(
+        Order4SymmetricTensor.from_cubic_constants(168.4e3, 121.4e3, 75.4e3),
+        SlipSystem.octahedral(),
+        reference_slip_rate=1.0,
+        rate_exponent=10.0,
+        slip_resistance=16.0,
+        hardening_function=voce,
+        hardening_properties={"tau_1": 100.0, "theta_0": 250.0, "theta_1": 10.0},
+        **kwargs,
+    )
+
+
+def pulled(points, grain_size, model, strain=0.01, **kwargs):
+    rng = np.random.default_rng(1)
+    side = grain_size * 3.0
+    seeds = rng.random((9, 3)) * [side, side, 0]
+    spacing = side / points
+    material = (
+        Material(dimensions=[points, points, 1], spacing=[spacing] * 3)
+        .create_voronoi(seeds=seeds, periodic=True, label="grain")
+        .assign_random_orientations(region_label="grain", rng=rng)
+    )
+    return material.run(
+        SmallStrainFFT(
+            LoadSchedule.from_constant_uniaxial_strain_rate(1.0),
+            end_time=strain,
+            initial_time_increment=0.00025,
+            max_time_increment=0.0005,
+            constitutive_model=model,
+        ),
+        **kwargs,
+    )
+
+
+def stress_of(material):
+    return material.extract("stress").components[:, 2].mean()
+
+
+def test_smaller_grains_are_stronger_at_either_spacing():
+    plain = stress_of(pulled(24, 5.0, copper()))
+    small = [
+        stress_of(pulled(n, 5.0, copper(burgers_vector=BURGERS))) for n in (24, 48)
+    ]
+    large = stress_of(pulled(24, 80.0, copper(burgers_vector=BURGERS)))
+
+    assert small[0] > 1.2 * plain
+    assert plain < large < 1.1 * plain
+    assert_allclose(small[0], small[1], rtol=0.07)
+
+
+def test_dislocation_density_is_an_output():
+    result = pulled(
+        16,
+        5.0,
+        copper(burgers_vector=BURGERS),
+        output_variables=["geometric_dislocation_density"],
+    )
+    density = result.extract("geometric_dislocation_density").components
+    assert np.all(density >= 0)
+    # of the order of 4 * slip / (b * grain size), per um**2
+    assert 10 < density.mean() < 100
+
+
+def test_without_a_burgers_vector_nothing_changes():
+    assert copper().plastic_distortion() is None
+    assert "geometric_dislocation_density" not in copper().available_state_variables
+
+
+def test_smaller_hard_particles_strengthen_more():
+    # The same volume fraction of elastic particles, spaced more finely
+    def strength(size, burgers_vector):
+        points = 24
+        x, y = np.indices([points, points]) - points / 2
+        particle = (x**2 + y**2 < (points / 5) ** 2).astype(int).ravel()
+        spacing = size / points
+        material = Material(
+            dimensions=[points, points, 1], spacing=[spacing] * 3
+        ).create_fields(
+            {
+                "phase": particle,
+                "orientation": Orientation.random(
+                    1, rng=np.random.default_rng(3)
+                ).repeat(points**2),
+            }
+        )
+        stiffness = Order4SymmetricTensor.from_cubic_constants(400e3, 150e3, 125e3)
+        model = Multiphase.from_material(
+            material,
+            "phase",
+            [0, 1],
+            [copper(burgers_vector=burgers_vector), Elastic(stiffness)],
+        )
+        return stress_of(
+            material.run(
+                SmallStrainFFT(
+                    LoadSchedule.from_constant_uniaxial_strain_rate(1.0),
+                    end_time=0.01,
+                    initial_time_increment=0.00025,
+                    max_time_increment=0.0005,
+                    constitutive_model=model,
+                )
+            )
+        )
+
+    assert strength(2.0, BURGERS) > strength(20.0, BURGERS) > strength(20.0, None)

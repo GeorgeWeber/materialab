@@ -15,6 +15,8 @@ import copy
 import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor
+from materialite.models.small_strain_fft.lattice_bending import unwrapped
+from materialite.tensor import Order2Tensor
 
 from .meltable import Meltable
 
@@ -106,6 +108,25 @@ class Multiphase:
     def update_state_variables(self):
         for m in self.models:
             m.update_state_variables()
+
+    def plastic_distortion(self):
+        """The plastic distortion of the phases that give one, and zero elsewhere."""
+        distortions = [
+            getattr(unwrapped(m), "plastic_distortion", lambda: None)()
+            for m in self.models
+        ]
+        if all(d is None for d in distortions):
+            return None
+        distortion = Order2Tensor(np.zeros((self.num_points, 3, 3)), "p")
+        for d, i in zip(distortions, self.indices):
+            if d is not None:
+                distortion[i] = d
+        return distortion
+
+    def harden_by_bending(self, bending):
+        for m, i in zip(self.models, self.indices):
+            if getattr(unwrapped(m), "burgers_vector", None) is not None:
+                unwrapped(m).harden_by_bending(bending[i])
 
     def postprocess(self, output_variables):
         outputs = self.generate_outputs(output_variables)

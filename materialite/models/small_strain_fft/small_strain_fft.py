@@ -26,6 +26,10 @@ from materialite.models.coupled import Coupled
 from materialite.models.damage import heal
 from materialite.models.memory import read_memory, write_memory
 from materialite.models.small_strain_fft.green_jacobi import GreenJacobiSolver
+from materialite.models.small_strain_fft.lattice_bending import (
+    lattice_bending,
+    unwrapped,
+)
 from materialite.models.small_strain_fft.minres import minres
 from materialite.models.small_strain_fft.step_control import StepErrorControl
 from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor, Scalar
@@ -185,7 +189,10 @@ class SmallStrainFFT(Model):
         steps = 0
         temperature = None
         last, identities = read_memory(material, model, orientations, solid, remember)
+        self._bent = None
         if last is not None:
+            # What is remembered may already bend the lattice
+            self._keep_distortion(None)
             # The last simulation counts as the first time step
             strain, stress, thermal_strain, birth_strain, temperature = last
             summed_von_mises_stress = stress.dev.norm.mean().components * np.sqrt(1.5)
@@ -328,6 +335,7 @@ class SmallStrainFFT(Model):
         if hasattr(model, "begin_step"):
             model.begin_step()
         self._logger.info(f"New increment: time {time} + {time_increment}")
+        self._harden_by_bending(time_increment)
         strain_increment = self.load_schedule.strain_increment(time, time_increment)
         stress_increment = self.load_schedule.stress_increment(time, time_increment)
         self._mean_applied_stress = self.load_schedule.stress(time, time_increment)
@@ -445,9 +453,46 @@ class SmallStrainFFT(Model):
             return None
         return self._send(), False
 
+    def _keep_distortion(self, time_increment):
+        """
+        Keep the plastic distortion of a load step, for a constitutive model that wants
+        to know how much its lattice is bent. Any model takes part that gives
+        plastic_distortion(), an Order2Tensor at each point (or None), and takes
+        harden_by_bending(bending), the norm of Nye's tensor at each point. Wrappers
+        name the model inside them in "wrapped". Without a time_increment, the
+        distortion is what an earlier run left.
+        """
+        model = unwrapped(self._constitutive_model)
+        distortion = getattr(model, "plastic_distortion", lambda: None)()
+        if distortion is None:
+            return
+        if time_increment is None:
+            self._bent = distortion, distortion * 0.0, 1.0
+        else:
+            before = distortion * 0.0 if self._bent is None else self._bent[0]
+            self._bent = distortion, distortion - before, time_increment
+        self._harden_by_bending(0.0)
+
+    def _harden_by_bending(self, time_increment):
+        """
+        Harden by the bending expected this long after the last load step that was kept,
+        going on as it did during that step. Looking ahead makes the error second order
+        in the time increment; using the bending as it was is first order, and much too
+        soft where bending is strong.
+        """
+        if self._bent is None:
+            return
+        distortion, change, last_increment = self._bent
+        expected = distortion + change * (time_increment / last_increment)
+        empty = self._empty.components > 0
+        unwrapped(self._constitutive_model).harden_by_bending(
+            lattice_bending(expected, change, self._dimensions, self._spacing, empty)
+        )
+
     def accept(self):
         model = self._constitutive_model
         model.update_state_variables()
+        self._keep_distortion(self._time_increment)
         # New metal, such as what froze, has no stress in the shape it has now
         birth_strain = self._kept["birth_strain"]
         if hasattr(model, "new_material"):

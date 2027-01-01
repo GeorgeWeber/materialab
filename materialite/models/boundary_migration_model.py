@@ -133,9 +133,7 @@ class BoundaryMigrationModel(Model):
         energy = np.zeros(grain.size)
         if has_energy:
             stored = material.extract(stored_energy_label)
-            energy = np.array(getattr(stored, "components", stored), dtype=float)
-            if not np.all(np.isfinite(energy)):
-                raise ValueError(f"{stored_energy_label} must be finite at every point")
+            energy = point_values(material, stored_energy_label)
 
         solid = self.get_solid(material) > 0
 
@@ -196,6 +194,18 @@ def grain_grid(material, grain_label, model_name):
     if not np.all((grain >= 0) & (grain == np.round(grain))):
         raise ValueError("grain numbers must be whole and not negative")
     return a, shape, grain.astype(np.int64)
+
+
+def point_values(material, label):
+    """One finite number at each point, from a field. A field with several times, as after
+    output_times, gives its last."""
+    values = material.extract(label)
+    values = np.array(getattr(values, "components", values), dtype=float)
+    if values.ndim == 2:
+        values = values[:, -1]
+    if values.shape != (material.num_points,) or not np.all(np.isfinite(values)):
+        raise ValueError(f"{label} must be one finite number at each point")
+    return values
 
 
 def set_point_fields(material, fields):

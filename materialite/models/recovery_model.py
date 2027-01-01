@@ -45,7 +45,7 @@ have not been compared with measured softening.
 
 import numpy as np
 from materialite.models import Model
-from materialite.models.boundary_migration_model import set_point_fields
+from materialite.models.boundary_migration_model import point_values, set_point_fields
 from materialite.models.memory import soften
 from materialite.tensor import Scalar
 
@@ -124,11 +124,7 @@ class RecoveryModel(Model):
         """
         self.verify_material(material, [stored_energy_label])
         stored = material.extract(stored_energy_label)
-        energy = np.array(getattr(stored, "components", stored), dtype=float)
-        if energy.shape != (material.num_points,) or not np.all(np.isfinite(energy)):
-            raise ValueError(
-                f"{stored_energy_label} must be one finite number at each point, at one time"
-            )
+        energy = point_values(material, stored_energy_label)
         radius = subgrain_radii(material, energy, self.subgrain_radius)
 
         stores = energy > 0

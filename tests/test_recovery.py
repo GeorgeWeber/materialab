@@ -371,4 +371,16 @@ def test_recovery_with_properties_that_depend_on_temperature():
         held.extract("stored_energy").components,
         heated.extract("stored_energy").components,
         rtol=2.0e-2,
+
+
+def test_a_field_with_several_times_gives_its_last():
+    energy = np.array([0.0, 0.1, 0.4])
+    timed = points(energy).create_fields(
+        {"stored_energy": Scalar(np.outer(energy, [0.0, 1.0]), "pt")}
+    )
+    model = RecoveryModel(0.5, 20.0, 2.0, 0.5)
+
+    assert_allclose(
+        timed.run(model).extract("stored_energy").components,
+        points(energy).run(model).extract("stored_energy"),
     )

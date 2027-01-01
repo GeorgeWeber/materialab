@@ -252,7 +252,10 @@ class SmallStrainFFT(Model):
         elif received is not None:
             self._stress, self._tangent = received
             self._check_equilibrium()
-        if self._solves > 0 and settled and self._holds():
+        # Wait for the other fields to settle only while they change the stress. A
+        # solution that holds is not solved again for a field that it doesn't use
+        changed = heated or received is not None
+        if self._solves > 0 and (settled or not changed) and self._holds():
             return self._send(), True
         # Fields that are solved along with the stress take more iterations
         if self._solves == (1000 if self._takes_fields else 100):

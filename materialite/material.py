@@ -892,7 +892,7 @@ class Material:
 
         Fields of whole numbers, such as grain or phase, get a calm color for each
         number, the same in every picture, with lines where they change. Orientations
-        get inverse pole figure colors and a key. Numbers get viridis (inferno for
+        get inverse pole figure colors and a key. Numbers get viridis (plasma for
         temperature), or a map centered on zero if they have both signs. Points whose
         field solid is below 0.5 are pores and are left empty, and so are points whose
         damage is 0.9 or more: cracks. Lines of the field grain or spin, if any, are

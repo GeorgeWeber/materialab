@@ -114,8 +114,9 @@ def plot(
         present = present & (_numbers(column, "damage") < _BROKEN)  # may grow in time
     if mask is not None:
         present = present & _numbers(column, mask).astype(bool)
+    # One color scale for all the times that are drawn
     paint, key = _paint(
-        values[present.any(1)], what, label, colormap, color_lims,
+        values[present.any(1)][:, times], what, label, colormap, color_lims,
         unit_cell, direction, kind,
     )  # fmt: skip
 
@@ -159,12 +160,13 @@ def plot(
     low, high = seen_box.min(0), seen_box.max(0)
     pixels = _PIXELS // 2 if movie else _PIXELS
     scale = pixels / (high - low).max()
-    margin = 0 if flat else int(0.09 * pixels)
-    width, height = (int(n) + 2 * margin for n in np.ceil((high - low) * scale))
+    margin = 0 if flat else int(0.09 * pixels)  # for the axes, at the bottom left
+    thin = margin // 4
+    width, height = (int(n) + margin + thin for n in np.ceil((high - low) * scale))
 
     def to_pixels(points):
         x = (points @ right - low[0]) * scale + margin
-        y = (high[1] - points @ up) * scale + margin
+        y = (high[1] - points @ up) * scale + thin
         return np.stack([x, y], -1)
 
     def image(i):
@@ -183,7 +185,7 @@ def plot(
 
     own_figure = ax is None
     if own_figure:
-        inches = 5.0 / max(width, height)  # for each pixel
+        inches = 4.2 / max(width, height)  # for each pixel
         figsize = (width * inches + 1.1, max(height * inches, 2.6) + 0.5 * flat)
         if movie:
             fig = Figure(figsize=figsize, layout="constrained")
@@ -369,7 +371,7 @@ def _paint(shown, what, label, colormap, color_lims, unit_cell, direction, kind)
 
         def key(fig, ax, name, flat):
             if kind != "ipf_map" or unit_cell is not None:
-                left = 1.07 if flat else 0.97
+                left = 1.07 if flat else 1.03
                 _draw_ipf_key(ax, unit_cell or "cubic", direction, left)
 
     elif what == "label":
@@ -411,7 +413,8 @@ def _paint(shown, what, label, colormap, color_lims, unit_cell, direction, kind)
             half = 0.5 * abs(low) or 0.5
             low, high = low - half, high + half
         if colormap is None:
-            sequential = "inferno" if "temperature" in label else "viridis"
+            # plasma is dark blue when cold, not black, so that the shape still shows
+            sequential = "plasma" if "temperature" in label else "viridis"
             colormap = "coolwarm" if signed else sequential
         norm = Normalize(low, high)
 
@@ -708,7 +711,7 @@ def _draw_ipf_key(ax, unit_cell, direction, left):
         corners = {"001": (0, 0), "101": (2**0.5 - 1, 0), "111": (end, end)}
     with np.errstate(invalid="ignore"):  # outside the triangle there is no color
         rgb = _get_ipf_colors_from_fundamental_points(d, unit_cell)
-    key = ax.inset_axes([left, 0.36, 0.3, 0.3])
+    key = ax.inset_axes([left, 0.32, 0.34, 0.34])
     key.imshow(
         np.c_[np.nan_to_num(rgb), inside].reshape(*x.shape, 4),
         origin="lower",
@@ -718,13 +721,13 @@ def _draw_ipf_key(ax, unit_cell, direction, left):
     for text, (px, py) in corners.items():
         key.annotate(
             text, (px, py), xytext=(0, -3 if py == 0 else 3), textcoords="offset points",
-            ha="center", va="top" if py == 0 else "bottom", fontsize="x-small",
+            ha="center", va="top" if py == 0 else "bottom", fontsize="small",
         )  # fmt: skip
     along = next(
         (a for i, a in enumerate(_AXES) if np.allclose(direction, np.eye(3)[i])),
         "(" + ", ".join(f"{v:g}" for v in np.array(direction, float)) + ")",
     )
-    key.set_title(f"crystal direction\nalong {along}", fontsize="x-small", pad=10)
+    key.set_title(f"crystal direction\nalong {along}", fontsize="small", pad=12)
 
 
 def _turnable(points, faces, colors, show_edges, show_grid, toward, up):

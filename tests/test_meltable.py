@@ -267,3 +267,92 @@ def test_it_needs_the_temperature():
 def test_damage_inside_is_refused():
     with pytest.raises(NotImplementedError, match="Damageable"):
         Meltable(Damageable(isotropic()), MELTING)
+
+
+def test_a_history_is_not_stepped_over():
+    # The melting is shorter than the first step asked for
+    material = block()
+    result = heat(
+        material,
+        Meltable(isotropic(), MELTING),
+        [0, 0.9, 1, 1.1, 2],
+        [ROOM, ROOM, 1900.0, ROOM, ROOM],
+        step=2.0,
+    )
+    np.testing.assert_allclose(stress_of(result)[:, 2], YIELD, rtol=1e-6)
+
+
+def test_steps_grow_back_after_a_sample():
+    class Counter:
+        def __init__(self):
+            self.steps = 0
+
+        def start(self, material):
+            return {}
+
+        def begin_step(self, time, time_increment, fields):
+            self.steps += 1
+
+        def iterate(self, fields, settled):
+            return {}, True
+
+        def accept(self):
+            return 1.0
+
+        def outputs(self, output_variables, final):
+            return {}
+
+    # A sample just after another leaves a very short step between them
+    source = Samples([0.0, 1.0, 1.0 + 1e-6, 10.0], [ROOM] * 4)
+    counter = Counter()
+    block().run(
+        Coupled(
+            [RecordedTemperature(source), counter],
+            end_time=10.0,
+            initial_time_increment=1.0,
+        )
+    )
+    assert counter.steps < 15
+
+
+def test_the_first_sample_is_at_the_start():
+    source = Samples([0, 1], [ROOM, 500.0])
+    solver = SmallStrainFFT(
+        load_schedule=held(), constitutive_model=Meltable(isotropic(), MELTING)
+    )
+    coupled = Coupled(
+        [RecordedTemperature(source), solver],
+        start_time=0.5,
+        end_time=1.0,
+        initial_time_increment=0.1,
+    )
+    with pytest.raises(ValueError, match="first sample"):
+        block().run(coupled)
+
+
+def test_phases_are_wrapped_together():
+    material, model = two_phases()
+    with pytest.raises(NotImplementedError, match="whole model"):
+        Multiphase.from_material(
+            material,
+            "phase",
+            [0, 1],
+            [Meltable(crystal(), MELTING), Meltable(isotropic(), MELTING)],
+        )
+
+
+def test_a_later_run_must_have_the_same_phases():
+    material, model = two_phases()
+    first = heat(
+        material, Meltable(model(), MELTING), [0, 1], [ROOM, 500.0], remember=True
+    )
+    swapped = first.create_fields({"phase": 1 - first.extract("phase")})
+    other = Multiphase.from_material(swapped, "phase", [0, 1], model().models)
+    with pytest.raises(ValueError, match="every point"):
+        heat(swapped, Meltable(other, MELTING), [0, 1], [500.0, ROOM], remember=True)
+
+
+def test_a_plain_run_does_not_continue_as_a_meltable_one():
+    first = heat(block(), isotropic(), [0, 1], [ROOM, 500.0], remember=True)
+    with pytest.raises(ValueError, match="every point"):
+        heat(first, Meltable(isotropic(), MELTING), [0, 1], [500.0, ROOM])

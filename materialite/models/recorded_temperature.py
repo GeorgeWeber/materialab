@@ -29,9 +29,17 @@ class RecordedTemperature:
     source
         Anything with get_temperatures(material), which yields pairs of a time and the
         temperature of each point, such as RosenthalTemperature or
-        FiniteDifferenceTemperature. The first time has to be that at which Coupled
-        starts, and after the last the temperature is held. Points without a
-        temperature (NaN), such as gas, keep the lowest one of the first sample.
+        FiniteDifferenceTemperature of materialite.hot_swap. The first time has to be
+        that at which Coupled starts, and after the last the temperature is held.
+        Points without a temperature (NaN), such as gas, keep the lowest one of the
+        first sample.
+
+    Notes
+    -----
+    RosenthalTemperature ends by returning to the initial temperature at the last time
+    of the path, so let end_time go past it to include that cooling. A later run that
+    remembers this one counts temperatures from its own start, so begin it at the
+    temperature where this one ended.
 
     Examples
     --------
@@ -62,10 +70,18 @@ class RecordedTemperature:
         self._absent = np.nanmin(temperature)
         self._before = self._after = (time, self._clean(temperature))
         self._temperature = self._after[1]
+        self._first_time = time
         return self._get_fields()
 
     def plan(self, time, time_increment):
         """The step, shortened to end at the next sample of the source."""
+        if self._first_time is not None:
+            if abs(self._first_time - time) > self._rounding(time):
+                raise ValueError(
+                    f"the first sample of the source is at time {self._first_time}, "
+                    f"but Coupled starts at {time}"
+                )
+            self._first_time = None
         self._advance(time + self._rounding(time))
         if self._after[0] > time:
             return min(time_increment, self._after[0] - time)
@@ -101,7 +117,7 @@ class RecordedTemperature:
             )
 
     def _clean(self, temperature):
-        return np.where(np.isfinite(temperature), temperature, self._absent)
+        return np.where(np.isnan(temperature), self._absent, temperature)
 
     def _get_fields(self):
         return {"temperature": Scalar(self._temperature, "p")}

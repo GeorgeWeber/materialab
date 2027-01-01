@@ -40,9 +40,15 @@ class Meltable:
     model needs thermal_expansion_coefficients.
 
     The stress depends on when a point freezes, so the time steps have to be short
-    enough to see it melt. Without the crystals of the metal before it melted, give the
-    crystals that it ends up with, such as from SolidificationModel: what a point was
-    before it melted leaves almost no trace.
+    enough to see it melt. They never pass over a time of temperature_history, or a
+    sample of RecordedTemperature. Without the crystals of the metal before it melted,
+    give the crystals that it ends up with, such as from SolidificationModel: what a
+    point was before it melted leaves almost no trace.
+
+    There is one melting temperature for all points. Wrap a Multiphase as a whole, not
+    its phases. stress_error_tolerance doesn't work with Meltable yet. With
+    remember=True, a later run must be Meltable too, and it counts temperatures from its
+    own start, so begin it at the temperature where the last one ended.
 
     Parameters
     ----------
@@ -76,6 +82,7 @@ class Meltable:
     # Hot soft metal beside liquid needs many local iterations however short the time
     # step is. Waiting for fewer would leave every step after a cut one short.
     easy_iterations = 40
+    depends_on_temperature = True
 
     def __init__(self, model, melting_temperature):
         if hasattr(model, "receive"):
@@ -84,6 +91,10 @@ class Meltable:
             )
         self.model = model
         self.melting_temperature = melting_temperature
+
+    @property
+    def wrapped(self):
+        return self.model
 
     def set_material(self, material):
         if hasattr(self.model, "set_material"):

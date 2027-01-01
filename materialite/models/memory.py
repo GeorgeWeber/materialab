@@ -136,6 +136,12 @@ def identify(constitutive_model, num_points):
     Two numbers for the constitutive model of each point, which must be initialized: one for its
     class and the values that it starts from, and one for its phase, or NaN if there are no phases.
     """
+    # A wrapper says which model it wraps, whose phases and values tell it apart
+    wrapped = getattr(constitutive_model, "wrapped", None)
+    if wrapped is not None:
+        identities = identify(wrapped, num_points)
+        identities[:, 0] *= 2.0
+        return identities
     identities = np.full((num_points, 2), np.nan)
     phases = getattr(constitutive_model, "phases", [None])
     parts = _get_parts(constitutive_model, num_points)

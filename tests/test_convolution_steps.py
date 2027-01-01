@@ -9,6 +9,8 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+import warnings
+
 import numpy as np
 import pytest
 from materialite.models import convolution_steps
@@ -34,7 +36,10 @@ CURVES = {
     "apart": [0.0, 1450.0, 1500.0, 2990.0, 3000.0, 1.0e9],
     "one place": [0.0, 1450.0, 1500.0, 1500.0, 1600.0, 1.0e9],
     "turns back": [0.0, 1450.0, 1500.0, 1480.0, 1510.0, 1.0e9],
+    "turns back in enthalpy": [0.0, 1450.0, 1500.0, 2990.0, 3000.0, 1.0e9],
+    "not a number": [0.0, 1450.0, np.nan, 2990.0, 3000.0, 1.0e9],
 }
+LATENT = np.array([0.0, 0.0, 1.5e9, 1.5e9, 4.0e10, 4.0e10])
 
 
 @pytest.fixture(params=[1, 3])
@@ -50,7 +55,7 @@ def threads(request, monkeypatch):
 @pytest.fixture
 def curve(request):
     temperatures = np.array(CURVES[request.param])
-    latent = np.array([0.0, 0.0, 1.5e9, 1.5e9, 4.0e10, 4.0e10])
+    latent = -LATENT if request.param == "turns back in enthalpy" else LATENT
     return temperatures, temperatures * CAPACITY + latent
 
 
@@ -120,10 +125,44 @@ def test_points_with_latent_heat_heat_as_with_numpy(threads, curve, is_on):
     )
 
 
+def test_a_latent_heat_that_is_not_a_number_gives_a_warning():
+    temperature, enthalpy = np.full((4, 3, 2), 1600.0), np.full((4, 3, 2), 1.0e10)
+    temperatures = np.array(CURVES["apart"])
+    enthalpies = temperatures * CAPACITY + LATENT * np.nan
+    with pytest.warns(RuntimeWarning, match="Some points have a temp"):
+        heat_points_with_enthalpy(
+            temperature, enthalpy, temperature, 0.0, CAPACITY, enthalpies, temperatures
+        )
+
+
+@pytest.mark.parametrize("is_latent", [True, False])
+@pytest.mark.parametrize("broken", [np.nan, np.inf])
+def test_a_temperature_that_is_not_finite_gives_a_warning(threads, broken, is_latent):
+    temperature, conducted = np.full((2, 4, 3, 2), 300.0)
+    enthalpy = temperature * CAPACITY
+    temperatures = np.array(CURVES["apart"])
+    curve = temperatures * CAPACITY + LATENT, temperatures
+
+    def heat():
+        if is_latent:
+            heat_points_with_enthalpy(
+                temperature, enthalpy, conducted, 0.0, CAPACITY, *curve
+            )
+        else:
+            heat_points(temperature, conducted, 0.0)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        heat()
+    conducted[1, 2, 0] = conducted[3, 0, 1] = broken
+    with pytest.warns(RuntimeWarning, match="Some points have a temp"):
+        heat()
+
+
 @pytest.mark.parametrize("curve", CURVES, indirect=True)
 def test_temperature_and_phase_at_the_points_of_the_curve(threads, curve):
     temperatures, enthalpies = curve
-    enthalpy = random_points(0, 6e10, 8, marks=enthalpies[1:])
+    enthalpy = random_points(0, 6e10, 8, marks=np.nan_to_num(enthalpies[1:]))
     still = np.zeros(enthalpy.shape)
     temperature = np.zeros(enthalpy.shape)
     heat_points_with_enthalpy(
@@ -133,9 +172,9 @@ def test_temperature_and_phase_at_the_points_of_the_curve(threads, curve):
         temperature, np.interp(enthalpy, enthalpies, temperatures)
     )
 
-    temperature = random_points(300, 4000, 9, marks=temperatures[1:])
+    temperature = random_points(300, 4000, 9, marks=np.nan_to_num(temperatures[1:]))
     temperature[0, 0, :3] = np.inf, -5.0, 2.0e9
-    phase = np.full(temperature.shape, 9)
+    phase = np.full(temperature.shape, 9.0)
     find_phases(temperature, temperatures, PHASES, phase)
     np.testing.assert_array_equal(
         phase, np.floor(np.interp(temperature, temperatures, PHASES))

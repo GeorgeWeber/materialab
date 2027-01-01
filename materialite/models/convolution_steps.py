@@ -1,6 +1,7 @@
-# Copyright 2026 Brodan Richter
+# Copyright 2025 United States Government as represented by the Administrator of the
+# National Aeronautics and Space Administration.  All Rights Reserved.
 #
-# Licensed under the Apache License, Version 2.0
+# The Materialite platform is licensed under the Apache License, Version 2.0
 # (the "License"); you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
 #
@@ -9,12 +10,14 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+
 """The loops over all points in a time step of the convolution model on a CPU.
 
 They run on several threads, and each point is worked out on its own, so the results do
 not depend on how many there are.
 """
 
+import warnings
 from contextlib import contextmanager
 
 import numpy as np
@@ -35,6 +38,23 @@ def threads_for(num_points):
         set_num_threads(most)
 
 
+def _rises(places):
+    """Whether no point of a curve is before the last one. Not so if one is NaN."""
+    return bool(np.all(places[1:] >= places[:-1]))
+
+
+def _check(is_broken):
+    if is_broken:
+        # Without the number of points, so that Python shows it once and not in each step
+        warnings.warn(
+            "Some points have a temperature that is not a number, or more heat than a "
+            "number can hold. Results from here on are wrong: check the fields and "
+            "settings of the run.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
 def heat_points(temperature, conducted, heating):
     """The temperature after a time step: that after conduction, and the beam's rise.
 
@@ -42,7 +62,8 @@ def heat_points(temperature, conducted, heating):
     """
     heating = np.broadcast_to(np.asarray(heating, dtype=float), temperature.shape)
     with threads_for(temperature.size):
-        _heat_points(temperature, conducted, heating)
+        num_broken = _heat_points(temperature, conducted, heating)
+    _check(num_broken)
 
 
 def melt_points(temperature, melt_temperature, phase):
@@ -58,24 +79,26 @@ def heat_points_with_enthalpy(
 
     enthalpies and temperatures are the points of the curve between the two.
     """
-    if np.any(np.diff(temperatures) < 0):
-        # Such a curve turns back, where vapor begins to form below the melt temperature.
-        # What NumPy gives then depends on the points before, so leave it to NumPy
+    if not (_rises(temperatures) and _rises(enthalpies)):
+        # Such a curve turns back, or has a NaN. What NumPy gives then depends on the
+        # points before, so leave it to NumPy
         enthalpy += (conducted - temperature + heating) * heat_capacity
         temperature[...] = np.interp(enthalpy, enthalpies, temperatures)
+        _check(not np.all(np.isfinite(enthalpy + temperature)))
         return
     heating = np.broadcast_to(np.asarray(heating, dtype=float), temperature.shape)
     with threads_for(temperature.size):
-        _heat_points_with_enthalpy(
+        num_broken = _heat_points_with_enthalpy(
             temperature, enthalpy, conducted, heating, float(heat_capacity),
             enthalpies, temperatures, _get_slopes(enthalpies, temperatures),
         )  # fmt: skip
+    _check(num_broken)
 
 
 def find_phases(temperature, temperatures, phases, phase):
     """Write the phase of each point: that at the last of the temperatures it has passed."""
     phases = np.asarray(phases, dtype=float)
-    if np.any(np.diff(temperatures) < 0):
+    if not _rises(temperatures):
         phase[...] = np.floor(_interpolate_in_turn(temperature, temperatures, phases))
         return
     with threads_for(temperature.size):
@@ -93,11 +116,15 @@ def _get_slopes(places, values):
 
 @njit(cache=True, parallel=True)
 def _heat_points(temperature, conducted, heating):
+    """Gives the number of points whose temperature is not finite."""
     num_x, num_y, num_z = temperature.shape
+    num_broken = 0
     for i in prange(num_x):
         for j in range(num_y):
             for k in range(num_z):
                 temperature[i, j, k] = conducted[i, j, k] + heating[i, j, k]
+                num_broken += not np.isfinite(temperature[i, j, k])
+    return num_broken
 
 
 @njit(cache=True, parallel=True)
@@ -114,16 +141,20 @@ def _heat_points_with_enthalpy(
     temperature, enthalpy, conducted, heating, heat_capacity, enthalpies, temperatures,
     slopes,
 ):  # fmt: skip
+    """Gives the number of points whose enthalpy is not finite."""
     num_x, num_y, num_z = temperature.shape
+    num_broken = 0
     for i in prange(num_x):
         for j in range(num_y):
             for k in range(num_z):
                 rise = conducted[i, j, k] - temperature[i, j, k]
                 rise += heating[i, j, k]
                 enthalpy[i, j, k] += rise * heat_capacity
+                num_broken += not np.isfinite(enthalpy[i, j, k])
                 temperature[i, j, k] = _interpolate(
                     enthalpy[i, j, k], enthalpies, temperatures, slopes
                 )
+    return num_broken
 
 
 @njit(cache=True, parallel=True)

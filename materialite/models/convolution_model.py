@@ -120,6 +120,9 @@ class ConvolutionModel(Model):
     still move points in runs with several tracks, as its notes say. Compare such runs
     by averages, not point by point.
 
+    It runs on the threads of Numba. To run two models at once in one Python process,
+    Numba needs its threading layer "tbb" or "omp": with "workqueue" it ends Python.
+
     ``heat_of_fusion`` and ``heat_of_vapor`` in ``enthalpy_props`` are per volume, in
     J/m^3: a value per kg times the density in kg/m^3. A ``heat_of_fusion`` above 0 and
     below 1e7 gives a warning, because no metal has so little per volume.

@@ -21,7 +21,8 @@ a Rayleigh distribution [2] of mean subgrain_radius, the expected number of new 
 
 added up over the boundaries. The boundary area is estimated from the neighbors that belong to
 other grains [3], so the number depends on the size of the boundaries and not on the spacing of
-the points. A 2D Material is a sheet as thick as its spacing across it.
+the points. A 2D Material is a sheet as thick as its spacing across it. Empty points (solid = 0)
+are walls: a face to one is no grain boundary, and no grain starts there.
 
 The rule has no temperature, and subgrains don't grow during heating as they do in [2]. Compared
 with measured critical strains of copper (three grain sizes and three temperatures, [4], Table 2),
@@ -126,7 +127,7 @@ class NucleationModel(Model):
         self, material, grain_label="grain", stored_energy_label="stored_energy"
     ):
         """The mean number of new grains that a run would start."""
-        _, _, _, _, expected = self._read(material, grain_label, stored_energy_label)
+        expected = self._read(material, grain_label, stored_energy_label)[-1]
         return float(expected.sum())
 
     def run(
@@ -154,7 +155,7 @@ class NucleationModel(Model):
         Material
             With the new grains.
         """
-        a, shape, grain, energy, expected = self._read(
+        a, shape, solid, grain, energy, expected = self._read(
             material, grain_label, stored_energy_label
         )
         tables = material._regional_fields
@@ -195,7 +196,8 @@ class NucleationModel(Model):
         distance = np.full(grain.size, np.inf)
         for i, (center, r) in enumerate(zip(centers, radius)):
             points, d = _ball(center, r / a, shape, self.periodic)
-            nearer = (d < distance[points]) & (energy[points] > 0)
+            deformed = solid[points] & (energy[points] > 0)
+            nearer = deformed & (d < distance[points])
             distance[points[nearer]] = d[nearer]
             new_grain[points[nearer]] = first + i
         seeded = new_grain != grain
@@ -226,7 +228,8 @@ class NucleationModel(Model):
         return forget(set_point_fields(material, new_fields), seeded)
 
     def _read(self, material, grain_label, stored_energy_label):
-        """The spacing, shape, grain numbers, stored energy and expected new grains at each point."""
+        """The spacing and shape, and at each point whether it has metal, its grain, stored energy
+        and expected number of new grains."""
         self.verify_material(material, [grain_label, stored_energy_label])
         a, shape, grain = grain_grid(material, grain_label, type(self).__name__)
         energy = material.extract(stored_energy_label)
@@ -238,15 +241,17 @@ class NucleationModel(Model):
 
         # Across a 2D or 1D Material, faces are as wide as its spacing there
         face = np.prod(material.spacing) / a
-        area = _boundary_area(grain.reshape(shape), self.periodic).ravel() * face
+        solid = self.get_solid(material) > 0
+        area = _boundary_area(grain.reshape(shape), solid.reshape(shape), self.periodic)
+        area = area.ravel() * face
         chance = np.zeros(grain.size)
-        stores = energy > 0
+        stores = solid & (energy > 0)
         ratio = self.boundary_energy / (energy[stores] * self.subgrain_radius)
         chance[stores] = np.exp(-np.pi * ratio**2)
-        return a, shape, grain, energy, self.sites_per_area * area * chance
+        return a, shape, solid, grain, energy, self.sites_per_area * area * chance
 
 
-def _boundary_area(grain, periodic):
+def _boundary_area(grain, solid, periodic):
     """The area of grain boundary at each point, in spacings squared."""
     weights = _AREA.get(sum(n > 1 for n in grain.shape), {})
     area = np.zeros(grain.shape)
@@ -256,6 +261,7 @@ def _boundary_area(grain, periodic):
         if not any(step):
             continue
         differs = np.roll(grain, step, axis=(0, 1, 2)) != grain
+        differs &= solid & np.roll(solid, step, axis=(0, 1, 2))
         if not periodic:  # beyond a face there is nothing
             for axis, s in enumerate(step):
                 if s:

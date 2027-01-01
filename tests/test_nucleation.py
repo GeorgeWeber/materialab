@@ -234,3 +234,27 @@ def test_recrystallized_metal_starts_without_hardening():
         fresh.extract("stored_energy").components,
         rtol=0.05,
     )
+
+
+def test_empty_points_are_walls():
+    n = 16
+    x = np.indices((n, n, n))[0].ravel()
+    # Two grains with an empty slab between them, and one grain boundary
+    grain = np.where(x < 6, 0, 1)
+    grain[x >= 12] = 2
+    material = Material(dimensions=[n, n, n]).create_fields(
+        {
+            "grain": grain,
+            "stored_energy": np.full(n**3, 2.0),
+            "solid": np.where((x >= 4) & (x < 6), 0.0, 1.0),
+        }
+    )
+    model = nucleation(sites_per_area=0.05)
+    wall = material.create_fields({"grain": np.where(x < 12, 1, 2)})
+    assert_allclose(
+        model.expected_number(material), model.expected_number(wall), rtol=1.0e-12
+    )
+    new_material = model.run(material)
+    seeded = new_material.extract("grain") != material.extract("grain")
+    assert seeded.any()
+    assert np.all(material.extract("solid")[seeded] > 0)

@@ -17,6 +17,7 @@ a small rasterizer, so that it needs no display or graphics card and is the same
 machine.
 """
 
+import warnings
 from io import BytesIO
 from pathlib import Path
 
@@ -25,7 +26,7 @@ import pyvista as pv
 from matplotlib import colormaps
 from matplotlib import pyplot as plt
 from matplotlib.cm import ScalarMappable
-from matplotlib.colors import Normalize
+from matplotlib.colors import Normalize, TwoSlopeNorm
 from matplotlib.figure import Figure
 from matplotlib.patches import Patch
 from numba import njit
@@ -42,11 +43,17 @@ from materialite.tensor import Order2SymmetricTensor, Order2Tensor, Orientation,
 _AXES = "xyz"
 _SYMMETRIC = ["xx", "yy", "zz", "yz", "xz", "xy"]
 _VIEWS = {"x": (1, 0, 0), "y": (0, -1, 0), "z": (0, 0, 1), "corner": (1, -1.35, 0.9)}
+_NAMED = ("grain", "phase", "spin", "region", "feature")  # fields of identities
+# Paul Tol's light colors, made to be told apart by color blind readers too
+_FIRST = np.array(
+    [[119, 170, 221], [238, 136, 102], [238, 221, 136], [255, 170, 187],
+     [153, 221, 255], [68, 187, 153], [187, 204, 51], [170, 170, 0]]
+) / 255  # fmt: skip
 _INK = np.array([0.11, 0.11, 0.13])
 _LIQUID = np.array([0.20, 0.19, 0.20])
 _UNKNOWN = np.array([0.78, 0.78, 0.78])
 _BROKEN = 0.9  # damage from which a point is drawn as part of a crack
-_PIXELS = 1500  # longest side of a still picture; a movie has half as many
+_PIXELS = 1260  # longest side of a still picture (4.2 inches); a movie has half
 _SAMPLES = 2  # per pixel and direction, for smooth edges
 
 
@@ -84,12 +91,18 @@ def plot(
         raise ValueError(f"{kind} is not a valid plot kind")
     column = _columns(material)
     values, what, name = _read(
-        column, label, component, kind, colormap, direction, unit_cell
+        column, label, component, kind, colormap, color_lims, direction, unit_cell
     )
     if kind in ("point", "voxelnode") or opacity < 1:
+        if (cut, deformed, save, ax) not in [(False, None, None, None)]:
+            raise ValueError(
+                "cut, deformed, save and ax do not work with opacity below 1 or with "
+                "the kinds point and voxelnode."
+            )
+        shown = None if mask is None else _numbers(column, mask)[:, 0].astype(bool)
         return _plot_points(
             material, values[:, time], kind, colormap, color_lims, opacity,
-            show_grid, show_edges,
+            show_grid, show_edges, shown, name,
         )  # fmt: skip
 
     suffix = Path(save).suffix.lower() if save is not None else ""
@@ -108,10 +121,17 @@ def plot(
     dims = tuple(int(n) for n in material.dimensions)
     present = np.ones((material.num_points, 1), bool)
     names = material.get_fields().columns
+    notes = []  # what the picture must say besides its colors
     if "solid" in names and label != "solid" and "temperature" not in label:
-        present = present & (_numbers(column, "solid") >= 0.5)
+        solid = _numbers(column, "solid") >= 0.5
+        present = present & solid
+        if not solid[:, times].all():
+            notes.append("not drawn: points that are not solid")
     if "damage" in names and label != "damage":
-        present = present & (_numbers(column, "damage") < _BROKEN)  # may grow in time
+        whole = _numbers(column, "damage") < _BROKEN  # cracks may grow in time
+        present = present & whole
+        if not whole[:, times if whole.shape[1] > 1 else 0].all():
+            notes.append(f"not drawn: cracks (damage ≥ {_BROKEN})")
     if mask is not None:
         present = present & _numbers(column, mask).astype(bool)
     # One color scale for all the times that are drawn
@@ -137,6 +157,10 @@ def plot(
         return surfaces[t]
 
     ids = _line_ids(column, names, label, values, what, boundaries, present, dims)
+    if boundaries not in (None, False, True) and not isinstance(boundaries, str):
+        notes.append(f"line: {name} = {boundaries:g}")
+    if what == "label" and label.startswith("spin") and np.any(values[:, times] == 0):
+        notes.append("black: liquid (spin 0)")
     corners = _corners(material)
     shift, factor = None, None
     if deformed not in (None, False):
@@ -180,13 +204,16 @@ def plot(
             shaded=not flat,
             id_strength=0.5 if what == "number" else 0.85,
             show_edges=show_edges,
-            depth_step=0.75 * material.spacing[material.spacing > 0].min(),
+            data=what != "label",
         )  # fmt: skip
 
     own_figure = ax is None
     if own_figure:
         inches = 4.2 / max(width, height)  # for each pixel
-        figsize = (width * inches + 1.1, max(height * inches, 2.6) + 0.5 * flat)
+        figsize = (
+            max(width * inches, 2.0) + 1.1,
+            max(height * inches, 2.6) + 0.5 * flat,
+        )
         if movie:
             fig = Figure(figsize=figsize, layout="constrained")
             ax = fig.subplots()
@@ -203,6 +230,8 @@ def plot(
         picture = ax.imshow(first, extent=extent)
         ax.set_xlabel(_AXES[a])
         ax.set_ylabel(_AXES[b])
+        ax.locator_params(axis="x", nbins=max(int(4 * width / max(width, height)), 2))
+        ax.locator_params(axis="y", nbins=max(int(6 * height / max(width, height)), 2))
         ax.spines[["top", "right"]].set_visible(False)
     else:
         picture = ax.imshow(first, extent=[0, width, height, 0])
@@ -211,17 +240,17 @@ def plot(
         if shift is not None:
             _draw_outline(ax, corners, to_pixels)
     key(fig, ax, name, flat)
-
-    notes = []
     if show_grid and not flat:
         ends = zip(_AXES, material.origin, material.origin + material.sizes)
         notes.append(",  ".join(f"{a}: {i:g} to {j:g}" for a, i, j in ends))
     if factor is not None:
         words = "shape to scale" if factor == 1 else f"shape exaggerated {factor:g}×"
         notes.append(words)
-    if notes:
-        ax.annotate("\n".join(notes), (1, 0), xycoords="axes fraction", ha="right",
-                    va="bottom", fontsize="small", color="0.25")  # fmt: skip
+    if notes:  # below a block, above a map: never on the data
+        ax.annotate(
+            "\n".join(notes), (1, 1 if flat else 0), xycoords="axes fraction",
+            ha="right", va="bottom" if flat else "top", fontsize="small", color="0.25",
+        )  # fmt: skip
 
     if movie:
         stored = material.state.get("time_history")
@@ -282,10 +311,10 @@ def _columns(material):
 
 def _numbers(column, name):
     """The numbers of a field, (points, times)."""
-    return _read(column, name, None, "voxel", "gray", None, None)[0]
+    return _read(column, name, None, "voxel", "gray", None, None, None)[0]
 
 
-def _read(column, label, component, kind, colormap, direction, unit_cell):
+def _read(column, label, component, kind, colormap, color_lims, direction, unit_cell):
     """
     One value for each point and time, what the values are ("number", "label" or
     "color"), and their name.
@@ -299,7 +328,7 @@ def _read(column, label, component, kind, colormap, direction, unit_cell):
             colors = get_ipf_colors(
                 direction, Orientation.from_list(data), unit_cell or "cubic"
             )
-        return np.nan_to_num(colors)[:, None], "color", name
+        return colors[:, None], "color", name
 
     if hasattr(first, "dims_str"):
         tensor = type(first).from_list(data)
@@ -348,12 +377,12 @@ def _read(column, label, component, kind, colormap, direction, unit_cell):
             "You may need to specify a component."
         )
 
-    base = label.removesuffix("_history")
-    count = base in ("x", "y", "z", "x_id", "y_id", "z_id") or base.endswith("count")
-    identity = array.dtype.kind in "biuUSO" or (
-        base != label and base in ("grain", "spin", "phase", "region")
+    # Identities are True and False, words, and the whole numbers of fields named so
+    identity = array.dtype.kind in "bUSO" or (
+        any(word in label for word in _NAMED)
+        and np.all((array == np.round(array)) | np.isnan(array))
     )
-    if identity and not count and colormap is None:
+    if identity and colormap is None and color_lims is None:
         return array, "label", name
     return array, "number", name
 
@@ -416,7 +445,7 @@ def _paint(shown, what, label, colormap, color_lims, unit_cell, direction, kind)
             # plasma is dark blue when cold, not black, so that the shape still shows
             sequential = "plasma" if "temperature" in label else "viridis"
             colormap = "coolwarm" if signed else sequential
-        norm = Normalize(low, high)
+        norm = TwoSlopeNorm(0, low, high) if signed else Normalize(low, high)
 
         def paint(values):
             values = values.astype(float)
@@ -433,19 +462,22 @@ def _paint(shown, what, label, colormap, color_lims, unit_cell, direction, kind)
 
 def _label_colors(values):
     """
-    A calm color for each whole number, the same in every picture: numbers that follow
-    each other get hues far apart (golden angle) at three lightnesses, in OKLab.
+    A calm color for each whole number, the same in every picture. The first eight are
+    chosen; after them, numbers that follow each other get hues far apart (golden angle)
+    at lightnesses that do not repeat with the hues, in OKLab.
     """
     finite = np.isfinite(values.astype(float))
     ids = np.where(finite, values, 0).astype(np.int64)
     hue = 2 * np.pi * ((ids * 0.6180339887498949 + 0.69) % 1)
-    lightness = np.array([0.72, 0.61, 0.83])[ids % 3]
+    lightness = 0.59 + 0.25 * ((ids * 0.7548776662466927) % 1)
     lab = np.stack([lightness, 0.095 * np.cos(hue), 0.095 * np.sin(hue)], -1)
     # OKLab to linear sRGB (B. Ottosson, https://bottosson.github.io/posts/oklab/)
     lms = lab @ [[1, 1, 1], [0.39634, -0.10556, -0.08948], [0.21580, -0.06385, -1.29149]]  # fmt: skip
     rgb = lms**3 @ [[4.07674, -1.26844, -0.00420], [-3.30771, 2.60976, -0.70342], [0.23097, -0.34132, 1.70761]]  # fmt: skip
     rgb = np.clip(rgb, 0, 1)
     rgb = np.where(rgb <= 0.0031308, 12.92 * rgb, 1.055 * rgb ** (1 / 2.4) - 0.055)
+    first = (ids >= 0) & (ids < len(_FIRST))
+    rgb[first] = _FIRST[ids[first]]
     rgb[~finite] = _UNKNOWN
     return rgb
 
@@ -554,10 +586,16 @@ def _displacement(material, column, names, deformed):
         n = array.shape[axis]
         array = (array.take(range(n - 1), axis) + array.take(range(1, n), axis)) / 2
 
+    largest = np.linalg.norm(array, axis=-1).max()
+    block = (material.dimensions * material.spacing).max()
+    still = largest <= 1e-9 * block
+    if still and np.any(tensor.components != 0):
+        warnings.warn(
+            "The block does not move. Displacement is found only for the strain of a "
+            "periodic block, such as that of SmallStrainFFT."
+        )
     if deformed is True:  # the largest motion becomes about a tenth of the block
-        largest = np.linalg.norm(array, axis=-1).max()
-        block = (material.dimensions * material.spacing).max()
-        factor = max(0.1 * block / largest, 1.0) if largest > 0 else 1.0
+        factor = 1.0 if still else max(0.1 * block / largest, 1.0)
         power = 10.0 ** np.floor(np.log10(factor))
         deformed = max(m * power for m in (1, 2, 5) if m * power <= 1.0001 * factor)
     return array, float(deformed)
@@ -591,7 +629,7 @@ def _faces(there):
 
 @njit
 def _rasterize(xy, depth, height, width):
-    """The face seen at each sample, -1 where there is none, and how near it is."""
+    """The face seen at each sample, -1 where there is none."""
     seen = np.full((height, width), -1, np.int64)
     near = np.full((height, width), -np.inf)
     for f in range(xy.shape[0]):
@@ -616,12 +654,12 @@ def _rasterize(xy, depth, height, width):
                     if z > near[row, col]:
                         near[row, col] = z
                         seen[row, col] = f
-    return seen, near
+    return seen
 
 
 def _render(
     points, faces, colors, ids, to_pixels, shape, toward,
-    shaded, id_strength, show_edges, depth_step,
+    shaded, id_strength, show_edges, data,
 ):  # fmt: skip
     """The picture as a (height, width, 4) array with a clear background."""
     p = points[faces]
@@ -632,11 +670,14 @@ def _render(
     ids = None if ids is None else ids[front]
     if shaded:  # a little light from above, so that the sides are told apart
         light = np.array([0.25, -0.5, 0.85]) / np.linalg.norm([0.25, -0.5, 0.85])
-        colors = colors * np.clip(0.74 + 0.31 * normals @ light, 0.62, 1)[:, None]
+        shade = np.clip(0.74 + 0.31 * normals @ light, 0.62, 1)
+        if data:  # colors that stand for values must still read as those values
+            shade = 1 - 0.28 * (1 - shade)
+        colors = colors * shade[:, None]
 
     height, width = shape[0] * _SAMPLES, shape[1] * _SAMPLES
     xy = _SAMPLES * to_pixels(points)[faces]
-    seen, near = _rasterize(xy, (points @ toward)[faces], height, width)
+    seen = _rasterize(xy, (points @ toward)[faces], height, width)
     there = seen >= 0
     rgb = np.where(there[..., None], colors[seen], 0.0)
 
@@ -646,9 +687,12 @@ def _render(
         p, q = seen[here], seen[next_]
         both = (p >= 0) & (q >= 0) & (p != q)
         turned = np.einsum("...i,...i", normals[p], normals[q]) < 0.8
-        step = np.where(both, near[here], 0) - np.where(both, near[next_], 0)
-        jumped = np.abs(step) > depth_step
-        outlines[here] |= (both & (turned | jumped)) | ((p >= 0) != (q >= 0))
+        # Faces side by side in the picture but not in space: one is behind the other
+        apart = both.copy()
+        apart[both] = ~(faces[p[both]][:, :, None] == faces[q[both]][:, None]).any(
+            (1, 2)
+        )
+        outlines[here] |= (both & turned) | apart | ((p >= 0) != (q >= 0))
         between_faces[here] |= both
         if ids is not None:
             between_ids[here] |= both & (ids[p] != ids[q])
@@ -703,8 +747,12 @@ def _draw_ipf_key(ax, unit_cell, direction, left):
     d = np.stack([sine * np.cos(azimuth), sine * np.sin(azimuth), np.cos(polar)], -1)
     d = d.reshape(-1, 3)
     if hexagonal:
-        inside = np.arctan2(d[:, 1], d[:, 0]) <= np.pi / 6 + 1e-9
-        corners = {"0001": (0, 0), "2-1-10": (1, 0), "10-10": (3**0.5 / 2, 0.5)}
+        inside = (np.arctan2(d[:, 1], d[:, 0]) <= np.pi / 6 + 1e-9) & (d[:, 2] >= 0)
+        corners = {
+            "0001": (0, 0),
+            r"$2\bar{1}\bar{1}0$": (1, 0),
+            r"$10\bar{1}0$": (3**0.5 / 2, 0.5),
+        }
     else:
         inside = (d[:, 2] >= d[:, 0] - 1e-9) & (d[:, 0] >= d[:, 1] - 1e-9)
         end = 1 / (1 + 3**0.5)
@@ -712,6 +760,7 @@ def _draw_ipf_key(ax, unit_cell, direction, left):
     with np.errstate(invalid="ignore"):  # outside the triangle there is no color
         rgb = _get_ipf_colors_from_fundamental_points(d, unit_cell)
     key = ax.inset_axes([left, 0.32, 0.34, 0.34])
+    key.set_anchor("W")  # against the picture, however wide the box
     key.imshow(
         np.c_[np.nan_to_num(rgb), inside].reshape(*x.shape, 4),
         origin="lower",
@@ -747,8 +796,9 @@ def _turnable(points, faces, colors, show_edges, show_grid, toward, up):
 
 
 def _plot_points(
-    material, values, kind, colormap, color_lims, opacity, show_grid, show_edges
-):
+    material, values, kind, colormap, color_lims, opacity, show_grid, show_edges,
+    shown, name,
+):  # fmt: skip
     """Point clouds, values at voxel nodes and see-through blocks, drawn by PyVista."""
     index = np.indices(tuple(material.dimensions)).reshape(3, -1).T
     order = np.lexsort(index.T)  # PyVista counts x fastest
@@ -757,12 +807,14 @@ def _plot_points(
         clim=color_lims,
         show_grid=show_grid,
         opacity=opacity,
-        scalar_bar_args=dict(vertical=True, interactive=True),
+        scalar_bar_args=dict(title=name, vertical=True, interactive=True),
     )
     if kind == "point":
         positions = material.origin + index[order] * material.spacing
         cloud = pv.PolyData(positions.astype(np.float32))
-        cloud["values"] = values[order]
+        cloud[name] = values[order]
+        if shown is not None:
+            cloud = cloud.extract_points(shown[order])
         cloud.plot(render_points_as_spheres=True, **look)
         return
     grid = pv.ImageData()
@@ -770,9 +822,11 @@ def _plot_points(
     if kind == "voxelnode":
         grid.dimensions = material.dimensions
         grid.origin = material.origin
-        grid.point_data["values"] = values[order]
+        grid.point_data[name] = values[order]
     else:
         grid.dimensions = material.dimensions + 1
         grid.origin = list(material.origin - material.spacing / 2)
-        grid.cell_data["values"] = values[order]
+        grid.cell_data[name] = values[order]
+        if shown is not None:
+            grid = grid.extract_cells(shown[order])
     grid.plot(show_edges=show_edges, **look)

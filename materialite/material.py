@@ -890,13 +890,15 @@ class Material:
         """
         Draw a picture of a field. The same call suits blocks and 2D maps.
 
-        Fields of whole numbers, such as grain or phase, get a calm color for each
-        number, the same in every picture, with lines where they change. Orientations
-        get inverse pole figure colors and a key. Numbers get viridis (plasma for
-        temperature), or a map centered on zero if they have both signs. Points whose
-        field solid is below 0.5 are pores and are left empty, and so are points whose
-        damage is 0.9 or more: cracks. Lines of the field grain or spin, if any, are
-        drawn over other fields.
+        The picture is a matplotlib figure, drawn without a display; interactive=True
+        opens a window in which the block can be turned instead. Identities, which are
+        True and False, words, and whole numbers of fields named grain, phase, spin,
+        region or feature, get a calm color each, the same in every picture, with lines
+        where they change. Orientations get inverse pole figure colors and a key.
+        Numbers get viridis (plasma for temperature), or a map centered on zero if they
+        have both signs. Points whose field solid is below 0.5 are left empty, and so
+        are points whose damage is 0.9 or more: cracks. Lines of the field grain or
+        spin, if any, are drawn over other fields, unless most neighbors differ.
 
         Parameters
         ----------
@@ -909,7 +911,8 @@ class Material:
         kind : str, default "voxel"
             "voxel", "ipf_map" (a field of colors), "voxelnode" or "point".
         colormap : str, optional
-            A matplotlib color map, which also treats whole numbers as numbers.
+            A matplotlib color map. With it, or with color_lims, identities are drawn
+            as numbers.
         show_grid : bool, default False
             Write the ranges of the coordinates.
         show_edges : bool, default False
@@ -925,9 +928,10 @@ class Material:
             (x, y, z) cuts it out at that point; None for an axis does not limit the
             cut along it, so (None, 8, None) takes off the part in front of y = 8.
         deformed : bool or float, optional
-            Deform the block by the field displacement, or else by the displacement that
-            the field strain implies, exaggerated by this factor (True chooses one). The
-            factor is written in the picture.
+            Deform the block by the field displacement, or else by the displacement of
+            the field strain of a periodic block, such as that of SmallStrainFFT. It is
+            exaggerated by this factor (True chooses one), which is written in the
+            picture.
         boundaries : str, float or False, optional
             Name of the field whose changes are drawn as lines; or a value, to draw
             the line where the plotted numbers cross it, such as the melting

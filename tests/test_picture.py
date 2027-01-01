@@ -56,9 +56,9 @@ def test_grains_are_drawn_without_a_display_with_lines_between_them(material):
     fig, ax = material.plot("grain")
     image = pixels((fig, ax))
     assert image[..., 3].min() == 0 and image[..., 3].max() == 1
-    dark = (image[..., :3].sum(-1) < 0.9) & (image[..., 3] == 1)
+    dark = (image[..., :3].max(-1) < 0.4) & (image[..., 3] == 1)
     without_lines = pixels(material.plot("grain", boundaries=False))
-    dark_without = (without_lines[..., :3].sum(-1) < 0.9) & (without_lines[..., 3] == 1)
+    dark_without = (without_lines[..., :3].max(-1) < 0.4) & (without_lines[..., 3] == 1)
     assert dark.sum() > 1.5 * dark_without.sum()
 
 
@@ -107,7 +107,7 @@ def test_symmetric_tensors_need_no_component(material):
         {"stress": Order2SymmetricTensor.from_stress_voigt(stress)}
     )
     values, _, name = _read(
-        _columns(material), "stress", None, "voxel", None, None, None
+        _columns(material), "stress", None, "voxel", None, None, None, None
     )
     assert name == "von Mises stress"
     assert values.max() == pytest.approx(700)
@@ -200,3 +200,69 @@ def test_a_movie_of_the_outputs_of_a_run(material, tmp_path, suffix):
         material.plot("strain", save=tmp_path / "pull.mp4")
     with pytest.raises(ValueError, match="one time"):
         material.plot("grain", save=path)
+
+
+def test_only_named_fields_of_whole_numbers_are_identities(material):
+    material = material.create_uniform_field("modulus", 10)
+    material = material.create_fields(
+        {"float_grain": material.extract("grain").astype(float)}
+    )
+
+    def kind(label, **how):
+        column = _columns(material)
+        limits = how.get("color_lims")
+        return _read(column, label, None, "voxel", None, limits, None, None)[1]
+
+    assert kind("grain") == kind("float_grain") == "label"
+    assert kind("modulus") == kind("x") == "number"
+    assert kind("grain", color_lims=(0, 3)) == "number"
+
+
+def test_limits_about_zero_are_neutral_at_zero(material):
+    fig, _ = material.plot("x", color_lims=(-2, 14), colormap="coolwarm")
+    bar = next(c for c in fig.axes[1].collections if c.get_array() is not None)
+    assert bar.norm(0) == pytest.approx(0.5)
+
+
+def test_the_picture_says_what_it_leaves_out(material):
+    damaged = material.create_fields(
+        {"damage": Scalar((material.extract("x") > 5).astype(float), "p")}
+    )
+    _, ax = damaged.plot("grain", boundaries="damage")
+    assert any("cracks" in t.get_text() for t in ax.texts)
+    _, ax = material.plot("x", boundaries=3.5)
+    assert "line: x = 3.5" in [t.get_text() for t in ax.texts]
+
+
+def test_the_hexagonal_key_ends_on_an_arc(material):
+    _, ax = material.plot("orientation", unit_cell="hcp")
+    key = np.asarray(ax.child_axes[0].images[0].get_array())
+    # The corner of the box is outside the circle of radius 1 and has no color
+    assert key[-1, -1, 3] == 0
+
+
+def test_unknown_orientations_are_gray():
+    material = Material([2, 2, 2])
+    rotations = np.tile(np.eye(3), (8, 1, 1))
+    rotations[material.extract("y") == 0] = np.nan
+    material = material.create_fields({"orientation": Orientation(rotations)})
+    image = pixels(material.plot("orientation", view="x"))
+    colors = image[image[..., 3] == 1][:, :3]
+    gray = (np.ptp(colors, axis=1) < 0.01) & (np.abs(colors[:, 0] - 0.75) < 0.05)
+    assert gray.sum() > 0.4 * len(colors)
+
+
+def test_a_strain_that_no_periodic_block_has_warns(material):
+    strain = np.zeros((material.num_points, 6))
+    strain[:, 0] = material.extract("z") - 3.5
+    material = material.create_fields(
+        {"strain": Order2SymmetricTensor.from_strain_voigt(strain)}
+    )
+    with pytest.warns(UserWarning, match="periodic"):
+        _, ax = material.plot("grain", deformed=True)
+    assert "shape to scale" in ax.texts[-1].get_text()
+
+
+def test_views_of_pyvista_refuse_what_they_cannot_do(material, tmp_path):
+    with pytest.raises(ValueError, match="do not work"):
+        material.plot("grain", opacity=0.5, save=tmp_path / "grain.png")

@@ -15,7 +15,7 @@ How much the crystal lattice bends where plastic deformation varies in space.
 A loop in the lattice that does not close, once the plastic distortion H is taken
 into account, has dislocations through it. Their Burgers vector per unit area is
 Nye's tensor, curl H. Its norm, divided by the length of one Burgers vector, is the
-density of dislocations that the bending requires (Nye 1953; Ashby 1970).
+density of dislocations that the bending requires.
 
 The grid differences are one-sided, averaged over every choice of side. A point that
 both of its neighbours along an axis are ahead of, in the direction it is going, takes
@@ -60,8 +60,9 @@ def lattice_bending(distortion, going, dimensions, spacing):
         sides[i] = (ahead * keep, behind * keep)
 
     norms = 0.0
+    flat = np.zeros_like(field)
     for choice in itertools.product((0, 1), repeat=len(axes)):
-        derivatives = np.zeros((3, *field.shape))
+        derivatives = [flat, flat, flat]
         for i, side in zip(axes, choice):
             derivatives[i] = sides[i][side]
         x, y, z = derivatives

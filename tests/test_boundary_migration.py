@@ -232,3 +232,16 @@ def test_walls_are_mirrors(axis):
     # dA/dt of a whole disc is -2 pi M gamma
     lost = half_disc.sum() - fraction(material, 1) * grain.size
     assert_allclose(lost, np.pi * M * GAMMA * 200.0, rtol=0.05)
+
+
+def test_a_field_with_several_times_gives_its_last():
+    grain = (np.arange(16) >= 8).astype(int).reshape(16, 1, 1)
+    last = make_material(grain, energy=2.0 * grain)
+    energy = np.outer(last.extract("stored_energy"), [0.0, 1.0])
+    timed = last.create_fields({"stored_energy": Scalar(energy, "pt")})
+    model = BoundaryMigrationModel(M, GAMMA, 0.1)
+
+    assert_array_equal(
+        model.run(timed).extract("grain_fractions").components,
+        model.run(last).extract("grain_fractions").components,
+    )

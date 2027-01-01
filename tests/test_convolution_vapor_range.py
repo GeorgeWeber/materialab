@@ -11,62 +11,22 @@
 
 """Boiling that would start below the melting temperature, in the convolution models."""
 
-import importlib
-
 import numpy as np
-import pandas as pd
 import pytest
-from materialite import Material
-from materialite.tensor import Orientation
+from laser_scans import MODELS, POINTS, SPACING, scan_block
 
-try:
-    import cupy
-
-    has_gpu = bool(cupy.is_available())
-except Exception:  # CuPy is not there, or finds no driver
-    has_gpu = False
-
-needs_gpu = pytest.mark.skipif(not has_gpu, reason="needs CuPy and a GPU")
-MODELS = [
-    pytest.param(("convolution_model", "ConvolutionModel"), id="cpu"),
-    pytest.param(
-        ("convolution_gpu_model", "ConvolutionGPUModel"), id="gpu", marks=needs_gpu
-    ),
-    pytest.param(
-        ("convolution_microstructure_model", "ConvolutionMicrostructureGPUModel"),
-        id="microstructure",
-        marks=needs_gpu,
-    ),
-]
-SPACING = 5e-6
-POINTS = [30, 21, 12]
-NUM_SPINS = 50
 MELT = 1923.0
 
 
 def run(names, vapor_temperature, heat_of_vapor, vapor_range, heat_of_fusion=1.5e9):
     """One short scan along x on the top of a block, and the model that ran it."""
-    module_name, class_name = names
-    module = importlib.import_module("materialite.models." + module_name)
-    orientations = Orientation.random(NUM_SPINS, rng=np.random.default_rng(1))
-    spins = pd.DataFrame({"spin": np.arange(NUM_SPINS), "orientation": orientations})
-    material = (
-        Material(dimensions=POINTS, spacing=[SPACING] * 3)
-        .create_uniform_field("temperature", 300.0)
-        .create_random_integer_field("spin", low=1, high=NUM_SPINS)
-        .create_regional_fields(region_label="spin", regional_fields=spins)
-    )
     time = np.arange(21) * 2.5e-6
-    x = 2e-5 + time
-    y = np.full(time.size, 5e-5)
-    z = np.full(time.size, POINTS[2] * SPACING)
-    on = np.ones(time.size, dtype=int)
-    laser = module.LaserBeam(material, 3e-5, 3e-5, 3e-5)
-    laser.import_beam_path(x, y, z, time, np.full(time.size, 120.0), on, on)
-    laser.dt_step = np.diff(time, prepend=0.0)
-    options = dict(
-        time_steps=time.size - 2,
-        z_range=POINTS[2],
+    model, _ = scan_block(
+        names,
+        time,
+        x=2e-5 + time,
+        z=POINTS[2] * SPACING,
+        power=120.0,
         thermophysical_props={
             "thermal_diffusivity": 12e-6,
             "melt_temperature": MELT,
@@ -81,13 +41,6 @@ def run(names, vapor_temperature, heat_of_vapor, vapor_range, heat_of_fusion=1.5
             "vapor_range": vapor_range,
         },
     )
-    labels = dict(temperature_label="temperature")
-    if "microstructure" in module_name:
-        options["orientations"] = orientations
-        options["seed"] = 0
-        labels["spin_label"] = "spin"
-    model = getattr(module, class_name)(**options)
-    material.run(model, laser=laser, **labels)
     return model
 
 

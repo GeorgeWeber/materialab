@@ -22,6 +22,7 @@ import numpy as np
 
 from scipy.sparse.linalg import LinearOperator
 from materialite.models import Model
+from materialite.models.memory import read_memory, write_memory
 from materialite.models.small_strain_fft.minres import minres
 from materialite.tensor import Order2SymmetricTensor, Order4SymmetricTensor
 from scipy.fft import fftfreq, rfftfreq, rfftn, irfftn
@@ -72,19 +73,32 @@ class SmallStrainFFT(Model):
         linear_solver_tolerance=1.0e-5,
         postprocessor=None,
         G_type="staggered",
+        remember=False,
     ):
+        """
+        Run the simulation.
+
+        Parameters
+        ----------
+        remember : bool, default False
+            If True, the Material remembers how it was deformed: later simulations start where
+            this one ended, so that two runs equal one run, if they take the same time steps.
+            They remember too. The load schedule adds to the average strain, and its stresses
+            replace the earlier ones. For limits, see ``materialite.models.memory``.
+        """
         self._G_type = G_type
         self._sizes = material.sizes
         self._dimensions = material.dimensions
         self._num_points = material.num_points
         time = self.start_time
         time_tolerance = self.min_time_increment / 2.0
+        time_increment = min(self.initial_time_increment, self.end_time - time)
         if output_times is not None:
             time_idx = 0
             output_times = np.append(output_times, np.inf)
             next_output_time = output_times[time_idx]
-            if next_output_time < time + self.initial_time_increment:
-                self.initial_time_increment = next_output_time - time
+            if next_output_time < time + time_increment:
+                time_increment = next_output_time - time
         else:
             next_output_time = np.inf
         new_state = defaultdict(list)
@@ -102,6 +116,7 @@ class SmallStrainFFT(Model):
         stress = Order2SymmetricTensor.zero().repeat(self._num_points)
         strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         thermal_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
+        birth_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         old_tangent = tangent.copy()
         old_strain = Order2SymmetricTensor.zero().repeat(self._num_points)
         old_stress = Order2SymmetricTensor.zero().repeat(self._num_points)
@@ -110,7 +125,15 @@ class SmallStrainFFT(Model):
         old_max_strain_increment = 0.0
         summed_von_mises_stress = 0.0
         time_step_id = 0
-        time_increment = self.initial_time_increment
+        last, identities = read_memory(
+            material, self._constitutive_model, orientations, remember
+        )
+        if last is not None:
+            # The last simulation counts as the first time step
+            strain, stress, thermal_strain, birth_strain = last
+            old_strain, old_stress, old_thermal_strain, _ = (t.copy() for t in last)
+            summed_von_mises_stress = stress.dev.norm.mean().components * np.sqrt(1.5)
+            time_step_id = 1
 
         while time < (self.end_time - time_tolerance):
             self._logger.info(f"New increment: time {time} + {time_increment}")
@@ -154,7 +177,9 @@ class SmallStrainFFT(Model):
                 if iteration == 1:
                     stress, tangent, constit_iters = (
                         self._constitutive_model.calculate_stress_and_tangent(
-                            strain - thermal_strain, guess_stress, time_increment
+                            strain - thermal_strain - birth_strain,
+                            guess_stress,
+                            time_increment,
                         )
                     )
                     if not constit_iters:
@@ -185,7 +210,9 @@ class SmallStrainFFT(Model):
 
                 stress, tangent, constit_iters = (
                     self._constitutive_model.calculate_stress_and_tangent(
-                        strain - thermal_strain, guess_stress, time_increment
+                        strain - thermal_strain - birth_strain,
+                        guess_stress,
+                        time_increment,
                     )
                 )
                 if not constit_iters:
@@ -278,6 +305,17 @@ class SmallStrainFFT(Model):
                 if time_increment < self.min_time_increment:
                     raise ValueError("min time increment reached")
 
+        if remember or last is not None:
+            material = write_memory(
+                material,
+                self._constitutive_model,
+                identities,
+                orientations,
+                strain,
+                stress,
+                thermal_strain,
+                birth_strain,
+            )
         outputs = self._constitutive_model.postprocess(output_variables)
         outputs.update({"stress": stress, "strain": strain})
         if self.temperature_history is not None:

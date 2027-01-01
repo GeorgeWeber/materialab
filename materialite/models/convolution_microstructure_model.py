@@ -100,6 +100,10 @@ class ConvolutionMicrostructureGPUModel(Model):
         self.progress_bar = progress_bar
 
     def run(self, material, laser, temperature_label, spin_label):
+        if "memory" in material.get_fields():
+            raise ValueError(
+                "This model melts material, but can't tell its memory where. Remove the field 'memory'."
+            )
         self._clear_gpu_fields()
         self._check_orientations(material, spin_label)
         if self.seed is not None:

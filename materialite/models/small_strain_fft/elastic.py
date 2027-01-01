@@ -14,6 +14,8 @@ import numpy as np
 
 
 class Elastic:
+    memory = []
+
     def __init__(self, stiffness, thermal_expansion_coefficients=None):
         self.stiffness = stiffness
         self.thermal_expansion_coefficients = thermal_expansion_coefficients

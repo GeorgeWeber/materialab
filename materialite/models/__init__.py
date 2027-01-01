@@ -16,6 +16,7 @@ from .boundary_migration_model import BoundaryMigrationModel
 from .decoupled_crystal_elasticity import DecoupledCrystalElasticity
 from .grain_coarsening_model import GrainCoarseningModel
 from .laser_path import LaserPath
+from .memory import forget
 from .rosenthal_solidification_model import RosenthalSolidificationModel
 from .taylor_model import TaylorModel
 from .crop import Crop

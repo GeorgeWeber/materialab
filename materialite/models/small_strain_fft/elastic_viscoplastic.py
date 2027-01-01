@@ -18,6 +18,13 @@ from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Ve
 
 
 class ElasticViscoplastic:
+    memory = [
+        "_plastic_strains",
+        "slip_resistances",
+        "slip_system_shear_strains",
+        "accumulated_slip",
+    ]
+
     def __init__(
         self,
         stiffness,

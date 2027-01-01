@@ -419,6 +419,7 @@ def count_coarsening_attempts(model, mocker, num_solid, num_steps):
     num_points = 2 * num_solid
     solid = np.arange(num_points) < num_solid
     model._flip_attempts_carried = 0.0
+    model._spacing = 5.0e-6  # that of the Material, which run sets
     for _ in range(num_steps):
         model._coarsen_microstructure(
             np.where(solid, 3, 1),

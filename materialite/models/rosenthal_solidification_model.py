@@ -201,6 +201,10 @@ class RosenthalSolidificationModel(Model):
 
     The model uses Materialite's Scalar and Vector tensor objects for efficient
     computation and clear type semantics.
+
+    The number of coarsening sweeps in a given time goes with one over the square of
+    the spacing of the Material in x: points 10 um apart get a quarter of the sweeps
+    of points 5 um apart.
     """
 
     def __init__(
@@ -235,6 +239,7 @@ class RosenthalSolidificationModel(Model):
         self.potts_properties = potts_properties
         self.z_scale_factor = z_scale_factor
         self._flip_attempts_carried = 0.0
+        self._spacing = None  # that of the Material, set by run
 
         if time_steps is None:
             self.time_steps = (
@@ -262,6 +267,8 @@ class RosenthalSolidificationModel(Model):
         capture_distances = np.zeros(material.num_points)
         # Coarsening flip attempts that did not make a whole one yet
         self._flip_attempts_carried = 0.0
+        # The time of a coarsening sweep goes with the square of the spacing
+        self._spacing = float(material.spacing[0])
 
         # Initialize indices for liquid and mushy zone sites
         voxel_status = np.ones(material.num_points, dtype=np.int8) * 3
@@ -448,7 +455,9 @@ class RosenthalSolidificationModel(Model):
         # flip attempt per solid voxel. The time of one sweep is
         # dx^2 * K_MC / K_0 * exp(Q / (R * T))
         sweeps_per_second = (
-            K_0 / ((5.0e-6) ** 2 * K_MC) * np.exp(-Q / 8.314 / self.melt_temperature)
+            K_0
+            / (self._spacing**2 * K_MC)
+            * np.exp(-Q / 8.314 / self.melt_temperature)
         )
         # Attempts for this time step; the fraction left over goes to the next step
         attempts = (

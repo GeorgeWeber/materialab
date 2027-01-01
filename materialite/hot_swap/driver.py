@@ -887,9 +887,10 @@ def _find(temperature, liquidus, grain):
         return _find_on_threads(temperature, liquidus, grain)
 
 
-@njit(cache=True)
+@njit(cache=True, inline="always")
 def _is_sought(temperature, liquidus, grain):
-    # Numba compiles only the case that it needs, as None has a type of its own
+    # Numba compiles only the case that it needs, as None has a type of its own. Put into
+    # the loops by Numba itself, it is faster there
     if liquidus is None:
         return np.isfinite(temperature) == (grain == ABSENT)
     return (temperature >= liquidus) & (grain >= 0)

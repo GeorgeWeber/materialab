@@ -190,6 +190,9 @@ class Step:
         The liquid points that are below the liquidus at the end.
     liquid : array of int
         All liquid points, by number.
+
+    Both lists are those from when the solidification rule gets the step. The coarsening
+    rule gets the same ones, also with points that have frozen since.
     """
 
     start: float

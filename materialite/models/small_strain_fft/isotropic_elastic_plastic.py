@@ -13,8 +13,20 @@
 import numpy as np
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar
 
+from .hardening_laws import taylor_stored_energy
+
 
 class IsotropicElasticPlastic:
+    """
+    Von Mises plasticity with isotropic hardening.
+
+    Besides its other state variables, it gives ``stored_energy``, the energy per volume of the
+    dislocations that hardening added, which grain growth and recrystallization feed on:
+    ``taylor_stored_energy`` of the rise of the yield stress. Here ``taylor_constant`` relates
+    the yield stress to the dislocations, so it includes the Taylor factor of a polycrystal
+    (about 3 for fcc metals, times 0.3).
+    """
+
     memory = ["plastic_strains", "eq_plastic_strains", "yield_stresses"]
 
     def __init__(
@@ -25,7 +37,9 @@ class IsotropicElasticPlastic:
         hardening_function,
         hardening_properties,
         thermal_expansion_coefficients=None,
+        taylor_constant=0.9,
     ):
+        self.taylor_constant = taylor_constant
         self.modulus = modulus
         self.shear_modulus = shear_modulus
         self.bulk_modulus = (
@@ -44,6 +58,7 @@ class IsotropicElasticPlastic:
             "yield_stresses",
             "plastic_strains",
             "eq_plastic_strains",
+            "stored_energy",
         ]
         self._state_variable_info = dict(
             zip(
@@ -51,6 +66,7 @@ class IsotropicElasticPlastic:
                 [
                     (Scalar, 0),
                     (Order2SymmetricTensor, 0),
+                    (Scalar, 0),
                     (Scalar, 0),
                 ],
             )
@@ -70,8 +86,10 @@ class IsotropicElasticPlastic:
         )
         self.state_variables["eq_plastic_strains"] = Scalar(0.0).repeat(num_points)
         self.state_variables["old_eq_plastic_strains"] = Scalar(0.0).repeat(num_points)
-        self.state_variables["yield_stresses"] = self.yield_stress
-        self.state_variables["old_yield_stresses"] = self.yield_stress
+        yield_stresses = Scalar(0.0).repeat(num_points) + self.yield_stress
+        self.state_variables["yield_stresses"] = yield_stresses
+        self.state_variables["old_yield_stresses"] = yield_stresses.copy()
+        self.state_variables["stored_energy"] = Scalar(0.0).repeat(num_points)
         return stiffnesses
 
     def calculate_stress_and_tangent(self, strains, guess_stresses, time_increment):
@@ -178,6 +196,11 @@ class IsotropicElasticPlastic:
         self.state_variables["old_yield_stresses"] = self.state_variables[
             "yield_stresses"
         ].copy()
+        self.state_variables["stored_energy"] = taylor_stored_energy(
+            self.state_variables["yield_stresses"] - self.yield_stress,
+            self.taylor_constant,
+            self.shear_modulus,
+        )
 
     def postprocess(self, output_variables=None):
         outputs = self.generate_outputs(output_variables)
@@ -205,5 +228,6 @@ class IsotropicElasticPlastic:
             + f"shear_modulus={self.shear_modulus}, "
             + f"yield_stress={self.yield_stress.components}, "
             + f"hardening_function={self.hardening_function.__name__}, "
-            + f"hardening_properties={self.hardening_properties})"
+            + f"hardening_properties={self.hardening_properties}, "
+            + f"taylor_constant={self.taylor_constant})"
         )

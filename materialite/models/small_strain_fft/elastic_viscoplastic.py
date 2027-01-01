@@ -16,8 +16,21 @@ import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Vector
 
+from .hardening_laws import taylor_stored_energy
+
 
 class ElasticViscoplastic:
+    """
+    Rate-dependent crystal plasticity with elastic and plastic strains.
+
+    Besides its other state variables, it gives ``stored_energy``, the energy per volume of the
+    dislocations that hardening added, which grain growth and recrystallization feed on:
+    the mean over the slip systems of ``taylor_stored_energy`` of the rise of each slip
+    resistance. ``taylor_constant`` is Taylor's constant for the resolved shear stress.
+    ``shear_modulus`` is by default the average of the crystal's shear moduli over all
+    orientations (Voigt).
+    """
+
     memory = [
         "_plastic_strains",
         "slip_resistances",
@@ -35,8 +48,14 @@ class ElasticViscoplastic:
         hardening_function,
         hardening_properties,
         thermal_expansion_coefficients=None,
+        taylor_constant=0.3,
+        shear_modulus=None,
     ):
         self.stiffness = stiffness
+        self.taylor_constant = taylor_constant
+        self.shear_modulus = (
+            _voigt_shear_modulus(stiffness) if shear_modulus is None else shear_modulus
+        )
         self._ref_modulus = float(
             stiffness.directional_modulus(Vector([1, 0, 0])).components
         )
@@ -53,6 +72,7 @@ class ElasticViscoplastic:
             "slip_resistances",
             "plastic_strains",
             "slip_system_shear_strains",
+            "stored_energy",
         ]
         self._state_variable_info = None
         self._orientations = None
@@ -69,6 +89,7 @@ class ElasticViscoplastic:
                     (Scalar, num_slip_systems),
                     (Order2SymmetricTensor, 0),
                     (Scalar, num_slip_systems),
+                    (Scalar, 0),
                 ],
             )
         )
@@ -94,6 +115,7 @@ class ElasticViscoplastic:
         )
         self.state_variables["accumulated_slip"] = accumulated_slip
         self.state_variables["old_accumulated_slip"] = accumulated_slip.copy()
+        self.state_variables["stored_energy"] = Scalar.zero().repeat(num_points)
 
         if self.thermal_expansion_coefficients is not None:
             self.state_variables["thermal_expansion_coefficients"] = (
@@ -281,6 +303,11 @@ class ElasticViscoplastic:
         self.state_variables["old_accumulated_slip"] = self.state_variables[
             "accumulated_slip"
         ].copy()
+        self.state_variables["stored_energy"] = taylor_stored_energy(
+            self.state_variables["slip_resistances"] - self.initial_slip_resistance,
+            self.taylor_constant,
+            self.shear_modulus,
+        ).mean("s")
 
     def postprocess(self, output_variables=None):
         outputs = self.generate_outputs(output_variables)
@@ -311,5 +338,14 @@ class ElasticViscoplastic:
             + f"rate_exponent={self.rate_exponent.components}, "
             + f"initial_slip_resistance={self.initial_slip_resistance}, "
             + f"hardening_function={self.hardening_function.__name__}, "
-            + f"hardening_properties={self.hardening_properties})"
+            + f"hardening_properties={self.hardening_properties}, "
+            + f"taylor_constant={self.taylor_constant}, "
+            + f"shear_modulus={self.shear_modulus})"
         )
+
+
+def _voigt_shear_modulus(stiffness):
+    """The shear modulus of the isotropic average of a stiffness."""
+    identity = Order2SymmetricTensor.identity()
+    trace = np.trace(stiffness.components)  # C_ijij
+    return float((trace - ((stiffness @ identity) * identity).components / 3.0) / 10.0)

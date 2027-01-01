@@ -103,3 +103,20 @@ def armstrong_frederick(
     return old_slip_resistances + (
         hardening - dynamic_recovery * old_slip_resistances
     ) * slip_increments / (1 + dynamic_recovery * slip_increments)
+
+
+def taylor_stored_energy(hardening, taylor_constant, shear_modulus):
+    """
+    Energy per volume of the dislocations that a metal gained by hardening.
+
+    Taylor's relation says that dislocations of density rho raise the strength by
+    s = taylor_constant * shear_modulus * b * sqrt(rho), and their energy is about
+    rho * shear_modulus * b**2 / 2. The Burgers vector b cancels:
+
+        stored energy = s**2 / (2 * taylor_constant**2 * shear_modulus)
+
+    ``hardening`` is the rise s of the strength over its starting value. Softening below
+    that value stores nothing. The result has the units of stress (energy per volume).
+    """
+    rise = hardening.apply(lambda s: np.maximum(s, 0.0))
+    return rise**2 / (2.0 * taylor_constant**2 * shear_modulus)

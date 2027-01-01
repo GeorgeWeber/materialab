@@ -19,6 +19,15 @@ from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Ve
 from .temperature_dependence import TemperatureDependentModel
 
 
+def _at_points(value, points):
+    """value at the chosen points, if it differs from point to point."""
+    if isinstance(value, dict):
+        return {k: _at_points(v, points) for k, v in value.items()}
+    if getattr(value, "dims_str", "").startswith("p"):
+        return value[points]
+    return value
+
+
 class _StepTooLarge(Exception):
     """A Newton matrix of the local solve was lost to overflow or rounding."""
 
@@ -184,14 +193,22 @@ class ElasticViscoplastic(TemperatureDependentModel):
         stiffnesses = self.state_variables["stiffnesses"]
         schmid_outer_schmid = self.state_variables["schmid_outer_schmid"]
 
+        # What the iteration needs that may differ from point to point
+        properties = (
+            stiffnesses,
+            self._reference_slip_rate,
+            self._rate_exponent,
+            self._hardening_properties,
+        )
         converged = False
         iteration = 0
         num_points = len(guess_stress_norms)
         converged_percent = 0.0
         while not converged:
             iteration += 1
-            if converged_percent >= 0.5 and not self._tables:
+            if converged_percent >= 0.5:
                 not_converged = np.logical_not(conv_check)
+                subset = [_at_points(value, not_converged) for value in properties]
                 (
                     stresses[not_converged],
                     stress_diff[not_converged],
@@ -200,7 +217,7 @@ class ElasticViscoplastic(TemperatureDependentModel):
                     slip_increments[not_converged],
                     jacobians[not_converged],
                 ) = self._run_iteration(
-                    stiffnesses,
+                    *subset,
                     slip_resistances[not_converged],
                     schmid_tensors,
                     schmid_outer_schmid,
@@ -222,7 +239,7 @@ class ElasticViscoplastic(TemperatureDependentModel):
                     slip_increments,
                     jacobians,
                 ) = self._run_iteration(
-                    stiffnesses,
+                    *properties,
                     slip_resistances,
                     schmid_tensors,
                     schmid_outer_schmid,
@@ -281,6 +298,9 @@ class ElasticViscoplastic(TemperatureDependentModel):
     def _run_iteration(
         self,
         stiffnesses,
+        reference_slip_rate,
+        rate_exponent,
+        hardening_properties,
         slip_resistances,
         schmid_tensors,
         schmid_outer_schmid,
@@ -298,9 +318,8 @@ class ElasticViscoplastic(TemperatureDependentModel):
 
         # Plastic slip rate
         prefactor = (
-            self._reference_slip_rate
-            * (resolved_shear_stresses / slip_resistances).abs
-            ** (self._rate_exponent - 1)
+            reference_slip_rate
+            * (resolved_shear_stresses / slip_resistances).abs ** (rate_exponent - 1)
             / slip_resistances
         )
 
@@ -313,7 +332,7 @@ class ElasticViscoplastic(TemperatureDependentModel):
         )
 
         # Derivative for N-R Jacobian
-        derivatives = self._rate_exponent * prefactor
+        derivatives = rate_exponent * prefactor
         jacobians = (
             Order4SymmetricTensor.identity()
             + time_increment
@@ -344,7 +363,7 @@ class ElasticViscoplastic(TemperatureDependentModel):
             expected_slip_rates * plastic_slip_rates.components < 0.0
         ] = 0.0
         slip_resistances = self.hardening_function(
-            self._hardening_properties,
+            hardening_properties,
             old_accumulated_slip,
             old_slip_resistances,
             Scalar(expected_slip_rates, "ps"),

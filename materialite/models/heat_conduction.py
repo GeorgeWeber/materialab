@@ -11,41 +11,41 @@
 # specific language governing permissions and limitations under the License.
 
 """
-Heat conduction on the periodic grid of a Material, for Coupled.
+Heat conduction on the periodic grid of a Material: the FieldModel of temperature,
 
-Each load step is solved implicitly (backward Euler):
-
-    c (T - T_before) / dt = div(k grad T) + q
+    c dT/dt = div(k grad T) + q
 
 with the heat capacity per volume c, the conductivity k and the heat source q.
 """
 
 import numpy as np
-from materialite.models.field import field_values, solve_field
-from materialite.tensor import Scalar
+from materialite.models.field import FieldModel, field_values
 
 
-class HeatConduction:
+class HeatConduction(FieldModel):
     """
-    The temperature field, conducted and heated. Use it in Coupled. A stress solver
-    in the same Coupled strains with the change of the temperature from where it
-    started, using the thermal expansion of its constitutive model.
+    The temperature field, conducted and heated. A stress solver in the same Coupled
+    strains with the change of the temperature from where it started, using the thermal
+    expansion of its constitutive model.
 
-    Each parameter is a number or the label of a field of the Material.
+    Each parameter can be what it can be in FieldModel: a number, the label of a field of
+    the Material or a function of the fields. The conductivity can also be a tensor.
 
     Parameters
     ----------
-    conductivity : float or str
+    conductivity : float, Order2SymmetricTensor, str or function
         Heat flow per temperature gradient.
-    capacity : float or str, default 1.0
+    capacity : float, str or function, default 1.0
         Heat to warm a unit volume by one degree.
     initial_temperature : float or str, default 0.0
         Temperature at the start.
-    source : float or str, default 0.0
+    source : float, str or function, default 0.0
         Heat added per volume and time.
     tolerance : float, default 1.0e-3
         The temperature is settled when it changes by less than this from turn to turn.
     """
+
+    solver_tolerance = 1.0e-10
 
     def __init__(
         self,
@@ -55,45 +55,17 @@ class HeatConduction:
         source=0.0,
         tolerance=1.0e-3,
     ):
-        self.conductivity = conductivity
-        self.capacity = capacity
-        self.initial_temperature = initial_temperature
-        self.source = source
-        self.tolerances = {"temperature": tolerance}
+        super().__init__(
+            "temperature",
+            conductivity,
+            capacity=capacity,
+            source=source,
+            initial=initial_temperature,
+            tolerance=tolerance,
+        )
 
     def start(self, material):
-        self._dimensions = material.dimensions
-        self._spacing = material.spacing
-        self._conductivity = field_values(material, self.conductivity)
-        self._capacity = field_values(material, self.capacity)
-        self._source = field_values(material, self.source)
-        if not np.all(self._capacity > 0):
-            raise ValueError("capacity must be positive")
-        self._temperature = Scalar(
-            field_values(material, self.initial_temperature).copy(), "p"
-        )
-        return {"temperature": self._temperature}
-
-    def begin_step(self, time, time_increment, fields):
-        self._kept = fields["temperature"]
-        self._time_increment = time_increment
-
-    def iterate(self, fields, settled):
-        stored = self._capacity / self._time_increment
-        temperature = solve_field(
-            stored,
-            self._conductivity,
-            stored * self._kept.components + self._source,
-            self._dimensions,
-            self._spacing,
-            guess=fields["temperature"].components,
-            tolerance=1.0e-10,
-        )
-        self._temperature = Scalar(temperature, "p")
-        return {"temperature": self._temperature}, True
-
-    def accept(self):
-        return np.inf
-
-    def outputs(self, output_variables, final):
-        return {"temperature": self._temperature}
+        if not callable(self.capacity):
+            if not np.all(field_values(material, self.capacity) > 0):
+                raise ValueError("capacity must be positive")
+        return super().start(material)

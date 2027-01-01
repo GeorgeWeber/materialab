@@ -18,7 +18,8 @@ damage d, from 0 (intact) to 1 (broken), solves [1, 2]
 
     (Gc / l + 2 H) d - Gc l div(grad d) = 2 H,   d can't decrease
 
-with toughness Gc and length l. What the damage does to the stress is up to the
+with toughness Gc and length l: the FieldModel of damage that is never stored, conducted
+by Gc l, made at the rate 2 H (1 - d) - Gc d / l and irreversible. What the damage does to the stress is up to the
 constitutive model, such as Damageable.
 
 [1]: B. Bourdin, G.A. Francfort, J.-J. Marigo. Numerical experiments in revisited brittle fracture. J. Mech. Phys. Solids, 2000, 48:797-826. doi: 10.1016/S0022-5096(99)00028-9
@@ -26,11 +27,11 @@ constitutive model, such as Damageable.
 """
 
 import numpy as np
-from materialite.models.field import field_values, solve_field
+from materialite.models.field import FieldModel, field_values
 from materialite.tensor import Scalar
 
 
-class Damage:
+class Damage(FieldModel):
     """
     A crack field that grows with the energy stored at each point. Use it in Coupled,
     together with a stress solver whose constitutive model is Damageable.
@@ -55,46 +56,38 @@ class Damage:
     needs = ("driving_energy",)
 
     def __init__(self, toughness, length, max_damage_increment=0.025, tolerance=2.0e-3):
+        super().__init__(
+            "damage",
+            lambda fields: self._toughness * self.length,
+            capacity=0.0,
+            source=self._growth,
+            irreversible=True,
+            bounds=(0.0, 1.0),
+            tolerance=tolerance,
+            max_change=max_damage_increment,
+        )
         self.toughness = toughness
         self.length = length
-        self.tolerances = {"damage": tolerance}
-        self.max_changes = {"damage": max_damage_increment}
 
     def start(self, material):
-        self._dimensions = material.dimensions
-        self._spacing = material.spacing
         self._toughness = field_values(material, self.toughness)
         if not (np.all(self._toughness >= 0) and np.any(self._toughness > 0)):
             raise ValueError("toughness can't be negative or zero everywhere")
         if not self.length > 0:
             raise ValueError("length must be positive")
-        self._damage = Scalar(np.zeros(material.num_points), "p")
-        return {"damage": self._damage}
-
-    def begin_step(self, time, time_increment, fields):
-        self._kept = fields["damage"]
+        self.initial = 0.0
+        return super().start(material)
 
     def iterate(self, fields, settled):
+        result = super().iterate(fields, settled)
+        if result:  # exactly none in empty points, where the solver's remainder shows
+            self._field.components[self._toughness == 0] = 0.0
+        return result
+
+    def _growth(self, fields):
+        """Damage made per volume. Empty points have only a pull to zero."""
+        damage = fields["damage"].components
+        energy = fields["driving_energy"].components
         empty = self._toughness == 0
-        source = np.where(empty, 0.0, 2.0 * fields["driving_energy"].components)
-        try:
-            damage = solve_field(
-                self._toughness / self.length + source + empty,
-                self._toughness * self.length,
-                source,
-                self._dimensions,
-                self._spacing,
-                guess=fields["damage"].components,
-            )
-        except RuntimeError:
-            return None
-        # exactly none in empty points, where the solver's remainder would show
-        damage = np.where(empty, 0.0, np.clip(damage, self._kept.components, 1.0))
-        self._damage = Scalar(damage, "p")
-        return {"damage": self._damage}, True
-
-    def accept(self):
-        return np.inf
-
-    def outputs(self, output_variables, final):
-        return {"damage": self._damage}
+        growth = 2.0 * energy * (1.0 - damage) - self._toughness / self.length * damage
+        return np.where(empty, -damage, growth)

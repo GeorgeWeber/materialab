@@ -16,6 +16,7 @@ import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Vector
 
+from .hardening_laws import taylor_stored_energy
 from .temperature_dependence import TemperatureDependentModel
 
 
@@ -33,6 +34,17 @@ class _StepTooLarge(Exception):
 
 
 class ElasticViscoplastic(TemperatureDependentModel):
+    """
+    Rate-dependent crystal plasticity with elastic and plastic strains.
+
+    Besides its other state variables, it gives ``stored_energy``, the energy per volume of the
+    dislocations that hardening added, which grain growth and recrystallization feed on:
+    the mean over the slip systems of ``taylor_stored_energy`` of the rise of each slip
+    resistance. ``taylor_constant`` is Taylor's constant for the resolved shear stress.
+    ``shear_modulus`` is by default the average of the crystal's shear moduli over all
+    orientations (Voigt), at room temperature if the stiffness depends on temperature.
+    """
+
     memory = [
         "_plastic_strains",
         "slip_resistances",
@@ -50,6 +62,8 @@ class ElasticViscoplastic(TemperatureDependentModel):
         hardening_function,
         hardening_properties,
         thermal_expansion_coefficients=None,
+        taylor_constant=0.3,
+        shear_modulus=None,
     ):
         self.stiffness = stiffness
         self._find_functions(
@@ -59,6 +73,12 @@ class ElasticViscoplastic(TemperatureDependentModel):
             rate_exponent=rate_exponent,
             initial_slip_resistance=slip_resistance,
             thermal_expansion_coefficients=thermal_expansion_coefficients,
+        )
+        self.taylor_constant = taylor_constant
+        self.shear_modulus = (
+            _voigt_shear_modulus(self._at_start("stiffness"))
+            if shear_modulus is None
+            else shear_modulus
         )
         self._ref_modulus = float(
             self._at_start("stiffness")
@@ -87,6 +107,7 @@ class ElasticViscoplastic(TemperatureDependentModel):
             "slip_resistances",
             "plastic_strains",
             "slip_system_shear_strains",
+            "stored_energy",
         ]
         self._state_variable_info = None
         self._orientations = None
@@ -103,6 +124,7 @@ class ElasticViscoplastic(TemperatureDependentModel):
                     (Scalar, num_slip_systems),
                     (Order2SymmetricTensor, 0),
                     (Scalar, num_slip_systems),
+                    (Scalar, 0),
                 ],
             )
         )
@@ -136,6 +158,7 @@ class ElasticViscoplastic(TemperatureDependentModel):
         )
         self.state_variables["accumulated_slip"] = accumulated_slip
         self.state_variables["old_accumulated_slip"] = accumulated_slip.copy()
+        self.state_variables["stored_energy"] = Scalar.zero().repeat(num_points)
 
         if (
             self.thermal_expansion_coefficients is not None
@@ -410,6 +433,15 @@ class ElasticViscoplastic(TemperatureDependentModel):
         self.state_variables["old_accumulated_slip"] = self.state_variables[
             "accumulated_slip"
         ].copy()
+        # The strength of new metal is a state variable if it depends on temperature
+        initial = self.state_variables.get(
+            "_initial_slip_resistances", self.initial_slip_resistance
+        )
+        self.state_variables["stored_energy"] = taylor_stored_energy(
+            self.state_variables["slip_resistances"] - initial,
+            self.taylor_constant,
+            self.shear_modulus,
+        ).mean("s")
 
     def postprocess(self, output_variables=None):
         outputs = self.generate_outputs(output_variables)
@@ -445,5 +477,14 @@ class ElasticViscoplastic(TemperatureDependentModel):
             + f"rate_exponent={getattr(self.rate_exponent, 'components', 'a function')}, "
             + f"initial_slip_resistance={self.initial_slip_resistance}, "
             + f"hardening_function={self.hardening_function.__name__}, "
-            + f"hardening_properties={self.hardening_properties})"
+            + f"hardening_properties={self.hardening_properties}, "
+            + f"taylor_constant={self.taylor_constant}, "
+            + f"shear_modulus={self.shear_modulus})"
         )
+
+
+def _voigt_shear_modulus(stiffness):
+    """The shear modulus of the isotropic average of a stiffness."""
+    identity = Order2SymmetricTensor.identity()
+    trace = np.trace(stiffness.components)  # C_ijij
+    return float((trace - ((stiffness @ identity) * identity).components / 3.0) / 10.0)

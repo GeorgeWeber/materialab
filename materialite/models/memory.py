@@ -100,7 +100,8 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
     # NaN fits everything: a model without phases can become one of several phases
     changes = np.abs(identities / last_identities - 1.0)
     is_same &= ~np.any(changes > 1.0e-9, axis=1)
-    if not np.any(is_same):
+    forgotten = np.all(np.isnan(rotations), axis=1)  # made new on purpose
+    if not np.any(is_same) and not np.all(forgotten):
         raise ValueError(
             "The Material remembers other crystals or another constitutive model at every point. "
             "Remove its field 'memory' to start from undeformed material. A constitutive model is the same if "

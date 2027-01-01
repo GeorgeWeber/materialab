@@ -551,8 +551,8 @@ class SolidificationModel(RunsOnDevice, Model):
             fields[self.orientation_label] = _share_orientations(
                 old_grains, old_rotations, nucleated, rotations[nucleated], source
             )
-        if "memory" in read.get_fields():
-            material = forget(material, melted)
+        if {"memory", "damage"} & set(read.get_fields()):
+            material = forget(material, melted, melted=True)
         return material.create_fields(fields)
 
     def _get_new_grain_numbers(self, material, grains, num_new):

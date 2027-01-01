@@ -27,7 +27,7 @@ from copy import deepcopy
 
 import numpy as np
 from materialite.models.memory import get_state, set_state
-from materialite.tensor import Order2SymmetricTensor, Scalar
+from materialite.tensor import Scalar
 
 
 class Meltable:
@@ -47,8 +47,9 @@ class Meltable:
 
     There is one melting temperature for all points. Wrap a Multiphase as a whole, not
     its phases. stress_error_tolerance doesn't work with Meltable yet. With
-    remember=True, a later run must be Meltable too, and it counts temperatures from its
-    own start, so begin it at the temperature where the last one ended.
+    remember=True, a later run can use the model with or without Meltable. Metal that
+    was liquid at the end is remembered at the melting temperature, as if it had just
+    frozen, which is how a run without Meltable takes it.
 
     Parameters
     ----------
@@ -107,7 +108,6 @@ class Meltable:
         stiffness = self.model.initialize(orientations)
         self._num_points = len(orientations)
         self._temperature = None
-        self._birth_strain = np.zeros((self._num_points, 6))
         return stiffness
 
     def set_temperature(self, temperature):
@@ -132,13 +132,11 @@ class Meltable:
 
     def calculate_stress_and_tangent(self, strain, guess_stress, time_increment):
         solid = Scalar(1.0 - self._get_liquid(), "p")
-        self._strain = strain.components
-        birth_strain = Order2SymmetricTensor(self._birth_strain, "p")
         # A trial strain far from the solution can overflow a model, which then reports
         # that it failed, and the solver tries another
         with np.errstate(over="ignore", invalid="ignore"):
             stress, tangent, iterations = self.model.calculate_stress_and_tangent(
-                (strain - birth_strain) * solid, guess_stress * solid, time_increment
+                strain * solid, guess_stress * solid, time_increment
             )
         if not iterations:
             return stress, tangent, iterations
@@ -157,21 +155,19 @@ class Meltable:
         self.model.update_state_variables()
         liquid = self._get_liquid()
         if np.any(liquid):
-            self._birth_strain[liquid] = np.broadcast_to(
-                self._strain, self._birth_strain.shape
-            )[liquid]
             state = get_state(self.model, self._num_points)
             state[liquid] = get_state(self._new, self._num_points)[liquid]
             set_state(self.model, state)
 
-    def get_memory(self):
-        """What a time step starts from, as arrays with a row for each point."""
-        return [get_state(self.model, self._num_points), self._birth_strain]
+    def solid_temperature(self, temperature):
+        """The temperature that the shape of the metal goes with: never above melting."""
+        solid = np.minimum(temperature.components, self.melting_temperature)
+        return Scalar(solid, temperature.dims_str)
 
-    def set_memory(self, memory):
-        """Start from the arrays of get_memory, side by side."""
-        set_state(self.model, memory[:, :-6])
-        self._birth_strain = memory[:, -6:].astype(float)
+    def new_material(self):
+        """The points whose metal is new at the end of the step: those that are liquid.
+        The solver takes the shape that they then have as free of stress."""
+        return self._get_liquid()
 
     def postprocess(self, output_variables=None):
         return self.model.postprocess(output_variables)

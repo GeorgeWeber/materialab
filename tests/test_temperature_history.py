@@ -64,3 +64,11 @@ def test_simulation_can_run_past_end_of_temperature_history():
         np.tile(expected, (material.num_points, 1)),
     )
     assert_allclose(result.extract("stress").components, 0, atol=1.0e-8)
+
+
+def test_one_temperature_for_each_time_is_that_of_all_points():
+    history = TemperatureHistory([100.0, 300.0], [0.0, 2.0])
+    assert_allclose(history.temperature(1.0).components, 200.0)
+    assert_allclose(history.temperature_increment(0.5, 1.0).components, 100.0)
+    with pytest.raises(ValueError, match="one temperature for each time"):
+        TemperatureHistory([100.0, 300.0], [0.0, 1.0, 2.0])

@@ -57,6 +57,11 @@ class Elastic(TemperatureDependentModel):
         stress = self.state_variables["stiffnesses"] @ strain
         return stress, self.state_variables["stiffnesses"], 1
 
+    def stiffness_now(self):
+        """The stiffness of each point, in the sample frame, at its temperature."""
+        stiffnesses = self.state_variables["stiffnesses"]
+        return stiffnesses
+
     def update_state_variables(self):
         pass
 

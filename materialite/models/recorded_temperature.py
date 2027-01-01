@@ -38,8 +38,7 @@ class RecordedTemperature:
     -----
     RosenthalTemperature ends by returning to the initial temperature at the last time
     of the path, so let end_time go past it to include that cooling. A later run that
-    remembers this one counts temperatures from its own start, so begin it at the
-    temperature where this one ended.
+    remembers this one starts from the temperature where this one ended.
 
     Examples
     --------

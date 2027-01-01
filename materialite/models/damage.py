@@ -86,7 +86,6 @@ class Damage(FieldModel):
     """
 
     needs = ("driving_energy",)
-    irreversible = ("damage",)
 
     def __init__(self, toughness, length, max_damage_increment=0.025, tolerance=2.0e-3):
         super().__init__(
@@ -114,6 +113,14 @@ class Damage(FieldModel):
         # damage that the Material already has stays
         self.initial = damage_of(material)
         return super().start(material)
+
+    def change(self, fields, kept):
+        """How much damage grew in metal that was there, which max_damage_increment
+        limits: melting takes damage away, and what froze in this step had none."""
+        growth = np.maximum((fields["damage"] - kept["damage"]).components, 0.0)
+        if "liquid" in kept:
+            growth = np.where(kept["liquid"].components > 0, 0.0, growth)
+        return {"damage": growth}
 
     def _held(self, damage, given):
         return True

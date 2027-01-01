@@ -348,3 +348,11 @@ def test_a_third_wrapper_stacks_without_special_cases():
     # its state, the last but 14 columns here, starts again where the metal froze
     age = values(results[0], "memory")[:, -15]
     assert np.all(age[molten] < age[~molten].min())
+
+
+def test_melting_a_crack_does_not_shorten_the_load_steps(caplog):
+    # Damage falling from 1 to 0 at the melt is no crack growth to follow in small steps
+    material = notched()
+    history = uniform_history(material, [ROOM, HOT, ROOM])
+    run(material, Damageable(Meltable(elastic(), MELTING)), history, 1.0e4, load=FREE)
+    assert "times its limit" not in caplog.text

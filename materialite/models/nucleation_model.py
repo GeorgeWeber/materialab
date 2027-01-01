@@ -21,7 +21,7 @@ a Rayleigh distribution [2] of mean subgrain_radius, the expected number of new 
 
 added up over the boundaries. The boundary area is estimated from the neighbors that belong to
 other grains [3], so the number depends on the size of the boundaries and not on the spacing of
-the points.
+the points. A 2D Material is a sheet as thick as its spacing across it.
 
 The rule has no temperature, and subgrains don't grow during heating as they do in [2]. Compared
 with measured critical strains of copper (three grain sizes and three temperatures, [4], Table 2),
@@ -39,6 +39,7 @@ import warnings
 
 import numpy as np
 from materialite.models import Model
+from materialite.models.boundary_migration_model import grain_grid, set_point_fields
 from materialite.models.memory import forget
 from materialite.tensor import Orientation, Scalar
 
@@ -65,9 +66,14 @@ class NucleationModel(Model):
     nucleation of an anneal. In a loop over deformation, give the sites that become available in
     one pass: sites_per_area = rate * time of the pass.
 
-    A new grain is a ball with a radius of 2 * boundary_energy / stored_energy or more, and at
-    least 2.5 spacings, so that it can grow. The number of new grains is drawn from the
-    expected number (see ``expected_number``) and does not depend on the spacing.
+    A new grain is a ball of deformed metal (points with stored energy), with a radius of at
+    least 1.2 * 2 * boundary_energy / stored_energy and at least 2.5 spacings, so that it can
+    grow. The number of new grains that start is drawn from the expected number (see
+    ``expected_number``) and does not depend on the spacing. Some of them can vanish while
+    they grow, so fit sites_per_area to the number of grains after growth. On a coarse spacing
+    new grains start larger than they would be, so recrystallization runs ahead.
+
+    Use it for metal of one phase: new grains pay no attention to phases.
 
     Parameters
     ----------
@@ -151,10 +157,15 @@ class NucleationModel(Model):
         a, shape, grain, energy, expected = self._read(
             material, grain_label, stored_energy_label
         )
-        if orientation_label in material.fields.columns:
+        tables = material._regional_fields
+        if orientation_label in material.fields.columns or any(
+            orientation_label in table
+            for region, table in tables.items()
+            if region != grain_label
+        ):
             raise ValueError(
-                f"NucleationModel needs {orientation_label} per grain, to give new grains their "
-                f"own: material.assign_random_orientations(region_label='{grain_label}')"
+                f"NucleationModel needs {orientation_label} per {grain_label}, to give new "
+                f"grains their own: material.assign_random_orientations(region_label='{grain_label}')"
             )
 
         total = expected.sum()
@@ -173,7 +184,6 @@ class NucleationModel(Model):
         )
 
         # New grain numbers must not be in use anywhere
-        tables = material._regional_fields
         used = [grain.max()]
         used += [t[grain_label].max() for t in tables.values() if grain_label in t]
         if "grain_fractions" in material.fields.columns:
@@ -185,7 +195,7 @@ class NucleationModel(Model):
         distance = np.full(grain.size, np.inf)
         for i, (center, r) in enumerate(zip(centers, radius)):
             points, d = _ball(center, r / a, shape, self.periodic)
-            nearer = d < distance[points]
+            nearer = (d < distance[points]) & (energy[points] > 0)
             distance[points[nearer]] = d[nearer]
             new_grain[points[nearer]] = first + i
         seeded = new_grain != grain
@@ -204,10 +214,6 @@ class NucleationModel(Model):
                     number, rng=self.rng, dims="p"
                 )
             material = material.update_regional_field(grain_label, rows)
-        elif any(orientation_label in t for t in tables.values()):
-            raise ValueError(
-                f"NucleationModel needs {orientation_label} per {grain_label}"
-            )
 
         stored = material.extract(stored_energy_label)
         energy = np.where(seeded, 0.0, energy)
@@ -217,33 +223,22 @@ class NucleationModel(Model):
                 Scalar(energy, "p") if isinstance(stored, Scalar) else energy
             ),
         }
-        for region, regional in list(material._regional_fields.items()):
-            if stored_energy_label in regional and region != stored_energy_label:
-                material = material.remove_field(
-                    stored_energy_label, in_regional_field=region
-                )
-        return forget(material.create_fields(new_fields), seeded)
+        return forget(set_point_fields(material, new_fields), seeded)
 
     def _read(self, material, grain_label, stored_energy_label):
         """The spacing, shape, grain numbers, stored energy and expected new grains at each point."""
         self.verify_material(material, [grain_label, stored_energy_label])
-        spacing = material.spacing[material.dimensions > 1]
-        if spacing.size and not np.allclose(spacing, spacing[0], atol=0.0):
-            raise ValueError("NucleationModel needs equal spacing along x, y and z")
-        a = float(spacing[0]) if spacing.size else float(material.spacing[0])
-        shape = tuple(int(n) for n in material.dimensions)
-
-        grain = material.extract(grain_label)
-        grain = np.asarray(getattr(grain, "components", grain))
-        if not np.all((grain >= 0) & (grain == np.round(grain))):
-            raise ValueError("grain numbers must be whole and not negative")
-        grain = grain.astype(np.int64)
+        a, shape, grain = grain_grid(material, grain_label, type(self).__name__)
         energy = material.extract(stored_energy_label)
         energy = np.array(getattr(energy, "components", energy), dtype=float)
         if energy.shape != grain.shape or not np.all(np.isfinite(energy)):
-            raise ValueError(f"{stored_energy_label} must be one number at each point")
+            raise ValueError(
+                f"{stored_energy_label} must be one finite number at each point, at one time"
+            )
 
-        area = _boundary_area(grain.reshape(shape), self.periodic).ravel() * a**2
+        # Across a 2D or 1D Material, faces are as wide as its spacing there
+        face = np.prod(material.spacing) / a
+        area = _boundary_area(grain.reshape(shape), self.periodic).ravel() * face
         chance = np.zeros(grain.size)
         stores = energy > 0
         ratio = self.boundary_energy / (energy[stores] * self.subgrain_radius)

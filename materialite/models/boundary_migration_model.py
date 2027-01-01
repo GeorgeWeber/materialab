@@ -53,6 +53,8 @@ class BoundaryMigrationModel(Model):
     forgets the point too, so a later simulation starts it without stress or hardening. Other
     fields that describe the old crystal, such as output slip resistances, are not reset.
 
+    Use it for metal of one phase: boundaries pay no attention to phases.
+
     All boundaries have the same mobility and energy. Grains thinner than about six points shrink
     too fast or vanish, and stored energy differences above 5 * boundary_energy / spacing move
     boundaries too slowly (a warning says so). No grains are nucleated here: see NucleationModel.
@@ -123,19 +125,7 @@ class BoundaryMigrationModel(Model):
             grain changed.
         """
         self.verify_material(material, [grain_label])
-        spacing = material.spacing[material.dimensions > 1]
-        if spacing.size and not np.allclose(spacing, spacing[0], atol=0.0):
-            raise ValueError(
-                "BoundaryMigrationModel needs equal spacing along x, y and z"
-            )
-        a = float(spacing[0]) if spacing.size else float(material.spacing[0])
-        shape = tuple(int(n) for n in material.dimensions)
-
-        grain = material.extract(grain_label)
-        grain = np.asarray(getattr(grain, "components", grain))
-        if not np.all((grain >= 0) & (grain == np.round(grain))):
-            raise ValueError("grain numbers must be whole and not negative")
-        grain = grain.astype(np.int64)
+        a, shape, grain = grain_grid(material, grain_label, type(self).__name__)
 
         fields = material.get_fields()
         has_energy = stored_energy_label in fields
@@ -169,13 +159,14 @@ class BoundaryMigrationModel(Model):
             )
         steps = int(max(1, np.ceil(spread / 0.15), np.ceil(push * contrast / 0.25)))
 
-        old_grain = grain
+        swept = np.zeros(grain.size, bool)
         carried = np.empty_like(fractions)
         _extend(ids, grain, energy, shape, self.periodic, carried)
         now = (ids, fractions, carried, grain, energy)
         new = tuple(x.copy() for x in now)
         for _ in range(steps):
             _step(now, new, shape, self.periodic, spread / steps, push / steps)
+            swept |= new[3] != now[3]
             now, new = new, now
         ids, fractions, _, grain, energy = now
 
@@ -187,12 +178,30 @@ class BoundaryMigrationModel(Model):
             new_fields[stored_energy_label] = (
                 Scalar(energy, "p") if isinstance(stored, Scalar) else energy
             )
-        # A value given per region, such as stored energy per grain, is now one per point
-        for region, table in list(material._regional_fields.items()):
-            for label in new_fields:
-                if label in table.columns and label != region:
-                    material = material.remove_field(label, in_regional_field=region)
-        return forget(material.create_fields(new_fields), grain != old_grain)
+        return forget(set_point_fields(material, new_fields), swept)
+
+
+def grain_grid(material, grain_label, model_name):
+    """The spacing, shape and grain numbers of a Material with equally spaced points."""
+    spacing = material.spacing[material.dimensions > 1]
+    if spacing.size and not np.allclose(spacing, spacing[0], atol=0.0):
+        raise ValueError(f"{model_name} needs equal spacing along x, y and z")
+    a = float(spacing[0]) if spacing.size else float(material.spacing[0])
+    shape = tuple(int(n) for n in material.dimensions)
+    grain = material.extract(grain_label)
+    grain = np.asarray(getattr(grain, "components", grain))
+    if not np.all((grain >= 0) & (grain == np.round(grain))):
+        raise ValueError("grain numbers must be whole and not negative")
+    return a, shape, grain.astype(np.int64)
+
+
+def set_point_fields(material, fields):
+    """Add fields with a value at each point, replacing any that were given per region."""
+    for region, table in list(material._regional_fields.items()):
+        for label in fields:
+            if label in table.columns and label != region:
+                material = material.remove_field(label, in_regional_field=region)
+    return material.create_fields(fields)
 
 
 @jit(nopython=True)

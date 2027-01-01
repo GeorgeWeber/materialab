@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from materialite import Material, Orientation
+from materialite import Material, Orientation, Scalar
 from materialite.models import BoundaryMigrationModel, NucleationModel
 from materialite.models.small_strain_fft import (
     IsotropicElasticPlastic,
@@ -58,6 +58,31 @@ def test_expected_number_does_not_depend_on_spacing():
         nucleation(periodic=True).expected_number(grains(a)) for a in (1.0, 0.75, 0.5)
     ]
     assert_allclose(numbers, numbers[-1], rtol=0.03)
+
+
+def test_expected_number_of_a_sheet_does_not_depend_on_spacing():
+    numbers = []
+    for n in (16, 32, 64):
+        x = np.indices((n, n, 1))[0].ravel()
+        material = Material(dimensions=[n, n, 1], spacing=[32 / n, 32 / n, 3.0])
+        material = material.create_fields(
+            {"grain": (x < n // 2).astype(int), "stored_energy": np.full(n * n, 2.0)}
+        )
+        numbers.append(nucleation(periodic=True).expected_number(material))
+    chance = np.exp(-np.pi * (GAMMA / 2.0) ** 2)
+    assert_allclose(numbers, 2 * 32 * 3.0 * chance, rtol=0.06)
+
+
+def test_new_grains_take_only_deformed_metal():
+    n = 16
+    x = np.indices((n, n, n))[0].ravel()
+    material = Material(dimensions=[n, n, n]).create_fields(
+        {"grain": (x < n // 2).astype(int), "stored_energy": np.where(x < 8, 0.0, 1.0)}
+    )
+    new_material = nucleation(sites_per_area=0.05, periodic=True).run(material)
+    seeded = new_material.extract("grain") != material.extract("grain")
+    assert seeded.any()
+    assert np.all(x[seeded] >= 8)
 
 
 def test_area_of_a_ball():
@@ -130,6 +155,37 @@ def test_orientations_per_point_are_refused():
     material = material.create_uniform_field("orientation", Orientation.random())
     with pytest.raises(ValueError, match="per grain"):
         nucleation().run(material)
+
+
+def test_orientations_per_other_regions_are_refused():
+    material = grains(1.0)
+    material = material.remove_field("orientation", in_regional_field="grain")
+    material = material.create_uniform_field("phase", 1).create_regional_fields(
+        "phase", {"phase": [1], "orientation": [Orientation.identity()]}
+    )
+    with pytest.raises(ValueError, match="per grain"):
+        nucleation().run(material)
+
+
+def test_points_swept_and_swept_back_are_forgotten_too():
+    # A ball grows into metal with a little stored energy, until the shell around it,
+    # with more, drives it back
+    n = 20
+    x = np.indices((n, n, n)).reshape(3, -1).T
+    r = np.linalg.norm(x - n / 2, axis=1)
+    energy = np.where((r > 4) & (r < 6.5), 2.5, 0.0)
+    material = Material(dimensions=[n, n, n]).create_fields(
+        {"grain": (r <= 4).astype(int), "stored_energy": energy}
+    )
+    material = material.create_fields({"memory": Scalar(np.zeros((n**3, 34)), "ps")})
+
+    def forgotten(passes):
+        result = material
+        for _ in range(passes):
+            result = result.run(BoundaryMigrationModel(1.0, GAMMA, 12.0 / passes))
+        return np.isnan(result.extract("memory").components[:, 24])
+
+    assert_array_equal(forgotten(1), forgotten(24))
 
 
 def test_values_are_checked():

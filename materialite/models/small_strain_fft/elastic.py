@@ -59,7 +59,8 @@ class Elastic(TemperatureDependentModel):
 
     def stiffness_now(self):
         """The stiffness of each point, in the sample frame, at its temperature."""
-        return self.state_variables["stiffnesses"]
+        stiffnesses = self.state_variables["stiffnesses"]
+        return stiffnesses
 
     def update_state_variables(self):
         pass

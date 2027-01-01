@@ -1195,6 +1195,11 @@ def test_max(scalars):
     assert_allclose(scalars.max("s").components, np.max(scalars.components, axis=1))
 
 
+def test_min(scalars):
+    assert_allclose(scalars.min().components, np.min(scalars.components, axis=0))
+    assert_allclose(scalars.min("s").components, np.min(scalars.components, axis=1))
+
+
 def test_pow(scalars):
     assert_allclose((scalars**2.0).components, scalars.components**2.0)
     assert_allclose(
@@ -1428,6 +1433,14 @@ def test_transpose(o2_tensors, o2_tensor, sym_tensors, sym_tensor):
     assert_allclose(o2_tensor.T.components, np.einsum("ij -> ji", o2_tensor.components))
     assert_allclose(sym_tensors.T.components, sym_tensors.components)
     assert_allclose(sym_tensor.T.components, sym_tensor.components)
+
+
+def test_transpose_of_fourth_order_tensors(minor_sym_tensors):
+    tensors = Order4SymmetricTensor(minor_sym_tensors)
+    assert_allclose(
+        tensors.transpose.components,
+        np.einsum("psij -> psji", tensors.components),
+    )
 
 
 def test_sym(o2_tensors, sym_tensors):

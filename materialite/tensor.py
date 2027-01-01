@@ -779,6 +779,12 @@ class Scalar(Tensor):
         axis, str_dims = self._dims_for_reduction(dim, "max")
         return Scalar(np.max(self.components, axis=axis), str_dims)
 
+    def min(self, dim=None):
+        if dim is None and self.dims_str == "":
+            return self
+        axis, str_dims = self._dims_for_reduction(dim, "min")
+        return Scalar(np.min(self.components, axis=axis), str_dims)
+
     def apply(self, function):
         return Scalar(function(self.components), self.dims_str)
 
@@ -1567,6 +1573,16 @@ class Order4SymmetricTensor(Tensor):
     @property
     def mandel(self):
         return self.components
+
+    @property
+    def T(self):
+        return Order4SymmetricTensor(
+            np.swapaxes(self.components, -1, -2), self.dims_str
+        )
+
+    @property
+    def transpose(self):
+        return self.T
 
     @property
     def inverse(self):

@@ -252,7 +252,7 @@ BROKEN = {
         lambda: crystal(
             cls=edited(
                 ElasticViscoplastic,
-                ("strains = strains.rotate(orientations.inv)", "pass"),
+                ("strains = rotation.transpose @ strains", "pass"),
             )
         ),
         CRYSTAL_CLAIMS,
@@ -297,8 +297,8 @@ BROKEN = {
                     "schmid_tensors.components * 1.0e-3",
                 ),
                 (
-                    "+ time_increment\n            * stiffnesses",
-                    "+ 1.0e-3\n            * stiffnesses",
+                    "(time_increment * derivatives.components)",
+                    "(1.0e-3 * derivatives.components)",
                 ),
             )
         ),

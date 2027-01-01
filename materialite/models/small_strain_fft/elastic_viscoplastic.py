@@ -565,7 +565,9 @@ class ElasticViscoplastic(TemperatureDependentModel):
         # Taylor's relation and energy of stored_energy, for the dislocations that bending
         # takes. Recovery does not remove them: they are part of the shape of the crystal
         if self.burgers_vector is not None:
-            energy = self._bending / (2.0 * self.taylor_constant**2 * self.shear_modulus)
+            energy = self._bending / (
+                2.0 * self.taylor_constant**2 * self.shear_modulus
+            )
             self.state_variables["stored_energy"] = (
                 self.state_variables["stored_energy"] + energy
             )
@@ -595,7 +597,9 @@ class ElasticViscoplastic(TemperatureDependentModel):
         self.state_variables["geometric_dislocation_density"] = Scalar(
             bending / self.burgers_vector, "p"
         )
-        change = (self._bending - old) / (2.0 * self.taylor_constant**2 * self.shear_modulus)
+        change = (self._bending - old) / (
+            2.0 * self.taylor_constant**2 * self.shear_modulus
+        )
         self.state_variables["stored_energy"] = (
             self.state_variables["stored_energy"] + change
         )

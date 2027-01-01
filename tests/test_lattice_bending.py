@@ -6,12 +6,14 @@ from materialite import (
     Material,
     Order2SymmetricTensor,
     Order4SymmetricTensor,
+    Scalar,
     SlipSystem,
     Vector,
 )
 from materialite.models.small_strain_fft import (
     Elastic,
     ElasticViscoplastic,
+    FlowModel,
     LoadSchedule,
     Multiphase,
     SmallStrainFFT,
@@ -186,8 +188,8 @@ def pulled(points, grain_size, model, strain=0.01, **kwargs):
     )
 
 
-def stress_of(material):
-    return material.extract("stress").components[:, 2].mean()
+def stress_of(material, direction="z"):
+    return material.extract("stress").components[:, "xyz".index(direction)].mean()
 
 
 def test_smaller_grains_are_stronger_at_either_spacing():
@@ -221,7 +223,8 @@ def test_without_a_burgers_vector_nothing_changes():
 
 
 def test_smaller_hard_particles_strengthen_more():
-    # The same volume fraction of elastic particles, spaced more finely
+    # The same volume fraction of elastic particles (fibers along z, pulled across),
+    # spaced more finely
     def strength(size, burgers_vector):
         points = 24
         x, y = np.indices([points, points]) - points / 2
@@ -247,13 +250,64 @@ def test_smaller_hard_particles_strengthen_more():
         return stress_of(
             material.run(
                 SmallStrainFFT(
-                    LoadSchedule.from_constant_uniaxial_strain_rate(1.0),
+                    LoadSchedule.from_constant_uniaxial_strain_rate(1.0, "x"),
                     end_time=0.01,
                     initial_time_increment=0.00025,
                     max_time_increment=0.0005,
                     constitutive_model=model,
                 )
-            )
+            ),
+            "x",
         )
 
     assert strength(2.0, BURGERS) > strength(20.0, BURGERS) > strength(20.0, None)
+
+
+def test_a_written_flow_rule_feels_the_bending_too():
+    # Isotropic plasticity written by the user, around hard elastic particles
+    shear_modulus = 48e3
+
+    def flow_rule(stress, state):
+        resistance = 60.0
+        if "geometric_dislocation_density" in state:
+            density = state["geometric_dislocation_density"].components
+            taylor = 3.0 * 0.3 * shear_modulus * BURGERS
+            resistance = np.sqrt(resistance**2 + taylor**2 * density)
+        mises = np.sqrt(1.5) * stress.dev.norm.components
+        rate = (mises / resistance) ** 10
+        return stress.dev * Scalar(1.5 * rate / np.maximum(mises, 1e-12), "p"), {}
+
+    def strength(size, burgers_vector):
+        points = 24
+        x, y = np.indices([points, points]) - points / 2
+        particle = (x**2 + y**2 < (points / 5) ** 2).astype(int).ravel()
+        material = Material(
+            dimensions=[points, points, 1], spacing=[size / points] * 3
+        ).create_fields(
+            {
+                "phase": particle,
+                "orientation": Orientation(np.tile(np.eye(3), (points**2, 1, 1)), "p"),
+            }
+        )
+        stiffness = Order4SymmetricTensor.from_cubic_constants(400e3, 150e3, 125e3)
+        matrix = Order4SymmetricTensor.from_cubic_constants(144e3, 48e3, 48e3)
+        flow = FlowModel(matrix, flow_rule, burgers_vector=burgers_vector)
+        model = Multiphase.from_material(
+            material, "phase", [0, 1], [flow, Elastic(stiffness)]
+        )
+        return stress_of(
+            material.run(
+                SmallStrainFFT(
+                    LoadSchedule.from_constant_uniaxial_strain_rate(1.0, "x"),
+                    end_time=0.01,
+                    initial_time_increment=0.00025,
+                    max_time_increment=0.0005,
+                    constitutive_model=model,
+                )
+            ),
+            "x",
+        )
+
+    plain = strength(20.0, None)
+    assert strength(2.0, BURGERS) > 1.1 * strength(20.0, BURGERS)
+    assert strength(20.0, BURGERS) > plain

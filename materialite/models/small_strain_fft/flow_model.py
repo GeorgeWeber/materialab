@@ -15,6 +15,7 @@ import logging
 import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Vector
+from materialite.tensor import Order2Tensor
 
 from .temperature_dependence import TemperatureDependentModel
 
@@ -24,6 +25,7 @@ _TAKEN_NAMES = (
     "plastic_strains",
     "thermal_expansion_coefficients",
     "temperature",
+    "geometric_dislocation_density",
     "stress",
     "strain",
     "thermal_strain",
@@ -57,6 +59,15 @@ class FlowModel(TemperatureDependentModel):
         points.
     thermal_expansion_coefficients : Order2SymmetricTensor, optional
         As for the other constitutive models.
+    burgers_vector : float, optional
+        Give it, in the units of the Material's spacing, and the flow rule finds in
+        ``state["geometric_dislocation_density"]`` (per length squared) the dislocations
+        that the bending of the lattice takes where plastic strain varies in space, so
+        that smaller grains or particles can be stronger. By Taylor's relation,
+        ``resistance = sqrt(own**2 + (c * shear_modulus * burgers_vector)**2 * density)``.
+        A flow rule gives only the symmetric rate, so the bending is that of the plastic
+        strain, which is right where the plastic flow has no spin of its own. A crystal
+        model with its spin is ElasticViscoplastic.
 
     The stiffness and the expansion coefficients may be functions of temperature, as
     in the other constitutive models. When the solver has a temperature, the flow rule
@@ -80,8 +91,10 @@ class FlowModel(TemperatureDependentModel):
         flow_rule,
         state=None,
         thermal_expansion_coefficients=None,
+        burgers_vector=None,
     ):
         self.stiffness = stiffness
+        self.burgers_vector = burgers_vector
         self._find_functions(
             stiffness=stiffness,
             thermal_expansion_coefficients=thermal_expansion_coefficients,
@@ -109,6 +122,9 @@ class FlowModel(TemperatureDependentModel):
         self.state_variables = dict()
         self.available_state_variables = ["plastic_strains", *self.initial_state]
         self._state_variable_info = {"plastic_strains": (Order2SymmetricTensor, 0)}
+        if burgers_vector is not None:
+            self.available_state_variables.append("geometric_dislocation_density")
+            self._state_variable_info["geometric_dislocation_density"] = (Scalar, 0)
         for k, v in self.initial_state.items():
             entries = v.dims_str.replace("p", "")
             size = v.shape[-1] if isinstance(v, Scalar) and entries else 0
@@ -138,6 +154,12 @@ class FlowModel(TemperatureDependentModel):
         self._report(self.state_variables)
         self._orientations = orientations
         self._forget_temperature()
+        self._density = None
+        if self.burgers_vector is not None:
+            self._density = np.zeros(num_points)
+            self.state_variables["geometric_dislocation_density"] = Scalar(
+                self._density, "p"
+            )
         # In the crystal frame: one stiffness, or one for each point
         self._stiffness = self._at_start("stiffness")
         if (
@@ -205,7 +227,8 @@ class FlowModel(TemperatureDependentModel):
                 stress = stresses[active]
                 x = {k: v[active] for k, v in state.items()}
                 at = None if temperature is None else temperature[active]
-                flow, rates = self._evaluate(stress, x, at)
+                bent = None if self._density is None else self._density[active]
+                flow, rates = self._evaluate(stress, x, at, bent)
                 if iteration == 1 and np.isnan(flow).any():
                     bad = np.flatnonzero(np.isnan(flow).any(axis=1))[0]
                     raise ValueError(
@@ -221,7 +244,7 @@ class FlowModel(TemperatureDependentModel):
                 for j in range(6):
                     nudged = stress.copy()
                     nudged[:, j] += difference
-                    flow_j, rates_j = self._evaluate(nudged, x, at)
+                    flow_j, rates_j = self._evaluate(nudged, x, at, bent)
                     d_flow[:, :, j] = (flow_j - flow) / difference
                     for k in x:
                         d_rates[k][:, j] = (rates_j[k] - rates[k]) / difference
@@ -339,7 +362,26 @@ class FlowModel(TemperatureDependentModel):
         )
         return np.clip(estimate, 0.1, 1.0)
 
-    def _evaluate(self, stresses, state, temperatures=None):
+    def plastic_distortion(self):
+        """The plastic strain of each point, in the sample frame, if the flow rule is
+        told how the lattice bends. None otherwise."""
+        if self.burgers_vector is None:
+            return None
+        strains = Order2SymmetricTensor(
+            self.state_variables["_old_plastic_strains"], "p"
+        )
+        return Order2Tensor(
+            strains.rotate(self.state_variables["orientations"]).cartesian, "p"
+        )
+
+    def harden_by_bending(self, bending):
+        """Take the norm of Nye's tensor at each point (1 / length), for what follows."""
+        self._density = bending / self.burgers_vector
+        self.state_variables["geometric_dislocation_density"] = Scalar(
+            self._density, "p"
+        )
+
+    def _evaluate(self, stresses, state, temperatures=None, densities=None):
         """The flow rule, from arrays to arrays."""
         # Flow directions such as dev(stress) / norm(dev(stress)) do not exist
         # without shear, so the flow rule is never asked about such a stress
@@ -356,6 +398,8 @@ class FlowModel(TemperatureDependentModel):
         tensors = {k: self._as_tensor(k, v) for k, v in state.items()}
         if temperatures is not None:
             tensors["temperature"] = Scalar(temperatures, "p")
+        if densities is not None:
+            tensors["geometric_dislocation_density"] = Scalar(densities, "p")
         result = self.flow_rule(Order2SymmetricTensor(stresses, "p"), tensors)
         if not (
             isinstance(result, tuple)

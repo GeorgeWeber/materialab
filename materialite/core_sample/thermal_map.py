@@ -133,9 +133,9 @@ class ThermalMap(Model):
     instead. ``FrontMorphology`` takes either.
 
     A map runs on the threads of Numba, and on as many others beside them. So up to twice
-    the number set with ``numba.set_num_threads`` can be busy. To run two maps at once in
-    one Python process, Numba needs its threading layer "tbb" or "omp": with "workqueue" it
-    ends Python.
+    the number set with ``numba.set_num_threads`` can be busy, and up to three times with
+    the boxes of ``simulate_heat``. To run two maps at once in one Python process, Numba
+    needs its threading layer "tbb" or "omp": with "workqueue" it ends Python.
 
     What is left out makes the numbers wrong in known ways. There is no latent heat, no
     melt flow and no evaporation: the melt gets far too hot, the front is too fast where
@@ -406,7 +406,9 @@ class ThermalMap(Model):
         if end is None:
             end = max(pauses, default=1.0)
         end = max(end, 2 * wait)
-        with ThreadPoolExecutor(get_num_threads()) as pool:
+        threads = get_num_threads()
+        # The boxes have threads of their own, as the patches ahead would be in their way
+        with ThreadPoolExecutor(threads) as pool, ThreadPoolExecutor(threads) as others:
             for number, (layer, first, last) in enumerate(layers):
                 is_last = number == len(layers) - 1
                 stop = scans[last - 1, 1] + end if is_last else scans[last, 0]
@@ -415,7 +417,7 @@ class ThermalMap(Model):
                 watched = slice(begin, np.searchsorted(own, layer, side="right"))
                 self._scan_layer(
                     grid, scans[first:last], stop, ids[watched] + grid.offset,
-                    known[watched], (stretch, count), fine, limits, pool,
+                    known[watched], (stretch, count), fine, limits, pool, others,
                 )  # fmt: skip
         return self._make_material(material, ids, known)
 
@@ -462,26 +464,30 @@ class ThermalMap(Model):
             stacklevel=3,
         )
 
-    def _scan_layer(self, grid, scans, stop, ids, known, times, fine, limits, pool):
+    def _scan_layer(
+        self, grid, scans, stop, ids, known, times, fine, limits, pool, others
+    ):
         """Follow the heat from the first scan of a layer to that of the next."""
         stretch, count = times
         known[:, _RISE] = known[:, _LOWEST] = grid.rise[tuple(ids.T)]
         starts = _find_passes(scans)
         plan = self._plan(scans, stop, stretch)
-        watchers = [w for w in self._watchers if w.start_layer(grid, fine[3], starts)]
+        watchers = [
+            w for w in self._watchers if w.start_layer(grid, fine[3], starts, others)
+        ]
 
         def follow(number):
             """All of the time of the patch that starts with a stretch."""
             patch = Patch(grid, plan[number][2], *fine)
             inside, row = _find_inside(patch, ids)
-            others = None
+            places = None
             if watchers:
-                others = np.concatenate([w.find_places(patch) for w in watchers])
+                places = np.concatenate([w.find_places(patch) for w in watchers])
             values = []
             for time, length, _ in plan[number : number + self._STAY]:
                 # Without the laser the temperature changes more slowly
                 steps = count if patch.stop > time else count // self._SLOWER
-                values.append(patch.follow(time, length, steps, ids[inside], others))
+                values.append(patch.follow(time, length, steps, ids[inside], places))
             patch.finish()
             return patch, row, values
 

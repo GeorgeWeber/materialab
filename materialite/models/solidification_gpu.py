@@ -500,8 +500,9 @@ def _grow_front(
     edge_time[edge], edge_parent[edge] = start_times[~is_seed], parents[~is_seed]
     seed_time = np.full(num_points, np.inf)
     seed_undercooling = np.zeros(num_points)
-    seed_time[seeds] = start_times[is_seed]
-    seed_undercooling[seeds] = start_undercoolings[is_seed]
+    # Backwards, so that a point given twice keeps its earliest start, as on the CPU
+    seed_time[seeds[::-1]] = start_times[is_seed][::-1]
+    seed_undercooling[seeds[::-1]] = start_undercoolings[is_seed][::-1]
     # The starters by liquidus time, to find those that may be below the liquidus
     by_liquidus = np.argsort(liquidus_time[starters], kind="stable")
     waiting_liquidus = liquidus_time[starters][by_liquidus]

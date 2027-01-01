@@ -353,3 +353,35 @@ def test_gpu_without_a_device_says_so(monkeypatch):
 
 def test_model_runs_on_the_cpu_unless_asked():
     assert SolidificationModel(tip_speed).use_gpu is False
+
+
+@needs_gpu
+@pytest.mark.parametrize(
+    "undercoolings",
+    [[5.0, 30.0], [30.0, 5.0], [30.0, 5.0, 12.0], [5.0, 5.0], [30.0]],
+)
+def test_seed_given_twice_starts_at_its_smallest_undercooling_as_on_the_cpu(
+    undercoolings,
+):
+    # The CPU starts such a point at its first entry by time and skips the others
+    dimensions = (8, 8, 8)
+    ids = get_ids(dimensions)
+    seed = int(np.ravel_multi_index((5, 4, 4), dimensions))
+    melt = dict(
+        dimensions=dimensions,
+        spacing=[1e-6] * 3,
+        melted=ids[:, 2] > 0,
+        liquidus_time=1e-5 * ids[:, 2],
+        cooling_rate=np.full(len(ids), 1e5),
+        rotations=Rotation.random(len(ids), random_state=1).as_matrix(),
+        tip_speed=lambda undercooling: 1e-5 * undercooling**2,
+        seeds=[seed] * len(undercoolings),
+        seed_undercoolings=undercoolings,
+    )
+
+    on_cpu = grow_grains(**melt, use_gpu=False)
+    on_gpu = grow_grains(**melt, use_gpu=True)
+
+    assert on_gpu[2][seed] == on_cpu[2][seed] == min(undercoolings)
+    for each, other in zip(on_gpu, on_cpu):
+        assert_array_equal(each, other)

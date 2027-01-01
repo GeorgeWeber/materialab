@@ -131,9 +131,9 @@ class GrainCoarseningModel(RunsOnDevice, Model):
                 spin_field.reshape(shape),
                 self.num_flip_attempts / material.num_points,
                 seed=self.seed,
-                mobility=np.broadcast_to(mobility_field, material.num_points).reshape(
-                    shape
-                ),
+                mobility=np.broadcast_to(
+                    mobility_field, material.num_points
+                ).reshape(shape),
                 solid=self.get_solid(material).reshape(shape) > 0,
                 kbTs=self.kbTs,
                 use_gpu=self.use_gpu,

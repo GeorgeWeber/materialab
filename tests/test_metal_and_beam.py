@@ -229,24 +229,25 @@ def test_the_column_warning_of_a_shape_names_the_line_of_the_user():
 
 @pytest.mark.parametrize("fusion, warns", [(210000.0, True), (1.7e9, False), (0.0, False)])
 def test_convolution_source_warns_of_a_latent_heat_per_kg(fusion, warns):
-    model = ConvolutionModel(
-        z_range=5,
-        thermophysical_props={
-            "thermal_diffusivity": 5e-6,
-            "melt_temperature": 1609.0,
-            "volumetric_specific_heat": 5.2e6,
-            "power_absorptivity": 0.4,
-        },
-        enthalpy_props={
-            "vapor_temperature": 3200.0,
-            "heat_of_fusion": fusion,
-            "heat_of_vapor": 4.0e10,
-            "melt_range": 70.0,
-            "vapor_range": 10.0,
-        },
-    )
+    # The model says so when it is made, and the source does not say it again
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
+        model = ConvolutionModel(
+            z_range=5,
+            thermophysical_props={
+                "thermal_diffusivity": 5e-6,
+                "melt_temperature": 1609.0,
+                "volumetric_specific_heat": 5.2e6,
+                "power_absorptivity": 0.4,
+            },
+            enthalpy_props={
+                "vapor_temperature": 3200.0,
+                "heat_of_fusion": fusion,
+                "heat_of_vapor": 4.0e10,
+                "melt_range": 70.0,
+                "vapor_range": 10.0,
+            },
+        )
         ConvolutionTemperature(model, laser=None)
     assert ["looks like one in J/kg" in m for m in warned_here(caught)] == [True] * warns
 

@@ -32,6 +32,7 @@ from materialite.models.convolution_checks import (
 from materialite.models.convolution_grid import extend_sideways
 from materialite.models.discrete_gaussian import discrete_gaussian_weights
 from materialite.models.keyhole import check_column_share
+from materialite.models.metal_and_beam import warn_of_heat_per_mass
 
 
 class ConvolutionGPUModel(Model):
@@ -108,6 +109,10 @@ class ConvolutionGPUModel(Model):
     that changes of 1 part in 10^13 moved no point in the cases tried. Larger ones can
     still move points in runs with several tracks, as its notes say. Compare such runs
     by averages, not point by point.
+
+    ``heat_of_fusion`` and ``heat_of_vapor`` in ``enthalpy_props`` are per volume, in
+    J/m^3: a value per kg times the density in kg/m^3. A ``heat_of_fusion`` above 0 and
+    below 1e7 gives a warning, because no metal has so little per volume.
     """
 
     def __init__(
@@ -148,6 +153,8 @@ class ConvolutionGPUModel(Model):
         # [J/m^3/K]
         self.vapor_temperature = enthalpy_props["vapor_temperature"]
         self.heat_of_fusion = enthalpy_props["heat_of_fusion"]
+        # It is per volume here, and tables give it per mass
+        warn_of_heat_per_mass(heat_of_fusion=self.heat_of_fusion)
         self.heat_of_vapor = enthalpy_props["heat_of_vapor"]
         self.melt_range = enthalpy_props["melt_range"]
         self.vapor_range = enthalpy_props["vapor_range"]

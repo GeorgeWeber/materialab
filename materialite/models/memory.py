@@ -21,7 +21,8 @@ its memory. Remove the field to start from undeformed material.
 There is one rule. Where the crystal or its constitutive model changed since the last run, the
 point is new material: it has no stress in its present shape, and the starting values of its
 constitutive model, such as its yield stress. A model that makes new material without changing the
-crystal, such as one that melts it, says so with ``forget``.
+crystal, such as one that grows or melts grains, says so with ``forget``. A constitutive model
+that makes new material during a run, such as Meltable, names the points in ``new_material()``.
 
 The same rule holds for metal that the field ``solid`` adds to a point, such as when a pore is
 filled: the metal that was there keeps its stress and hardening, and the new metal has none. A point
@@ -30,7 +31,9 @@ elasticity and approximate for hardening.
 
 A constitutive model is the same if it is of the same class, starts from the same values and
 belongs to the same phase. Its other properties may change, such as the stiffness if the next run
-is at another temperature.
+is at another temperature. A wrapper, such as Meltable, names the model inside it in ``wrapped``.
+What is remembered is the state of that model, so a wrapper can be added or taken away between
+runs.
 
 Two runs equal one run within the tolerances of the solver, if they take the same time steps. The
 solver may need shorter steps in the second run, because it starts without the last step as a
@@ -132,17 +135,19 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
     return [Order2SymmetricTensor(t, "p") for t in last], identities
 
 
+def unwrap(constitutive_model):
+    """The model inside any wrappers, such as Meltable."""
+    while hasattr(constitutive_model, "wrapped"):
+        constitutive_model = constitutive_model.wrapped
+    return constitutive_model
+
+
 def identify(constitutive_model, num_points):
     """
     Two numbers for the constitutive model of each point, which must be initialized: one for its
     class and the values that it starts from, and one for its phase, or NaN if there are no phases.
     """
-    # A wrapper says which model it wraps, whose phases and values tell it apart
-    wrapped = getattr(constitutive_model, "wrapped", None)
-    if wrapped is not None:
-        identities = identify(wrapped, num_points)
-        identities[:, 0] *= 2.0
-        return identities
+    constitutive_model = unwrap(constitutive_model)
     identities = np.full((num_points, 2), np.nan)
     phases = getattr(constitutive_model, "phases", [None])
     parts = _get_parts(constitutive_model, num_points)
@@ -206,6 +211,7 @@ def set_state(constitutive_model, state):
 
 def _get_parts(constitutive_model, num_points):
     """Constitutive models with their points. Multiphase has one for each phase."""
+    constitutive_model = unwrap(constitutive_model)
     models = getattr(constitutive_model, "models", [constitutive_model])
     indices = getattr(constitutive_model, "indices", [np.arange(num_points)])
     for model, points in zip(models, indices):

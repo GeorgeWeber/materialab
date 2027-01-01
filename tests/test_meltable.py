@@ -352,7 +352,22 @@ def test_a_later_run_must_have_the_same_phases():
         heat(swapped, Meltable(other, MELTING), [0, 1], [500.0, ROOM], remember=True)
 
 
-def test_a_plain_run_does_not_continue_as_a_meltable_one():
-    first = heat(block(), isotropic(), [0, 1], [ROOM, 500.0], remember=True)
-    with pytest.raises(ValueError, match="every point"):
-        heat(first, Meltable(isotropic(), MELTING), [0, 1], [500.0, ROOM])
+@pytest.mark.parametrize("model", [isotropic, crystal, flow_model])
+def test_a_later_run_can_drop_or_add_meltable(model):
+    times, temperatures = [0, 1, 2, 3], [ROOM, 1900.0, 1100.0, ROOM]
+    one = heat(block(), Meltable(model(), MELTING), times, temperatures, step=0.05)
+    first = heat(
+        block(),
+        Meltable(model(), MELTING),
+        [0, 1, 2],
+        temperatures[:3],
+        step=0.05,
+        remember=True,
+    )
+    # What froze is free of stress in its shape then, which the Material keeps
+    second = heat(first, model(), [0, 1], temperatures[2:], step=0.05, remember=True)
+    np.testing.assert_allclose(stress_of(second), stress_of(one), rtol=2e-3, atol=0.1)
+    # And it can melt again later
+    again = heat(second, Meltable(model(), MELTING), [0, 1], [ROOM, ROOM])
+    plain = heat(second, model(), [0, 1], [ROOM, ROOM])
+    np.testing.assert_allclose(stress_of(again), stress_of(plain), rtol=1e-9, atol=1e-6)

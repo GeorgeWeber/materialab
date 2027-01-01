@@ -190,8 +190,8 @@ class SmallStrainFFT(Model):
         self._memory = None
         if remember or last is not None:
             self._memory = identities, orientations, solid
-        self._birth_strain = birth_strain
         self._kept = dict(
+            birth_strain=birth_strain,
             stress=stress,
             strain=strain,
             thermal_strain=thermal_strain,
@@ -411,8 +411,18 @@ class SmallStrainFFT(Model):
         return self._send(), False
 
     def accept(self):
-        self._constitutive_model.update_state_variables()
+        model = self._constitutive_model
+        model.update_state_variables()
+        # New metal, such as what froze, has no stress in the shape it has now
+        birth_strain = self._kept["birth_strain"]
+        if hasattr(model, "new_material"):
+            new = model.new_material()
+            if np.any(new):
+                birth_strain = birth_strain.copy()
+                shape = (self._strain - self._thermal_strain).components
+                birth_strain.components[new] = shape[new]
         self._kept = dict(
+            birth_strain=birth_strain,
             stress=self._stress.copy(),
             strain=self._strain.copy(),
             thermal_strain=self._thermal_strain.copy(),
@@ -444,7 +454,7 @@ class SmallStrainFFT(Model):
             self._strain,
             self._stress,
             self._thermal_strain,
-            self._birth_strain * (1.0 - empty)
+            self._kept["birth_strain"] * (1.0 - empty)
             + (self._strain - self._thermal_strain) * empty,
         )
 
@@ -472,7 +482,7 @@ class SmallStrainFFT(Model):
         # stress in its solid. The strain of an empty point has no meaning, so use zero.
         stress, tangent, iterations = (
             self._constitutive_model.calculate_stress_and_tangent(
-                (self._strain - self._thermal_strain - self._birth_strain)
+                (self._strain - self._thermal_strain - self._kept["birth_strain"])
                 * (1.0 - self._empty),
                 self._guess_stress / (self._solid + self._empty),
                 self._time_increment,

@@ -65,13 +65,11 @@ def voce(
     theta0 = properties["theta_0"]
     theta1 = properties["theta_1"]
     tau1 = properties["tau_1"]
-    ratio = np.abs(theta0 / tau1)
-    exp_initial = Scalar(
-        np.exp(-ratio * old_accumulated_slip.components), old_accumulated_slip.dims_str
-    )
-    exp_change = Scalar(
-        np.exp(-ratio * slip_increments.components), slip_increments.dims_str
-    )
+    # A number, or a Scalar with a value for each point
+    ratio = theta0 / tau1
+    ratio = ratio.abs if isinstance(ratio, Scalar) else np.abs(ratio)
+    exp_initial = (-ratio * old_accumulated_slip).apply(np.exp)
+    exp_change = (-ratio * slip_increments).apply(np.exp)
     slip_resistances = (
         old_slip_resistances
         + theta1 * slip_increments

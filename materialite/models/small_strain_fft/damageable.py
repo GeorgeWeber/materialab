@@ -170,6 +170,14 @@ class Damageable:
         )
         self.model.update_state_variables()
 
+    def set_temperature(self, temperature):
+        set_temperature = getattr(self.model, "set_temperature", None)
+        if set_temperature is not None and set_temperature(temperature):
+            raise NotImplementedError(
+                "Damageable doesn't work with properties that depend on temperature yet"
+            )
+        return False
+
     def calculate_thermal_strain(self, temperature_increment):
         return self.model.calculate_thermal_strain(temperature_increment)
 

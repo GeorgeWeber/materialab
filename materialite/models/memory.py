@@ -100,6 +100,12 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
     # NaN fits everything: a model without phases can become one of several phases
     changes = np.abs(identities / last_identities - 1.0)
     is_same &= ~np.any(changes > 1.0e-9, axis=1)
+    if not np.any(is_same):
+        raise ValueError(
+            "The Material remembers other crystals or another constitutive model at every point. "
+            "Remove its field 'memory' to start from undeformed material. A constitutive model is the same if "
+            "it is of the same class, starts from the same values and belongs to the same phase."
+        )
     # The metal that is still there, as a share of each point, and of the metal in it now
     kept = np.where(is_same, np.minimum(solid, last_solid), 0.0)
     old = (kept / np.where(solid > 0, solid, 1.0))[:, np.newaxis]
@@ -112,12 +118,6 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
         new_state[partly] = (share * stored + (1.0 - share) * new_state)[partly]
         _set_state(model, new_state)
 
-    if not np.any(is_same):
-        raise ValueError(
-            "The Material remembers other crystals or another constitutive model at every point. "
-            "Remove its field 'memory' to start from undeformed material. A constitutive model is the same if "
-            "it is of the same class, starts from the same values and belongs to the same phase."
-        )
     if not np.all(is_same):
         warnings.warn(
             f"{np.sum(~is_same)} of {len(is_same)} points have a new crystal or constitutive model. "

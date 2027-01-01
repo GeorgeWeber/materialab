@@ -16,18 +16,21 @@ import numpy as np
 
 from materialite import Order2SymmetricTensor, Order4SymmetricTensor, Scalar, Vector
 
+from .temperature_dependence import TemperatureDependentModel
+
 # Names that the model or the solver use for their own results
 _TAKEN_NAMES = (
     "orientations",
     "plastic_strains",
     "thermal_expansion_coefficients",
+    "temperature",
     "stress",
     "strain",
     "thermal_strain",
 )
 
 
-class FlowModel:
+class FlowModel(TemperatureDependentModel):
     """
     A constitutive model made of elasticity and a flow rule that you write.
 
@@ -55,6 +58,10 @@ class FlowModel:
     thermal_expansion_coefficients : Order2SymmetricTensor, optional
         As for the other constitutive models.
 
+    The stiffness and the expansion coefficients may be functions of temperature, as
+    in the other constitutive models. When the solver has a temperature, the flow rule
+    finds that of its points in ``state["temperature"]``.
+
     Examples
     --------
     Power-law creep::
@@ -75,8 +82,14 @@ class FlowModel:
         thermal_expansion_coefficients=None,
     ):
         self.stiffness = stiffness
+        self._find_functions(
+            stiffness=stiffness,
+            thermal_expansion_coefficients=thermal_expansion_coefficients,
+        )
         self._ref_modulus = float(
-            stiffness.directional_modulus(Vector([1, 0, 0])).components
+            self._at_start("stiffness")
+            .directional_modulus(Vector([1, 0, 0]))
+            .components
         )
         self.flow_rule = flow_rule
         state = state or {}
@@ -123,19 +136,45 @@ class FlowModel:
             "_old_plastic_strains": np.zeros((num_points, 6)),
         }
         self._report(self.state_variables)
-        if self.thermal_expansion_coefficients is not None:
+        self._orientations = orientations
+        self._forget_temperature()
+        # In the crystal frame: one stiffness, or one for each point
+        self._stiffness = self._at_start("stiffness")
+        if (
+            self.thermal_expansion_coefficients is not None
+            and "thermal_expansion_coefficients" not in self._tables
+        ):
             self.state_variables["thermal_expansion_coefficients"] = (
                 self.thermal_expansion_coefficients.rotate(orientations)
             )
-        return self.stiffness.rotate(orientations)
+        return self._stiffness.rotate(orientations)
+
+    def set_temperature(self, temperature):
+        # The flow rule may depend on temperature even if no property does
+        self._keep_temperature(temperature)
+        if "stiffness" in self._tables:
+            self._stiffness = self._property("stiffness")
+        return bool(self._tables)
 
     def calculate_stress_and_tangent(self, strains, guess_stresses, time_increment):
         TOLERANCE = 2.0e-5
         MAX_ITERATIONS = 100
+        self._require_temperature()
         orientations = self.state_variables["orientations"]
         strains = strains.rotate(orientations.inv).components
         stresses = guess_stresses.rotate(orientations.inv).components.copy()
-        stiffness = self.stiffness.components
+        stiffness = self._stiffness.components
+        pointwise = stiffness.ndim == 3
+
+        def of(points):
+            return stiffness[points] if pointwise else stiffness
+
+        def times_stiffness(strain, points):
+            if pointwise:
+                return np.einsum("pj,pjk->pk", strain, stiffness[points])
+            return strain @ stiffness
+
+        temperature = self._temperature
         old_plastic_strains = self.state_variables["_old_plastic_strains"]
         old_state = self.state_variables["_old_state"]
         state = {k: v.copy() for k, v in self.state_variables["_state"].items()}
@@ -151,7 +190,7 @@ class FlowModel:
         accepted_stresses = np.zeros_like(stresses)
         accepted_state = {k: v.copy() for k, v in state.items()}
         accepted_errors = np.linalg.norm(
-            (strains - old_plastic_strains) @ stiffness, axis=1
+            times_stiffness(strains - old_plastic_strains, slice(None)), axis=1
         )
         active = np.arange(num_points)
         # A stress too small to matter
@@ -165,7 +204,8 @@ class FlowModel:
             for iteration in range(1, MAX_ITERATIONS + 1):
                 stress = stresses[active]
                 x = {k: v[active] for k, v in state.items()}
-                flow, rates = self._evaluate(stress, x)
+                at = None if temperature is None else temperature[active]
+                flow, rates = self._evaluate(stress, x, at)
                 if iteration == 1 and np.isnan(flow).any():
                     bad = np.flatnonzero(np.isnan(flow).any(axis=1))[0]
                     raise ValueError(
@@ -181,19 +221,16 @@ class FlowModel:
                 for j in range(6):
                     nudged = stress.copy()
                     nudged[:, j] += difference
-                    flow_j, rates_j = self._evaluate(nudged, x)
+                    flow_j, rates_j = self._evaluate(nudged, x, at)
                     d_flow[:, :, j] = (flow_j - flow) / difference
                     for k in x:
                         d_rates[k][:, j] = (rates_j[k] - rates[k]) / difference
 
-                residual = (
-                    stress
-                    - (
-                        strains[active]
-                        - old_plastic_strains[active]
-                        - time_increment * flow
-                    )
-                    @ stiffness
+                residual = stress - times_stiffness(
+                    strains[active]
+                    - old_plastic_strains[active]
+                    - time_increment * flow,
+                    active,
                 )
                 errors = np.linalg.norm(residual, axis=1)
 
@@ -223,7 +260,7 @@ class FlowModel:
                     accepted_state[k][points] = x[k][kept]
 
                 # Newton step
-                jacobian = np.eye(6) + time_increment * stiffness @ d_flow[kept]
+                jacobian = np.eye(6) + time_increment * of(points) @ d_flow[kept]
                 try:
                     change = -np.linalg.solve(jacobian, residual[kept][:, :, None])
                 except np.linalg.LinAlgError:
@@ -302,7 +339,7 @@ class FlowModel:
         )
         return np.clip(estimate, 0.1, 1.0)
 
-    def _evaluate(self, stresses, state):
+    def _evaluate(self, stresses, state, temperatures=None):
         """The flow rule, from arrays to arrays."""
         # Flow directions such as dev(stress) / norm(dev(stress)) do not exist
         # without shear, so the flow rule is never asked about such a stress
@@ -316,10 +353,10 @@ class FlowModel:
             stresses[no_shear] += difference * np.array(
                 [2.0, -1.0, -1.0, 1.0, 1.0, 1.0]
             )
-        result = self.flow_rule(
-            Order2SymmetricTensor(stresses, "p"),
-            {k: self._as_tensor(k, v) for k, v in state.items()},
-        )
+        tensors = {k: self._as_tensor(k, v) for k, v in state.items()}
+        if temperatures is not None:
+            tensors["temperature"] = Scalar(temperatures, "p")
+        result = self.flow_rule(Order2SymmetricTensor(stresses, "p"), tensors)
         if not (
             isinstance(result, tuple)
             and len(result) == 2
@@ -405,6 +442,10 @@ class FlowModel:
         return outputs
 
     def calculate_thermal_strain(self, temperature_increment):
+        if "thermal_expansion_coefficients" in self._tables:
+            return self._integrate_thermal_expansion(temperature_increment).rotate(
+                self._orientations
+            )
         if self.thermal_expansion_coefficients is None:
             raise ValueError(
                 "Thermal expansion coefficients not defined for this material."
@@ -414,8 +455,11 @@ class FlowModel:
             return coefficients * temperature_increment
 
     def __repr__(self):
+        stiffness = "a function of temperature"
+        if "stiffness" not in self._tables:
+            stiffness = np.round(self.stiffness.voigt, 3)
         return (
-            f"FlowModel(stiffness={np.round(self.stiffness.voigt, 3)}, "
+            f"FlowModel(stiffness={stiffness}, "
             f"flow_rule={getattr(self.flow_rule, '__name__', self.flow_rule)}, "
             f"state={list(self.initial_state)})"
         )

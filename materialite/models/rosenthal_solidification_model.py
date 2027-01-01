@@ -431,7 +431,7 @@ class RosenthalSolidificationModel(Model):
                     f"{num_liquid} points were still liquid at the end, so they are zero in the field solid. Give them time with a longer laser path (end_offset). A layer thicker than the depth of the melt pool never becomes solid."
                 )
             new_fields["solid"] = solid
-        new_material = forget(material, melted).create_fields(new_fields)
+        new_material = forget(material, melted, melted=True).create_fields(new_fields)
 
         if self.output_times is not None:
             new_material.state["time_history"] = self.output_times

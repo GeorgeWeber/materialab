@@ -58,13 +58,15 @@ import warnings
 import zlib
 
 import numpy as np
+from materialite.models.damage import heal
 from materialite.tensor import Order2SymmetricTensor, Scalar
 
 # The memory of a point: strain, stress, thermal strain, birth strain (the strain, without the
 # thermal strain, at which the point became new material), rotation matrix, constitutive model
-# (see ``identify``), solid share, temperature (NaN if there was none), and the state variables
-# of that model, followed by NaN if others have more
-_ENDS = [6, 12, 18, 24, 33, 35, 36, 37]
+# (see ``identify``), solid share, temperature (NaN if there was none), the number of columns for
+# state variables of the model, those state variables, followed by NaN if others have more, and
+# the state of any wrappers
+_ENDS = [6, 12, 18, 24, 33, 35, 36, 37, 38]
 _ROTATION = slice(24, 33)
 
 
@@ -80,15 +82,16 @@ def write_memory(
     birth_strain,
     temperature=None,
 ):
+    model_state = _get_model_state(constitutive_model, material.num_points)
     state = get_state(constitutive_model, material.num_points)
+    widths = np.full(material.num_points, model_state.shape[1])
     tensors = [t.components for t in (strain, stress, thermal_strain, birth_strain)]
     rotations = orientations.rotation_matrix.reshape(-1, 9)
     heat = np.broadcast_to(
         np.nan if temperature is None else temperature.components, material.num_points
     )
-    memory = np.hstack(
-        [*tensors, rotations, identities, np.stack([solid, heat], axis=1), state]
-    )
+    scalars = np.stack([solid, heat, widths], axis=1)
+    memory = np.hstack([*tensors, rotations, identities, scalars, state])
     return material.create_fields({"memory": Scalar(memory, "ps")})
 
 
@@ -109,9 +112,11 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
         return None, identify(constitutive_model, num_points) if remember else None
     identities = identify(constitutive_model, material.num_points)
     memory = material.extract("memory").components
-    *last, rotations, last_identities, last_solid, temperature, state = np.split(
-        memory, _ENDS, axis=1
+    *last, rotations, last_identities, last_solid, temperature, widths, state = (
+        np.split(memory, _ENDS, axis=1)
     )
+    width = int(widths.max())
+    state, own_state = state[:, :width], state[:, width:]
     last_solid = last_solid[:, 0]
     temperature = temperature[:, 0]
     changes = np.abs(rotations - orientations.rotation_matrix.reshape(-1, 9))
@@ -129,26 +134,23 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
     # The metal that is still there, as a share of each point, and of the metal in it now
     kept = np.where(is_same, np.minimum(solid, last_solid), 0.0)
     old = (kept / np.where(solid > 0, solid, 1.0))[:, np.newaxis]
-    end = 0
     for model, points in _get_parts(constitutive_model, material.num_points):
         new_state = _get_state(model, len(points))
         share = old[points]
-        stored = state[points, : new_state.shape[1]]
+        stored = _columns(state[points], 0, new_state.shape[1])
         all_old, partly = share[:, 0] == 1, (share[:, 0] > 0) & (share[:, 0] < 1)
         new_state[all_old] = stored[all_old]
         new_state[partly] = (share * stored + (1.0 - share) * new_state)[partly]
         _set_state(model, new_state)
-        end = max(end, new_state.shape[1])
 
-    # The state of wrappers follows. New material has none of it, and NaN stands for
-    # what an earlier run without the wrapper did not write
+    # New material has none of a wrapper's state, and NaN stands for what an earlier
+    # run without the wrapper did not write
+    end = 0
     for wrapper in _get_wrappers(constitutive_model):
-        width = _get_own_state(wrapper, material.num_points).shape[1]
-        stored = np.full((material.num_points, width), np.nan)
-        found = state[:, end : end + width]
-        stored[:, : found.shape[1]] = found
+        size = _get_own_state(wrapper, material.num_points).shape[1]
+        stored = _columns(own_state, end, size)
         wrapper.set_own_memory(np.where(old > 0, old * stored, 0.0))
-        end += width
+        end += size
 
     if not np.all(is_same):
         warnings.warn(
@@ -207,8 +209,13 @@ def identify(constitutive_model, num_points):
     return identities
 
 
-def forget(material, points):
-    """Make points new material, which starts without stress or hardening in its present shape."""
+def forget(material, points, melted=False):
+    """
+    Make points new material, which starts without stress or hardening in its present shape.
+    Give melted=True if they melted, which also closes any crack there.
+    """
+    if melted:
+        material = heal(material, points)
     if "memory" not in material.get_fields():
         return material
     memory = material.extract("memory").copy()
@@ -242,15 +249,31 @@ def warn_if_unused(model, material):
         )
 
 
+def _columns(values, start, number):
+    """number columns of a 2D array from start, NaN where it has none."""
+    found = np.full((len(values), number), np.nan)
+    part = values[:, start : start + number]
+    found[:, : part.shape[1]] = part
+    return found
+
+
 def get_state(constitutive_model, num_points):
-    """What a constitutive model remembers at each point, followed by NaN if others have more."""
+    """
+    What a constitutive model remembers at each point, followed by NaN if others have more,
+    and then by the state of any wrappers.
+    """
+    model_state = _get_model_state(constitutive_model, num_points)
+    own = [_get_own_state(w, num_points) for w in _get_wrappers(constitutive_model)]
+    return np.hstack([model_state, *own])
+
+
+def _get_model_state(constitutive_model, num_points):
     parts = _get_parts(constitutive_model, num_points)
     states = [_get_state(model, len(points)) for model, points in parts]
     all_states = np.full((num_points, max(s.shape[1] for s in states)), np.nan)
     for (_, points), state in zip(parts, states):
         all_states[points, : state.shape[1]] = state
-    own = [_get_own_state(w, num_points) for w in _get_wrappers(constitutive_model)]
-    return np.hstack([all_states, *own])
+    return all_states
 
 
 def set_state(constitutive_model, state):

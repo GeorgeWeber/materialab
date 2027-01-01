@@ -7,6 +7,7 @@ from materialite import (
     Material,
     Order2SymmetricTensor,
     Order4SymmetricTensor,
+    Orientation,
     SlipSystem,
     Sphere,
 )
@@ -320,3 +321,23 @@ def test_singular_matrix_at_every_step_size_ends_with_an_error(
     mocker.patch("numpy.linalg.solve", side_effect=np.linalg.LinAlgError)
     with pytest.raises(ValueError, match="min time increment reached"):
         model(material_no_defect)
+
+
+def test_hardening_far_from_the_solution_does_not_stall_the_local_solve():
+    # Soft metal strained from rest: the first iterate is far above the solution, and
+    # hardening with the slip rates found there would never let the iteration settle
+    model = ElasticViscoplastic(
+        stiffness=Order4SymmetricTensor.from_cubic_constants(243300, 156700, 117800),
+        slip_systems=SlipSystem.octahedral(),
+        reference_slip_rate=1.0,
+        rate_exponent=10.0,
+        slip_resistance=4.5,
+        hardening_function=voce,
+        hardening_properties={"tau_1": 4.0, "theta_0": 120.0, "theta_1": 8.0},
+    )
+    model.initialize(Orientation(np.tile(np.eye(3), (2, 1, 1)), "p"))
+    strain = Order2SymmetricTensor([0, 0, 0, 5.0e-3, 0, 0]).repeat(2)
+    at_rest = Order2SymmetricTensor.zero().repeat(2)
+    with np.errstate(over="ignore", invalid="ignore"):
+        _, _, iterations = model.calculate_stress_and_tangent(strain, at_rest, 4.0e-5)
+    assert iterations

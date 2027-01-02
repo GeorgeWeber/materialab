@@ -131,9 +131,7 @@ class SmallStrainFFT(Model):
             if not np.all(stress_increment.components < 1.0e-14):
                 strain_guess = tangent.mean().inv @ stress_increment
                 # The iterations cannot correct strain-controlled components of the mean
-                strain += Order2SymmetricTensor(
-                    strain_guess.components * self.load_schedule.stress_mask
-                )
+                strain += self.load_schedule.stress_projector @ strain_guess
             if self.temperature_history is not None:
                 delta_temperature = self.temperature_history.temperature_increment(
                     time, time_increment
@@ -401,11 +399,8 @@ class SmallStrainFFT(Model):
             tensor = Order4SymmetricTensor.from_cartesian(
                 Ghat4.reshape((np.prod(freq_points), 3, 3, 3, 3)), "p"
             )
-        if not np.array_equal(self.load_schedule.stress_mask, np.zeros(6)):
-            stress_bc = np.zeros((6, 6))
-            indices = np.nonzero(self.load_schedule.stress_mask)[0]
-            stress_bc[indices, indices] = 1
-            tensor[0] = Order4SymmetricTensor(stress_bc)
+        # At zero frequency, the average: only its stress can be out of balance
+        tensor[0] = self.load_schedule.stress_projector
         return tensor.components.reshape((*freq_points, 6, 6))
 
     def _frequencies(self):

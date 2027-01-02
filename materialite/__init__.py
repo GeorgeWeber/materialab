@@ -23,6 +23,7 @@ from .tensor import (
     Order4SymmetricTensor,
 )
 from .slip_system import SlipSystem
+from .variants import Variants
 from .functions import displacement_from_strain, strain_from_displacement
 from .json_operations import read_from_json, write_to_json
 from .get_ipf_colors import get_ipf_colors, get_ipf, add_ipf_colors_field

@@ -217,6 +217,25 @@ class ElasticViscoplastic(TemperatureDependentModel):
             self.state_variables["_initial_slip_resistances"] = initial
         self._hardening_properties = self._get_hardening_properties()
 
+    def reorient(self, orientations, keep_strain=True):
+        """
+        Give the points new lattice orientations, such as after twinning. Slip
+        resistances stay with their slip systems. With keep_strain the plastic strain
+        stays as it is in the sample; otherwise it turns with the lattice, as when the
+        state in the crystal's axes is restored.
+        """
+        state = self.state_variables
+        if keep_strain:
+            old = state["orientations"]
+            for name in ("_plastic_strains", "_old_plastic_strains"):
+                state[name] = state[name].rotate(old).rotate(orientations.inv)
+        state["orientations"] = self._orientations = orientations
+        state["plastic_strains"] = state["_old_plastic_strains"].rotate(orientations)
+        if "thermal_expansion_coefficients" in state:
+            state["thermal_expansion_coefficients"] = (
+                self.thermal_expansion_coefficients.rotate(orientations)
+            )
+
     def calculate_stress_and_tangent(self, strains, guess_stresses, time_increment):
         self._require_temperature()
         arguments = (strains, guess_stresses, time_increment)

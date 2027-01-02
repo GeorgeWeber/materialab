@@ -52,6 +52,20 @@ class Elastic(TemperatureDependentModel):
                 self._orientations
             )
 
+    def reorient(self, orientations, keep_strain=True):
+        """Give the points new lattice orientations, such as after twinning."""
+        self._orientations = orientations
+        if "stiffness" in self._tables and self._temperature is not None:
+            self._apply_temperature()
+        else:
+            varies = "stiffness" in self._tables
+            stiffness = self._at_start("stiffness") if varies else self.stiffness
+            self.state_variables["stiffnesses"] = stiffness.rotate(orientations)
+        if "thermal_expansion_coefficients" in self.state_variables:
+            self.state_variables["thermal_expansion_coefficients"] = (
+                self.thermal_expansion_coefficients.rotate(orientations)
+            )
+
     def calculate_stress_and_tangent(self, strain, guess_stress, time_increment):
         self._require_temperature()
         stress = self.state_variables["stiffnesses"] @ strain

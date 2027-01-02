@@ -110,6 +110,10 @@ class TemperatureDependentModel:
     def depends_on_temperature(self):
         return bool(self._tables)
 
+    @property
+    def has_thermal_expansion(self):
+        return getattr(self, "thermal_expansion_coefficients", None) is not None
+
     def _forget_temperature(self):
         self._temperature = None
 

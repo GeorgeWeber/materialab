@@ -89,6 +89,10 @@ class Multiphase:
     def depends_on_temperature(self):
         return any(getattr(m, "depends_on_temperature", False) for m in self.models)
 
+    @property
+    def has_thermal_expansion(self):
+        return any(getattr(m, "has_thermal_expansion", True) for m in self.models)
+
     def set_temperature(self, temperature):
         pointwise = "p" in temperature.dims_str
         dependent = [

@@ -159,12 +159,7 @@ class FieldModel(Model):
 
     def start(self, material):
         # The Material's fields don't change in a run, so each is extracted once
-        self._of_material = dict()
-        for label in material.get_fields():
-            value = material.extract(label)
-            if "t" in getattr(value, "dims_str", ""):  # a field in time: its last
-                value = value[:, -1]
-            self._of_material[label] = value
+        self._of_material = fields_of(material)
         self._dimensions = material.dimensions
         self._spacing = material.spacing
         initial = self.initial
@@ -201,15 +196,24 @@ class FieldModel(Model):
                 potential = self._points(potential)
             else:
                 potential = None
+            # How a source or a potential changes with the field: with nothing stored,
+            # the source alone fixes the field. One that holds only rounding errors
+            # must not be nudged by less than them
+            largest = np.abs(u).max()
+            if largest < 1.0e-12 and not np.any(stored):
+                largest = 1.0
+            nudge = 1.0e-7 * (np.abs(u) + 1.0e-7 * (largest or 1.0))
+            # A potential that rises with the field holds it back. Taken only as it
+            # was, a steep one would send each solve further past the solution
+            stabilization = None
+            if callable(self.potential) and potential is not None:
+                fields[self.name] = Scalar(u + nudge, "p")
+                rise = (self._points(self.potential(fields)) - potential) / nudge
+                if np.any(rise > 0):
+                    stabilization = np.maximum(rise, 0.0) * np.maximum(u, 0.0)
             # What the source loses as the field grows is taken implicitly
             loss = 0.0
             if callable(self.source):
-                # With nothing stored, the source alone fixes the field. One that
-                # holds only rounding errors must not be nudged by less than them
-                largest = np.abs(u).max()
-                if largest < 1.0e-12 and not np.any(stored):
-                    largest = 1.0
-                nudge = 1.0e-7 * (np.abs(u) + 1.0e-7 * (largest or 1.0))
                 fields[self.name] = Scalar(u + nudge, "p")
                 nudged = self._points(self.source(fields))
                 loss = np.maximum((source - nudged) / nudge, 0.0)
@@ -235,6 +239,7 @@ class FieldModel(Model):
                     tolerance=self.solver_tolerance,
                     potential=potential,
                     reference=self._kept,
+                    stabilization=stabilization,
                 )
             except RuntimeError as error:
                 warnings.warn(f"{self.name!r}: {error}")
@@ -242,13 +247,16 @@ class FieldModel(Model):
             change = np.abs(new - u).max()
             u = new
             # small next to what the load step changes, not next to the field itself
-            small = 1.0e-6 * np.abs(u - self._kept).max() + 1.0e-14 * np.abs(u).max()
+            # With a potential of its own, a field is found only as well as that is
+            floor = 1.0e-14 if stabilization is None else 1.0e-9
+            small = 1.0e-6 * np.abs(u - self._kept).max() + floor * np.abs(u).max()
             if not functions or (iteration and change <= small):
                 break
         else:
             return None
         u = np.clip(u, *self.bounds)
         self._field = Scalar(u, "p")
+        self._rounding = 1.0e-14 if stabilization is None else 1.0e-8
         return {self.name: self._field}, self._held(u, given)
 
     def _held(self, u, given):
@@ -259,7 +267,8 @@ class FieldModel(Model):
         """
         change = np.abs(u - given).max()
         self._changes.append(change)
-        if change <= 1.0e-9 * np.abs(u - self._kept).max() + 1.0e-14 * np.abs(u).max():
+        moved = np.abs(u - self._kept).max()
+        if change <= 1.0e-9 * moved + self._rounding * np.abs(u).max():
             return True
         turns = min(len(self._changes) - 1, 3)
         if not turns:
@@ -290,6 +299,18 @@ class FieldModel(Model):
         return np.broadcast_to(np.asarray(value, dtype=float), self._field.shape)
 
 
+def fields_of(material):
+    """The fields of a Material, as the functions of models get them. A field with
+    several times gives its last one."""
+    fields = dict()
+    for label in material.get_fields():
+        value = material.extract(label)
+        if "t" in getattr(value, "dims_str", ""):
+            value = value[:, -1]
+        fields[label] = value
+    return fields
+
+
 def field_values(material, value):
     """One value for each point, from a number or the label of a field of the Material.
     A field with several times gives its last one."""
@@ -311,6 +332,7 @@ def solve_field(
     tolerance=1.0e-8,
     potential=None,
     reference=None,
+    stabilization=None,
 ):
     """
     Solve ``reaction * u - div(diffusion (grad u + u grad potential)) = source`` on a
@@ -342,6 +364,10 @@ def solve_field(
         A u that the solution is close to, such as that at the start of a load step.
         The remainder is then also small next to that of reference, so that a small
         change of a large value is not lost.
+    stabilization : array, optional
+        One number for each point, at least 0, that multiplies the diffusion of the
+        change from guess (of u exp(potential)) and of nothing else. It damps an
+        iteration on the potential, and does nothing where guess is the solution.
 
     Returns
     -------
@@ -411,6 +437,13 @@ def solve_field(
     if coupled:
         weighted = tensor * np.asarray(weight)[..., None, None]
     reaction = reaction * weight
+    damping = dict()
+    if stabilization is not None:
+        stabilization = np.asarray(stabilization, dtype=float).reshape(grid)
+        for axis in axes:
+            between = 0.5 * (stabilization + np.roll(stabilization, -1, axis))
+            damping[axis] = faces[axis] * between
+            faces[axis] = faces[axis] + damping[axis]
 
     def matvec(a):
         a = a.reshape(grid)
@@ -470,6 +503,12 @@ def solve_field(
     if guess is not None:
         start = np.asarray(guess, dtype=float).ravel() / weight
     source = source.ravel()
+    if damping and start is not None:
+        # The damping acts on the change alone, so the guess has it on both sides
+        before = start.reshape(grid)
+        for axis, face in damping.items():
+            flow = face * (before - np.roll(before, -1, axis))
+            source = source + (flow - np.roll(flow, 1, axis)).ravel()
     limit = None
     if reference is not None:
         size = np.linalg.norm(source)

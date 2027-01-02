@@ -19,6 +19,10 @@ points, so no boundary sticks to the grid. In each step the fractions relax, whi
 by curvature, and are then multiplied by exp(-2 M E dt / a) and scaled to add to 1, which shifts a
 flat boundary by exactly M (E_ahead - E_behind) dt.
 
+While the fractions relax, their sum is held at 1 by a correction that each grain at a point takes in
+proportion to phi (1 - phi), its fraction phi. A grain that has no fraction at a point gets none from
+the correction. An equal share for every grain would leave a trace of each grain at points far from it.
+
 [1]: A. Finel, Y. Le Bouar, B. Dabas, B. Appolaire, Y. Yamada, T. Mohri. Sharp phase field method. Physical Review Letters, 2018, 121:025501. doi: 10.1103/PhysRevLett.121.025501
 [2]: A. Dimokrati, Y. Le Bouar, M. Benyoucef, A. Finel. S-PFM model for ideal grain growth. Acta Materialia, 2020, 201:147-157. doi: 10.1016/j.actamat.2020.09.073
 """
@@ -112,7 +116,8 @@ class BoundaryMigrationModel(Model):
         fractions_label : str, default "grain_fractions"
             Where the boundaries are between the points. Written by this model, and read by the
             next run, so that a run can be split into many short ones. A point whose grain
-            number was changed by something else starts afresh.
+            number was changed by something else starts afresh. With stored energy, the energy of
+            each grain near a point is kept too (the field fractions_label + "_energy").
 
         Returns
         -------
@@ -167,14 +172,23 @@ class BoundaryMigrationModel(Model):
             )
         steps = int(max(1, np.ceil(spread / 0.15), np.ceil(push * contrast / 0.25)))
 
+        # The energy of each grain near a point, as the last run left it. After a change of
+        # grain numbers or stored energy by something else it is found anew
+        carried_label = fractions_label + "_energy"
         carried = np.empty_like(fractions)
-        _extend(ids, grain, energy, shape, self.periodic, carried)
+        left = None
+        if carried_label in fields and fractions_label in fields and np.all(same):
+            left = np.asarray(material.extract(carried_label).components)
+        if left is not None and np.array_equal(left[:, _SLOTS], energy):
+            carried[:] = left[:, :_SLOTS]
+        else:
+            _extend(ids, grain, energy, shape, self.periodic, carried)
         now = (ids, fractions, carried, grain, energy)
         new = tuple(x.copy() for x in now)
         for _ in range(steps):
             _step(now, new, shape, self.periodic, spread / steps, push / steps)
             now, new = new, now
-        ids, fractions, _, grain, energy = now
+        ids, fractions, carried, grain, energy = now
 
         new_fields = {
             grain_label: grain,
@@ -184,6 +198,7 @@ class BoundaryMigrationModel(Model):
             new_fields[stored_energy_label] = (
                 Scalar(energy, "p") if isinstance(stored, Scalar) else energy
             )
+            new_fields[carried_label] = Scalar(np.column_stack([carried, energy]), "ps")
         # A value given per region, such as stored energy per grain, is now one per point
         for region, table in list(material._regional_fields.items()):
             for label in new_fields:
@@ -308,14 +323,20 @@ def _step(now, new, shape, periodic, spread, push):
                 weight[c] += fraction
 
         # Relax, keeping the sum of the fractions
-        mean = 0.0
+        excess = 0.0
+        held = 0.0
         for c in range(count):
             t = 2.0 * value[c] - 1.0
             rate[c] += t * _TANH2 * (1.0 - t * t) / (1.0 - t * t * _TANH2)
-            mean += rate[c]
-        mean /= count
+            excess += rate[c]
+            held += value[c] * (1.0 - value[c])
+        if held > 0.0:
+            excess /= held
         for c in range(count):
-            value[c] = min(max(value[c] + spread * (rate[c] - mean), 0.0), 1.0)
+            share = value[c] * (1.0 - value[c])
+            value[c] = min(
+                max(value[c] + spread * (rate[c] - excess * share), 0.0), 1.0
+            )
 
         # Push by the stored energy
         least = np.inf
@@ -327,13 +348,30 @@ def _step(now, new, shape, periodic, spread, push):
             value[c] *= np.exp(-2.0 * push * (stored[c] - least))
             total += value[c]
 
-        # Keep the largest fractions, largest first
+        # When there are more grains than a point can hold, leave out those with the least
+        # fraction around it. A grain that is arriving has little here and much next door
+        present = 0
+        for c in range(count):
+            if value[c] > _CUT * total:
+                present += 1
+            else:
+                value[c] = -1.0
+        for _ in range(present - _SLOTS):
+            least_near = -1
+            for c in range(count):
+                if value[c] >= 0.0 and (
+                    least_near < 0 or weight[c] < weight[least_near]
+                ):
+                    least_near = c
+            value[least_near] = -1.0
+
+        # Keep them largest first
         kept = 0.0
         number = 0
         for s in range(_SLOTS):
             best = -1
             for c in range(count):
-                if value[c] > _CUT * total and (best < 0 or value[c] > value[best]):
+                if value[c] >= 0.0 and (best < 0 or value[c] > value[best]):
                     best = c
             if best < 0:
                 break

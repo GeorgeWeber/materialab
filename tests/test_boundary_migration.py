@@ -94,11 +94,11 @@ def test_ball_of_new_crystal_grows_above_the_critical_radius(radius, grows):
     )
 
 
-def polycrystal():
+def polycrystal(num_grains=12):
     rng = np.random.default_rng(0)
     return (
         Material(dimensions=[16, 16, 16])
-        .create_voronoi(num_regions=12, periodic=True, label="grain", rng=rng)
+        .create_voronoi(num_regions=num_grains, periodic=True, label="grain", rng=rng)
         .assign_random_orientations(region_label="grain", rng=rng)
     )
 
@@ -111,6 +111,91 @@ def test_many_short_runs_equal_one_long_run():
         short = short.run(BoundaryMigrationModel(M, GAMMA, 40.0 / 6, periodic=True))
 
     assert_array_equal(short.extract("grain"), long.extract("grain"))
+
+
+def seeded_polycrystal(num_grains=12, energy=0.4, num_new=2):
+    """Grains whose boundaries have settled, with new ones, free of stored energy, on them."""
+    material = polycrystal(num_grains)
+    material = material.run(BoundaryMigrationModel(M, GAMMA, 20.0, periodic=True))
+    grain = material.extract("grain").reshape(16, 16, 16)
+    energy = np.full(grain.shape, energy)
+    on_a_boundary = np.flatnonzero(
+        np.any([grain != np.roll(grain, 1, axis) for axis in range(3)], axis=0)
+    )
+    index = np.indices(grain.shape).reshape(3, -1)
+    rng = np.random.default_rng(0)
+    for number, center in enumerate(rng.choice(on_a_boundary, num_new, replace=False)):
+        away = (index - index[:, [center]] + 8) % 16 - 8
+        new = ((away**2).sum(0) <= 2.5**2).reshape(grain.shape)
+        grain[new] = 100 + number
+        energy[new] = 0.0
+    return material.create_fields(
+        {"grain": grain.ravel(), "stored_energy": energy.ravel()}
+    )
+
+
+# The second case has more grains near many points than a point can hold
+@pytest.mark.parametrize("num_grains, num_new", [(12, 2), (30, 3)])
+def test_new_grains_grow_however_short_the_runs(num_grains, num_new):
+    material = seeded_polycrystal(num_grains, energy=3.0, num_new=num_new)
+    long = material.run(BoundaryMigrationModel(M, GAMMA, 8.0, periodic=True))
+    short = material
+    for _ in range(64):
+        short = short.run(BoundaryMigrationModel(M, GAMMA, 8.0 / 64, periodic=True))
+
+    new = [(result.extract("grain") >= 100).mean() for result in (long, short)]
+    assert new[0] > (material.extract("grain") >= 100).mean() + 0.05
+    assert_allclose(new[1], new[0], rtol=0.15)
+
+
+def test_a_run_in_parts_is_one_run():
+    material = seeded_polycrystal()
+    # The whole run takes 8 time steps, and each part is one of them
+    model = BoundaryMigrationModel(M, GAMMA, 16.0, periodic=True)
+    part = BoundaryMigrationModel(M, GAMMA, 2.0, periodic=True)
+    long = material.run(model)
+    short = material
+    for _ in range(8):
+        short = short.run(part)
+
+    for label in ("grain", "stored_energy"):
+        assert_array_equal(short.extract(label), long.extract(label))
+    assert_array_equal(
+        short.extract("grain_fractions").components,
+        long.extract("grain_fractions").components,
+    )
+
+
+def test_energy_changed_between_runs_is_used():
+    material = seeded_polycrystal()
+    model = BoundaryMigrationModel(M, GAMMA, 2.0, periodic=True)
+    material = material.run(model)
+    recovered = material.create_fields(
+        {"stored_energy": 0.5 * material.extract("stored_energy")}
+    )
+
+    result = recovered.run(model)
+    # as for a Material that keeps no energies from the run before
+    fresh = recovered.remove_field("grain_fractions_energy").run(model)
+
+    assert_array_equal(
+        result.extract("grain_fractions").components,
+        fresh.extract("grain_fractions").components,
+    )
+
+
+def test_a_grain_leaves_no_trace_far_from_it():
+    material = polycrystal().run(BoundaryMigrationModel(M, GAMMA, 100.0, periodic=True))
+    components = material.extract("grain_fractions").components
+    ids, fractions = components[:, :6], components[:, 6:]
+    grain = material.extract("grain").reshape(16, 16, 16)
+    index = np.indices(grain.shape).reshape(3, -1).T
+    for number in np.unique(grain):
+        # distance from the grain's own points, in a periodic box
+        own = index[grain.ravel() == number]
+        away = (index[:, None, :] - own[None] + 8) % 16 - 8
+        far = np.sqrt((away**2).sum(-1).min(1)) > 4.0
+        assert (fractions * (ids == number)).sum(1)[far].max(initial=0.0) < 2e-3
 
 
 def test_a_point_that_changes_grain_is_a_new_crystal():

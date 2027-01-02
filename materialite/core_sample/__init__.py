@@ -39,6 +39,12 @@ wide, how long and how textured the grains are at all other points::
     boxes = simulate_heat(part, thermal_map, pick_spots(part, 6))
     grains = measure_grains(boxes, SolidificationModel(...), [1.2e14, 2.65e14, 6e14])
     part = part.run(GrainMaps(grains, site_density=2.65e14))
+
+In a part of about a cubic millimeter, ``grow_part`` grows every grain, with the heat of the
+same map. That can take hours, and the grains go to a folder on disk::
+
+    grown = grow_part(part, thermal_map, SolidificationModel(...), "grains")
+    block = grown.cut(low=[0, 0, 2e-4], high=[2e-4, 2e-4, 4e-4])
 """
 
 from .boxes import GrainBox, get_conditions, pick_spots, simulate_heat
@@ -47,3 +53,4 @@ from .grain_maps import GrainMaps, measure_grains
 from .scan import scan_layers
 from .shape import read_shape
 from .thermal_map import ThermalMap
+from .whole_part import GrownPart, grow_part

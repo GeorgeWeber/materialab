@@ -310,6 +310,8 @@ class GrainBox:
             ``orientation`` unless it has other names) and ``solid``, and from the last
             solidification of each point: ``thermal_gradient``, ``front_speed``, and
             ``layer``, the number of the layer of the part whose scan melted it, or -1.
+            A melted point that no grain reached has a ``layer`` and is not ``solid``,
+            unless it was solid before. Then it keeps its grain.
         """
         shape, size = self.metal.shape, self.spacing
         random = np.random.default_rng(seed)
@@ -321,35 +323,19 @@ class GrainBox:
         gradient = np.full((*shape, 3), np.nan)
         messages = GatheredWarnings()
         for number, points, times, rates, liquid in self.passes:
-            places = np.unravel_index(points, shape)
-            # The melt with two points around it
-            window = tuple(
-                slice(max(ids.min() - 2, 0), min(ids.max() + 3, n))
-                for ids, n in zip(places, shape)
-            )
-            time, cooling = np.full((2, *shape), np.nan)
-            time.ravel()[points] = times
-            cooling.ravel()[points] = rates
-            is_liquid = np.zeros(shape, dtype=bool)
-            is_liquid.ravel()[liquid] = True
-            time, cooling = time[window], cooling[window]
-            melted = np.isfinite(time)
-            # No grain grows from what is still liquid, or from powder
-            is_there = solid[window] & ~is_liquid[window]
             with messages:
-                froze, grown, _, new_rotations = grow_melt(
+                window, time, cooling, new_rotations = _grow_pass(
                     model,
-                    np.where(is_there, grains[window], -1),
-                    rotations,
-                    time - np.nanmin(time),
-                    cooling,
-                    size,
-                    [o + part.start * size for o, part in zip(self.origin, window)],
+                    (grains, solid, rotations),
+                    np.unravel_index(points, shape),
+                    times,
+                    rates,
+                    np.unravel_index(liquid, shape),
+                    (size, self.origin),
                     int(random.integers(2**31)),
                 )
-            grains[window][froze] = grown
             rotations = np.concatenate([rotations, new_rotations])
-            solid[window] |= melted
+            melted = np.isfinite(time)
             layer[window][melted] = number
             rate[window][melted] = cooling[melted]
             slopes = np.stack(np.gradient(time, size), axis=-1)
@@ -465,6 +451,69 @@ class GrainBox:
             "trend": float(trend),
             "num_grains": int(np.sum(volumes > 0)),
         }
+
+
+def _grow_pass(model, state, places, times, rates, liquid, grid, seed):
+    """
+    Grow the grains of one pass of the laser into those that were there before.
+
+    Parameters
+    ----------
+    model : SolidificationModel
+    state : tuple of ndarray
+        The number of the grain of each point, whether it is solid, and the rotation
+        matrices of the grains. The first two are changed in place, and may be on disk:
+        only the melt and two points around it are read. With None for the second, the
+        points with a grain below 0 are those that are not solid.
+    places : tuple of ndarray
+        Where the points that froze are, along x, y and z.
+    times, rates : ndarray
+        When these points cooled to the liquidus, in s, and how fast, in K/s.
+    liquid : tuple of ndarray
+        Where the points are that are still liquid.
+    grid : tuple
+        Distance between points in m, and position of the first one.
+    seed : int
+
+    Returns
+    -------
+    window : tuple of slice
+        The melt with two points around it.
+    time, cooling : ndarray
+        The times and rates in the window, or NaN where nothing melted.
+    new_rotations : ndarray
+        Those of new grains, which are numbered on from the last ones.
+    """
+    grains, solid, rotations = state
+    spacing, origin = grid
+    window = tuple(
+        slice(max(ids.min() - 2, 0), min(ids.max() + 3, n))
+        for ids, n in zip(places, grains.shape)
+    )
+    shape = tuple(part.stop - part.start for part in window)
+    time, cooling = np.full((2, *shape), np.nan)
+    here = tuple(ids - part.start for ids, part in zip(places, window))
+    time[here], cooling[here] = times, rates
+    # No grain grows from what is still liquid, or from powder
+    is_there = grains[window] >= 0 if solid is None else np.array(solid[window])
+    liquid = np.stack([ids - part.start for ids, part in zip(liquid, window)])
+    inside = np.all((liquid >= 0) & (liquid < np.array(shape)[:, None]), axis=0)
+    is_there[tuple(liquid[:, inside])] = False
+    froze, grown, _, new_rotations = grow_melt(
+        model,
+        np.where(is_there, grains[window], -1),
+        rotations,
+        time - np.nanmin(time),
+        cooling,
+        spacing,
+        [o + part.start * spacing for o, part in zip(origin, window)],
+        seed,
+    )
+    grains[window][froze] = grown
+    if solid is not None:
+        # What no grain reached has none that could grow on from it
+        solid[window] |= froze
+    return window, time, cooling, new_rotations
 
 
 def _start_grains(axes, solid, width, random):

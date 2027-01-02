@@ -464,3 +464,47 @@ def test_a_written_flow_rule_feels_the_bending_too():
     plain = strength(20.0, None)
     assert strength(2.0, BURGERS) > 1.1 * strength(20.0, BURGERS)
     assert strength(20.0, BURGERS) > plain
+
+
+@pytest.mark.parametrize("pore", ["a phase without stiffness", "the field solid"])
+def test_nothing_is_bent_against_a_free_surface(pore):
+    # A film with free faces, pulled in its own plane, slips the same everywhere:
+    # it holds no dislocations and is as strong as without a burgers_vector
+    points = 16
+    film = (np.arange(points) >= 4).astype(int)
+    fields = {"orientation": Orientation(np.tile(np.eye(3), (points, 1, 1)), "p")}
+    if pore == "the field solid":
+        fields["solid"] = film.astype(float)
+    else:
+        fields["phase"] = film
+    material = Material(
+        dimensions=[points, 1, 1], spacing=[0.1, 0.1, 0.1]
+    ).create_fields(fields)
+
+    def pulled_film(**kwargs):
+        model = copper(**kwargs)
+        if pore == "a phase without stiffness":
+            model = Multiphase.from_material(
+                material,
+                "phase",
+                [1, 0],
+                [model, Elastic(Order4SymmetricTensor.zero())],
+            )
+        return material.run(
+            SmallStrainFFT(
+                LoadSchedule.from_constant_uniaxial_strain_rate(1.0),
+                end_time=0.01,
+                initial_time_increment=0.001,
+                constitutive_model=model,
+            ),
+            output_variables=(["geometric_dislocation_density"] if kwargs else None),
+        )
+
+    def metal_stress(result):
+        return result.extract("stress").components[film == 1, 2].mean()
+
+    bent = pulled_film(burgers_vector=BURGERS)
+
+    density = bent.extract("geometric_dislocation_density").components
+    assert_allclose(density, 0.0, atol=1e-6)
+    assert_allclose(metal_stress(bent), metal_stress(pulled_film()), rtol=1e-6)

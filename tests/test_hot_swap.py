@@ -734,6 +734,16 @@ def test_hot_powder_is_split_off_as_in_numpy(threads, hot, num):
     np.testing.assert_array_equal(temperature, expected)
 
 
+def test_any_hot_points_of_a_short_list_are_split_off():
+    for number in range(2**6):
+        is_hot = np.array([bool(number >> bit & 1) for bit in range(6)])
+        temperature = np.where(is_hot, 1700.0, 300.0)
+        points = np.arange(6)
+        found, left = driver._split_off_hot(np, temperature, points, LIQUIDUS)
+        np.testing.assert_array_equal(found, np.flatnonzero(is_hot))
+        np.testing.assert_array_equal(np.sort(left), np.flatnonzero(~is_hot))
+
+
 @pytest.mark.parametrize("more", [-1, 0])
 def test_threads_start_at_the_number_of_points_that_pays(more, monkeypatch):
     num = driver._FEWEST_FOR_THREADS + more

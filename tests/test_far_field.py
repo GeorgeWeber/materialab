@@ -380,6 +380,22 @@ def test_grains_read_from_a_table_make_the_spots_its_program_predicts(reader):
             assert (np.abs(difference) < [0.01, 2.0, 2.0]).all(axis=1).any()
 
 
+def test_reads_midas_crystal_axes_and_grain_sizes():
+    path = Path(__file__).parent / "midas_Grains.csv"
+    grains = PlaceGrains.from_midas(path).grains
+    row = path.read_text().splitlines()[-1].split()
+    matrix = np.array(row[1:10], float).reshape(3, 3)
+    # MIDAS has the hexagonal a at -30 degrees from its x; a hexagonal cell cannot tell
+    # this from +30, but a trigonal one can
+    a = [np.cos(np.pi / 6), -np.sin(np.pi / 6), 0]
+    np.testing.assert_allclose(
+        grains.orientation.iloc[1].rotation_matrix[:, 0], matrix @ a, atol=1e-8
+    )
+    assert grains.volume[1] / grains.volume[0] == pytest.approx((45 / 40) ** 3)
+    assert list(grains.grain_id) == [101, 102]
+    assert list(grains.phase_number) == [1, 2]
+
+
 def test_places_the_grains_of_a_table_in_a_material():
     grains = pd.DataFrame(
         {
@@ -415,9 +431,15 @@ def test_refuses_tables_it_cannot_read_and_marks_unsolved_strain(tmp_path):
         path.write_text("\n".join(lines[:-1] + ["\t".join(row)]))
         return path
 
-    strain = PlaceGrains.from_midas(write("RMSErrorStrain", "nan")).grains
-    assert np.isnan(strain.elastic_strain.iloc[1].components).all()
-    assert np.isfinite(strain.elastic_strain.iloc[0].components).all()
+    for column, value in [("RMSErrorStrain", "nan"), ("eKen11", "-1.0e4")]:
+        with pytest.warns(UserWarning, match="no strain for 1 grains"):
+            grains = PlaceGrains.from_midas(write(column, value)).grains
+        assert np.isnan(grains.elastic_strain.iloc[1].components).all()
+        assert np.isfinite(grains.elastic_strain.iloc[0].components).all()
+    with pytest.raises(ValueError, match="rotation"):
+        PlaceGrains.from_midas(write("O11", "nan"))
+    with pytest.raises(ValueError, match="value of the table"):
+        PlaceGrains.from_midas(folder / "midas_Grains.csv", region_label="grain_id")
     with pytest.raises(ValueError, match="crystal axes"):
         PlaceGrains.from_midas(write("beta", "101.5"))
     with pytest.raises(ValueError, match="O11"):

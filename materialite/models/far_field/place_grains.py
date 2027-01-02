@@ -51,6 +51,11 @@ class PlaceGrains(Model):
             raise ValueError(
                 "grains needs rows, with the columns orientation and centroid"
             )
+        if region_label in ["orientation", "elastic_strain", "volume", "grain_id"]:
+            raise ValueError(f"region_label {region_label!r} is a value of the table")
+        matrices = np.array([q.rotation_matrix for q in grains.orientation])
+        if not np.allclose(matrices @ matrices.swapaxes(1, 2), np.eye(3), atol=1e-3):
+            raise ValueError("every orientation must be a rotation")
         self.grains = grains.reset_index(drop=True)
         self.region_label = region_label
 
@@ -99,6 +104,9 @@ class PlaceGrains(Model):
         "phase" field of the Material stays). Lengths are in micrometres,
         so the Material's must be too. MIDAS sets a* of a crystal along X where
         materialite sets a, which matters for hexagonal grains and is undone here.
+
+        Where MIDAS did not solve a strain (no residual, all zeros, or a component at
+        its bound of 10000 microstrain) the grain's strain is NaN, with a warning.
         """
         with open(path) as file:
             lines = file.readlines()
@@ -110,8 +118,10 @@ class PlaceGrains(Model):
             ),
             None,
         )
-        if header is None:
-            raise ValueError(f"{path} has no line of column names with O11")
+        if header is None or not "".join(lines[header + 1 :]).strip():
+            raise ValueError(
+                f"{path} needs a line of column names with O11, and grains below it"
+            )
         table = pd.DataFrame(
             np.loadtxt(lines[header + 1 :], ndmin=2),
             columns=lines[header].lstrip("%").split(),
@@ -128,10 +138,20 @@ class PlaceGrains(Model):
         # a is at -30 degrees from MIDAS's x
         turn = Orientation.from_rotation_vector(Vector([0, 0, -np.pi / 6]))
         orientation[hexagonal] = orientation[hexagonal] @ turn.rotation_matrix
-        strain = np.array(table[["eKen" + ij for ij in matrix]]).reshape(-1, 3, 3)
-        strain = Order2SymmetricTensor.from_cartesian(strain * 1e-6, "p").components
-        # MIDAS writes zeros and no residual where it could not fit a strain
-        strain[np.isnan(table.RMSErrorStrain)] = np.nan
+        strain = np.array(table[["eKen" + ij for ij in matrix]])  # microstrain
+        unsolved = (
+            ~(table.RMSErrorStrain.to_numpy() > 0)
+            | ~strain.any(axis=1)
+            | (np.abs(strain) > 9999).any(axis=1)
+        )
+        strain = Order2SymmetricTensor.from_cartesian(
+            strain.reshape(-1, 3, 3) * 1e-6, "p"
+        ).components
+        if unsolved.any():
+            warnings.warn(
+                f"MIDAS solved no strain for {unsolved.sum()} grains; theirs is NaN."
+            )
+            strain[unsolved] = np.nan
         grains = pd.DataFrame(
             {
                 "orientation": Orientation(orientation, "p"),

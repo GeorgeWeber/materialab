@@ -36,6 +36,7 @@ def perfect_plasticity(
     plastic_slip_rates,
     time_increment,
 ):
+    """No hardening. No properties."""
     return old_slip_resistances
 
 
@@ -46,6 +47,13 @@ def linear(
     plastic_slip_rates,
     time_increment,
 ):
+    """
+    The strength grows by hardening_rate for each unit of slip.
+
+    In a crystal model the strength is the slip resistance and slip is the shear on all
+    slip systems added up. In IsotropicElasticPlastic they are the yield stress and the
+    equivalent plastic strain.
+    """
     slip_increments = _get_slip_increments(
         plastic_slip_rates, time_increment, properties
     )
@@ -59,6 +67,12 @@ def voce(
     plastic_slip_rates,
     time_increment,
 ):
+    """
+    Properties tau_1, theta_0 and theta_1. After slip g from the start, the strength has
+    grown by (tau_1 + theta_1 * g) * (1 - exp(-theta_0 * g / tau_1)): it rises at
+    theta_0 at first, and in the end at theta_1. Exact for a load step of any size.
+    Strength and slip are as in ``linear``.
+    """
     slip_increments = _get_slip_increments(
         plastic_slip_rates, time_increment, properties
     )
@@ -93,6 +107,15 @@ def armstrong_frederick(
     plastic_slip_rates,
     time_increment,
 ):
+    """
+    Properties direct_hardening H and dynamic_recovery D. The strength s grows by
+    (H - D * s) for each unit of slip, toward H / D. Strength and slip are as in
+    ``linear``.
+
+    The step is backward Euler, so its error grows with the load step: with one large
+    step the strength comes out too low. Set max_time_increment and check that the
+    answer holds when it is made smaller.
+    """
     slip_increments = _get_slip_increments(
         plastic_slip_rates, time_increment, properties
     )

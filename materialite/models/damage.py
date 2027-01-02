@@ -35,14 +35,31 @@ boundaries. Metal that is freezing is weak: this is how it cracks while it cools
 welding and additive manufacturing. With Damageable, the energy is the largest stored
 since the metal was new, whatever the toughness then was: metal that becomes weak again,
 as when heated beside a weld, cracks with what it stored before, which overstates it.
+Damage that is held does not raise the damage beside it, so once a toughness has risen,
+the flanks of an older crack are low.
 
 [1]: B. Bourdin, G.A. Francfort, J.-J. Marigo. Numerical experiments in revisited brittle fracture. J. Mech. Phys. Solids, 2000, 48:797-826. doi: 10.1016/S0022-5096(99)00028-9
 [2]: C. Miehe, M. Hofacker, F. Welschinger. A phase field model for rate-independent crack propagation: Robust algorithmic implementation based on operator splits. Comput. Methods Appl. Mech. Engrg., 2010, 199:2765-2778. doi: 10.1016/j.cma.2010.04.011
 """
 
+import warnings
+
 import numpy as np
 from materialite.models.field import FieldModel, field_values
 from materialite.tensor import Scalar
+
+
+class _OldTemperature(dict):
+    """The fields, which say so when a temperature is read that no model changes."""
+
+    def __getitem__(self, label):
+        if label == "temperature":
+            warnings.warn(
+                'the toughness reads the field "temperature" of the Material, which '
+                "stays as it is in this run. To follow the temperature, give it with a "
+                "model, such as RecordedTemperature, not as a temperature_history"
+            )
+        return super().__getitem__(label)
 
 
 def damage_of(material):
@@ -82,7 +99,9 @@ class Damage(FieldModel):
         number, the label of a field of the Material, or a function ``f(fields)`` as in
         FieldModel: ``fields["temperature"]``, ``fields["liquid"]`` or a field of the
         Material, returning one value for each point. A function has to be positive
-        where there is something solid. A number or field that is 0 marks an empty
+        where there is something solid. The temperature is that of a model in Coupled,
+        such as RecordedTemperature or HeatConduction, not of the temperature_history of
+        a solver. A number or field that is 0 marks an empty
         point, such as a pore: no damage there, and none spreads through it. Points where
         the field "solid" is zero are empty too.
     length : float
@@ -170,12 +189,16 @@ class Damage(FieldModel):
 
     def _ask_toughness(self, fields, liquid):
         """The toughness function at the fields as they are."""
-        values = self.toughness({**self._of_material, **fields})
+        known = {**self._of_material, **fields}
+        if "temperature" in known and "temperature" not in fields:
+            known = _OldTemperature(known)
+        values = self.toughness(known)
         values = np.asarray(getattr(values, "components", values), dtype=float)
         values = np.broadcast_to(values, self._pore.shape)
         if not np.all(values[~self._pore & ~liquid] > 0):
             raise ValueError(
-                "a toughness function must be positive wherever something is solid"
+                "a toughness function must be positive wherever something is solid "
+                "(and list Damage after the stress solver)"
             )
         return np.where(self._pore, 0.0, values)
 

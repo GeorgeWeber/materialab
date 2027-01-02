@@ -1082,6 +1082,51 @@ def test_a_toughness_can_follow_the_field_of_another_model():
     )
 
 
+def test_damage_in_partly_liquid_metal_counts_towards_the_step_limit():
+    damage = Damage(1.0, 0.5)
+    kept = {"damage": Scalar(np.zeros(2), "p"), "liquid": Scalar([0.5, 1.0], "p")}
+    grown = {"damage": Scalar([0.5, 0.5], "p")}
+    np.testing.assert_allclose(damage.change(grown, kept)["damage"], [0.5, 0.0])
+
+
+def test_a_toughness_function_leaves_pores_alone():
+    strain = np.sqrt(0.2 / (3 * E * 0.125))
+    solid = np.ones(16)
+    solid[5] = 0.0
+    material = uniform_material([4, 4, 1]).create_fields({"solid": solid})
+    results = [
+        material.run(
+            cracking(
+                PULL,
+                Elastic(STIFFNESS),
+                toughness,
+                0.125,
+                end_time=2 * strain,
+                initial_time_increment=strain / 5,
+            )
+        )
+        .extract("damage")
+        .components
+        for toughness in (0.3, lambda fields: 0.3)
+    ]
+    assert results[1][5] == 0 and results[1].max() > 0.1
+    np.testing.assert_allclose(results[1], results[0], rtol=1e-12)
+
+
+def test_a_toughness_that_reads_a_temperature_that_stays_says_so():
+    material = uniform_material([2, 2, 2])
+    material = material.create_uniform_field("temperature", 300.0)
+    model = cracking(
+        PULL,
+        Elastic(STIFFNESS),
+        lambda fields: 1.0 + 0.0 * fields["temperature"],
+        0.5,
+        end_time=1.0e-4,
+    )
+    with pytest.warns(UserWarning, match="stays as it is"):
+        material.run(model)
+
+
 def test_a_toughness_function_must_be_positive_where_there_is_metal():
     model = cracking(PULL, Elastic(STIFFNESS), lambda fields: 0.0, 0.5, end_time=0.001)
     with pytest.raises(ValueError, match="positive"):

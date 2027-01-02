@@ -22,7 +22,8 @@ additive manufacturing analysis, here for points of a grid.
 An alloy freezes over a range. Below the melting temperature a point can still hold
 liquid, a share f of it that liquid_fraction gives. The solid share 1 - f carries the
 stress: stress = (1 - f) s, where s is what the model of the solid answers. The point
-keeps its past and can crack until f reaches 1.
+keeps its past and can crack. Solid that freezes below the melting temperature takes
+the stress of the solid that is there, as if it had frozen with it.
 
 The mechanics never sees a temperature above the melting temperature, so the metal
 expands and shrinks only as a solid.
@@ -80,11 +81,12 @@ class Meltable(Wrapper):
         the temperature where its solid stops holding together.
     liquid_fraction : function, optional
         The share of a point that is liquid below the melting temperature, as a function
-        of the temperature (one number), from 0 to 1, such as the freezing curve of an
-        alloy. The stress is that of the solid share, 1 - liquid_fraction. Give properties
-        of the solid that depend on temperature to the model itself. Where it is 1, the
-        point is liquid. With Damageable, put it outside: Damageable(Meltable(model,
-        ...)). Without liquid_fraction, metal is solid below the melting temperature.
+        of the temperature (one number), from 0 to less than 1, such as the freezing curve
+        of an alloy. Like properties that depend on temperature, it is asked every 5 K and
+        linear in between. The stress is that of the solid share, 1 - liquid_fraction.
+        Give properties of the solid that depend on temperature to the model itself. With
+        Damageable, put it outside: Damageable(Meltable(model, ...)). Without
+        liquid_fraction, metal is solid below the melting temperature.
 
     Examples
     --------
@@ -141,7 +143,7 @@ class Meltable(Wrapper):
         stiffness = self.model.initialize(orientations)
         self._num_points = len(orientations)
         self._stiffness = stiffness
-        self._temperature = self._fraction = self._solid_stress = None
+        self._temperature = self._fraction = None
         return stiffness
 
     def set_temperature(self, temperature):
@@ -159,8 +161,9 @@ class Meltable(Wrapper):
 
     def stiffness_now(self):
         """The stiffness of each point: that of the solid, times the solid share."""
-        inside = getattr(self.model, "stiffness_now", None)
-        stiffness = self._stiffness if inside is None else inside()
+        stiffness = self._stiffness
+        if getattr(self.model, "depends_on_temperature", False):
+            stiffness = self.model.stiffness_now()
         return Scalar(1.0 - self._get_liquid_fraction(), "p") * stiffness
 
     def calculate_thermal_strain(self, temperature_increment):
@@ -174,23 +177,15 @@ class Meltable(Wrapper):
         )
 
     def calculate_stress_and_tangent(self, strain, guess_stress, time_increment):
-        fraction = self._get_liquid_fraction()
-        there = Scalar(1.0 * (fraction < 1.0), "p")
-        guess = guess_stress * there
-        partly = (fraction > 0.0) & (fraction < 1.0)
-        if self._solid_stress is not None and np.any(partly):
-            # The guess is of the point. The model of the solid needs that of the solid
-            guess = guess.copy()
-            guess.components[partly] = self._solid_stress.components[partly]
+        there = Scalar(1.0 - self._get_liquid(), "p")
         # A trial strain far from the solution can overflow a model, which then reports
         # that it failed, and the solver tries another
         with np.errstate(over="ignore", invalid="ignore"):
             stress, tangent, iterations = self.model.calculate_stress_and_tangent(
-                strain * there, guess, time_increment
+                strain * there, guess_stress * there, time_increment
             )
         if not iterations:
             return stress, tangent, iterations
-        self._solid_stress = stress
         return (*self.respond(stress, tangent), iterations)
 
     def respond(self, stress, tangent):
@@ -235,7 +230,7 @@ class Meltable(Wrapper):
 
     def _get_liquid(self):
         """Which points are liquid: they have no past."""
-        return self._get_liquid_fraction() >= 1.0
+        return self._get_liquid_fraction() == 1.0
 
     def _get_liquid_fraction(self):
         if self._temperature is None:
@@ -248,8 +243,11 @@ class Meltable(Wrapper):
             fraction = 1.0 * molten
             if self._table is not None and not np.all(molten):
                 values = self._table(self._temperature[~molten]).components
-                if not np.all((values >= 0.0) & (values <= 1.0)):
-                    raise ValueError("liquid_fraction must be from 0 to 1")
+                if not np.all((values >= 0.0) & (values < 1.0)):
+                    raise ValueError(
+                        "liquid_fraction must be from 0 to less than 1 below "
+                        "melting_temperature, which is where metal is liquid"
+                    )
                 fraction[~molten] = values
             self._fraction = fraction
         return self._fraction

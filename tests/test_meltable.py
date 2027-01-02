@@ -443,17 +443,15 @@ def test_the_solid_share_carries_the_stress_of_a_freezing_alloy(end):
     np.testing.assert_allclose(stress_of(result)[:, 2], expected, rtol=1e-6)
 
 
-def test_metal_is_liquid_where_the_liquid_fraction_is_1():
-    # Liquid from 1700 K, below the melting temperature: what freezes there is new metal
-    material = block()
+def test_the_tangent_of_a_partly_liquid_point_is_that_of_its_solid_share():
     model = Meltable(
-        isotropic(yield_stress=1.0e9),
-        1900.0,
-        liquid_fraction=lambda T: float(np.interp(T, [1600.0, 1700.0], [0.0, 1.0])),
+        isotropic(yield_stress=1.0e9), MELTING, liquid_fraction=freezing_curve
     )
-    result = heat(material, model, [0, 1, 2], [ROOM, 1700.0, ROOM])
-    expected = MODULUS * EXPANSION * (1700.0 - ROOM)
-    np.testing.assert_allclose(stress_of(result)[:, 2], expected, rtol=1e-6)
+    stiffness = model.initialize(block().extract("orientation"))
+    model.set_temperature(Scalar(1550.0))
+    zero = Order2SymmetricTensor.zero().repeat(8)
+    _, tangent, _ = model.calculate_stress_and_tangent(zero, zero, 1.0)
+    np.testing.assert_allclose(tangent.components, 0.75 * stiffness.components)
 
 
 def test_no_liquid_below_the_melting_temperature_changes_nothing():
@@ -475,9 +473,10 @@ def test_any_model_freezes_over_a_range(model):
     assert 0 < np.abs(stress_of(result)).max() < np.abs(stress_of(full)).max()
 
 
-def test_a_liquid_fraction_is_from_0_to_1():
-    model = Meltable(isotropic(), MELTING, liquid_fraction=lambda temperature: 1.5)
-    with pytest.raises(ValueError, match="from 0 to 1"):
+@pytest.mark.parametrize("fraction", [-0.1, 1.0])
+def test_a_liquid_fraction_is_from_0_to_less_than_1(fraction):
+    model = Meltable(isotropic(), MELTING, liquid_fraction=lambda temperature: fraction)
+    with pytest.raises(ValueError, match="less than 1"):
         heat(block(), model, [0, 1], [ROOM, 400.0])
 
 

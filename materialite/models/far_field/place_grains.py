@@ -43,6 +43,9 @@ class PlaceGrains(Model):
     grains reaching farther. Volumes are relative: they are scaled to fill the Material.
     Far-field diffraction does not measure grain shapes, so the regions are a stand-in,
     and points outside a "solid" field get one too.
+
+    A stress simulation does not feel "elastic_strain" by itself. To start from the
+    measured strains, give their negative as the eigenstrain of SmallStrainFFT.
     """
 
     def __init__(self, grains, region_label="region"):

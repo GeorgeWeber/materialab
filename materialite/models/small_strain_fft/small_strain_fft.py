@@ -90,6 +90,12 @@ class SmallStrainFFT(Model):
         new_state = defaultdict(list)
 
         # Values that stay constant
+        if orientation_label not in material.get_fields():
+            raise KeyError(
+                f"the Material has no field {orientation_label!r}, which the solver "
+                "needs, for an isotropic model too: material.create_uniform_field("
+                f"{orientation_label!r}, Orientation.identity()) gives one"
+            )
         orientations = material.extract(orientation_label)
         self._projection = self._get_projection_operator()
         ndof = self._num_points * 6

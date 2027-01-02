@@ -25,8 +25,13 @@ with toughness Gc and length l: the FieldModel of damage that is never stored, c
 by Gc l, made at the rate 2 H (1 - d) - Gc d / l and irreversible. What the damage does to the stress is up to the
 constitutive model, such as Damageable.
 
-Where the field "liquid" is not zero, such as from Meltable, there is no crack and none passes
+Where the field "liquid" is 1, such as from Meltable, there is no crack and none passes
 through, as in a pore. Melting is the one thing that heals: what freezes starts without damage.
+A point that is partly liquid can crack.
+
+The toughness may be a function of the fields, such as of the temperature, the share that is
+liquid or a field of the Material that marks grain boundaries. Metal that is freezing is
+weak: this is how it cracks while it cools, as in welding and additive manufacturing.
 
 [1]: B. Bourdin, G.A. Francfort, J.-J. Marigo. Numerical experiments in revisited brittle fracture. J. Mech. Phys. Solids, 2000, 48:797-826. doi: 10.1016/S0022-5096(99)00028-9
 [2]: C. Miehe, M. Hofacker, F. Welschinger. A phase field model for rate-independent crack propagation: Robust algorithmic implementation based on operator splits. Comput. Methods Appl. Mech. Engrg., 2010, 199:2765-2778. doi: 10.1016/j.cma.2010.04.011
@@ -69,11 +74,14 @@ class Damage(FieldModel):
 
     Parameters
     ----------
-    toughness : float or str
+    toughness : float, str or function
         Energy to make a crack, per area (N/mm with stresses in MPa and lengths in mm). A
-        number, or the label of a field of the Material. 0 marks an empty point, such as
-        a pore: no damage there, and none spreads through it. Points where the field
-        "solid" is zero are empty too.
+        number, the label of a field of the Material, or a function ``f(fields)`` as in
+        FieldModel: ``fields["temperature"]``, ``fields["liquid"]`` or a field of the
+        Material, returning one value for each point. A function has to be positive
+        where there is something solid. A number or field that is 0 marks an empty
+        point, such as a pore: no damage there, and none spreads through it. Points where
+        the field "solid" is zero are empty too.
     length : float
         Width scale of a crack, in the units of the grid spacing, at least two spacings. It
         is a property of the material, not of the grid: a smaller length makes it stronger.
@@ -83,6 +91,19 @@ class Damage(FieldModel):
         sudden break can pass it, with a warning.
     tolerance : float, default 2.0e-3
         The damage is settled when it is expected to change by less than this.
+
+    Examples
+    --------
+    Metal that is weak while it freezes, where liquid films stay on grain boundaries.
+    The Material has an array "boundary", 1 there and 0 elsewhere, and the liquid
+    fraction of Meltable reaches 0.4 where the solid stops holding together::
+
+        def toughness(fields):
+            solid = np.clip(1.0 - fields["liquid"].components / 0.4, 0.0, 1.0)
+            weak = 1.0e-6 + 5.0e-3 * solid**2
+            return np.where(fields["boundary"] > 0, weak, 5.0e-3)
+
+        Damage(toughness, length=2.0e-5)
     """
 
     needs = ("driving_energy",)
@@ -102,9 +123,13 @@ class Damage(FieldModel):
         self.tolerances = {"damage": tolerance}
 
     def start(self, material):
-        toughness = field_values(material, self.toughness)
+        # A function is asked at each turn, with the fields as they then are
+        asked = callable(self.toughness)
+        toughness = field_values(material, 1.0 if asked else self.toughness)
+        self._pore = np.zeros(material.num_points, bool)
         if "solid" in material.get_fields():  # no crack in a pore, nor through it
-            toughness = np.where(material.extract("solid") > 0, toughness, 0.0)
+            self._pore = ~np.asarray(material.extract("solid") > 0)
+            toughness = np.where(self._pore, 0.0, toughness)
         self._toughness = self._toughness_if_solid = toughness
         if not (np.all(toughness >= 0) and np.any(toughness > 0)):
             raise ValueError("toughness can't be negative or zero everywhere")
@@ -119,7 +144,7 @@ class Damage(FieldModel):
         limits: melting takes damage away, and what froze in this step had none."""
         growth = np.maximum((fields["damage"] - kept["damage"]).components, 0.0)
         if "liquid" in kept:
-            growth = np.where(kept["liquid"].components > 0, 0.0, growth)
+            growth = np.where(kept["liquid"].components >= 1.0, 0.0, growth)
         return {"damage": growth}
 
     def _held(self, damage, given):
@@ -127,13 +152,29 @@ class Damage(FieldModel):
 
     def iterate(self, fields, settled):
         # A liquid is as empty as a pore to a crack. Elsewhere damage can't decrease
-        liquid = fields["liquid"].components > 0 if "liquid" in fields else False
-        self._toughness = np.where(liquid, 0.0, self._toughness_if_solid)
+        liquid = np.zeros(self._pore.shape, bool)
+        if "liquid" in fields:
+            liquid = fields["liquid"].components >= 1.0
+        toughness = self._toughness_if_solid
+        if callable(self.toughness):
+            toughness = self._ask_toughness(fields, liquid)
+        self._toughness = np.where(liquid, 0.0, toughness)
         self.bounds = (np.where(liquid, 0.0, self._kept), 1.0)
         result = super().iterate(fields, settled)
         if result:  # exactly none in empty points, where the solver's remainder shows
             self._field.components[self._toughness == 0] = 0.0
         return result
+
+    def _ask_toughness(self, fields, liquid):
+        """The toughness function at the fields as they are."""
+        values = self.toughness({**self._of_material, **fields})
+        values = np.asarray(getattr(values, "components", values), dtype=float)
+        values = np.broadcast_to(values, self._pore.shape)
+        if not np.all(values[~self._pore & ~liquid] > 0):
+            raise ValueError(
+                "a toughness function must be positive wherever something is solid"
+            )
+        return np.where(self._pore, 0.0, values)
 
     def _growth(self, fields):
         """Damage made per volume. Empty points have only a pull to zero."""

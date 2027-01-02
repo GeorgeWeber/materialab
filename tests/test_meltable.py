@@ -9,6 +9,7 @@ from materialite import (
 )
 from materialite.models import Coupled, RecordedTemperature
 from materialite.models.small_strain_fft import (
+    Damageable,
     Elastic,
     ElasticViscoplastic,
     FlowModel,
@@ -421,3 +422,66 @@ def test_a_temperature_jump_can_not_be_refined():
             [900.0, 900.0],
             stress_error_tolerance=0.01,
         )
+
+
+def freezing_curve(temperature):
+    """From no liquid at 1500 K to half liquid at the melting temperature."""
+    return np.interp(temperature, [1500.0, MELTING], [0.0, 0.5])
+
+
+@pytest.mark.parametrize("end", [1550.0, 1500.0, ROOM])
+def test_the_solid_share_carries_the_stress_of_a_freezing_alloy(end):
+    # Born where the metal is wholly liquid, and then the share 1 - f of the stress of a
+    # bar held at both ends
+    material = block()
+    model = Meltable(
+        isotropic(yield_stress=1.0e9), MELTING, liquid_fraction=freezing_curve
+    )
+    result = heat(material, model, [0, 1, 2], [ROOM, 1900.0, end])
+    share = 1.0 - np.interp(end, [1500.0, MELTING], [0.0, 0.5])
+    expected = share * MODULUS * EXPANSION * (MELTING - end)
+    np.testing.assert_allclose(stress_of(result)[:, 2], expected, rtol=1e-6)
+
+
+def test_metal_is_liquid_where_the_liquid_fraction_is_1():
+    # Liquid from 1700 K, below the melting temperature: what freezes there is new metal
+    material = block()
+    model = Meltable(
+        isotropic(yield_stress=1.0e9),
+        1900.0,
+        liquid_fraction=lambda T: float(np.interp(T, [1600.0, 1700.0], [0.0, 1.0])),
+    )
+    result = heat(material, model, [0, 1, 2], [ROOM, 1700.0, ROOM])
+    expected = MODULUS * EXPANSION * (1700.0 - ROOM)
+    np.testing.assert_allclose(stress_of(result)[:, 2], expected, rtol=1e-6)
+
+
+def test_no_liquid_below_the_melting_temperature_changes_nothing():
+    material = block()
+    times, temperatures = [0, 1, 2], [ROOM, 1900.0, ROOM]
+    plain = heat(material, Meltable(crystal(), MELTING), times, temperatures)
+    model = Meltable(crystal(), MELTING, liquid_fraction=lambda temperature: 0.0)
+    ranged = heat(material, model, times, temperatures)
+    np.testing.assert_allclose(stress_of(ranged), stress_of(plain), rtol=1e-12)
+
+
+@pytest.mark.parametrize("model", [crystal, flow_model])
+def test_any_model_freezes_over_a_range(model):
+    material = block()
+    wrapped = Meltable(model(), MELTING, liquid_fraction=freezing_curve)
+    result = heat(material, wrapped, [0, 1, 2], [ROOM, 1900.0, 1550.0])
+    full = heat(material, Meltable(model(), MELTING), [0, 1, 2], [ROOM, 1900.0, 1550.0])
+    # A quarter is still liquid, and metal this hot flows before it carries much more
+    assert 0 < np.abs(stress_of(result)).max() < np.abs(stress_of(full)).max()
+
+
+def test_a_liquid_fraction_is_from_0_to_1():
+    model = Meltable(isotropic(), MELTING, liquid_fraction=lambda temperature: 1.5)
+    with pytest.raises(ValueError, match="from 0 to 1"):
+        heat(block(), model, [0, 1], [ROOM, 400.0])
+
+
+def test_damageable_goes_outside_a_freezing_range():
+    with pytest.raises(ValueError, match="outside"):
+        Meltable(Damageable(isotropic()), MELTING, liquid_fraction=freezing_curve)
+    assert Meltable(Damageable(isotropic()), MELTING)

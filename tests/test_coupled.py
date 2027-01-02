@@ -11,7 +11,13 @@ from materialite import (
     Scalar,
     SlipSystem,
 )
-from materialite.models import Coupled, Damage, HeatConduction, solve_field
+from materialite.models import (
+    Coupled,
+    Damage,
+    HeatConduction,
+    RecordedTemperature,
+    solve_field,
+)
 from materialite.models.small_strain_fft import (
     Damageable,
     Elastic,
@@ -954,3 +960,98 @@ def test_damage_of_the_size_of_rounding_is_not_in_the_way():
     np.testing.assert_allclose(
         *(p.extract("damage").components for p in pulls), rtol=1e-6
     )
+
+
+# ------------------------------------------------------- a toughness that is a function
+
+
+def test_a_toughness_function_that_gives_a_field_is_that_field():
+    strain = np.sqrt(0.2 / (3 * E * 0.125))
+    times = 3 * strain * np.arange(1, 5) / 4
+    material = weak_plane_material([16, 2, 1])
+    results = [
+        material.run(
+            cracking(
+                PULL,
+                Elastic(STIFFNESS),
+                toughness,
+                0.125,
+                end_time=times[-1],
+                initial_time_increment=strain / 10,
+            ),
+            output_times=times,
+        )
+        for toughness in ("toughness", lambda fields: fields["toughness"])
+    ]
+    assert results[0].extract("damage").components.max() > 0.9
+    np.testing.assert_allclose(
+        results[1].extract("damage").components,
+        results[0].extract("damage").components,
+        rtol=1e-12,
+    )
+
+
+class Cooling:
+    """The temperature of every point, from 1900 K to where it ends."""
+
+    def __init__(self, end):
+        self.end = end
+
+    def get_temperatures(self, material):
+        for time, temperature in [(0.0, 300.0), (1.0, 1900.0), (2.0, self.end)]:
+            yield time, np.full(material.num_points, temperature)
+
+
+def test_metal_that_cools_cracks_as_its_toughness_and_liquid_say():
+    # A bar held at both ends, born at 1600 K. Its damage has a closed form
+    expansion, melting, end, length = 1.5e-5, 1600.0, 1550.0, 1.0
+    liquid_fraction = 0.25  # at 1550 K
+    energy = (1 - liquid_fraction) * (E * expansion * (melting - end)) ** 2 / (2 * E)
+    strongest = 2 * energy * length  # the toughness at which damage would be 1/2
+
+    def toughness(fields):
+        return strongest * (1.0 - fields["liquid"].components) / 0.75
+
+    elastic = IsotropicElasticPlastic(
+        E,
+        MU,
+        1.0e9,
+        perfect_plasticity,
+        {},
+        thermal_expansion_coefficients=Order2SymmetricTensor(
+            [expansion] * 3 + [0, 0, 0]
+        ),
+    )
+    zero = Order2SymmetricTensor.zero()
+    held = LoadSchedule.from_constant_rates(zero, zero, np.array([1, 1, 0, 1, 1, 1]))
+    model = Damageable(
+        Meltable(
+            elastic,
+            melting,
+            liquid_fraction=lambda T: float(np.interp(T, [1500, melting], [0, 0.5])),
+        ),
+        residual_stiffness=0.0,
+    )
+    material = uniform_material([2, 2, 2]).run(
+        Coupled(
+            [
+                RecordedTemperature(Cooling(end)),
+                SmallStrainFFT(held, constitutive_model=model),
+                Damage(toughness, length),
+            ],
+            end_time=2.0,
+            initial_time_increment=0.02,
+        )
+    )
+    np.testing.assert_allclose(material.extract("damage").components, 0.5, rtol=1e-3)
+    np.testing.assert_allclose(
+        material.extract("stress").components[:, 2],
+        0.25 * 0.75 * E * expansion * (melting - end),
+        rtol=1e-3,
+    )
+
+
+def test_a_toughness_function_must_be_positive_where_there_is_metal():
+    model = cracking(PULL, Elastic(STIFFNESS), lambda fields: 0.0, 0.5, end_time=0.001)
+    with pytest.raises(ValueError, match="positive"):
+        uniform_material([2, 2, 2]).run(model)

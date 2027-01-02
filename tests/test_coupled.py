@@ -14,6 +14,7 @@ from materialite import (
 from materialite.models import (
     Coupled,
     Damage,
+    FieldModel,
     HeatConduction,
     RecordedTemperature,
     solve_field,
@@ -1048,6 +1049,36 @@ def test_metal_that_cools_cracks_as_its_toughness_and_liquid_say():
         material.extract("stress").components[:, 2],
         0.25 * 0.75 * E * expansion * (melting - end),
         rtol=1e-3,
+    )
+
+
+def test_a_toughness_can_follow_the_field_of_another_model():
+    # Hydrogen that halves the toughness, from a field model beside the crack
+    strain = np.sqrt(0.2 / (3 * E * 0.125))
+    material = uniform_material([4, 4, 1])
+    times = 2 * strain * np.arange(1, 4) / 3
+    plain = cracking(
+        PULL,
+        Elastic(STIFFNESS),
+        0.3,
+        0.125,
+        end_time=times[-1],
+        initial_time_increment=strain / 5,
+    )
+    weakened = cracking(
+        PULL,
+        Elastic(STIFFNESS),
+        lambda fields: 0.6 / (1.0 + fields["hydrogen"].components),
+        0.125,
+        end_time=times[-1],
+        initial_time_increment=strain / 5,
+    )
+    weakened.models.insert(0, FieldModel("hydrogen", 1.0, initial=1.0))
+    results = [material.run(model, output_times=times) for model in (plain, weakened)]
+    np.testing.assert_allclose(
+        results[1].extract("damage").components,
+        results[0].extract("damage").components,
+        rtol=1e-6,
     )
 
 

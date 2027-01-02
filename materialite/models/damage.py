@@ -30,8 +30,11 @@ through, as in a pore. Melting is the one thing that heals: what freezes starts 
 A point that is partly liquid can crack.
 
 The toughness may be a function of the fields, such as of the temperature, the share that is
-liquid or a field of the Material that marks grain boundaries. Metal that is freezing is
-weak: this is how it cracks while it cools, as in welding and additive manufacturing.
+liquid, hydrogen from a FieldModel, or a field of the Material that marks grain
+boundaries. Metal that is freezing is weak: this is how it cracks while it cools, as in
+welding and additive manufacturing. With Damageable, the energy is the largest stored
+since the metal was new, whatever the toughness then was: metal that becomes weak again,
+as when heated beside a weld, cracks with what it stored before, which overstates it.
 
 [1]: B. Bourdin, G.A. Francfort, J.-J. Marigo. Numerical experiments in revisited brittle fracture. J. Mech. Phys. Solids, 2000, 48:797-826. doi: 10.1016/S0022-5096(99)00028-9
 [2]: C. Miehe, M. Hofacker, F. Welschinger. A phase field model for rate-independent crack propagation: Robust algorithmic implementation based on operator splits. Comput. Methods Appl. Mech. Engrg., 2010, 199:2765-2778. doi: 10.1016/j.cma.2010.04.011

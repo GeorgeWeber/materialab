@@ -73,7 +73,9 @@ class SmallStrainFFT(Model):
       but no "stress" or "strain". Fields of numbers of the Material are arrays, so
       write ``Scalar(fields["c"], "p") * tensor``.
     - an Order2SymmetricTensor in the crystal's axes, for all points.
-    - the label of a field of the Material, in the sample's axes.
+    - the label of a field of the Material, in the sample's axes. Measured elastic
+      strains, such as from PlaceGrains, are the opposite of an eigenstrain: give
+      their negative.
 
     It is on the Material afterwards as the field "eigenstrain". With remember=True it
     stays in the metal: a later run without one keeps it. With eigenstrain, a
@@ -137,6 +139,15 @@ class SmallStrainFFT(Model):
         self.start_time = start_time
         self._constitutive_model = constitutive_model
         self.temperature_history = temperature_history
+        if isinstance(eigenstrain, str) and eigenstrain == "elastic_strain":
+            raise ValueError(
+                "eigenstrain is a strain without stress, but elastic_strain is the strain "
+                "that goes with a stress: taken as an eigenstrain, the stress would come "
+                "out with the wrong sign. To start from measured strains, give their "
+                "negative: material.create_fields({'misfit': -1.0 * "
+                "material.extract('elastic_strain')}) and eigenstrain='misfit'. Only what "
+                "can be in equilibrium stays."
+            )
         self.eigenstrain = eigenstrain
         self._logger = logging.getLogger("SmallStrainFFT")
 
@@ -226,7 +237,14 @@ class SmallStrainFFT(Model):
             model.set_material(material)
 
         # Values that stay constant
-        orientations = material.extract(orientation_label)
+        try:
+            orientations = material.extract(orientation_label)
+        except KeyError:
+            raise KeyError(
+                f"the Material has no field {orientation_label!r}, which the solver "
+                "needs, for an isotropic model too: material.create_uniform_field("
+                f"{orientation_label!r}, Orientation.identity()) gives one"
+            ) from None
         self._orientations = orientations
         if self.eigenstrain is not None:
             if stress_error_tolerance is not None:

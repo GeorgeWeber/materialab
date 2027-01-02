@@ -12,6 +12,7 @@
 
 """A furnace cycle after a print: recovery, new grains, grain growth and stress relief."""
 
+import numbers
 import warnings
 
 import numpy as np
@@ -22,7 +23,11 @@ from materialite.models import (
     NucleationModel,
     RecoveryModel,
 )
-from materialite.models.boundary_migration_model import point_values, set_point_fields
+from materialite.models.boundary_migration_model import (
+    grain_grid,
+    point_values,
+    set_point_fields,
+)
 from materialite.models.melt_by_melt import GatheredWarnings
 from materialite.models.recovery_model import subgrain_radii
 from materialite.models.small_strain_fft import (
@@ -31,12 +36,18 @@ from materialite.models.small_strain_fft import (
     TemperatureHistory,
 )
 from materialite.tensor import Order2SymmetricTensor, Scalar
+from scipy.special import lambertw, wrightomega
 
 CELL_ENERGY = "cell_energy"
 SMALL_GRAINS = "small_grains"
 # As in NucleationModel: the least radius of a new grain in spacings, and over the critical one
 SMALLEST = 2.5
 ABOVE_CRITICAL = 1.2
+# New grains this close to that radius, in spacings, appear with those that have reached it
+NEARLY = 0.25
+# The least that boundaries are moved at a time, in spacings. The fractions of a new grain can
+# get lost in BoundaryMigrationModel if it is run for a shorter way over and over
+SHORTEST = 0.25
 
 
 class HeatTreatment(Model):
@@ -93,8 +104,9 @@ class HeatTreatment(Model):
         For the places, sizes and orientations of the new grains.
     largest_growth : float, default 0.2
         How much the subgrains may grow in one step, relative to their size and where they
-        grow fastest. A step is also short enough that no boundary passes more than two
-        points.
+        grow fastest. A step also ends before a boundary passes more than two points, and
+        when new grains are large enough for the grid. Boundaries move once they have at least
+        a quarter of a spacing to go, so they can wait for some steps.
 
     Notes
     -----
@@ -102,9 +114,13 @@ class HeatTreatment(Model):
     grains depends strongly on ``printed_energy`` and ``subgrain_radius``.
 
     Grains need about ten points across. New grains appear once they are 2.5 spacings in
-    radius. Until then they grow as balls that are only counted (``num_too_small`` below).
-    Use a spacing below ``5 * boundary_energy / stored energy``
+    radius. Until then they grow as balls that are only counted (``num_too_small`` below),
+    in metal with the mean stored energy of the places where grains start. They take no
+    stored energy from the grid until they appear. Use a spacing below ``5 * boundary_energy / stored energy``
     (``BoundaryMigrationModel`` warns above it), and check your result with a finer one.
+
+    A long cycle can be split into several runs. Keep each one long enough for boundaries to
+    move by a quarter of a spacing or more: new grains can stop growing in shorter ones.
 
     Boundaries of the grains of the print move into stored energy too, and at once, while new
     grains have to grow first. So metal can lose its stored energy without new grains.
@@ -115,17 +131,21 @@ class HeatTreatment(Model):
 
     Each run adds these to the Material:
 
-    - ``is_recrystallized``: whether a point is in a grain that started in this run.
+    - ``is_recrystallized``: whether a point is in a grain that appeared in this run.
     - ``stored_energy`` and ``cell_energy``: what is left from hardening and from
       ``printed_energy``. Later runs start from both. The models of stress and grain
-      growth know only the first. Remove ``cell_energy`` if you print on the block again:
-      it does not know what melts later.
+      growth know only the first. ``printed_energy`` is added once, in the first run. Remove
+      ``cell_energy`` if you print on the block again: it does not know what melts later,
+      and without it the next run starts afresh.
     - ``state["heat_treatment"]``: a dict of arrays, with a value at the start and after
       each step: ``time``, ``temperature``, ``recrystallized`` (share of the metal in new
-      grains),
-      ``num_grains``, ``num_too_small`` (new grains that the grid does not show yet),
-      ``stored_energy`` (mean of the sum of both, in the metal) and, with a
-      ``constitutive_model``, ``stress`` (mean von Mises stress in the metal).
+      grains), ``num_grains``, ``num_too_small`` (new grains that the grid does not show
+      yet), ``stored_energy`` (mean of the sum of both, in the metal) and, with a
+      ``constitutive_model``, ``stress`` (mean von Mises stress in the metal, before the
+      boundaries move in that step).
+    - ``state["small_grains"]``: what a later run needs to go on where this one ended, such
+      as the new grains that are still too small. Metal that is deformed in between starts
+      more of them.
 
     Examples
     --------
@@ -168,12 +188,19 @@ class HeatTreatment(Model):
                 "boundary_mobility must be a function of the temperature in K."
             )
         for name, value in [
+            ("boundary_energy", boundary_energy),
+            ("subgrain_radius", subgrain_radius),
+            ("sites_per_area", sites_per_area),
             ("printed_energy", printed_energy),
+            ("recovery_exponent", recovery_exponent),
             ("subgrain_mobility_ratio", subgrain_mobility_ratio),
+            ("largest_growth", largest_growth),
         ]:
+            if not isinstance(value, numbers.Real):
+                raise TypeError(f"{name} must be a number, not {value!r}.")
             if not (np.isfinite(value) and value >= 0):
                 raise ValueError(f"{name} must be 0 or more.")
-        if not (np.isfinite(largest_growth) and largest_growth > 0):
+        if largest_growth == 0:
             raise ValueError("largest_growth must be above zero.")
         self.furnace = furnace
         self.boundary_mobility = boundary_mobility
@@ -187,7 +214,7 @@ class HeatTreatment(Model):
         self.periodic = periodic
         self.seed = seed
         self.largest_growth = largest_growth
-        # The models check the other numbers
+        # The models check the rest
         self._make_nucleation(None, sites_per_area)
         self._make_recovery(0.0)
         self._make_growth(0.0)
@@ -212,11 +239,29 @@ class HeatTreatment(Model):
                     "There is no stress to relax. Run the stress simulation with "
                     "remember=True, or leave constitutive_model out."
                 )
+            if "stored_energy" not in material.get_fields():
+                raise ValueError(
+                    "The Material does not say how much energy hardening has stored. Run the "
+                    'stress simulation with output_variables=["stored_energy"].'
+                )
+        spacing = grain_grid(material, grain_label, type(self).__name__)[0]
         solid = self.get_solid(material) > 0
-        material, hardening, cells = self._find_energies(material, solid)
+        hardening, cells = self._find_energies(material, solid)
         last_old_grain = _get_highest_grain(material, grain_label)
-        rng = np.random.default_rng(self.seed)
+        earlier = material.state.get(SMALL_GRAINS, {})
+        num_runs = int(earlier.get("num_runs", 0))
+        # A run that goes on from another one draws other grains
+        rng = np.random.default_rng([self.seed, num_runs])
         sites = self._make_nucleation(rng, self.sites_per_area)
+        small = _SmallGrains(
+            self.boundary_energy, self.subgrain_radius, spacing, material.dimensions
+        )
+        already_started = 0.0
+        waiting = 0.0  # travel for which the boundaries still have to move
+        had_cells = CELL_ENERGY in material.get_fields()
+        if earlier and had_cells:
+            small.groups = np.array(earlier["groups"], dtype=float).reshape(-1, 3)
+            already_started = float(earlier["already_started"])
         history = []
 
         def record(time, temperature):
@@ -234,57 +279,59 @@ class HeatTreatment(Model):
                 row["stress"] = np.sqrt(1.5) * np.mean(stress)
             history.append(row)
 
-        times, temperatures = self.furnace.times, self.furnace.temperatures
-        small = _SmallGrains(
-            self.boundary_energy, self.subgrain_radius, SMALLEST * material.spacing[0]
-        )
-        with_cells = _set_energy(material, hardening + cells)
-        already_started = sites.expected_number(with_cells, grain_label)
-        if SMALL_GRAINS in material.state:  # from an earlier heat treatment
-            small.groups = material.state[SMALL_GRAINS].copy()
-        else:  # some subgrains are large enough from the start
-            small.add(with_cells, already_started)
-        record(times[0], temperatures[0])
         gathered = GatheredWarnings()
+        with gathered:
+            # Some subgrains are large enough from the start
+            material = _set_energy(material, hardening + cells)
+            expected = sites.expected_number(material, grain_label)
+            small.add(material, expected - already_started)
+            material = self._start_large(material, small, rng, grain_label)
+            already_started = sites.expected_number(material, grain_label)
+            material, hardening, cells = _tell_apart(material, hardening, cells)
+        times, temperatures = self.furnace.times, self.furnace.temperatures
+        record(times[0], temperatures[0])
         for ramp in zip(times[:-1], times[1:], temperatures[:-1], temperatures[1:]):
             if ramp[0] == ramp[1]:
                 continue
             clock = _Clock(*ramp, self.boundary_mobility)
             time = clock.start
             while time < clock.end:
-                end = self._find_end_of_step(
-                    clock, time, material, hardening + cells, solid
-                )
-                # The integral of the mobility over the step. The models take the
-                # mobility and the time only as a product
-                travel = clock.get_travel(end) - clock.get_travel(time)
                 with gathered:
+                    material = _set_energy(material, hardening + cells)
+                    push = small.get_push(material)
+                    shortest = self._find_shortest_travel(material, spacing)
+                    longest = self._find_longest_travel(material, solid, spacing)
+                    to_go = max(shortest - waiting, 0.1 * shortest)
+                    end = clock.find_time(
+                        time, min(longest, max(small.find_travel(push), to_go))
+                    )
+                    # The integral of the mobility over the step. The models take the
+                    # mobility and the time only as a product
+                    travel = clock.get_travel(end) - clock.get_travel(time)
                     if self.constitutive_model is not None:
+                        # This goes on from the memory, which holds only what hardening stored
                         material = self._relax(material, clock, time, end)
                         hardening = point_values(material, "stored_energy")
-                    before = hardening + cells
-                    material = _set_energy(material, before)
+                        material = _set_energy(material, hardening + cells)
                     material = material.run(self._make_recovery(travel))
                     # Subgrains grow on, and more of them reach the size of a new grain.
                     # Those that had it before have had their chance
                     expected = sites.expected_number(material, grain_label)
-                    small.grow(material, travel)
-                    small.add(material, expected - already_started)
-                    number = small.take_large(material)
-                    if number > 0 and expected > 0:
-                        start_grains = self._make_nucleation(
-                            rng, self.sites_per_area * number / expected
+                    recovered = material
+                    waiting += travel
+                    moves = waiting >= 0.9 * shortest or end == times[-1]
+                    if moves:
+                        material = material.run(
+                            self._make_growth(waiting), grain_label=grain_label
                         )
-                        material = material.run(start_grains, grain_label=grain_label)
-                    material = material.run(
-                        self._make_growth(travel), grain_label=grain_label
-                    )
+                        waiting = 0.0
+                    small.grow(material, travel, push)
+                    small.add(recovered, expected - already_started, travel)
+                    if moves:
+                        # New grains have grown until now, as the others have
+                        material = self._start_large(material, small, rng, grain_label)
                     already_started = sites.expected_number(material, grain_label)
-                after = point_values(material, "stored_energy")
-                left = after / np.where(before > 0, before, 1.0)
-                hardening, cells = hardening * left, cells * left
-                # The memory holds what hardening stored, and not the cells
-                material = _set_energy(material, hardening)
+                    material, hardening, cells = _tell_apart(material, hardening, cells)
                 time = end
                 record(time, clock.get_temperature(time))
         gathered.show()
@@ -293,7 +340,14 @@ class HeatTreatment(Model):
         material = set_point_fields(
             material, {CELL_ENERGY: cells, "is_recrystallized": grain > last_old_grain}
         )
-        material.state[SMALL_GRAINS] = small.groups
+        if not had_cells:
+            earlier = {"printed_energy": self.printed_energy}
+        material.state[SMALL_GRAINS] = {
+            "groups": small.groups,
+            "already_started": already_started,
+            "num_runs": num_runs + 1,
+            "printed_energy": earlier.get("printed_energy", 0.0),
+        }
         material.state["heat_treatment"] = {
             name: np.array([row[name] for row in history]) for name in history[0]
         }
@@ -307,6 +361,13 @@ class HeatTreatment(Model):
             hardening = point_values(material, "stored_energy")
         if CELL_ENERGY in fields:  # from an earlier heat treatment
             cells = point_values(material, CELL_ENERGY)
+            before = material.state.get(SMALL_GRAINS, {}).get("printed_energy")
+            if self.printed_energy > 0 and self.printed_energy != before:
+                warnings.warn(
+                    f"printed_energy={self.printed_energy:g} has no effect: this Material has "
+                    "cell_energy from an earlier heat treatment. Give printed_energy in the "
+                    "first one, or remove the field cell_energy to start afresh."
+                )
         elif self.printed_energy == 0:
             cells = np.zeros(material.num_points)
         elif "capture_time" in fields:
@@ -317,23 +378,40 @@ class HeatTreatment(Model):
                 "printed_energy is for metal that melted and froze, and this Material has "
                 "no capture_time that says where. Run Hot Swap first."
             )
-        return _set_energy(material, hardening), hardening, cells
+        return hardening, cells
 
-    def _find_end_of_step(self, clock, time, material, energy, solid):
+    def _find_longest_travel(self, material, solid, spacing):
         """
-        The step ends when the subgrains that grow fastest have grown by largest_growth, or
-        the stored energy has driven a boundary over two points.
+        How far boundaries travel in a step at most, per driving pressure. By then the
+        subgrains that grow fastest have grown by largest_growth, or the stored energy has
+        driven a boundary over two points.
         """
+        energy = point_values(material, "stored_energy")
         stores = solid & (energy > 0)
         if not np.any(stores):
-            return clock.end
+            return np.inf
         radius = subgrain_radii(material, energy, self.subgrain_radius)
         rate = self.subgrain_mobility_ratio * np.max(energy[stores] / radius[stores])
-        rate = max(
-            rate / self.largest_growth,
-            np.max(energy[stores]) / (2.0 * material.spacing[0]),
+        return 1.0 / max(
+            rate / self.largest_growth, np.max(energy[stores]) / (2.0 * spacing)
         )
-        return clock.find_time(time, 1.0 / rate)
+
+    def _find_shortest_travel(self, material, spacing):
+        """How far boundaries travel, per driving pressure, before it is time to move them."""
+        pressure = np.max(point_values(material, "stored_energy"))
+        return SHORTEST * spacing / max(pressure, self.boundary_energy / spacing)
+
+    def _start_large(self, material, small, rng, grain_label):
+        """Put the new grains that are large enough on the grid."""
+        number = small.take_large(material)
+        if number == 0:
+            return material
+        sites = self._make_nucleation(None, self.sites_per_area)
+        expected = sites.expected_number(material, grain_label)
+        if expected == 0:  # no place is left for them
+            return material
+        start = self._make_nucleation(rng, self.sites_per_area * number / expected)
+        return material.run(start, grain_label=grain_label)
 
     def _relax(self, material, clock, start, end):
         free = Order2SymmetricTensor.zero()
@@ -388,7 +466,9 @@ class _Clock:
         self._ends = first, last
         number = int(np.ceil(abs(last - first))) + 1  # every kelvin
         self._times = np.linspace(start, end, number + 1)
-        values = [float(mobility(self.get_temperature(t))) for t in self._times]
+        values = [mobility(self.get_temperature(t)) for t in self._times]
+        if any(np.ndim(value) > 0 for value in values):
+            raise TypeError("boundary_mobility must give one number, not an array.")
         if not np.all(np.isfinite(values)) or min(values) < 0:
             raise ValueError("boundary_mobility must give numbers that are 0 or more.")
         means = 0.5 * (np.array(values[1:]) + np.array(values[:-1]))
@@ -422,25 +502,35 @@ class _SmallGrains:
     large enough.
     """
 
-    def __init__(self, boundary_energy, subgrain_radius, smallest):
+    def __init__(self, boundary_energy, subgrain_radius, spacing, dimensions):
         self._boundary_energy = boundary_energy
         self._subgrain_radius = subgrain_radius
-        self._smallest = smallest
+        self._smallest = SMALLEST * spacing
+        self._large = (SMALLEST - NEARLY) * spacing
+        directions = max(np.count_nonzero(np.asarray(dimensions) > 1), 1)
+        unit_ball = {1: 2.0, 2: np.pi, 3: 4.0 * np.pi / 3.0}[directions]
+        self._points = unit_ball * SMALLEST**directions
         self.groups = np.zeros((0, 3))  # number, radius, points with stored energy
 
     def get_number(self):
         return float(self.groups[:, 0].sum())
 
-    def add(self, material, number):
-        """Start a group, a little above the radius from which a new grain can grow."""
-        if number > 0:
-            critical = 2.0 * self._boundary_energy / self._get_mean_energy(material)
-            group = [number, ABOVE_CRITICAL * critical, _count_stores(material)]
+    def add(self, material, number, travel=0.0):
+        """
+        Start a group, a little above the radius from which a new grain can grow. They start
+        one by one while boundaries travel, so on average they have grown for half of it.
+        """
+        if number > 1e-9:  # less is rounding
+            push = self.get_push(material)
+            critical = 2.0 * self._boundary_energy / push
+            radius = ABOVE_CRITICAL * critical
+            radius = _grow_balls(radius, critical, 0.5 * travel * push)
+            group = [number, float(radius), _count_stores(material)]
             self.groups = np.vstack([self.groups, group])
 
-    def grow(self, material, travel):
-        """Let the groups grow for a while."""
-        groups = self.groups
+    def grow(self, material, travel, push):
+        """Let the groups grow in stored energy of ``push``. ``material`` is from afterwards."""
+        groups = self.groups.copy()
         stores = _count_stores(material)
         if stores == 0:  # nothing is left to grow into
             groups = groups[:0]
@@ -448,18 +538,35 @@ class _SmallGrains:
             # Other grains may have taken the places of some
             groups[:, 0] *= np.minimum(stores / groups[:, 2], 1.0)
             groups[:, 2] = stores
-            curvature = 2.0 * self._boundary_energy / groups[:, 1]
-            groups[:, 1] += travel * (self._get_mean_energy(material) - curvature)
+            if push > 0:
+                critical = 2.0 * self._boundary_energy / push
+                groups[:, 1] = _grow_balls(groups[:, 1], critical, travel * push)
             groups = groups[groups[:, 1] > 0]  # the others have shrunk away
         self.groups = groups
 
+    def find_travel(self, push):
+        """
+        How far boundaries travel, per driving pressure, until the next group is large enough.
+        """
+        # A hundredth of a grain is not worth a step
+        radius = self.groups[self.groups[:, 0] > 0.01, 1]
+        if np.any(radius >= self._large):
+            return 0.0
+        if push == 0:
+            return np.inf
+        critical = 2.0 * self._boundary_energy / push
+        radius = radius[radius > critical]
+        if radius.size == 0:
+            return np.inf
+        return _find_distance(radius.max(), self._smallest, critical) / push
+
     def take_large(self, material):
         """How many grains are now large enough for the grid. They leave their groups."""
-        is_large = self.groups[:, 1] >= self._smallest
+        is_large = self.groups[:, 1] >= self._large
         number = float(self.groups[is_large, 0].sum())
         self.groups = self.groups[~is_large]
         stores = _count_stores(material)
-        if 4.0 / 3.0 * np.pi * SMALLEST**3 * number > 0.5 * stores:
+        if self._points * number > 0.5 * stores:
             warnings.warn(
                 f"{number:.3g} new grains start in {stores} points, which is too few "
                 "points for each of them. Use a finer spacing, or check sites_per_area, "
@@ -467,14 +574,36 @@ class _SmallGrains:
             )
         return number
 
-    def _get_mean_energy(self, material):
+    def get_push(self, material):
         """Mean stored energy, weighted by the chance that a new grain starts there."""
         energy = point_values(material, "stored_energy")
         radius = subgrain_radii(material, energy, self._subgrain_radius)
         stores = energy > 0
+        if not np.any(stores):
+            return 0.0
         energy, radius = energy[stores], radius[stores]
         exponent = -np.pi * (self._boundary_energy / (energy * radius)) ** 2
         return float(np.average(energy, weights=np.exp(exponent - exponent.max())))
+
+
+def _find_distance(start, end, critical):
+    """
+    How far a flat boundary moves while a ball grows from one radius to another.
+
+    The ball is slower: dr/ds = 1 - critical / r, so s = r + critical * log(r - critical).
+    """
+    return end - start + critical * np.log((end - critical) / (start - critical))
+
+
+def _grow_balls(radius, critical, distance):
+    """The radii of balls after a flat boundary has moved by a distance, or 0 if they have
+    shrunk away. It is the inverse of ``_find_distance``."""
+    above = radius / critical - 1.0
+    with np.errstate(divide="ignore"):
+        goal = above + np.log(np.abs(above)) + distance / critical
+    grown = wrightomega(goal)
+    shrunk = lambertw(-np.exp(np.minimum(goal, -1.0))).real
+    return critical * (1.0 + np.where(above >= 0.0, grown, shrunk))
 
 
 def _count_stores(material):
@@ -490,6 +619,17 @@ def _get_highest_grain(material, grain_label):
     if table is not None:
         highest.append(table[grain_label].max())
     return max(highest)
+
+
+def _tell_apart(material, hardening, cells):
+    """
+    Share the stored energy that is left between hardening and the cells, as it was before. The
+    Material gets that from hardening.
+    """
+    before = hardening + cells
+    left = point_values(material, "stored_energy") / np.where(before > 0, before, 1.0)
+    hardening, cells = hardening * left, cells * left
+    return _set_energy(material, hardening), hardening, cells
 
 
 def _set_energy(material, energy):

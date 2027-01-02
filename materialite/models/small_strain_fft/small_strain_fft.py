@@ -97,6 +97,8 @@ class SmallStrainFFT(Model):
 
         # Initialize
         tangent = self._constitutive_model.initialize(orientations)
+        # Points without stiffness are pores: nothing is bent against a free surface
+        self._empty = ~np.any(tangent.components, axis=(1, 2))
         ref_stress = (
             tangent.mean("p") @ Order2SymmetricTensor([1.0e-10, 0, 0, 0, 0, 0])
         ).components[0]
@@ -340,6 +342,7 @@ class SmallStrainFFT(Model):
             self._dimensions,
             self._spacing,
             getattr(model, "dislocation_spacing", lambda: 0.0)(),
+            self._empty,
         )
         model.harden_by_bending(bending)
 

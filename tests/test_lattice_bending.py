@@ -327,3 +327,41 @@ def test_smaller_hard_particles_strengthen_more():
         )
 
     assert strength(2.0, BURGERS) > strength(20.0, BURGERS) > strength(20.0, None)
+
+
+def test_nothing_is_bent_against_a_free_surface():
+    # A film with free faces, pulled in its own plane, slips the same everywhere:
+    # it holds no dislocations and is as strong as without a burgers_vector
+    points = 16
+    film = (np.arange(points) >= 4).astype(int)
+    material = Material(
+        dimensions=[points, 1, 1], spacing=[0.1, 0.1, 0.1]
+    ).create_fields(
+        {
+            "phase": film,
+            "orientation": Orientation(np.tile(np.eye(3), (points, 1, 1)), "p"),
+        }
+    )
+
+    def pulled_film(**kwargs):
+        model = Multiphase.from_material(
+            material,
+            "phase",
+            [1, 0],
+            [copper(**kwargs), Elastic(Order4SymmetricTensor.zero())],
+        )
+        return material.run(
+            SmallStrainFFT(
+                LoadSchedule.from_constant_uniaxial_strain_rate(1.0),
+                end_time=0.01,
+                initial_time_increment=0.001,
+                constitutive_model=model,
+            ),
+            output_variables=(["geometric_dislocation_density"] if kwargs else None),
+        )
+
+    bent = pulled_film(burgers_vector=BURGERS)
+
+    density = bent.extract("geometric_dislocation_density").components
+    assert_allclose(density, 0.0, atol=1e-6)
+    assert_allclose(stress_of(bent), stress_of(pulled_film()), rtol=1e-6)

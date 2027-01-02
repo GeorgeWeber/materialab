@@ -265,7 +265,8 @@ def forget(material, points, melted=False):
     and with no stored energy. Give melted=True if they melted, which also closes any crack
     there.
     """
-    if "stored_energy" in material.get_fields():
+    labels = set(material.get_fields())  # once, as it joins the regional fields to all points
+    if "stored_energy" in labels:
         stored = material.extract("stored_energy")
         energy = np.array(getattr(stored, "components", stored), dtype=float)
         if energy.ndim == 1 and np.any(energy[points]):
@@ -275,11 +276,11 @@ def forget(material, points, melted=False):
             material = material.create_fields({"stored_energy": energy})
     if melted:
         material = heal(material, points)
-    if "subgrain_radius" in material.get_fields():
+    if "subgrain_radius" in labels:
         radius = np.array(material.extract("subgrain_radius"), dtype=float)
         radius[points] = 0.0
         material = material.create_fields({"subgrain_radius": radius})
-    if "memory" not in material.get_fields():
+    if "memory" not in labels:
         return material
     memory = material.extract("memory").copy()
     memory.components[points, _ROTATION] = np.nan

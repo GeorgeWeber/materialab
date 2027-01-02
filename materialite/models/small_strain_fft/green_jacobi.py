@@ -36,14 +36,17 @@ class GreenJacobiSolver:
         B in Fourier space, on the frequencies of rfftn.
     dimensions : array
         Those of the Material.
-    stress_mask : array
-        1 for each component of the mean strain that is unknown because its stress is given.
+    stress_basis : array (6, m)
+        Orthonormal columns that span the directions of the mean strain that are unknown
+        because their stress is given.
     """
 
-    def __init__(self, strain_operator, dimensions, stress_mask):
+    def __init__(self, strain_operator, dimensions, stress_basis):
         self.grid = tuple(int(n) for n in dimensions)
         self.points = int(np.prod(self.grid))
-        self.mixed = np.flatnonzero(stress_mask)
+        # The components of the mean that take part, and the unknown directions in them
+        self.mixed = np.flatnonzero(np.any(stress_basis != 0, axis=1))
+        self.basis = stress_basis[self.mixed]
         self.B = np.moveaxis(strain_operator, 0, -1).reshape(
             6, 3, *self.grid[:2], -1
         )  # (strain component, displacement component, frequencies)
@@ -68,7 +71,7 @@ class GreenJacobiSolver:
         The strain correction, an Order2SymmetricTensor, that balances residual_stress
         (the wanted stress minus the present one) for the tangent.
         """
-        grid, mixed, B = self.grid, self.mixed, self.B
+        grid, mixed, basis, B = self.grid, self.mixed, self.basis, self.B
         tangent = np.broadcast_to(tangent.components, (self.points, 6, 6))
         residual_stress = np.broadcast_to(residual_stress.components, (self.points, 6))
         reference = tangent.mean(axis=0)
@@ -81,7 +84,7 @@ class GreenJacobiSolver:
                 e[a] += B[a, i] * u[i]
             e = irfftn(e, grid, axes=(1, 2, 3))
             e = e.reshape(6, -1).T.copy()
-            e[:, mixed] += x[size:]
+            e[:, mixed] += basis @ x[size:]
             return e
 
         def force(stress):
@@ -90,7 +93,7 @@ class GreenJacobiSolver:
             for a, i in self.terms:
                 f[i] += self.B_adjoint[a, i] * s[a]
             f = irfftn(f, grid, axes=(1, 2, 3))
-            return np.concatenate([f.ravel(), stress[:, mixed].sum(axis=0)])
+            return np.concatenate([f.ravel(), stress[:, mixed].sum(axis=0) @ basis])
 
         def matvec(x):
             return force(np.matmul(tangent, strain(x)[:, :, None])[:, :, 0])
@@ -103,7 +106,8 @@ class GreenJacobiSolver:
         green = np.linalg.inv(operator)
         green[0, 0, 0] = 0.0
         green = np.moveaxis(green, (-2, -1), (0, 1))
-        green_mean = np.linalg.inv(self.points * reference[np.ix_(mixed, mixed)])
+        mean_stiffness = self.points * reference[np.ix_(mixed, mixed)]
+        green_mean = np.linalg.inv(basis.T @ mean_stiffness @ basis)
 
         # Jacobi scaling, one for a uniform body with the average stiffness
         diagonal = np.zeros((3, *B.shape[2:]), dtype=complex)

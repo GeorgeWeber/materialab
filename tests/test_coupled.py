@@ -495,7 +495,7 @@ def test_preconditioned_solver_agrees_with_the_standard_one():
     solver = GreenJacobiSolver(
         model._get_strain_operator(model._frequencies()),
         model._dimensions,
-        load.stress_mask,
+        load.stress_basis,
     )
     preconditioned = solver.solve(tangent, target - stress, 1.0e-10)
     assert np.allclose(

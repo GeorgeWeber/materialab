@@ -51,8 +51,9 @@ def linear(
     The strength grows by hardening_rate for each unit of slip.
 
     In a crystal model the strength is the slip resistance and slip is the shear on all
-    slip systems added up. In IsotropicElasticPlastic they are the yield stress and the
-    equivalent plastic strain.
+    slip systems added up; with the property hardening_matrix M, system a adds up
+    M[s, a] times the shear on system s. In IsotropicElasticPlastic they are the yield
+    stress and the equivalent plastic strain.
     """
     slip_increments = _get_slip_increments(
         plastic_slip_rates, time_increment, properties

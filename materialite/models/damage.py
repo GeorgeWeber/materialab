@@ -183,7 +183,6 @@ class Damage(FieldModel):
             toughness = self._ask_toughness(fields, liquid)
         self._toughness = np.where(liquid, 0.0, toughness)
         if self._check_units and "_modulus" in fields:
-            self._check_units = False
             self._warn_of_units(fields["_modulus"].components)
         self.bounds = (np.where(liquid, 0.0, self._kept), 1.0)
         result = super().iterate(fields, settled)
@@ -211,9 +210,11 @@ class Damage(FieldModel):
         a tenth of the modulus, the numbers are not in one system of units."""
         modulus = np.broadcast_to(modulus, self._toughness.shape)
         solid = (self._toughness > 0) & (modulus > 0)
-        if not np.any(solid):
+        if not np.any(solid):  # all molten: look again when something is solid
             return
-        energy = np.median(self._toughness[solid]) / self.length
+        self._check_units = False
+        # The weakest point: one that is tough on purpose says nothing about units
+        energy = np.min(self._toughness[solid]) / self.length
         modulus = np.median(modulus[solid])
         if energy > 0.1 * modulus:
             strength = 9 / 16 * np.sqrt(modulus * energy / 3)

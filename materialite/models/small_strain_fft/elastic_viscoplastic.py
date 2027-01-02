@@ -46,22 +46,28 @@ class ElasticViscoplastic(TemperatureDependentModel):
     orientations (Voigt), at room temperature if the stiffness depends on temperature.
 
     Give ``burgers_vector`` and smaller grains are stronger. Where slip varies in space,
-    the lattice bends, which takes more dislocations: their density is the norm of Nye's
-    tensor (curl of the plastic distortion) over the Burgers vector. By Taylor's relation
-    they add to every slip resistance,
+    the lattice bends, which takes geometrically necessary dislocations. Their density at
+    each point is the norm of Nye's tensor, curl Hp (Hp is the plastic distortion),
+    divided by the Burgers vector b. By Taylor's relation it adds to every slip
+    resistance,
 
         resistance**2 = own**2 + (taylor_constant * shear_modulus)**2 * b**2 * density,
 
     where "own" is the state variable "slip_resistances", which ``hardening_function``
-    gives and is not changed. This is the strain gradient crystal plasticity of Haouala
-    et al. (J. Mech. Phys. Solids 134, 2020, 103755) without their effect on the mean
-    free path. The only length to give is the Burgers vector, in the units of the
-    Material's spacing; bending is measured over no less than the distance between
-    dislocations, which follows from it. Each load step is hardened by the bending
-    expected at its end. It gives "geometric_dislocation_density" (per length squared),
-    and its energy is part of "stored_energy". It has no effect on first yield, only on
-    hardening, and the model has no back stress. In Multiphase, every phase that deforms
-    plastically needs a burgers_vector.
+    gives and is not changed.
+
+    Haouala et al. (J. Mech. Phys. Solids 134, 2020, 103755) also start from curl Hp,
+    but split it into densities of individual dislocation types by least squares, weigh
+    them by interaction coefficients between slip systems, and let them shorten the
+    dislocation mean free path. This model does none of the three.
+
+    The only length to give is the Burgers vector, in the units of the Material's
+    spacing; bending is measured over no less than the distance between dislocations,
+    which follows from it. Each load step is hardened by the bending expected at its end.
+    It gives "geometric_dislocation_density" (per length squared), and its energy is part
+    of "stored_energy". It has no effect on first yield, only on hardening, and the model
+    has no back stress. In Multiphase, every phase that deforms plastically needs a
+    burgers_vector.
     """
 
     memory = [

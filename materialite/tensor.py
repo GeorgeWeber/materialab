@@ -2056,6 +2056,17 @@ class Orientation:
         rotation_matrices = [r.rotation_matrix for r in rotations]
         return cls(rotation_matrices)
 
+    @classmethod
+    def from_stack(cls, rotations, new_dim, axis=0):
+        """Stack orientations of the same dimensions along a new dimension."""
+        dims = rotations[0].dims_str
+        if any(r.dims_str != dims for r in rotations):
+            raise ValueError("All orientations must have the same dimensions.")
+        return cls(
+            np.stack([r.rotation_matrix for r in rotations], axis=axis),
+            dims[:axis] + new_dim + dims[axis:],
+        )
+
     @property
     def euler_angles(self):
         # Source: "Euler Angle Formulas", David Eberly (indices swapped for Q_ij = R_ji)

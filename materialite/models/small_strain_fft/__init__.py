@@ -21,4 +21,5 @@ from .meltable import Meltable
 from .multiphase import Multiphase
 from .small_strain_fft import SmallStrainFFT
 from .temperature_history import TemperatureHistory
+from .transformable import Transformable
 from .nested import Nested

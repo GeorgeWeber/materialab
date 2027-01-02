@@ -176,6 +176,39 @@ class FlowModel(TemperatureDependentModel):
             self._stiffness = self._property("stiffness")
         return bool(self._tables)
 
+    def reorient(self, orientations, keep_strain=True):
+        """
+        Give the points new lattice orientations, such as after twinning. With
+        keep_strain the plastic strain and tensor states stay as they are in the
+        sample; otherwise they turn with the lattice, as when the state in the
+        crystal's axes is restored.
+        """
+        variables = self.state_variables
+        if keep_strain:
+            old = variables["orientations"]
+
+            def turned(values):
+                tensor = Order2SymmetricTensor(values, "p").rotate(old)
+                return tensor.rotate(orientations.inv).components
+
+            for name in ("_plastic_strains", "_old_plastic_strains"):
+                variables[name] = turned(variables[name])
+            for name in ("_state", "_old_state"):
+                variables[name] = {
+                    k: (
+                        turned(v)
+                        if isinstance(self.initial_state[k], Order2SymmetricTensor)
+                        else v
+                    )
+                    for k, v in variables[name].items()
+                }
+        variables["orientations"] = self._orientations = orientations
+        if "thermal_expansion_coefficients" in variables:
+            variables["thermal_expansion_coefficients"] = (
+                self.thermal_expansion_coefficients.rotate(orientations)
+            )
+        self._report(variables)
+
     def calculate_stress_and_tangent(self, strains, guess_stresses, time_increment):
         TOLERANCE = 2.0e-5
         MAX_ITERATIONS = 100

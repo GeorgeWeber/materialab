@@ -146,6 +146,11 @@ class Meltable(Wrapper):
         self._temperature = self._fraction = None
         return stiffness
 
+    def reorient(self, orientations, keep_strain=True):
+        """Turn the lattice of the model inside, whose stiffness turns with it."""
+        self.model.reorient(orientations, keep_strain)
+        self._stiffness = self.model.stiffness_now()
+
     def set_temperature(self, temperature):
         self._temperature = np.array(
             np.broadcast_to(temperature.components, self._num_points), dtype=float

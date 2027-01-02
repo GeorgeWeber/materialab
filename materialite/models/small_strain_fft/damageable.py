@@ -128,6 +128,12 @@ class Damageable(Wrapper):
         self._modulus = stiffness.norm / 3.0  # about Young's modulus, for Damage
         self._bulk = IDENTITY * self._volume + empty  # I : S : I
 
+    def reorient(self, orientations, keep_strain=True):
+        """Turn the lattice of the model inside, whose stiffness turns with it."""
+        self.model.reorient(orientations, keep_strain)
+        self._set_stiffness(self.model.stiffness_now())
+        self._closed = self._history_now = None
+
     def get_own_memory(self):
         """The history, plastic work, plastic strain and effective stress of each point."""
         kept = self._kept

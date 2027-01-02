@@ -210,6 +210,10 @@ class IsotropicElasticPlastic(TemperatureDependentModel):
             self.state_variables["_initial_yield_stresses"] = initial
         self._hardening_properties = self._get_hardening_properties()
 
+    def reorient(self, orientations, keep_strain=True):
+        """Take new lattice orientations, which an isotropic metal doesn't feel."""
+        self._orientations = orientations
+
     def calculate_stress_and_tangent(self, strains, guess_stresses, time_increment):
         # Yield condition tolerance, relative to the elastic predictor stress
         TOLERANCE = 1.0e-10

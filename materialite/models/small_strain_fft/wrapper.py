@@ -53,6 +53,15 @@ class Wrapper:
     """
 
     def __init__(self, model):
+        inside = model
+        while inside is not None:
+            if getattr(type(inside), "goes_outside", False):
+                name = type(inside).__name__
+                raise ValueError(
+                    f"{name} goes outside other wrappers, and only once: "
+                    f"{name}({type(self).__name__}(model), ...)"
+                )
+            inside = getattr(inside, "wrapped", None)
         self.model = model
 
     @property

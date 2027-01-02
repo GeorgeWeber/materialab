@@ -93,6 +93,12 @@ class Multiphase:
     def has_thermal_expansion(self):
         return any(getattr(m, "has_thermal_expansion", True) for m in self.models)
 
+    def reorient(self, orientations, keep_strain=True):
+        """Give the points new lattice orientations in the phases that can turn."""
+        for m, i in zip(self.models, self.indices):
+            if hasattr(m, "reorient"):
+                m.reorient(orientations[i], keep_strain)
+
     def set_temperature(self, temperature):
         pointwise = "p" in temperature.dims_str
         dependent = [

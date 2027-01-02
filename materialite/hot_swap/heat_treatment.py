@@ -117,7 +117,11 @@ class HeatTreatment(Model):
     radius. Until then they grow as balls that are only counted (``num_too_small`` below),
     in metal with the mean stored energy of the places where grains start. They take no
     stored energy from the grid until they appear. Use a spacing below ``5 * boundary_energy / stored energy``
-    (``BoundaryMigrationModel`` warns above it), and check your result with a finer one.
+    (``BoundaryMigrationModel`` warns above it).
+
+    The share of new grains depends on the spacing, because old boundaries and new grains
+    compete for the stored energy. Run a second spacing before you use it, and fit
+    ``sites_per_area`` at the spacing that you will use.
 
     A long cycle can be split into several runs. Keep each one long enough for boundaries to
     move by a quarter of a spacing or more: new grains can stop growing in shorter ones.
@@ -242,7 +246,8 @@ class HeatTreatment(Model):
             if "stored_energy" not in material.get_fields():
                 raise ValueError(
                     "The Material does not say how much energy hardening has stored. Run the "
-                    'stress simulation with output_variables=["stored_energy"].'
+                    'stress simulation with output_variables=["stored_energy"] and a model '
+                    "that gives it, such as ElasticViscoplastic or IsotropicElasticPlastic."
                 )
         spacing = grain_grid(material, grain_label, type(self).__name__)[0]
         solid = self.get_solid(material) > 0

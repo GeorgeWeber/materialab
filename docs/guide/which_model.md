@@ -344,9 +344,11 @@ field `is_recrystallized` marks the new grains. Without a stress run, leave
 *What to know.* The cells of dislocations that freezing leaves are not simulated, so you give
 their energy as `printed_energy`. The mobility, the number of sites and the size of the subgrains
 need calibration for your alloy as well. New grains appear once they are 2.5 points in radius,
-so they need a finer spacing than the block above. Particles that hold boundaries back are left
-out. For grain growth alone, `HotSwap` with `UniformTemperature` and `PottsCoarsening` needs fewer
-numbers.
+so they need a finer spacing than the block above. The share of new grains depends on the spacing,
+because old boundaries and new grains compete for the stored energy. Run a second spacing before
+you use it, and fit `sites_per_area` at the spacing that you will use. Particles that hold
+boundaries back are left out. For grain growth alone, `HotSwap` with `UniformTemperature` and
+`PottsCoarsening` needs fewer numbers.
 
 ### Core Sample
 

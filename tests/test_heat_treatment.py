@@ -177,6 +177,31 @@ def test_time_until_new_grains_appear_is_exact(energy):
     np.testing.assert_allclose(history["time"][gone], exact, rtol=1e-3)
 
 
+def test_new_grains_that_start_during_a_step_have_grown_for_half_of_it():
+    energy, time = 3.0, 20.0
+    treated = treat(
+        make_grains(number=12, stored_energy=energy),
+        UniformTemperature([0, time], [1400, 1400]),
+        sites_per_area=0.001,
+        largest_growth=10.0,
+    )
+    assert len(treated.state["heat_treatment"]["time"]) == 2  # one step
+    critical = 2 * ENERGY / energy
+    first = 1.2 * critical
+    _, radius, _ = treated.state["small_grains"]["groups"].T
+    way = radius - first + critical * np.log((radius - critical) / (first - critical))
+    whole = mobility(1400) * energy * time
+    np.testing.assert_allclose(way, [whole, whole / 2])
+
+
+def test_no_boundary_passes_more_than_two_points_in_a_step():
+    treated = treat(
+        make_grains(number=12, stored_energy=3.0), subgrain_mobility_ratio=1e-9
+    )
+    steps = np.diff(treated.state["heat_treatment"]["time"])
+    np.testing.assert_allclose(np.max(steps) * mobility(1400) * 3.0, 2.0)
+
+
 def test_other_grains_take_the_places_of_new_ones():
     material = Material(dimensions=[16, 6, 6])
     deformed = material.extract("x") >= 6

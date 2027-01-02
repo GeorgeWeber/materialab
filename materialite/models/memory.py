@@ -40,7 +40,8 @@ A constitutive model is the same if it is of the same class, starts from the sam
 belongs to the same phase. Its other properties may change, such as the stiffness if the next run
 is at another temperature. A wrapper, such as Meltable, names the model inside it in ``wrapped``.
 What is remembered is the state of that model, so a wrapper can be added or taken away between
-runs.
+runs. Transformable is the exception: what has turned is part of the Material's shape, and a
+later run needs it with the same variants.
 
 Two runs equal one run within the tolerances of the solver, if they take the same time steps. The
 solver may need shorter steps in the second run, because it starts without the last step as a
@@ -168,6 +169,14 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
     # New material has none of a wrapper's state, and NaN stands for what an earlier
     # run without the wrapper did not write
     blocks = _split_own_state(own_state)
+    wrappers = {_tag(wrapper) for wrapper in _get_wrappers(constitutive_model)}
+    for block in [] if _TURNED in wrappers else blocks.get(_TURNED, []):
+        # what has turned can't be left out, as other state of a wrapper can
+        if np.any(block[:, 2] * (old[:, 0] > 0) > 1.0e-9):
+            raise ValueError(
+                "The Material remembers lattices that have turned. Continue with "
+                "Transformable and the same variants, or remove its field 'memory'."
+            )
     eigenstrain = blocks.get(_EIGENSTRAIN, [None])[0]
     for wrapper in _get_wrappers(constitutive_model):
         size = _get_own_state(wrapper, material.num_points).shape[1]
@@ -199,6 +208,8 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
 
 # A number for the block of the memory that holds the eigenstrain
 _EIGENSTRAIN = float(zlib.crc32(b"eigenstrain"))
+# and for that of Transformable, whose third column is the share turned
+_TURNED = float(zlib.crc32(b"Transformable"))
 
 
 def unwrap(constitutive_model):

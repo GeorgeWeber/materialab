@@ -94,15 +94,24 @@ class Variants:
         symmetry : str, default "cubic"
             "cubic" or "hexagonal", the symmetry of the crystal before it turns.
         """
-        operators = Orientation(get_symmetry_operators(symmetry), "v")
+        matrices = get_symmetry_operators(symmetry)
+        operators = Orientation(matrices, "v")
         strains = shape_strain.rotate(operators).components
+        turned = np.tile(np.eye(3), (len(matrices), 1, 1))
+        if rotation is not None:
+            turned = (operators @ rotation @ operators.inv).rotation_matrix
         distinct = [0]
         for i in range(1, len(strains)):
-            if not np.isclose(strains[distinct], strains[i], atol=1.0e-8).all(1).any():
+            strain_as = np.isclose(strains[distinct], strains[i], atol=1.0e-8).all(1)
+            # two lattices are one if a symmetry of the crystal takes one to the other
+            between = turned[distinct].transpose(0, 2, 1) @ turned[i]
+            difference = np.abs(between[:, np.newaxis] - matrices).max(axis=(2, 3))
+            lattice_as = (difference < 1.0e-6).any(axis=1)
+            if not np.any(strain_as & lattice_as):
                 distinct.append(i)
         rotations = None
         if rotation is not None:
-            rotations = (operators @ rotation @ operators.inv)[distinct]
+            rotations = Orientation(turned[distinct], "v")
         return cls(Order2SymmetricTensor(strains[distinct], "v"), rotations)
 
     @classmethod

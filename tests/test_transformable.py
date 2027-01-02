@@ -477,3 +477,165 @@ def test_outputs_over_time_have_the_turned_lattice(twins):
     )
     assert values(result, "lattice_orientation").shape == (1, 2, 3, 3)
     assert values(result, "transformation_strain").shape == (1, 2, 6)
+
+
+def test_a_later_run_needs_the_same_variants(stiffness):
+    def model(axial=0.05, cost=2.0, **kwargs):
+        return Transformable(
+            Elastic(stiffness), one_variant(axial), cost=cost, **kwargs
+        )
+
+    turned = stretch(point(), model(), 0.03, remember=True)
+    for other, message in [
+        (Elastic(stiffness), "have turned"),
+        (model(0.04), "other variants"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            stretch(turned, other, 0.01, start=1.0)
+    # where nothing turned, nothing holds the next run to these variants
+    untouched = stretch(point(), model(cost=1e9), 0.03, remember=True)
+    stretch(untouched, Elastic(stiffness), 0.001, start=1.0)
+    result = stretch(untouched, model(0.04), 0.001, start=1.0)
+    assert 0 < values(result, "transformed_fraction")[0] < 1
+
+
+def test_a_later_run_may_keep_the_lattice_as_it_was(twins):
+    def model(**kwargs):
+        return Transformable(crystal_model(), twins, cost=15.0 * SHEAR, **kwargs)
+
+    turned = stretch(point(), model(), 0.05, steps=20, remember=True)
+    assert values(turned, "variant")[0] > 0
+    same = stretch(turned, model(), 1e-6, steps=1, start=1.0)
+    kept = stretch(turned, model(turn_lattice=False), 1e-6, steps=1, start=1.0)
+    assert values(kept, "variant")[0] == 0
+    # the plastic strain is still that of the same metal, so the stress stays
+    np.testing.assert_allclose(values(kept, "stress"), values(same, "stress"), atol=2.0)
+
+
+@pytest.mark.parametrize("hardening", [0.0, 1.0])
+def test_stress_control_crosses_the_flat_part(stiffness, hardening):
+    model = Transformable(
+        Elastic(stiffness), one_variant(), cost=2.0, hardening=hardening
+    )
+    stress = Order2SymmetricTensor(
+        np.array([[0.0] * 6, [0.0, 0.0, 110.0, 0.0, 0.0, 0.0]])
+    )
+    zero = Order2SymmetricTensor(np.zeros((2, 6)))
+    load = LoadSchedule.from_ramp([0.0, 1.0], zero, stress, np.ones(6))
+    solver = SmallStrainFFT(
+        load,
+        constitutive_model=model,
+        initial_time_increment=0.1,
+        max_time_increment=0.1,
+    )
+    result = point().run(solver)
+    assert values(result, "transformed_fraction")[0] == pytest.approx(1.0)
+    assert values(result, "strain")[0, 2] == pytest.approx(110.0 / YOUNG + 0.05)
+
+
+def test_the_lattice_does_not_turn_back_and_forth():
+    # a softer lattice takes up more as soon as it has turned
+    stiffness = Order4SymmetricTensor.from_cubic_constants(200e3, 130e3, 120e3)
+    axis = np.array([1.0, -1.0, 0.0]) / np.sqrt(2)
+    turn = Orientation.from_axis_angle(axis, np.arccos(1 / np.sqrt(3))).rotation_matrix
+    crystal = Orientation(turn, "")
+    # long along z of the sample, and with the lattice turned back onto the axes
+    along_z = Order2SymmetricTensor(np.array([-0.025, -0.025, 0.05, 0.0, 0.0, 0.0]))
+    variants = Variants(along_z.rotate(crystal.inv), Orientation(turn.T, ""))
+    material = point().create_fields({"orientation": Orientation(turn[None], "p")})
+    model = lambda: Transformable(Elastic(stiffness), variants, cost=0.5, energy=8.0)
+    loaded = stretch(material, model(), 0.0265, remember=True)
+    zero = Order2SymmetricTensor.zero()
+    hold = LoadSchedule.from_constant_rates(zero, zero, np.zeros(6), start_time=1.0)
+    solver = SmallStrainFFT(
+        hold,
+        constitutive_model=model(),
+        start_time=1.0,
+        end_time=6.0,
+        initial_time_increment=1.0,
+        max_time_increment=1.0,
+    )
+    held = loaded.run(solver, output_times=[2.0, 3.0, 4.0, 5.0, 6.0])
+    assert len(set(values(held, "variant")[0].tolist())) == 1
+
+
+def test_variants_that_differ_only_in_their_lattice():
+    bain = Order2SymmetricTensor(np.array([0.12, 0.12, -0.2, 0.0, 0.0, 0.0]))
+    rotation = Orientation.from_axis_angle(np.array([1.0, 2.0, 3.0]) / 14**0.5, 0.3)
+    assert len(Variants.from_symmetry(bain)) == 3
+    assert len(Variants.from_symmetry(bain, rotation)) == 24
+
+
+def test_cost_for_each_variant_from_a_field(stiffness):
+    variants = Variants.from_symmetry(one_variant().shape_strains[0])
+    material = polycrystal()
+    cost = np.tile([np.inf, 2.0, 2.0], (material.num_points, 1))
+    material = material.create_fields({"cost": Scalar(cost, "pv")})
+    model = Transformable(Elastic(stiffness), variants, cost="cost")
+    result = stretch(material, model, 0.04, output_variables=["variant_fractions"])
+    shares = values(result, "variant_fractions")
+    assert np.all(shares[:, 0] == 0.0) and shares[:, 1:].mean() > 0.01
+
+
+def test_energy_for_each_variant_from_a_function(stiffness):
+    variants = Variants.from_symmetry(one_variant().shape_strains[0])
+    model = Transformable(
+        Elastic(stiffness), variants, cost=2.0, energy=lambda t: [0.0, 1e9, 1e9]
+    )
+    load = LoadSchedule.from_constant_uniaxial_strain_rate(0.04, "z")
+    solver = SmallStrainFFT(
+        load,
+        constitutive_model=model,
+        temperature_history=TemperatureHistory([300.0, 300.0], [0.0, 1.0]),
+        initial_time_increment=0.1,
+        max_time_increment=0.1,
+    )
+    result = point().run(solver, output_variables=["variant_fractions"])
+    shares = values(result, "variant_fractions")
+    assert np.all(shares[0, 1:] == 0.0) and shares[0, 0] > 0.1
+
+
+def test_refuses_what_it_cannot_do(stiffness, twins):
+    elastic = Elastic(stiffness)
+    for kwargs, message in [
+        ({"cost": [1.0, 2.0]}, "one for each of the 6"),
+        ({"cost": -1.0}, "negative"),
+        ({"cost": 1.0, "energy": [1.0, 2.0]}, "one for each of the 6"),
+        ({"cost": 1.0, "energy": np.nan}, "finite"),
+        ({"cost": 1.0, "hardening": -1.0}, "negative"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            Transformable(elastic, twins, **kwargs)
+    model = Transformable(crystal_model(burgers_vector=3e-7), twins, cost=1.0)
+    with pytest.raises(ValueError, match="bending"):
+        model.initialize(Orientation.random(2, rng=np.random.default_rng(0)))
+
+
+def test_goes_on_when_a_guess_asks_too_much_of_the_model(stiffness):
+    class Touchy(Elastic):
+        """Gives no answer far from the last strain it was given."""
+
+        last = None
+
+        def calculate_stress_and_tangent(self, strain, guess_stress, time_increment):
+            now = strain.components.copy()
+            if self.last is not None and np.abs(now - self.last).max() > 0.004:
+                return None, None, False
+            self.last = now
+            return super().calculate_stress_and_tangent(
+                strain, guess_stress, time_increment
+            )
+
+    variant = one_variant()
+    model = Transformable(Touchy(stiffness), variant, cost=2.0, hardening=20.0)
+    orientations = Orientation(np.eye(3)[np.newaxis], "p")
+    model.initialize(orientations)
+    model.begin_step()
+    strain = Order2SymmetricTensor(np.array([[-0.01, -0.01, 0.03, 0.0, 0.0, 0.0]]), "p")
+    zero = Order2SymmetricTensor(np.zeros((1, 6)), "p")
+    stress, _, iterations = model.calculate_stress_and_tangent(strain, zero, 1.0)
+    assert iterations
+    share = model._shares[0, 1]
+    assert share > 0.1
+    gain = (stress.components * variant.shape_strains.components).sum()
+    assert gain - 20.0 * share == pytest.approx(2.0, rel=1e-2)

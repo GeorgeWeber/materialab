@@ -46,6 +46,8 @@ phase transformations using an extremum principle. Arch. Ration. Mech. Anal., 20
 162:137-177. doi: 10.1007/s002050200194
 """
 
+import zlib
+
 import numpy as np
 
 from materialite.models.field import field_values
@@ -62,6 +64,14 @@ from .wrapper import Wrapper
 # What the model's stress may be off, as a fraction, once the shares are accepted
 _TOLERANCE = 1.0e-4
 _MAX_ITERATIONS = 60
+# How far a share moves the first time the model is asked again, and how fast that grows
+_FIRST_MOVE, _GROWTH = 0.01, 1.5
+# After a try at a step has failed, the tangent keeps this much stiffness where turning
+# alone would leave none, as on the flat part of a loop without hardening, which stress
+# control could not cross otherwise. Always keeping it would slow other runs down
+_TANGENT_FLOOR = 1.0e-3
+# How far past a half a share has to go before the lattice turns back
+_MARGIN = 0.05
 
 
 class Transformable(Wrapper):
@@ -74,15 +84,18 @@ class Transformable(Wrapper):
     slips as before in the part that has not turned. Once more than half of a point has
     turned, the wrapped model works in the lattice of the largest variant there (its
     slip systems and stiffness turned with it), and back in the crystal's own once
-    less than half has.
+    less than 0.45 has.
 
     The wrapped model describes both lattices: a new phase with its own stiffness or
     slip systems is not covered, nor is twinning inside a twin. Turning has no length
     or time of its own. The strains are small: a twinning shear of 0.13 is at the edge
-    of that.
+    of that. When a lattice turns, thermal strain that it has already taken stays as it
+    was, an eigenstrain stays in the axes of the crystal before turning, and lattice
+    bending (burgers_vector) isn't followed, so the two don't go together.
 
-    A Material that remembers (remember=True) keeps its variants, and the next run
-    starts from them. A Damageable or Meltable model goes inside:
+    A Material that remembers (remember=True) keeps what has turned, and the next run
+    starts from it. Once something has turned, that run needs Transformable with the
+    same variants. A Damageable or Meltable model goes inside:
     Transformable(Damageable(model), variants, cost). Points with different crystals,
     as with Multiphase, can have different costs, and np.inf for none.
     stress_error_tolerance doesn't work with Transformable yet.
@@ -159,27 +172,57 @@ class Transformable(Wrapper):
         self.reversible = reversible
         self.turn_lattice = turn_lattice
         if not isinstance(cost, str):
-            self._check_cost(np.asarray(cost, dtype=float))
+            self._check_cost(self._for_each_variant(cost, "cost"))
         if not hardening >= 0.0:
             raise ValueError("hardening must not be negative")
         self._table = None
         if callable(energy):
-            self._table = PropertyTable(energy, "energy")
+
+            def values(temperature):
+                found = energy(temperature)
+                if not hasattr(found, "dims_str") and np.ndim(found):
+                    found = Scalar(self._for_each_variant(found, "energy"), "v")
+                return found
+
+            self._table = PropertyTable(values, "energy")
+        elif not np.all(np.isfinite(self._for_each_variant(energy, "energy"))):
+            raise ValueError("energy must be finite")
         rotations = variants.rotations.rotation_matrix
         self._turns = turn_lattice and not np.allclose(rotations, np.eye(3))
         self._empty = None
+
+    def _for_each_variant(self, value, name):
+        """value as an array: one number, or one for each variant."""
+        value = np.asarray(value, dtype=float)
+        if value.shape not in [(), (len(self.variants),)]:
+            raise ValueError(
+                f"{name} must be one number, or one for each of the "
+                f"{len(self.variants)} variants"
+            )
+        return value
 
     def _check_cost(self, cost):
         if not np.all(cost >= 0.0):
             raise ValueError("cost must not be negative")
 
+    def _cost_field(self, material, label):
+        """A cost for each point, or for each point and variant, from a field."""
+        field = material.extract(label)
+        values = np.asarray(getattr(field, "components", field), dtype=float)
+        dims = getattr(field, "dims_str", "pv" if values.ndim == 2 else "p")
+        if dims != "pv":
+            return field_values(material, label)[:, np.newaxis]
+        if values.shape[1] != len(self.variants):
+            raise ValueError(
+                f"the field '{label}' needs one cost for each of the "
+                f"{len(self.variants)} variants"
+            )
+        return values
+
     def set_material(self, material):
-        cost = self.cost
-        if isinstance(cost, str):
-            values = field_values(material, cost)
-            cost = np.asarray(getattr(values, "components", values), dtype=float)
-            self._check_cost(cost)
-        self._cost_of_points = cost if isinstance(self.cost, str) else None
+        if isinstance(self.cost, str):
+            self._cost_of_points = self._cost_field(material, self.cost)
+            self._check_cost(self._cost_of_points)
         # A pore has nothing that could turn
         self._empty = None
         if "solid" in material.get_fields():
@@ -194,6 +237,11 @@ class Transformable(Wrapper):
                 f"{type(self.model).__name__} can't turn its lattice: it has no method "
                 "'reorient'. Pass turn_lattice=False."
             )
+        if self._turns and _bends(self.model):
+            raise ValueError(
+                "lattice bending (burgers_vector) isn't followed when a lattice turns. "
+                "Pass turn_lattice=False, or leave out the burgers_vector."
+            )
         stiffness = self.model.initialize(orientations)
         num_points = self._num_points = len(orientations)
         num_variants = len(self.variants)
@@ -205,9 +253,7 @@ class Transformable(Wrapper):
         self._size = np.linalg.norm(self._strains, axis=2).max(axis=1)
         self._size[self._size == 0.0] = 1.0
 
-        cost = self.cost
-        if isinstance(cost, str):
-            cost = self._cost_of_points[:, np.newaxis]
+        cost = self._cost_of_points if isinstance(self.cost, str) else self.cost
         self._costs = np.zeros((num_points, num_variants + 1))
         self._costs[:, 1:] = cost
         if self._empty is not None:
@@ -223,6 +269,8 @@ class Transformable(Wrapper):
         # The last strain without the shape change, and the model's answer to it
         self._anchor = None
         self._last = None
+        # A try at a load step that has not been kept
+        self._trying = self._failed = False
         return stiffness
 
     @property
@@ -268,6 +316,7 @@ class Transformable(Wrapper):
         if hasattr(self.model, "begin_step"):
             self.model.begin_step()
         self._shares = self._old_shares.copy()
+        self._failed, self._trying = self._trying, True
 
     def calculate_stress_and_tangent(self, strain, guess_stress, time_increment):
         self._last = (strain, guess_stress, time_increment)
@@ -306,6 +355,8 @@ class Transformable(Wrapper):
             return new, None if left else stress - change, strain_stiffness, curvature
 
         shares, guess = self._shares, guess_stress
+        # The shares that the model last gave an answer for, or else the step's first
+        answered, answered_guess = shares, guess_stress
         # Start from what the last answer of the model says about this strain
         if self._anchor is not None:
             anchor_strain, stress, stiffness = self._anchor
@@ -316,14 +367,24 @@ class Transformable(Wrapper):
                 shares, guess = new, Order2SymmetricTensor(stress, "p")
 
         weight = np.ones(self._num_points)
-        last_step = None
+        last_step, move = None, _FIRST_MOVE
         for _ in range(_MAX_ITERATIONS):
             seen = total - shape(shares)
             stress, stiffness, iterations = self.model.calculate_stress_and_tangent(
                 Order2SymmetricTensor(seen, "p"), guess, time_increment
             )
             if not iterations:
-                return None, None, False
+                # A guess at the shares asked too much of the model. Go half of the
+                # way back to what it could answer
+                if np.array_equal(shares, answered):
+                    return None, None, False
+                middle = 0.5 * (shares + answered)
+                shares = np.where(np.abs(middle - answered) < 1.0e-6, answered, middle)
+                guess, last_step, move = answered_guess, None, _FIRST_MOVE
+                # What misled here would mislead the next try at this step
+                self._anchor = None
+                continue
+            answered, answered_guess = shares, stress
             stress = stress.components
             stiffness = np.broadcast_to(stiffness.components, (len(stress), 6, 6))
             new, expected, strain_stiffness, curvature = solve(
@@ -351,6 +412,11 @@ class Transformable(Wrapper):
                 weight = np.clip(estimate, 0.05, 1.0)
             last_step = step
             part = np.where(error <= allowed, 1.0, weight)[:, np.newaxis]
+            # A model that flows can be much stiffer over a short step than its last
+            # tangent says, so shares move a little at first and further as it answers
+            far = np.abs(step).max(axis=1, keepdims=True)
+            part = np.minimum(part, move / np.maximum(far, move))
+            move *= _GROWTH
             shares = shares + part * step
             guess = Order2SymmetricTensor(stress + part * (expected - stress), "p")
         else:
@@ -363,6 +429,7 @@ class Transformable(Wrapper):
             strain_stiffness,
             curvature,
             _free(new, old_shares, cost, lower, upper),
+            _TANGENT_FLOOR if self._failed else 1.0e-9,
         )
         return (
             Order2SymmetricTensor(expected, "p"),
@@ -393,6 +460,7 @@ class Transformable(Wrapper):
 
     def update_state_variables(self):
         self.model.update_state_variables()
+        self._trying = False
         shares = _land(self._shares, 0.0)
         shares[:, 0] = np.maximum(1.0 - shares[:, 1:].sum(axis=1), 0.0)
         self._old_shares = _land(shares, 0.0, 1.0)
@@ -409,9 +477,11 @@ class Transformable(Wrapper):
         points = np.arange(len(shares))
         largest = 1 + np.argmax(shares[:, 1:], axis=1)
         # a variant keeps the lattice until another is clearly larger
-        keeps = (now > 0) & (shares[points, now] > shares[points, largest] - 0.05)
+        keeps = (now > 0) & (shares[points, now] > shares[points, largest] - _MARGIN)
         lattice = np.where(keeps, now, largest)
-        self._set_lattice(np.where(shares[:, 0] < 0.5, lattice, 0), keep_strain=True)
+        # Turning the lattice changes the stress, which must not turn it back at once
+        parent = np.where(now > 0, shares[:, 0] > 0.5 + _MARGIN, shares[:, 0] >= 0.5)
+        self._set_lattice(np.where(parent, 0, lattice), keep_strain=True)
 
     def _set_lattice(self, lattice, keep_strain):
         if np.array_equal(lattice, self._lattice):
@@ -426,24 +496,44 @@ class Transformable(Wrapper):
         )
         return self._orientations @ Orientation(turns[self._lattice], "p")
 
+    def _fingerprint(self):
+        """A number for the variants, by which a later run knows them again."""
+        shape_strains = self.variants.shape_strains.components
+        rotations = self.variants.rotations.rotation_matrix.reshape(-1, 9)
+        values = np.round(np.hstack([shape_strains, rotations]), 6) + 0.0
+        return float(zlib.crc32(values.tobytes()))
+
     def get_own_memory(self):
-        """The shares of each point, and which lattice it is in."""
+        """Whose shares these are (a one and the variants' number), the share turned
+        at each point, the shares, and which lattice the point is in."""
         lattices = np.eye(len(self.variants) + 1)[self._lattice]
-        return [self._old_shares, lattices]
+        whose = np.tile([1.0, self._fingerprint()], (self._num_points, 1))
+        turned = 1.0 - self._old_shares[:, :1]
+        return [whose, turned, self._old_shares, lattices]
 
     def set_own_memory(self, memory):
         """Start from the arrays of get_own_memory, side by side. NaN where an earlier
         run had no Transformable, and zeros where the material is new: then nothing
         has turned."""
         memory = np.nan_to_num(memory.astype(float))
-        shares, lattices = np.split(memory, 2, axis=1)
-        shares = shares.copy()
+        kept, number, turned = memory[:, 0], memory[:, 1], memory[:, 2]
+        others = (kept > 0) & (np.abs(number - kept * self._fingerprint()) > 0.5 * kept)
+        if np.any(turned[others] > 1.0e-9):
+            raise ValueError(
+                "The Material remembers what turned into other variants than these. "
+                "Give the same variants, or remove its field 'memory'."
+            )
+        shares, lattices = np.split(memory[:, 3:].copy(), 2, axis=1)
+        shares[others], lattices[others] = 0.0, 0.0
         shares[:, 0] = np.maximum(1.0 - shares[:, 1:].sum(axis=1), 0.0)
         self._old_shares, self._shares = shares, shares.copy()
         self._anchor = None
-        if self._turns:
+        lattice = np.argmax(lattices, axis=1)
+        if self._turns or lattice.any():
             # The remembered state of the model is in the axes of the turned lattice
-            self._set_lattice(np.argmax(lattices, axis=1), keep_strain=False)
+            self._set_lattice(lattice, keep_strain=False)
+        if not self._turns:
+            self._set_lattice(np.zeros_like(lattice), keep_strain=True)
 
     def generate_outputs(self, output_variables=None):
         return self._outputs(self.model.generate_outputs, output_variables)
@@ -479,6 +569,14 @@ class Transformable(Wrapper):
             f"Transformable({self.model!r}, {len(self.variants)} variants, "
             f"cost={self.cost!r}, energy={energy})"
         )
+
+
+def _bends(model):
+    """Whether a model, or one inside it, has lattice bending turned on."""
+    if getattr(model, "burgers_vector", None) is not None:
+        return True
+    inside = [getattr(model, "wrapped", None), *getattr(model, "models", [])]
+    return any(_bends(m) for m in inside if m is not None)
 
 
 def _solve_shares(
@@ -573,7 +671,7 @@ def _free(shares, old_shares, cost, lower, upper):
     return inside & ((np.abs(shares - old_shares) > 1.0e-12) | (cost == 0.0))
 
 
-def _newton(curvature, free, right):
+def _newton(curvature, free, right, floor=1.0e-9):
     """
     Solve curvature d - x = right for the free lattices, with the entries of d summing
     to zero and d zero for the others. x is the same for all lattices. right has the
@@ -583,7 +681,7 @@ def _newton(curvature, free, right):
     diagonal = np.arange(num_lattices)
     block = np.where(free[:, :, None] & free[:, None, :], curvature, 0.0)
     # More variants than strain components leave directions without curvature
-    ridge = 1.0e-9 * np.abs(curvature).max(axis=(1, 2)) + 1.0e-12
+    ridge = floor * np.abs(curvature).max(axis=(1, 2)) + 1.0e-12
     block[:, diagonal, diagonal] += np.where(free, ridge[:, None], 1.0)
     matrix = np.zeros((len(curvature), num_lattices + 1, num_lattices + 1))
     matrix[:, :num_lattices, :num_lattices] = block
@@ -596,13 +694,13 @@ def _newton(curvature, free, right):
     return np.linalg.solve(matrix, values)[:, :num_lattices]
 
 
-def _tangent(stiffness, strain_stiffness, curvature, free):
+def _tangent(stiffness, strain_stiffness, curvature, free, floor):
     """The change of stress with strain, with the free shares following along."""
     tangent = np.array(stiffness, dtype=float)
     points = np.flatnonzero(free.sum(axis=1) >= 2)
     if points.size:
         right = strain_stiffness[points]
-        following = _newton(curvature[points], free[points], right)
+        following = _newton(curvature[points], free[points], right, floor)
         tangent[points] -= np.einsum("pam,pan->pmn", right, following, optimize=True)
         tangent[points] = 0.5 * (tangent[points] + np.swapaxes(tangent[points], 1, 2))
     return tangent

@@ -37,10 +37,9 @@ def grow_part(
     Grow all grains of a small part, one pass of the laser after the other.
 
     The heat is that of ``thermal_map``, as in ``simulate_heat``, and the grains grow as in
-    ``GrainBox.grow``: each pass from what the one before has left. The result is that of
-    one box as large as the part, but for rounding, which gave 12 of 234,000 points another
-    grain in one case and none in another. Only the layers that the laser can still melt
-    are worked on at a time.
+    ``GrainBox.grow``: each pass from what the one before has left. Only the layers that the
+    laser can still melt are worked on at a time. The notes say how the result differs from
+    that of one box as large as the part.
 
     Parameters
     ----------
@@ -75,14 +74,28 @@ def grow_part(
     with points 5 um apart and over an hour with 2.5 um, on 8 threads. Try a few layers
     first.
 
-    No grain grows in from the sides. Metal that never melted, and powder, has no grain.
+    No grain grows in from the sides. Powder has no grain, and neither has metal of the part
+    that never melted.
+
+    A few melted points can stay without a grain too, because liquid was all around them
+    when they froze and a later pass did not melt them again. Their ``grain`` is -1 and their
+    ``layer`` is not, which tells them from powder. In ``GrownPart.cut`` they have a ``solid``
+    of 0, like a pore. Small test parts had up to 7 of them, and most had none.
+
+    One box as large as the part gives the same grains but for two things. In the box, metal
+    that no grain reached counts as solid, with the first of the starting grains, which
+    later passes can grow from. And rounding decides where two grains reach a point nearly
+    together: when the box was moved by 1e-16 m, up to 0.1 % of the points got another grain.
     """
     folder = Path(folder)
     there = [name for name in _FILES if (folder / name).exists()]
     if there:
+        what = "the result of another run"
+        if _FILES[-1] not in there:
+            what = "files of a run that did not finish or is still going"
         raise FileExistsError(
-            f"{folder} has the result of another run ({', '.join(there)}). Give another "
-            "folder, or delete these files."
+            f"{folder} has {what} ({', '.join(there)}). Give another folder, or delete "
+            "these files."
         )
     size = np.asarray(part.spacing, dtype=float)
     if not 0 < spacing <= size.min():
@@ -99,7 +112,8 @@ class GrownPart:
     All grains of a part, from ``grow_part``.
 
     The grains stay on disk, and only what is asked for is read. ``GrownPart(folder)`` opens
-    the result of an earlier run.
+    the result of an earlier run. Windows does not delete the files while a ``GrownPart`` has
+    them open.
 
     Attributes
     ----------
@@ -121,6 +135,13 @@ class GrownPart:
 
     def __init__(self, folder):
         folder = Path(folder)
+        # The last file is written when all grains have grown
+        if not (folder / _FILES[-1]).exists():
+            if (folder / _FILES[0]).exists():
+                raise ValueError(
+                    f"The run of grow_part in {folder} did not finish, or is still going."
+                )
+            raise FileNotFoundError(f"{folder} has no result of grow_part.")
         self.grain, self.layer = [
             np.load(folder / name, mmap_mode="r") for name in _FILES[:2]
         ]
@@ -145,6 +166,8 @@ class GrownPart:
             With the fields ``grain``, ``orientation``, ``solid`` and ``layer``. Grains have
             the same numbers in all blocks. Points without a grain have the number -1.
         """
+        if any(np.shape(limits) != (3,) for limits in (low, high)):
+            raise ValueError("Give three limits, for x, y and z. Each of them can be None.")
         low = [self.bottom if k == 2 and a is None else a for k, a in enumerate(low)]
         window = []
         for a, b, origin, n in zip(low, high, self.origin, self.grain.shape):

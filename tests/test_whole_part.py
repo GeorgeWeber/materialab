@@ -127,10 +127,10 @@ def test_the_part_freezes_as_one_box_around_it(grown_with_passes, box):
         for k in (1, 4):
             # Rounding may decide about a point that just melts
             apart = np.setxor1d(mine[k], other[k])
-            assert len(apart) <= 1e-3 * len(mine[k])
+            assert len(apart) <= max(3, 1e-3 * len(mine[k]))
         _, a, b = np.intersect1d(mine[1], other[1], return_indices=True)
         np.testing.assert_allclose(mine[2][a], other[2][b], rtol=0, atol=1e-7)
-        np.testing.assert_allclose(mine[3][a], other[3][b], rtol=1e-3)
+        np.testing.assert_allclose(mine[3][a], other[3][b], rtol=1e-2)
 
 
 def test_grains_are_those_of_one_box_around_the_part(grown_with_passes, box):

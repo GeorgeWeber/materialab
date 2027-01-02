@@ -82,10 +82,9 @@ def grow_part(
     ``layer`` is not, which tells them from powder. In ``GrownPart.cut`` they have a ``solid``
     of 0, like a pore. Small test parts had up to 7 of them, and most had none.
 
-    One box as large as the part gives the same grains but for two things. In the box, metal
-    that no grain reached counts as solid, with the first of the starting grains, which
-    later passes can grow from. And rounding decides where two grains reach a point nearly
-    together: when the box was moved by 1e-16 m, up to 0.1 % of the points got another grain.
+    One box as large as the part gives the same grains but for rounding, which decides where
+    two grains reach a point nearly together. When the box was moved by 1e-16 m, up to 0.1 %
+    of the points got another grain.
     """
     folder = Path(folder)
     there = [name for name in _FILES if (folder / name).exists()]

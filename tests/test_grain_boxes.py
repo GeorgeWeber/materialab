@@ -448,6 +448,32 @@ def test_grains_do_not_start_from_what_is_still_liquid():
     assert set(np.unique(grains[:, :, 8:16])) <= set(np.unique(grains[:, :, :8]))
 
 
+def test_no_grain_grows_from_metal_that_none_has_reached():
+    # In the first pass a block freezes while all around it is liquid. In the second one
+    # the liquid freezes, from below and from the side of the block at the same time
+    box = make_box()
+    shape = box.metal.shape
+    x, y, z = np.indices(shape)
+    is_block = (np.abs(x - 9.5) < 3) & (np.abs(y - 9.5) < 3) & (z >= 14) & (z < 20)
+    is_liquid = (z >= 8) & (z < 24) & ~is_block
+    for froze, liquid in ((is_block, is_liquid), (is_liquid, np.zeros(shape, bool))):
+        points = np.flatnonzero(froze)
+        times = (z.ravel()[points] - 8) * box.spacing / 0.1
+        rates = np.full(len(points), 1e6)
+        box.passes.append((0, points, times, rates, np.flatnonzero(liquid)))
+
+    grown = run_quietly(box, SolidificationModel(growth_law), start_width=8e-6)
+
+    solid = grown.extract("solid").reshape(shape) > 0
+    np.testing.assert_array_equal(solid, ~is_block)
+    assert np.all(grown.extract("layer").reshape(shape)[is_block] == 0)
+    # Above the block, the grains are those that came up beside it
+    rotations = grown.extract("orientation").rotation_matrix.reshape(*shape, 3, 3)
+    plate = np.unique(rotations[:, :, 7].reshape(-1, 9).round(9), axis=0)
+    above = np.unique(rotations[7:13, 7:13, 20:].reshape(-1, 9).round(9), axis=0)
+    assert all(np.any(np.all(plate == each, axis=1)) for each in above)
+
+
 def test_seeds_give_other_grains_and_leave_the_model_alone():
     box = make_box()
     freeze_upwards(box, 0, 6, 24)

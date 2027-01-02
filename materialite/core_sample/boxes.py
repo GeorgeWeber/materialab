@@ -310,6 +310,8 @@ class GrainBox:
             ``orientation`` unless it has other names) and ``solid``, and from the last
             solidification of each point: ``thermal_gradient``, ``front_speed``, and
             ``layer``, the number of the layer of the part whose scan melted it, or -1.
+            A melted point that no grain reached has a ``layer`` and is not ``solid``,
+            unless it was solid before. Then it keeps its grain.
         """
         shape, size = self.metal.shape, self.spacing
         random = np.random.default_rng(seed)
@@ -509,7 +511,8 @@ def _grow_pass(model, state, places, times, rates, liquid, grid, seed):
     )
     grains[window][froze] = grown
     if solid is not None:
-        solid[window] |= np.isfinite(time)
+        # What no grain reached has none that could grow on from it
+        solid[window] |= froze
     return window, time, cooling, new_rotations
 
 

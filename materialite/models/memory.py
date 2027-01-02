@@ -18,6 +18,8 @@ After ``material.run(model, remember=True)``, the Material has one more field, `
 later run of ``SmallStrainFFT`` starts from it and updates it. If the Material is cropped, so is
 its memory. Remove the field to start from undeformed material.
 
+So is the eigenstrain, if the run had one: a later run without one leaves it in the metal.
+
 The temperature is remembered too, if the run had one. A later run starts from it: a
 temperature_history or temperature field that begins elsewhere expands or shrinks the metal by
 the difference, and without either, the metal stays at the temperature it has.
@@ -73,7 +75,8 @@ from materialite.tensor import Order2SymmetricTensor, Scalar
 # (see ``identify``), solid share, temperature (NaN if there was none), the number of columns for
 # state variables of the model, the fraction of stored energy that heat has left (see
 # ``soften``), those state variables, followed by NaN if others have more, and the state of any
-# wrappers: for each, a number for its class, the number of its columns and the columns
+# wrappers: for each, a number for its class, the number of its columns and the columns. The
+# solver's eigenstrain is kept like that of a wrapper, if there is one
 _ENDS = [6, 12, 18, 24, 33, 35, 36, 37, 38, 39]
 _ROTATION = slice(24, 33)
 _LEFT = 38
@@ -90,9 +93,13 @@ def write_memory(
     thermal_strain,
     birth_strain,
     temperature=None,
+    eigenstrain=None,
 ):
     model_state = _get_model_state(constitutive_model, material.num_points)
     state = get_state(constitutive_model, material.num_points)
+    if eigenstrain is not None:  # of the solver, kept as a wrapper's state is
+        label = np.tile([_EIGENSTRAIN, 6], (material.num_points, 1))
+        state = np.hstack([state, label, eigenstrain.components])
     widths = np.full(material.num_points, model_state.shape[1])
     tensors = [t.components for t in (strain, stress, thermal_strain, birth_strain)]
     rotations = orientations.rotation_matrix.reshape(-1, 9)
@@ -110,7 +117,8 @@ def write_memory(
 def read_memory(material, constitutive_model, orientations, solid, remember):
     """
     Give an initialized constitutive model the state that the Material remembers. Returns the last
-    strain, stress, thermal strain, birth strain and temperature (None if it isn't known), or None
+    strain, stress, thermal strain, birth strain, temperature (None if it isn't known) and
+    eigenstrain (None if there was none), or None
     if the Material has no memory, and what ``identify`` says about the model, or None if there is
     nothing to remember.
     """
@@ -160,6 +168,7 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
     # New material has none of a wrapper's state, and NaN stands for what an earlier
     # run without the wrapper did not write
     blocks = _split_own_state(own_state)
+    eigenstrain = blocks.get(_EIGENSTRAIN, [None])[0]
     for wrapper in _get_wrappers(constitutive_model):
         size = _get_own_state(wrapper, material.num_points).shape[1]
         found = blocks.get(_tag(wrapper), [])
@@ -174,12 +183,22 @@ def read_memory(material, constitutive_model, orientations, solid, remember):
             "the orientations of the last simulation."
         )
     strain, stress, thermal_strain, birth_strain = last
+    free_strain = (
+        thermal_strain if eigenstrain is None else thermal_strain + eigenstrain
+    )
+    if eigenstrain is not None:
+        eigenstrain = Order2SymmetricTensor(eigenstrain, "p")
     # Stress is an average over the point, so it only drops if metal was removed
     stress *= (kept / np.where(last_solid > 0, last_solid, 1.0))[:, np.newaxis]
-    birth_strain[:] = old * birth_strain + (1.0 - old) * (strain - thermal_strain)
+    birth_strain[:] = old * birth_strain + (1.0 - old) * (strain - free_strain)
     last = [Order2SymmetricTensor(t, "p") for t in last]
     known = not np.any(np.isnan(temperature))
-    return [*last, Scalar(temperature, "p") if known else None], identities
+    temperature = Scalar(temperature, "p") if known else None
+    return [*last, temperature, eigenstrain], identities
+
+
+# A number for the block of the memory that holds the eigenstrain
+_EIGENSTRAIN = float(zlib.crc32(b"eigenstrain"))
 
 
 def unwrap(constitutive_model):

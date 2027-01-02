@@ -230,7 +230,10 @@ class Nested:
             The small Material with its ``strain`` and ``stress``, not turned by the orientation of
             the point. It remembers them, so it can be deformed further by itself.
         """
-        state = material.extract("memory").components[[point], _ENDS[-1] :]
+        memory = material.extract("memory").components[[point]]
+        # What the model remembers, without what wrappers and the solver add after it
+        width = int(memory[0, _ENDS[-3]])
+        state = memory[:, _ENDS[-1] : _ENDS[-1] + width]
         matches = np.abs(state[0, 0] - self._fingerprints) < 1.0e-6
         if not np.any(matches):
             raise ValueError(

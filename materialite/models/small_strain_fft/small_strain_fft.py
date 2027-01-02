@@ -24,6 +24,7 @@ from scipy.sparse.linalg import LinearOperator
 from materialite.models import Model
 from materialite.models.coupled import Coupled
 from materialite.models.damage import heal
+from materialite.models.field import fields_of
 from materialite.models.memory import read_memory, unwrap, write_memory
 from materialite.models.small_strain_fft.green_jacobi import GreenJacobiSolver
 from materialite.models.small_strain_fft.lattice_bending import lattice_bending
@@ -37,6 +38,18 @@ from scipy.fft import fftfreq, rfftfreq, rfftn, irfftn
 _DISTORTION_RATE = "plastic_distortion_rate"
 
 
+class _EigenstrainFields(dict):
+    """The fields that an eigenstrain function gets, with a reason for a missing one."""
+
+    def __missing__(self, name):
+        if name in ("stress", "strain"):
+            raise KeyError(
+                f"an eigenstrain can't depend on the {name} of the same run, which "
+                "depends on the eigenstrain"
+            )
+        raise KeyError(f"eigenstrain: there is no field {name!r}")
+
+
 class SmallStrainFFT(Model):
     """Small strain solver on the voxel grid of a Material.
 
@@ -47,6 +60,44 @@ class SmallStrainFFT(Model):
     It runs alone, or with other models in Coupled. There a field "temperature" strains
     the material, and other fields go to the constitutive model, which takes them with
     receive(fields) and provides its own with send(), as Damageable does.
+
+    eigenstrain is the strain that a piece of the metal would take on if it were cut out
+    and let go, such as from hydrogen, composition, a phase change or a slip patch. The
+    constitutive model sees the strain without it, so any model takes it. It is measured
+    from the shape in which the metal has no stress, and thermal strain from
+    thermal_expansion_coefficients adds to it. It can be:
+
+    - a function ``f(fields)`` that returns an Order2SymmetricTensor in the crystal's
+      axes, turned with the orientation. It acts on each point by itself. ``fields``
+      holds the fields of the other models in Coupled and of the Material, and "time",
+      but no "stress" or "strain". Fields of numbers of the Material are arrays, so
+      write ``Scalar(fields["c"], "p") * tensor``.
+    - an Order2SymmetricTensor in the crystal's axes, for all points.
+    - the label of a field of the Material, in the sample's axes.
+
+    It is on the Material afterwards as the field "eigenstrain". With remember=True it
+    stays in the metal: a later run without one keeps it. With eigenstrain, a
+    constitutive model without thermal_expansion_coefficients doesn't expand with
+    temperature. stress_error_tolerance doesn't work with it yet. To apply it in steps,
+    let it grow with ``fields["time"]``.
+
+    In Coupled, the stress pushes back on a field through driving_force.
+
+    Examples
+    --------
+    Hydrogen that swells a metal and gathers where it is stretched, in N, mm, mol and K::
+
+        def swelling(fields):
+            excess = fields["hydrogen"] - concentration
+            return volume_per_mole / 3 * excess * Order2SymmetricTensor.identity()
+
+        solver = SmallStrainFFT(load_schedule, constitutive_model=model, eigenstrain=swelling)
+
+        def potential(fields):
+            return -solver.driving_force(fields, "hydrogen") / (8314.0 * 300.0)
+
+        hydrogen = FieldModel("hydrogen", diffusivity, potential=potential, initial=concentration)
+        material = material.run(Coupled([solver, hydrogen], end_time=0.004))
     """
 
     # What run takes that a load step needs, also in Coupled
@@ -70,6 +121,7 @@ class SmallStrainFFT(Model):
         start_time=0.0,
         constitutive_model=None,
         temperature_history=None,
+        eigenstrain=None,
     ):
         self.load_schedule = load_schedule
         self.end_time = end_time
@@ -85,6 +137,7 @@ class SmallStrainFFT(Model):
         self.start_time = start_time
         self._constitutive_model = constitutive_model
         self.temperature_history = temperature_history
+        self.eigenstrain = eigenstrain
         self._logger = logging.getLogger("SmallStrainFFT")
 
         self._sizes = None
@@ -95,6 +148,7 @@ class SmallStrainFFT(Model):
         self._G_type = None
         self._solid = None
         self._empty = None
+        self._of_material = None
 
     def run(
         self,
@@ -173,6 +227,13 @@ class SmallStrainFFT(Model):
 
         # Values that stay constant
         orientations = material.extract(orientation_label)
+        self._orientations = orientations
+        if self.eigenstrain is not None:
+            if stress_error_tolerance is not None:
+                raise ValueError(
+                    "stress_error_tolerance doesn't work with eigenstrain yet"
+                )
+            self._of_material = fields_of(material)
         solid = self.get_solid(material)
         self._solid = Scalar(solid, "p")
         self._empty = Scalar(np.where(solid > 0, 0.0, 1.0), "p")
@@ -192,6 +253,7 @@ class SmallStrainFFT(Model):
         last, identities = read_memory(material, model, orientations, solid, remember)
         self._bent = None
         self._temperature = None
+        eigenstrain = None
         if last is not None:
             # What is remembered may already bend the lattice, and was changing
             rate = None
@@ -199,7 +261,9 @@ class SmallStrainFFT(Model):
                 rate = material.extract(_DISTORTION_RATE)
             self._keep_distortion(None, rate)
             # The last simulation counts as the first time step
-            strain, stress, thermal_strain, birth_strain, temperature = last
+            strain, stress, thermal_strain, birth_strain, temperature, eigenstrain = (
+                last
+            )
             summed_von_mises_stress = stress.dev.norm.mean().components * np.sqrt(1.5)
             steps = 1
         if stress_error_tolerance is not None:
@@ -212,6 +276,7 @@ class SmallStrainFFT(Model):
             stress=stress,
             strain=strain,
             thermal_strain=thermal_strain,
+            eigenstrain=eigenstrain,
             temperature=temperature,
             tangent=tangent.copy(),
             max_strain_increment=0.0,
@@ -220,6 +285,7 @@ class SmallStrainFFT(Model):
         )
         self._stress, self._strain = stress, strain
         self._thermal_strain = thermal_strain
+        self._eigenstrain = eigenstrain
         self._tangent = tangent
         self._stiffness = tangent.copy()
         self._fluctuation = zero
@@ -297,7 +363,9 @@ class SmallStrainFFT(Model):
                 fluctuation=self._fluctuation,
                 old_stress=kept["stress"],
                 old_strain=kept["strain"],
-                old_thermal_strain=kept["thermal_strain"],
+                old_thermal_strain=self._free_strain(
+                    kept["thermal_strain"], kept["eigenstrain"]
+                ),
             ),
             fitted,
         )
@@ -314,7 +382,7 @@ class SmallStrainFFT(Model):
             time,
             self._stress,
             self._strain,
-            self._thermal_strain,
+            self._free_strain(self._thermal_strain, self._eigenstrain),
         )
         if not keep:
             saved = self._control.restore()
@@ -395,8 +463,8 @@ class SmallStrainFFT(Model):
             # Models with properties that depend on temperature need it itself
             if hasattr(model, "set_temperature"):
                 model.set_temperature(self._temperature)
-            self._thermal_strain = self._thermal_strain + (
-                model.calculate_thermal_strain(self._temperature - start)
+            self._thermal_strain = self._thermal_strain + self._thermal_increment(
+                self._temperature - start
             )
         else:
             if self._temperature is None:
@@ -404,6 +472,11 @@ class SmallStrainFFT(Model):
             self._start_temperature = self._temperature
             if self._temperature is not None and hasattr(model, "set_temperature"):
                 model.set_temperature(self._temperature)
+        # At the end of the step, with the fields as they were at its start
+        self._time = time + time_increment
+        self._eigenstrain = kept["eigenstrain"]
+        if self.eigenstrain is not None:
+            self._eigenstrain = self._get_eigenstrain(self._prepare(fields))
         if kept["steps"] == 0:
             # Avoid possibility of zero guess stress
             self._guess_stress = stress_increment + self._tangent @ strain_increment
@@ -428,8 +501,15 @@ class SmallStrainFFT(Model):
             if hasattr(model, "set_temperature"):
                 model.set_temperature(temperature)
             self._thermal_strain = self._kept["thermal_strain"] + (
-                model.calculate_thermal_strain(temperature - self._start_temperature)
+                self._thermal_increment(temperature - self._start_temperature)
             )
+        # Whether the stress-free strain changed, so that the stress has to be found again
+        moved = heated
+        if self.eigenstrain is not None:
+            eigenstrain = self._get_eigenstrain(self._prepare(fields))
+            if not np.array_equal(eigenstrain.components, self._eigenstrain.components):
+                self._eigenstrain = eigenstrain
+                moved = True
         received = model.receive(fields) if hasattr(model, "receive") else None
 
         # The first turn only predicts
@@ -439,9 +519,13 @@ class SmallStrainFFT(Model):
                 return None
             self._evaluated = True
             self._check_equilibrium()
+            # A stress out of balance is far from that of an eigenstrain, and the
+            # force that a field feels from it farther still: solve before sending it
+            if self.eigenstrain is not None and not self._improve():
+                return None
             return self._send(), False
 
-        if heated:
+        if moved:
             if not self._evaluate():
                 return None
             self._check_equilibrium()
@@ -451,12 +535,16 @@ class SmallStrainFFT(Model):
             self._check_equilibrium()
         # Wait for the other fields to settle only while they change the stress. A
         # solution that holds is not solved again for a field that it doesn't use
-        changed = heated or received is not None
+        changed = moved or received is not None
         if self._solves > 0 and (settled or not changed) and self._holds():
             return self._send(), True
         # With fields that are solved along with the stress, such as damage, a step
         # takes many more iterations, and Coupled limits the turns
-        if self._solves == 100 and not hasattr(model, "receive"):
+        if (
+            self._solves == 100
+            and self.eigenstrain is None
+            and not hasattr(model, "receive")
+        ):
             self._logger.info("Too many iterations in macroloading loop")
             return None
         if not self._improve():
@@ -523,7 +611,10 @@ class SmallStrainFFT(Model):
                 forget(model, new)
                 self._melted |= new
                 birth_strain = birth_strain.copy()
-                shape = (self._strain - self._thermal_strain).components
+                shape = (
+                    self._strain
+                    - self._free_strain(self._thermal_strain, self._eigenstrain)
+                ).components
                 birth_strain.components[new] = shape[new]
         self._keep_distortion(self._time_increment)
         self._kept = dict(
@@ -531,6 +622,7 @@ class SmallStrainFFT(Model):
             stress=self._stress.copy(),
             strain=self._strain.copy(),
             thermal_strain=self._thermal_strain.copy(),
+            eigenstrain=self._eigenstrain,
             temperature=self._temperature,
             tangent=self._tangent.copy(),
             max_strain_increment=self._max_strain_increment,
@@ -570,8 +662,13 @@ class SmallStrainFFT(Model):
             self._stress,
             self._thermal_strain,
             self._kept["birth_strain"] * (1.0 - empty)
-            + (self._strain - self._thermal_strain) * empty,
+            + (
+                self._strain
+                - self._free_strain(self._thermal_strain, self._eigenstrain)
+            )
+            * empty,
             temperature,
+            self._eigenstrain,
         )
 
     def outputs(self, output_variables, final):
@@ -583,7 +680,149 @@ class SmallStrainFFT(Model):
         outputs.update({"stress": self._stress, "strain": self._strain})
         if self.temperature_history is not None or self._temperature is not None:
             outputs.update({"thermal_strain": self._thermal_strain})
+        if self._eigenstrain is not None:
+            outputs.update({"eigenstrain": self._eigenstrain})
         return outputs
+
+    def driving_force(self, fields, name):
+        """
+        The force of the stress on the field name, through the eigenstrain:
+        stress : d eigenstrain / d name at each point, with the stress in the metal. It
+        is the work that the stress does per volume, per unit of the field. For a
+        solute, the potential of FieldModel is -driving_force / kT; for a phase field,
+        it adds to the source. The eigenstrain function is differenced, so there is no
+        derivative to write.
+
+        The stress is the one expected for these fields: that of the solver, less half
+        of the tangent times what the eigenstrain has changed by since. That changes
+        nothing once Coupled has converged. A point is held by its neighbours somewhere
+        between not at all and fully, and half way lets the turns converge however
+        strongly the stress and the field depend on each other.
+
+        Use it in the functions of models that run with this solver in Coupled.
+
+        Parameters
+        ----------
+        fields : dict
+            The fields, as such a function gets them.
+        name : str
+            Label of the field.
+
+        Returns
+        -------
+        Scalar
+            One value for each point.
+        """
+        if not callable(self.eigenstrain):
+            raise ValueError(
+                "driving_force needs an eigenstrain that is a function of the fields"
+            )
+        if self._of_material is None:
+            raise ValueError("driving_force is for use while the solver runs")
+        values = fields[name]
+        values = np.asarray(getattr(values, "components", values), dtype=float)
+        # The other fields as the solver has them, and this one nudged either way
+        prepared = self._prepare(fields)
+        # Longer than best for accuracy, because what rounding leaves of the rate
+        # changes from call to call, and the turns would never agree
+        step = 1.0e-4 * (np.abs(values).max() or 1.0)
+        higher, lower = (
+            self._get_eigenstrain(
+                {**prepared, name: Scalar(values + s, "p")}, check=False
+            )
+            for s in (step, -step)
+        )
+        now = self._get_eigenstrain(prepared)
+        # At the edge of where the function has values, such as sqrt at 0: one side
+        sides = [np.isfinite(e.components).all(axis=1) for e in (higher, lower)]
+        width = step * (sides[0].astype(float) + sides[1])
+        if not np.all(width > 0):
+            raise ValueError(f"the eigenstrain can't be differenced in {name!r}")
+        higher, lower = (
+            np.where(side[:, np.newaxis], e.components, now.components)
+            for side, e in zip(sides, (higher, lower))
+        )
+        rate = Order2SymmetricTensor((higher - lower) / width[:, np.newaxis], "p")
+        # Without this, each turn answers the stress of the turn before it, and the
+        # turns grow apart where the fields depend strongly on each other. A point
+        # held by all, none or some of its neighbours: half is never too far from it
+        change = now - self._eigenstrain
+        stress = fields["stress"] - self._tangent @ (0.5 * change)
+        return (stress / (self._solid + self._empty)) * rate
+
+    def _prepare(self, fields):
+        """The fields that the eigenstrain function gets."""
+        # The stress and strain of the models answer the eigenstrain itself, so it
+        # can't be a function of them: those of this run are not given
+        fields = _EigenstrainFields(
+            {
+                name: value
+                for name, value in {**self._of_material, **fields}.items()
+                if name not in ("stress", "strain")
+            }
+        )
+        fields["time"] = self._time
+        # That of a temperature_history is not among the fields of the models
+        if self._temperature is not None:
+            fields["temperature"] = self._temperature
+        return fields
+
+    def _get_eigenstrain(self, fields, check=True):
+        """The eigenstrain of each point in the sample's axes, from prepared fields."""
+        given = self.eigenstrain
+        model = self._constitutive_model
+        if callable(given):
+            # Metal changes its shape only as a solid: see Meltable
+            if "temperature" in fields and hasattr(model, "solid_temperature"):
+                temperature = fields["temperature"]
+                if not isinstance(temperature, Scalar):
+                    temperature = Scalar(temperature, "p")
+                fields = _EigenstrainFields(fields)
+                fields["temperature"] = model.solid_temperature(temperature)
+            value = given(fields)
+        elif not isinstance(given, str):
+            value = given
+        elif given in self._of_material or given in fields:
+            # A label may name what an earlier run left, such as its strain
+            value = fields.get(given, self._of_material.get(given))
+        else:
+            raise KeyError(f"eigenstrain: the Material has no field {given!r}")
+        if not isinstance(value, Order2SymmetricTensor):
+            raise TypeError(
+                "eigenstrain must be an Order2SymmetricTensor, a function that returns "
+                f"one or the label of such a field, not {type(value).__name__}"
+            )
+        finite = np.isfinite(value.components).all(axis=-1)
+        if not np.all(finite):
+            if check:
+                raise ValueError("the eigenstrain is not finite at some points")
+            # Rotating needs numbers: zero there for now
+            components = np.where(finite[..., np.newaxis], value.components, 0.0)
+            value = Order2SymmetricTensor(components, value.dims_str)
+        if not isinstance(given, str):
+            value = value.rotate(self._orientations)
+        if "p" not in value.dims_str:
+            value = value.repeat(self._num_points)
+        if not np.all(finite):
+            value.components[~np.broadcast_to(finite, self._num_points)] = np.nan
+        return value
+
+    def _thermal_increment(self, temperature_increment):
+        """The change of the thermal strain for a change of temperature."""
+        model = self._constitutive_model
+        # With an eigenstrain, temperature may act through that alone
+        if self.eigenstrain is not None and not getattr(
+            model, "has_thermal_expansion", True
+        ):
+            return Order2SymmetricTensor.zero().repeat(self._num_points)
+        return model.calculate_thermal_strain(temperature_increment)
+
+    @staticmethod
+    def _free_strain(thermal_strain, eigenstrain):
+        """The whole stress-free strain."""
+        if eigenstrain is None:
+            return thermal_strain
+        return thermal_strain + eigenstrain
 
     def _send(self):
         fields = {"stress": self._stress, "strain": self._strain}
@@ -598,7 +837,11 @@ class SmallStrainFFT(Model):
         # stress in its solid. The strain of an empty point has no meaning, so use zero.
         stress, tangent, iterations = (
             self._constitutive_model.calculate_stress_and_tangent(
-                (self._strain - self._thermal_strain - self._kept["birth_strain"])
+                (
+                    self._strain
+                    - self._free_strain(self._thermal_strain, self._eigenstrain)
+                    - self._kept["birth_strain"]
+                )
                 * (1.0 - self._empty),
                 self._guess_stress / (self._solid + self._empty),
                 self._time_increment,
@@ -625,6 +868,12 @@ class SmallStrainFFT(Model):
             self._reference_stress,
             self._kept["steps"],
         )
+        if self.eigenstrain is not None:
+            # Misfit can stress every point and leave no mean stress at all, which
+            # would ask for a balance finer than rounding
+            stress_normalizer = max(
+                stress_normalizer, self._get_point_norm(self._stress)
+            )
         self._equilibrium_error = np.max(np.abs(self._residual)) / stress_normalizer
         self._logger.debug(f"equilibrium error: {self._equilibrium_error}")
 

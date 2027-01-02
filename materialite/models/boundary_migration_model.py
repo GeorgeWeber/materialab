@@ -19,7 +19,7 @@ points, so no boundary sticks to the grid. In each step the fractions relax, whi
 by curvature, and are then multiplied by exp(-2 M E dt / a) and scaled to add to 1, which shifts a
 flat boundary by exactly M (E_ahead - E_behind) dt.
 
-[1]: A. Finel, Y. Le Bouar, B. Dabas, B. Appolaire, Y. Yamada, T. Mitsui. Sharp phase field method. Physical Review Letters, 2018, 121:025501. doi: 10.1103/PhysRevLett.121.025501
+[1]: A. Finel, Y. Le Bouar, B. Dabas, B. Appolaire, Y. Yamada, T. Mohri. Sharp phase field method. Physical Review Letters, 2018, 121:025501. doi: 10.1103/PhysRevLett.121.025501
 [2]: A. Dimokrati, Y. Le Bouar, M. Benyoucef, A. Finel. S-PFM model for ideal grain growth. Acta Materialia, 2020, 201:147-157. doi: 10.1016/j.actamat.2020.09.073
 """
 

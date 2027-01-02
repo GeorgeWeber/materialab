@@ -29,6 +29,7 @@ from materialite.models import (
 from .automaton import AutomatonSolidification
 from .driver import HotSwap, Rule, State, Step
 from .finite_difference import FiniteDifferenceTemperature
+from .heat_treatment import HeatTreatment
 from .potts import PottsCoarsening
 from .powder_and_pores import KeyholePores, MaterialState
 from .rodgers import RodgersSolidification

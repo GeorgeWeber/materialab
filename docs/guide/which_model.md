@@ -105,6 +105,7 @@ from a few small boxes in which they are simulated.
 | Grain size, shape and texture as numbers | `materialite.structure` |
 | Stress and strain in the grains I have | `SmallStrainFFT`, see its [demos](../_sources/demos) |
 | The stress that the laser leaves | [Hot Swap first, then the stress](#from-hot-swap-to-stress) |
+| New grains and less stress in a furnace, after the print | [`HeatTreatment`](#from-the-print-to-a-furnace) |
 
 ## The pieces
 
@@ -266,7 +267,9 @@ stressed = printed.run(
         end_time=path.end_times[-1] + 1.5e-3,
         initial_time_increment=2e-5,
         max_time_increment=2e-4,
-    )
+    ),
+    remember=True,
+    output_variables=["stored_energy"],
 )
 melted = np.isfinite(stressed.extract("capture_time"))
 along_x = stressed.extract("stress").components[melted, 0].mean()
@@ -289,6 +292,50 @@ the heat and the grains, so begin with a small block. For crystals, take `Elasti
 as the model, as in the [demo on melting](../_sources/demos/melting.ipynb). Put several tracks
 or layers in one `LaserPath`, and run both once. To add a track later, let the block cool down
 first, and run the stress with `remember=True`.
+
+#### From the print to a furnace
+
+`from materialite.hot_swap import HeatTreatment`
+
+Dislocations store energy in printed metal. In a furnace some of it goes as the metal recovers,
+new grains start where there is enough of it, and boundaries move. `HeatTreatment` takes the block
+through a temperature cycle with all of these in turn. Give it the model of the metal, and the
+stress of the print relaxes too. Here is the block from above, which remembers its stress:
+
+```python
+from materialite.hot_swap import HeatTreatment, UniformTemperature
+
+furnace = UniformTemperature([0, 1800, 5400, 7200], [300, 1420, 1420, 300])  # s and K
+treated = stressed.run(
+    HeatTreatment(
+        furnace,
+        # Round numbers, chosen for this example. Measure or fit them for your metal
+        boundary_mobility=lambda T: 1e-7 * np.exp(-280e3 / 8.314 * (1 / T - 1 / 1420)),
+        boundary_energy=0.8e-6,  # MPa m, which is 0.8 J/m^2
+        subgrain_radius=0.5e-6,
+        sites_per_area=2e8,
+        printed_energy=0.1,  # MPa, in metal that melted
+        constitutive_model=model,
+    )
+)
+history = treated.state["heat_treatment"]
+print(f"stress left: {history['stress'][-1] / history['stress'][0]:.0%}")
+```
+
+```text
+stress left: 27%
+```
+
+`history` has the values after each step, so you can plot them over `history["time"]`. The
+field `is_recrystallized` marks the new grains. Without a stress run, leave
+`constitutive_model` out and run it on the block that Hot Swap returned.
+
+*What to know.* The cells of dislocations that freezing leaves are not simulated, so you give
+their energy as `printed_energy`. The mobility, the number of sites and the size of the subgrains
+need calibration for your alloy as well. New grains appear once they are 2.5 points in radius,
+so they need a finer spacing than the block above. Particles that hold boundaries back are left
+out. For grain growth alone, `HotSwap` with `UniformTemperature` and `PottsCoarsening` needs fewer
+numbers.
 
 ### Core Sample
 
@@ -392,7 +439,7 @@ which finds the conditions on the CPU even when the source runs on a GPU.
 | `FiniteDifferenceTemperature` | Several tracks, a beam with a size and a [shape](#beam-shapes), latent heat, a [keyhole](deep_end.md) | Properties that change with temperature, heat lost from the surface |
 | `ConvolutionTemperature` | The same physics as the convolution models | Heat that leaves through the bottom of its window, which reflects it |
 | `DirectionalTemperature` | Testing a growth rule against theory: a fixed gradient at a fixed speed | The laser |
-| `UniformTemperature` | A heat treatment: the same temperature everywhere, that changes over time | Differences within the block |
+| `UniformTemperature` | A heat treatment: the same temperature everywhere, that changes over time. Also for [`HeatTreatment`](#from-the-print-to-a-furnace) | Differences within the block |
 | `FieldTemperature` | A temperature history from another program | |
 
 The first two take `metal=` and `beam=`, and so does `ConvolutionTemperature.from_path`. `Metal`

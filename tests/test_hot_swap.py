@@ -712,6 +712,38 @@ def test_compiled_looks_at_every_point_find_what_numpy_finds(threads, share, num
     np.testing.assert_array_equal(found, 0.3 * (temperature - other) + other)
 
 
+@pytest.mark.parametrize("num", [0, 5000, 2 * driver._BLOCK, 2 * driver._BLOCK + 9])
+@pytest.mark.parametrize("hot", ["none", "first", "last", "some", "all"])
+def test_hot_powder_is_split_off_as_in_numpy(threads, hot, num):
+    rng = np.random.default_rng(0)
+    temperature = rng.uniform(300.0, 1600.0, 2 * num)
+    temperature[rng.random(2 * num) < 0.1] = np.nan
+    points = rng.choice(2 * num, num, replace=False) if num else np.zeros(0, int)
+    some = points[rng.random(num) < 0.3]
+    found = {"none": [], "first": points[:3], "last": points[-3:], "some": some}
+    temperature[found.get(hot, points)] = LIQUIDUS
+    is_hot = temperature[points] >= LIQUIDUS
+    expected, rest = points[is_hot], points[~is_hot]
+    # The rest may come in any order, and the list that is given may change
+    found, left = driver._split_off_hot(np, temperature, points, LIQUIDUS)
+    np.testing.assert_array_equal(found, expected)
+    np.testing.assert_array_equal(np.sort(left), np.sort(rest))
+    expected = temperature.copy()
+    expected[left] = np.nan
+    driver._take_away(temperature, left)
+    np.testing.assert_array_equal(temperature, expected)
+
+
+def test_any_hot_points_of_a_short_list_are_split_off():
+    for number in range(2**6):
+        is_hot = np.array([bool(number >> bit & 1) for bit in range(6)])
+        temperature = np.where(is_hot, 1700.0, 300.0)
+        points = np.arange(6)
+        found, left = driver._split_off_hot(np, temperature, points, LIQUIDUS)
+        np.testing.assert_array_equal(found, np.flatnonzero(is_hot))
+        np.testing.assert_array_equal(np.sort(left), np.flatnonzero(~is_hot))
+
+
 @pytest.mark.parametrize("more", [-1, 0])
 def test_threads_start_at_the_number_of_points_that_pays(more, monkeypatch):
     num = driver._FEWEST_FOR_THREADS + more
@@ -725,12 +757,15 @@ def test_threads_start_at_the_number_of_points_that_pays(more, monkeypatch):
         )
 
     names = ["_find_on_threads", "_go_part_of_the_way_on_threads", "_copy_on_threads"]
+    names += ["_find_hot_blocks", "_take_away_on_threads"]
     for name in names:
         count(name)
     driver._find_melting(np, temperature, LIQUIDUS, grain)
     driver._find_changed_presence(np, temperature, grain)
     driver._go_part_of_the_way(temperature, temperature, 0.5, out)
     driver._copy(temperature.reshape(-1, 1, 1), out.reshape(-1, 1, 1))
+    driver._split_off_hot(np, temperature, np.arange(num), LIQUIDUS)
+    driver._take_away(temperature, np.arange(num))
     # Two of them look for points
     assert calls == ([] if more < 0 else [names[0], *names])
 

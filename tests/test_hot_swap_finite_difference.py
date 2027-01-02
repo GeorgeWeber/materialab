@@ -19,6 +19,7 @@ from materialite.hot_swap import (
     PottsCoarsening,
     RodgersSolidification,
 )
+from materialite.hot_swap import finite_difference
 from materialite.models import LaserPath, convolution_steps
 from materialite.models.device import to_host
 from process_theory import moving_gaussian_rise
@@ -420,12 +421,13 @@ def test_the_compiled_temperature_gives_the_numbers_of_the_array_one(
     heat = np.random.default_rng(0).uniform(2.8e9, 5.2e9, body.heat.shape)
     body.heat[:] = body.xp.asarray(heat)
     expected = get_temperature_in_arrays(source, heat)
-    temperature = to_host(body._update_temperature())
-    assert temperature.shape[2] == num_layers
-    np.testing.assert_allclose(temperature, expected[:, :, :num_layers], rtol=1e-14)
+    temperature = to_host(body.get_temperature()).reshape(7, 6, 6)
+    np.testing.assert_allclose(
+        temperature[:, :, :num_layers], expected[:, :, :num_layers], rtol=1e-14
+    )
+    assert np.all(np.isnan(temperature[:, :, num_layers:]))
     solidus = LATENT_HEAT["solidus_temperature"]
     assert np.all(np.histogram(expected, [0, solidus, LIQUIDUS, np.inf])[0] > 0)
-    assert np.all(body._temperature[:, :, num_layers:] == 0)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -437,7 +439,7 @@ def test_latent_heat_that_is_not_a_number_shows_in_the_temperature(device):
     body = source._make_body(Material([4, 3, 2], spacing=[5e-6] * 3))
     body.add_layers_up_to(5e-6)
     source.solidus_temperature = -np.inf
-    assert np.all(np.isnan(to_host(body._update_temperature())))
+    assert np.all(np.isnan(to_host(body.get_temperature())))
 
 
 @pytest.mark.parametrize("num_x", [1, 2, 7, 12])
@@ -458,6 +460,44 @@ def test_cutting_the_body_into_parts_does_not_change_the_heat(num_x, monkeypatch
         body._temperature[:] = np.nan
         body.take_step(duration)
         np.testing.assert_array_equal(body.heat, expected)
+
+
+def test_threads_that_take_turns_in_any_order_do_not_change_the_heat(monkeypatch):
+    """Without compiling, so that the parts run one by one, forward and backward."""
+    source = FiniteDifferenceTemperature(
+        line([0, 0, 0], [3e-5, 0, 0]), 1e-6, 2e-5, margin=0.0, **LATENT_HEAT
+    )
+    body = source._make_body(Material([9, 3, 4], spacing=[5e-6, 4e-6, 3e-6]))
+    body.add_layers_up_to(9e-6)
+    heat = np.random.default_rng(0).uniform(1e9, 5.2e9, body.heat.shape)
+    duration = 0.7 * body.longest_step
+    expected = let_heat_flow_in_arrays(body, heat, duration)
+    loop = finite_difference._let_heat_flow.py_func
+    monkeypatch.setattr(finite_difference, "_let_heat_flow", loop)
+    for num_parts in range(1, 10):
+        monkeypatch.setattr(nb, "get_num_threads", lambda number=num_parts: number)
+        for step in (1, -1):
+            monkeypatch.setattr(nb, "prange", lambda n, step=step: range(n)[::step])
+            body.heat[:] = heat
+            body._temperature[:] = np.nan
+            body.take_step(duration)
+            np.testing.assert_array_equal(body.heat, expected)
+
+
+@pytest.mark.parametrize("num_layers", [1, 4, 6])
+def test_the_material_gets_its_own_part_of_the_body(num_layers):
+    source = FiniteDifferenceTemperature(
+        line([0, 0, 0], [3e-5, 0, 0]), 1e-6, 2e-5, margin=3e-5, **LATENT_HEAT
+    )
+    body = source._make_body(Material([5, 4, 6], spacing=[5e-6, 4e-6, 3e-6]))
+    body.add_layers_up_to(body._nodes[2][-6:][num_layers - 1])
+    body.heat[:] = np.random.default_rng(0).uniform(1e9, 5.2e9, body.heat.shape)
+    x, y, z = body._inside
+    assert min(x.start, y.start, z.start) > 0
+    expected = get_temperature_in_arrays(source, body.heat[x, y, z])
+    expected[:, :, num_layers:] = np.nan
+    temperature = body.get_temperature().reshape(5, 4, 6)
+    np.testing.assert_allclose(temperature, expected, rtol=1e-14)
 
 
 @pytest.mark.parametrize("latent", [{}, LATENT_HEAT])
@@ -481,10 +521,9 @@ def test_threads_do_not_change_the_heat(latent, monkeypatch):
         body.add_layers_up_to(25e-6)
         rng = np.random.default_rng(0)
         body.heat[:] = rng.uniform(1e9, 5.2e9, body.heat.shape)
-        temperature = body._update_temperature().copy()
-        if not latent:
-            expected = body.heat / source.volumetric_specific_heat
-            np.testing.assert_array_equal(temperature, expected)
+        temperature = body.get_temperature().reshape(body.heat.shape)
+        expected = get_temperature_in_arrays(source, body.heat)
+        np.testing.assert_allclose(temperature, expected, rtol=1e-14)
         for _ in range(3):
             body.take_step(0.7 * body.longest_step)
         heats.append(body.heat)

@@ -434,10 +434,9 @@ class SmallStrainFFT(Model):
             # A first guess at the strain that the stress increment causes. It is
             # left out if there is too little stiffness to make it
             try:
-                estimate = self._tangent.mean().inv @ stress_increment
                 # The iterations cannot correct strain-controlled components of the mean
-                estimate = Order2SymmetricTensor(
-                    estimate.components * self.load_schedule.stress_mask
+                estimate = self.load_schedule.stress_projector @ (
+                    self._tangent.mean().inv @ stress_increment
                 )
                 if np.linalg.norm(estimate.components) <= self._largest_correction:
                     strain += estimate
@@ -909,7 +908,7 @@ class SmallStrainFFT(Model):
                 self._preconditioned_solver = GreenJacobiSolver(
                     self._get_strain_operator(self._frequencies()),
                     self._dimensions,
-                    self.load_schedule.stress_mask,
+                    self.load_schedule.stress_basis,
                 )
             try:
                 # A loose solve is enough, since the fields change after it
@@ -1111,11 +1110,8 @@ class SmallStrainFFT(Model):
             tensor = Order4SymmetricTensor.from_cartesian(
                 Ghat4.reshape((np.prod(freq_points), 3, 3, 3, 3)), "p"
             )
-        if not np.array_equal(self.load_schedule.stress_mask, np.zeros(6)):
-            stress_bc = np.zeros((6, 6))
-            indices = np.nonzero(self.load_schedule.stress_mask)[0]
-            stress_bc[indices, indices] = 1
-            tensor[0] = Order4SymmetricTensor(stress_bc)
+        # At zero frequency, the average: only its stress can be out of balance
+        tensor[0] = self.load_schedule.stress_projector
         return tensor.components.reshape((*freq_points, 6, 6))
 
     @staticmethod

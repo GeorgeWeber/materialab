@@ -480,7 +480,7 @@ class HotSwap(Model):
                 if history.powder_grain is not None:
                     self._melt_powder(state, history, old, new)
                 if len(history.powder):
-                    new[history.powder] = np.nan
+                    _take_away(new, history.powder)
                 if old is None:
                     for part in parts:
                         part.start(state)
@@ -679,17 +679,21 @@ class HotSwap(Model):
         state.capture_time[points] = np.nan
         history.melted[points] = True
         liquid = state.xp.concatenate([history.liquid, points])
-        history.liquid = state.xp.sort(liquid)
+        if state.xp is np:
+            # Two lists that are mostly in order. This kind makes use of that
+            history.liquid = np.sort(liquid, kind="stable")
+        else:
+            history.liquid = state.xp.sort(liquid)
 
     def _melt_powder(self, state, history, before, temperature):
         """Make liquid of the powder that is at or above the liquidus."""
-        powder = history.powder
-        is_hot = temperature[powder] >= self.liquidus_temperature
-        melting = powder[is_hot]
+        melting, powder = _split_off_hot(
+            state.xp, temperature, history.powder, self.liquidus_temperature
+        )
         if not len(melting):
             return
         self._make_liquid(state, history, melting, "points of powder")
-        history.powder = powder[~is_hot]
+        history.powder = powder
         history.molten_powder = state.xp.concatenate([history.molten_powder, melting])
         # It had no grain. What does not freeze is powder again
         state.last_grain[melting] = ABSENT
@@ -836,7 +840,7 @@ class _History:
     liquid: object
     # How many points went from liquid to undercooled in a jump
     num_jumped: int
-    # The points without metal
+    # The points without metal, in any order
     powder: object = None
     # Only if powder can melt: the grains that points had at the start, and the points
     # that were powder and have melted
@@ -932,6 +936,66 @@ def _find_on_threads(temperature, liquidus, grain):
             found = _find_on_one_thread(temperature[part], liquidus, grain[part])
             all_found[ends[block] : ends[block + 1]] = found + block * _BLOCK
     return all_found
+
+
+def _split_off_hot(xp, temperature, points, liquidus):
+    """
+    The points of a list that are at or above the liquidus, and the rest of them.
+
+    On the CPU the rest is in the room of the list that was given, and the last points of
+    it fill the gaps. With many points that is much less work than to move all of them.
+    """
+    if xp is not np:
+        is_hot = temperature[points] >= liquidus
+        hot = points[is_hot]
+        return hot, points[~is_hot] if len(hot) else points
+    places = _find_hot(temperature, points, liquidus)
+    hot, num_left = points[places], len(points) - len(places)
+    is_gap = np.zeros(len(places), dtype=bool)
+    is_late = places >= num_left
+    is_gap[places[is_late] - num_left] = True
+    points[places[~is_late]] = points[num_left:][~is_gap]
+    return hot, points[:num_left]
+
+
+def _find_hot(temperature, points, liquidus):
+    """Where in a list the points are that are at or above the liquidus."""
+    if len(points) < _FEWEST_FOR_THREADS:
+        return np.flatnonzero(temperature[points] >= liquidus)
+    with threads_for(len(points)):
+        has_hot = _find_hot_blocks(temperature, points, liquidus)
+    places = [np.zeros(0, dtype=np.intp)]
+    for start in np.flatnonzero(has_hot) * _BLOCK:
+        block = points[start : start + _BLOCK]
+        places.append(start + np.flatnonzero(temperature[block] >= liquidus))
+    return np.concatenate(places)
+
+
+@njit(cache=True, parallel=True)
+def _find_hot_blocks(temperature, points, liquidus):
+    """Whether each block of a list has a point at or above the liquidus."""
+    has_hot = np.zeros((len(points) + _BLOCK - 1) // _BLOCK, np.bool_)
+    for block in prange(len(has_hot)):
+        for point in points[block * _BLOCK : (block + 1) * _BLOCK]:
+            if temperature[point] >= liquidus:
+                has_hot[block] = True
+                break
+    return has_hot
+
+
+def _take_away(temperature, points):
+    """Points without metal have no temperature."""
+    if isinstance(temperature, np.ndarray) and len(points) >= _FEWEST_FOR_THREADS:
+        with threads_for(len(points)):
+            _take_away_on_threads(temperature, points)
+    else:
+        temperature[points] = np.nan
+
+
+@njit(cache=True, parallel=True)
+def _take_away_on_threads(temperature, points):
+    for i in prange(len(points)):
+        temperature[points[i]] = np.nan
 
 
 def _go_part_of_the_way(start, end, share, out):

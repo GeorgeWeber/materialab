@@ -26,6 +26,7 @@ from materialite.tensor import (
 )
 
 from .diffraction import about_z, periodic_tree, spot_coordinates, spot_tree
+from .place_grains import PlaceGrains
 
 
 class FindGrains(Model):
@@ -92,7 +93,29 @@ class FindGrains(Model):
 
     def run(self, material):
         grains = self._find(self._places(material.sizes))
-        return self._fill(material, grains)
+        intensity = self.spots.intensity.to_numpy()
+        table = pd.DataFrame(
+            {
+                "orientation": Orientation(
+                    np.array([grain["orientation"] for grain in grains]), "p"
+                ),
+                "elastic_strain": Order2SymmetricTensor(
+                    np.array([grain["strain"] for grain in grains]), "p"
+                ),
+                "centroid": Vector(
+                    np.array([grain["position"] for grain in grains]), "p"
+                ),
+                # a spot's intensity is proportional to the volume of its grain
+                "volume": [np.median(intensity[grain["spots"]]) for grain in grains],
+                "completeness": [grain["completeness"] for grain in grains],
+                "misfit": [grain["misfit"] for grain in grains],
+            }
+        )
+        result = PlaceGrains(table, self.instrument.region_label).run(material)
+        explained = np.unique(np.concatenate([grain["spots"] for grain in grains]))
+        result.state["unexplained_spots"] = 1 - len(explained) / len(self.spots)
+        self._warn(grains, result.state["unexplained_spots"])
+        return result
 
     def _places(self, sizes):
         """Where to suppose a grain sits while searching: the axis, then, for a sample too
@@ -135,20 +158,12 @@ class FindGrains(Model):
         reflections = self.instrument.reflections
         # one reflection of each family that no symmetry turns into another
         h = reflections.vectors.components
-        tree = cKDTree(h)
         turns = reflections.symmetries().rotation_matrix
-        representatives, covered = [], np.zeros(len(h), bool)
-        for k in range(len(h)):
-            if not covered[k]:
-                representatives.append(k)
-                covered[tree.query(turns @ h[k])[1]] = True
+        images = cKDTree(h).query(np.einsum("sij, kj -> ski", turns, h))[1]
+        representatives = np.unique(images.min(axis=0))
         # search from the two families with the fewest planes among the first three
         seed_families = np.argsort(np.bincount(reflections.family)[:3], kind="stable")
         seed_families = seed_families[:2]
-        seeds_of = {
-            family: [k for k in representatives if reflections.family[k] == family]
-            for family in seed_families
-        }
 
         # a spot may belong to two grains (twins share planes), so claimed spots stay
         # searchable; they only stop being places to start from
@@ -157,13 +172,20 @@ class FindGrains(Model):
         grains = []
         for place in places:
             family, direction, fits = self._observe(place)
-            search = self._search_tree(direction, fits)
+            # observed spots as (direction of g, omega), in units of the search window
+            usable = np.nonzero(fits)[0]
+            angle, degrees = self.search_window
+            omega = self.spots.omega.to_numpy()[usable] % 360
+            where = np.column_stack([direction[usable] / angle, omega / degrees])
+            search = periodic_tree(where, 360 / degrees), usable
             for seed in strongest[(fits & np.isin(family, seed_families))[strongest]]:
                 if claimed[seed]:
                     continue
                 grain = self._grain_from(
                     Vector(direction[seed]).unit,
-                    seeds_of[family[seed]],
+                    representatives[
+                        reflections.family[representatives] == family[seed]
+                    ],
                     search,
                     place,
                 )
@@ -211,14 +233,6 @@ class FindGrains(Model):
         )
         distance = predicted[0, :, :2] - self.spots[["y", "z"]].to_numpy()[spot]
         return np.median(np.linalg.norm(distance, axis=1)) / self.instrument.pixel_size
-
-    def _search_tree(self, direction, usable):
-        """Observed spots as (direction of g, omega), in units of the search window."""
-        index = np.nonzero(usable)[0]
-        omega = self.spots.omega.to_numpy()[index] % 360
-        angle, degrees = self.search_window
-        where = np.column_stack([direction[index] / angle, omega / degrees])
-        return periodic_tree(where, 360 / degrees), index
 
     def _grain_from(self, g, reflections_like_g, search, place):
         """The best grain that has a plane along ``g``, or None."""
@@ -277,11 +291,7 @@ class FindGrains(Model):
             if len(spot) < max(12, 0.8 * self.min_completeness * expected):
                 return None
         grain = self._fit(grain, spot, reflection, branch)
-        grain["spots"], grain["reflections"], grain["branches"] = (
-            spot,
-            reflection,
-            branch,
-        )
+        grain.update(spots=spot, reflections=reflection, branches=branch)
         grain["completeness"] = len(spot) / expected
         grain["misfit"] = self._misfit(grain)
         return grain if grain["completeness"] >= self.min_completeness else None
@@ -296,15 +306,10 @@ class FindGrains(Model):
         omega, y, z, recorded = self.instrument.spot_positions(
             g, Vector(position, "a"), Scalar(branch, "s")
         )
-        prediction = np.stack(
-            [
-                y.reorder("as").components,
-                z.reorder("as").components,
-                np.degrees(omega.reorder("as").components),
-            ],
-            axis=-1,
+        y, z, omega, recorded = (
+            value.reorder("as").components for value in (y, z, omega, recorded)
         )
-        return prediction, recorded.reorder("as").components
+        return np.stack([y, z, np.degrees(omega)], axis=-1), recorded
 
     def _fit(self, grain, spot, reflection, branch, iterations=3):
         """Least squares for the 12 numbers of one grain, outliers dropped."""
@@ -367,7 +372,7 @@ class FindGrains(Model):
             branch,
         )
         predicted, seen = predicted[0][recorded[0]], recorded[0]
-        predicted = pd.DataFrame(predicted, columns=["y", "z", "omega"])
+        predicted = dict(zip(["y", "z", "omega"], predicted.T))
         length = pixels * self.instrument.pixel_size
         tree = spot_tree(self.spots, length, degrees)
         distance, neighbor = tree.query(
@@ -381,69 +386,11 @@ class FindGrains(Model):
             seen.sum(),
         )
 
-    def _fill(self, material, grains):
-        """Write the grains into the Material."""
-        label = self.instrument.region_label
-        for name in [label, "orientation", "elastic_strain"]:
-            if name in material.fields:
-                material = material.remove_field(name)
-        points = material.fields[["x", "y", "z"]].to_numpy()
-        solid = (
-            material.fields["solid"].to_numpy(bool)
-            if "solid" in material.fields
-            else np.ones(len(points), bool)
-        )
-        position = np.array([grain["position"] for grain in grains]) + material.center
-        # a spot's intensity is proportional to the volume of its grain
-        size = np.array(
-            [
-                np.median(self.spots.intensity.to_numpy()[grain["spots"]])
-                for grain in grains
-            ]
-        )
-        cell = np.prod(material.spacing)
-        volume = size / size.sum() * solid.sum() * cell
-        # nearest centre, measured as |x - centre|^2 - radius^2, by lifting to 4D
-        radius = (3 * volume / (4 * np.pi)) ** (1 / 3)
-        lift = np.sqrt(radius.max() ** 2 - radius**2)
-        _, region = cKDTree(np.column_stack([position, lift])).query(
-            np.column_stack([points, np.zeros(len(points))])
-        )
-        material = material.create_fields({label: region})
-        material = material.create_regional_fields(
-            label,
-            pd.DataFrame(
-                {
-                    label: np.arange(len(grains)),
-                    "orientation": Orientation(
-                        np.array([grain["orientation"] for grain in grains]), "p"
-                    ),
-                    "elastic_strain": Order2SymmetricTensor(
-                        np.array([grain["strain"] for grain in grains]), "p"
-                    ),
-                    "centroid": Vector(position, "p"),
-                    "volume": volume,
-                    "completeness": [grain["completeness"] for grain in grains],
-                    "misfit": [grain["misfit"] for grain in grains],
-                }
-            ),
-        )
-        explained = np.unique(np.concatenate([grain["spots"] for grain in grains]))
-        unexplained = 1 - len(explained) / len(self.spots)
-        material.state["unexplained_spots"] = unexplained
-        self._warn(grains, unexplained, len(grains) - len(np.unique(region)))
-        return material
-
-    def _warn(self, grains, unexplained, without_points):
+    def _warn(self, grains, unexplained):
         """Say what can be seen to be wrong."""
         if unexplained > self.largest_unexplained:
             warnings.warn(
                 f"{unexplained:.0%} of the spots are not explained by any grain."
-            )
-        if without_points:
-            warnings.warn(
-                f"{without_points} grains got no point of the Material; they are only in "
-                "its regional fields. Use a finer grid."
             )
         mean_strain = np.mean([grain["strain"][:3].mean() for grain in grains])
         if abs(mean_strain) > self.largest_mean_strain:

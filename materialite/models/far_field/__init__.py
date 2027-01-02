@@ -21,9 +21,11 @@ when the turn R(omega) brings g to
 
 and the diffracted ray then runs along X + wavelength R g from wherever the crystal has been
 turned to. FarFieldDiffraction reads this forward, from a Material to spots. FindGrains reads
-it backward, from spots to grains.
+it backward, from spots to grains. PlaceGrains puts a table of grains into a Material, and reads
+the tables that MIDAS and hexrd write.
 """
 
 from .diffraction import FarFieldDiffraction
 from .find_grains import FindGrains
+from .place_grains import PlaceGrains
 from .reflections import Reflections

@@ -15,7 +15,7 @@ from materialite.models.model import Model
 from .beam_shape import BeamShape
 from .boundary_migration_model import BoundaryMigrationModel
 from .decoupled_crystal_elasticity import DecoupledCrystalElasticity
-from .far_field import FarFieldDiffraction, FindGrains, Reflections
+from .far_field import FarFieldDiffraction, FindGrains, PlaceGrains, Reflections
 from .front_morphology import FrontMorphology
 from .grain_coarsening_model import GrainCoarseningModel
 from .laser_path import LaserPath

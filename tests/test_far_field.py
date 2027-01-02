@@ -1,9 +1,17 @@
+from pathlib import Path
+
 import numpy as np
+import pandas as pd
 import pytest
 from scipy.spatial.transform import Rotation
 
 from materialite import Material
-from materialite.models import FarFieldDiffraction, FindGrains, Reflections
+from materialite.models import (
+    FarFieldDiffraction,
+    FindGrains,
+    PlaceGrains,
+    Reflections,
+)
 from materialite.tensor import Order2SymmetricTensor, Orientation, Scalar, Vector
 
 WAVELENGTH = 0.173
@@ -309,3 +317,132 @@ def test_refuses_spots_it_cannot_use(instrument):
         FindGrains(spots.iloc[:0], instrument)
     with pytest.raises(ValueError, match="missing or infinite"):
         FindGrains(spots.assign(y=np.nan), instrument)
+
+
+# The two table files in this folder were written by MIDAS's and hexrd's own writers, and
+# the spots below are those that the same program's forward model gives for their grains
+# (midas-diffract 0.11 and hexrd 0.10.7), as omega in degrees and y and z in micrometres
+# from the beam. Each file holds a cubic grain and a hexagonal one.
+TABLE_SPOTS = {
+    "from_midas": (
+        "midas_Grains.csv",
+        [
+            [
+                (103.8561, 75283.5225, -34072.8528),
+                (104.5713, 94032.9341, -129315.4185),
+                (111.8398, 57389.515, 59972.016),
+            ],
+            [
+                (100.3786, -66493.3396, -97011.3139),
+                (-131.92, -44367.3237, -89869.0497),
+                (46.4669, -93889.4138, -36168.3349),
+            ],
+        ],
+    ),
+    "from_hexrd": (
+        "hexrd_grains.out",
+        [
+            [
+                (329.4255, 16426.026, -81657.7456),
+                (345.3636, 149619.3181, -57096.1721),
+                (221.3461, 138680.7315, 79498.1693),
+            ],
+            [
+                (39.2191, 56910.9685, -36973.1968),
+                (41.7089, 65919.3722, 39801.5308),
+                (309.2336, 29477.9606, 60798.5881),
+            ],
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize("reader", TABLE_SPOTS)
+def test_grains_read_from_a_table_make_the_spots_its_program_predicts(reader):
+    filename, expected = TABLE_SPOTS[reader]
+    path = Path(__file__).parent / filename
+    grains = getattr(PlaceGrains, reader)(path).grains
+    crystals = [Reflections.fcc(3.615), Reflections.hcp(2.95, 4.686)]
+    for (_, grain), reflections, spots in zip(grains.iterrows(), crystals, expected):
+        instrument = FarFieldDiffraction(
+            reflections, WAVELENGTH, DISTANCE, pixel_size=200.0
+        )
+        h = Vector(reflections.vectors.components, "h").rotate(grain.orientation)
+        g = (Order2SymmetricTensor.identity() + grain.elastic_strain).inv @ h
+        omega, y, z, recorded = instrument.spot_positions(
+            g, grain.centroid, Scalar([1.0, -1.0], "b")
+        )
+        seen = recorded.reorder("bh").components
+        omega, y, z = (a.reorder("bh").components[seen] for a in (omega, y, z))
+        for spot in spots:
+            difference = np.stack([np.degrees(omega), y, z], axis=1) - spot
+            difference[:, 0] = (difference[:, 0] + 180) % 360 - 180
+            assert (np.abs(difference) < [0.01, 2.0, 2.0]).all(axis=1).any()
+
+
+def test_reads_midas_crystal_axes_and_grain_sizes():
+    path = Path(__file__).parent / "midas_Grains.csv"
+    grains = PlaceGrains.from_midas(path).grains
+    row = path.read_text().splitlines()[-1].split()
+    matrix = np.array(row[1:10], float).reshape(3, 3)
+    # MIDAS has the hexagonal a at -30 degrees from its x; a hexagonal cell cannot tell
+    # this from +30, but a trigonal one can
+    a = [np.cos(np.pi / 6), -np.sin(np.pi / 6), 0]
+    np.testing.assert_allclose(
+        grains.orientation.iloc[1].rotation_matrix[:, 0], matrix @ a, atol=1e-8
+    )
+    assert grains.volume[1] / grains.volume[0] == pytest.approx((45 / 40) ** 3)
+    assert list(grains.grain_id) == [101, 102]
+    assert list(grains.phase_number) == [1, 2]
+
+
+def test_places_the_grains_of_a_table_in_a_material():
+    grains = pd.DataFrame(
+        {
+            "orientation": Orientation(np.stack([np.eye(3)] * 3), "p"),
+            "centroid": Vector([[-3.0, 0, 0], [3.0, 0, 0], [500.0, 0, 0]], "p"),
+            "name": ["left", "right", "far away"],
+        }
+    )
+    material = Material(dimensions=[8, 4, 4], spacing=[2.0] * 3)
+    with pytest.warns(UserWarning, match="1 grains got no point"):
+        placed = material.run(PlaceGrains(grains))
+    fields = placed.get_fields()
+    assert ((fields.region == 0) == (fields.x < material.center[0])).all()
+    table = placed.extract_regional_field("region")
+    assert table.volume.sum() == pytest.approx(8 * 4 * 4 * 8.0)
+    assert list(table["name"]) == ["left", "right", "far away"]
+    np.testing.assert_allclose(
+        table.centroid.iloc[0].components, material.center + [-3.0, 0, 0]
+    )
+    with pytest.raises(ValueError, match="centroid"):
+        PlaceGrains(grains.drop(columns="centroid"))
+
+
+def test_refuses_tables_it_cannot_read_and_marks_unsolved_strain(tmp_path):
+    folder = Path(__file__).parent
+    lines = (folder / "midas_Grains.csv").read_text().splitlines()
+    names = lines[-3].lstrip("%").split()
+
+    def write(column, value):
+        row = lines[-1].split()
+        row[names.index(column)] = value
+        path = tmp_path / "Grains.csv"
+        path.write_text("\n".join(lines[:-1] + ["\t".join(row)]))
+        return path
+
+    for column, value in [("RMSErrorStrain", "nan"), ("eKen11", "-1.0e4")]:
+        with pytest.warns(UserWarning, match="no strain for 1 grains"):
+            grains = PlaceGrains.from_midas(write(column, value)).grains
+        assert np.isnan(grains.elastic_strain.iloc[1].components).all()
+        assert np.isfinite(grains.elastic_strain.iloc[0].components).all()
+    with pytest.raises(ValueError, match="rotation"):
+        PlaceGrains.from_midas(write("O11", "nan"))
+    with pytest.raises(ValueError, match="value of the table"):
+        PlaceGrains.from_midas(folder / "midas_Grains.csv", region_label="grain_id")
+    with pytest.raises(ValueError, match="crystal axes"):
+        PlaceGrains.from_midas(write("beta", "101.5"))
+    with pytest.raises(ValueError, match="O11"):
+        PlaceGrains.from_midas(folder / "hexrd_grains.out")
+    with pytest.raises(ValueError):
+        PlaceGrains.from_hexrd(folder / "midas_Grains.csv")

@@ -237,13 +237,14 @@ class SmallStrainFFT(Model):
             model.set_material(material)
 
         # Values that stay constant
-        if orientation_label not in material.get_fields():
+        try:
+            orientations = material.extract(orientation_label)
+        except KeyError:
             raise KeyError(
                 f"the Material has no field {orientation_label!r}, which the solver "
                 "needs, for an isotropic model too: material.create_uniform_field("
                 f"{orientation_label!r}, Orientation.identity()) gives one"
-            )
-        orientations = material.extract(orientation_label)
+            ) from None
         self._orientations = orientations
         if self.eigenstrain is not None:
             if stress_error_tolerance is not None:

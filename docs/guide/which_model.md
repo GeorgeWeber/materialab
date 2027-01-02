@@ -334,7 +334,7 @@ print(f"stress left: {history['stress'][-1] / history['stress'][0]:.0%}")
 ```
 
 ```text
-stress left: 27%
+stress left: 38%
 ```
 
 `history` has the values after each step, so you can plot them over `history["time"]`. The

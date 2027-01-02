@@ -200,3 +200,112 @@ def test_says_so_when_no_grain_fits(instrument):
     )
     with pytest.raises(ValueError, match="No grain"):
         Material().run(FindGrains(spots, wrong))
+
+
+def test_finds_both_twins_though_they_share_planes(instrument):
+    rng = np.random.default_rng(0)
+    parent = Orientation.random(rng=rng).rotation_matrix
+    normal = np.ones(3) / np.sqrt(3)
+    half_turn = 2 * np.outer(normal, normal) - np.eye(3)
+    material = Material(dimensions=[20] * 3, spacing=[50] * 3)
+    material = material.create_voronoi(num_regions=2, rng=rng)
+    material = material.create_regional_fields(
+        "region",
+        {
+            "region": [0, 1],
+            "orientation": Orientation(np.array([parent, parent @ half_turn])),
+            "elastic_strain": Order2SymmetricTensor(np.zeros((2, 6)), "p"),
+        },
+    )
+    spots = material.run(instrument).state["spots"]
+
+    found = Material(dimensions=[20] * 3, spacing=[50] * 3).run(
+        FindGrains(spots, instrument)
+    )
+
+    assert len(found.extract_regional_field("region")) == 2
+    misorientation, distance, strain = compare(found, material)
+    assert misorientation.max() < 0.01
+    assert distance.max() < 5
+    assert strain.max() < 5e-5
+
+
+def test_a_spot_smeared_along_its_ring_stays_on_it(instrument):
+    rng = np.random.default_rng(0)
+    material = Material(dimensions=[6] * 3, spacing=[30] * 3)
+    material = material.create_uniform_field("region", 0)
+    turns = Orientation.from_rotation_vector(
+        Vector(rng.normal(0, np.radians(1.0), (216, 3)), "p")
+    )
+    material = material.create_fields(
+        {"orientation": turns @ Orientation.random(rng=rng)}
+    )
+
+    spots = material.run(instrument).state["spots"]
+
+    rings = instrument.reflections.vectors.norm.components
+    two_theta = 2 * np.arcsin(WAVELENGTH * rings[spots.reflection] / 2)
+    assert spots.omega_width.median() > 0.5
+    # within a pixel in ten of the unstrained ring: positions in the grain, not the smear
+    np.testing.assert_allclose(
+        np.hypot(spots.y, spots.z), DISTANCE * np.tan(two_theta), rtol=0, atol=100
+    )
+
+
+def test_warns_when_the_lattice_is_off(instrument):
+    spots = polycrystal(4).run(instrument).state["spots"]
+    off = FarFieldDiffraction(
+        Reflections.fcc(3.6 * 1.002), WAVELENGTH, distance=DISTANCE, pixel_size=200.0
+    )
+    with pytest.warns(UserWarning, match="hydrostatic"):
+        Material(dimensions=[20] * 3, spacing=[50] * 3).run(FindGrains(spots, off))
+
+
+def test_records_and_reads_half_a_turn():
+    half = FarFieldDiffraction(
+        Reflections.fcc(3.6),
+        WAVELENGTH,
+        distance=DISTANCE,
+        pixel_size=200.0,
+        omega_range=(0.0, 180.0),
+    )
+    material = polycrystal(6)
+    spots = material.run(half).state["spots"]
+
+    found = Material(dimensions=[20] * 3, spacing=[50] * 3).run(FindGrains(spots, half))
+
+    assert spots.omega.max() <= 180
+    misorientation, distance, _ = compare(found, material)
+    assert misorientation.max() < 0.01
+    assert distance.max() < 5
+
+
+def test_reflections_are_complete_and_have_both_signs():
+    # every fcc reflection with h^2 + k^2 + l^2 up to that of the 13th family
+    assert len(Reflections.fcc(3.6, num_families=13)) == 258
+    one_sided = Reflections(Vector(np.array([[1.0, 0, 0], [0, 1, 0]]), "h"))
+    assert len(one_sided) == 4
+
+
+def test_volumes_of_a_flat_material_add_up(instrument):
+    material = Material(dimensions=[20, 20, 1], spacing=[50] * 3)
+    material = material.create_voronoi(num_regions=3, rng=np.random.default_rng(0))
+    material = material.assign_random_orientations(rng=np.random.default_rng(1))
+    spots = material.run(instrument).state["spots"]
+
+    found = Material(dimensions=[20, 20, 1], spacing=[50] * 3).run(
+        FindGrains(spots, instrument)
+    )
+
+    volumes = found.extract_regional_field("region").volume
+    np.testing.assert_allclose(volumes.sum(), 400 * 50**3)
+
+
+def test_refuses_spots_it_cannot_use(instrument):
+    spots = polycrystal(2).run(instrument).state["spots"]
+    with pytest.raises(ValueError, match="columns"):
+        FindGrains(spots[["y", "z"]], instrument)
+    with pytest.raises(ValueError, match="rows"):
+        FindGrains(spots.iloc[:0], instrument)
+    with pytest.raises(ValueError, match="missing or infinite"):
+        FindGrains(spots.assign(y=np.nan), instrument)

@@ -22,12 +22,15 @@ class Reflections:
     Parameters
     ----------
     vectors : Vector
-        One vector per reflecting plane, of length 1 / plane spacing (1 / angstrom). Include
-        both h and -h. Use ``fcc`` or ``bcc`` for cubic metals.
+        One vector per reflecting plane, of length 1 / plane spacing (1 / angstrom); -h is
+        added for any h that lacks it. Use ``fcc``, ``bcc`` or ``hcp`` for those metals.
     """
 
     def __init__(self, vectors):
-        self.vectors = Vector(vectors.components, "h")
+        h = np.atleast_2d(vectors.components)
+        # the other side of each plane reflects too
+        h = np.concatenate([h, -h[cKDTree(h).query(-h)[0] > 1e-6]])
+        self.vectors = Vector(h, "h")
         lengths = self.vectors.norm.components
         self.families, self.family = np.unique(lengths.round(6), return_inverse=True)
 
@@ -65,10 +68,17 @@ class Reflections:
 
     @classmethod
     def _from_lattice(cls, reciprocal_basis, reflects, num_families):
-        hkl = np.indices((11, 11, 11)).reshape(3, -1).T - 5
-        hkl = hkl[reflects(hkl) & hkl.any(axis=1)]
-        vectors = hkl @ reciprocal_basis
-        lengths = np.linalg.norm(vectors, axis=1).round(6)
+        largest = np.linalg.norm(np.linalg.inv(reciprocal_basis), axis=0).max()
+        reach, lengths = 4, np.array([])
+        while len(np.unique(lengths)) < num_families:
+            reach *= 2
+            hkl = np.indices((2 * reach + 1,) * 3).reshape(3, -1).T - reach
+            hkl = hkl[reflects(hkl) & hkl.any(axis=1)]
+            vectors = hkl @ reciprocal_basis
+            lengths = np.linalg.norm(vectors, axis=1).round(6)
+            # every reflection shorter than this is among those with |h|, |k|, |l| <= reach
+            complete = lengths <= reach / largest
+            vectors, lengths = vectors[complete], lengths[complete]
         return cls(Vector(vectors[lengths <= np.unique(lengths)[num_families - 1]]))
 
     def symmetries(self):

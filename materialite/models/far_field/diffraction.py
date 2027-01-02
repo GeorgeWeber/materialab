@@ -44,6 +44,8 @@ class FarFieldDiffraction(Model):
     min_eta : float, default 10
         Spots within this many degrees of the rotation axis on the detector are left out,
         because omega is poorly defined there.
+    omega_range : tuple of float, default (0, 360)
+        The turn over which frames are taken, in degrees.
     resolution : tuple of float, default (3, 0.5)
         Spots closer than this many pixels and degrees of omega merge.
     region_label : str, default "region"
@@ -51,11 +53,17 @@ class FarFieldDiffraction(Model):
 
     Notes
     -----
+    Strains are relative to the lattice given here, so an error of 0.1% in the lattice
+    parameter, the wavelength or the distance reads as 0.1% of strain, and nothing in one scan
+    can tell them apart: calibrate on a known standard. A detector centre that is off moves
+    every grain, and a mirrored or shifted omega or detector axis turns every orientation.
+
     The rotation axis passes through the centre of the Material, along z. The Material needs an
     "orientation" field; "elastic_strain" (in the Material's axes) is zero if absent, and
     points whose "solid" field is false do not diffract. ``run`` adds ``state["spots"]``, a
     table with omega (degrees), y and z on the detector from the beam, intensity (diffracting
-    volume), the widths of each spot, and the region and reflection that made most of it.
+    volume), the widths of each spot in radius, azimuth (degrees) and omega (degrees), and the
+    region and reflection that made most of it.
 
     The geometry is ideal: no detector tilt or distortion, and no structure, Lorentz or
     absorption factors. Reduce measured frames with MIDAS or hexrd, which do those.
@@ -69,6 +77,7 @@ class FarFieldDiffraction(Model):
         pixel_size,
         detector_pixels=2048,
         min_eta=10.0,
+        omega_range=(0.0, 360.0),
         resolution=(3.0, 0.5),
         region_label="region",
     ):
@@ -78,6 +87,7 @@ class FarFieldDiffraction(Model):
         self.pixel_size = pixel_size
         self.half_width = pixel_size * detector_pixels / 2
         self.min_eta = min_eta
+        self.omega_range = omega_range
         self.resolution = resolution
         self.region_label = region_label
 
@@ -103,8 +113,10 @@ class FarFieldDiffraction(Model):
 
         across, along = turned_g * Vector.Y, turned_g * Vector.Z
         off_axis = across.abs / ((across**2 + along**2).sqrt + 1e-12)
+        start, stop = self.omega_range
         recorded = (
             (np.abs(cosine.components) <= 1)
+            & ((np.degrees(omega.components) - start) % 360 <= stop - start)
             & (off_axis.components >= np.sin(np.radians(self.min_eta)))
             & (np.abs(y.components) <= self.half_width)
             & (np.abs(z.components) <= self.half_width)
@@ -112,6 +124,7 @@ class FarFieldDiffraction(Model):
         return omega, y, z, Scalar(recorded, omega.dims)
 
     def run(self, material, points_per_block=4000):
+        self.verify_material(material, ["orientation", self.region_label])
         fields = material.get_fields()
         solid = fields["solid"].to_numpy(bool) if "solid" in fields else slice(None)
         position = Vector(
@@ -134,7 +147,9 @@ class FarFieldDiffraction(Model):
 
         h = self.reflections.vectors
         shape = (len(regions), 2, len(h))
-        # per spot: points, then sums of y, z, y^2, z^2, cos omega and sin omega
+        # per spot: points, then sums of the radius and its square, and of the cosine and
+        # sine of the azimuth and of omega. Averaging in radius and azimuth keeps a spot
+        # that is smeared along its ring on the ring.
         sums = np.zeros((7, np.prod(shape)))
         for block in range(0, len(position), points_per_block):
             part = slice(block, block + points_per_block)
@@ -147,24 +162,31 @@ class FarFieldDiffraction(Model):
             p, b, k = np.nonzero(seen)
             spot = np.ravel_multi_index((region[part][p], b, k), shape)
             omega, y, z = (a.reorder("pbh").components[seen] for a in (omega, y, z))
-            values = [np.ones_like(y), y, z, y**2, z**2, np.cos(omega), np.sin(omega)]
+            radius, azimuth = np.hypot(y, z), np.arctan2(z, y)
+            values = [np.ones_like(y), radius, radius**2]
+            values += [f(a) for a in (azimuth, omega) for f in (np.cos, np.sin)]
             for total, value in zip(sums, values):
                 total += np.bincount(spot, value, minlength=len(total))
 
         made = np.nonzero(sums[0])[0]
-        y, z, yy, zz, cosine, sine = sums[1:, made] / sums[0, made]
+        radius, square, *circle = sums[1:, made] / sums[0, made]
         grain, _, reflection = np.unravel_index(made, shape)
+        azimuth, omega = np.arctan2(circle[1], circle[0]), np.arctan2(
+            circle[3], circle[2]
+        )
+        azimuth_width, omega_width = (
+            np.degrees(np.sqrt(-2 * np.log(np.clip(np.hypot(c, s), 1e-12, 1))))
+            for c, s in (circle[:2], circle[2:])
+        )
         spots = pd.DataFrame(
             {
-                "omega": np.degrees(np.arctan2(sine, cosine)) % 360,
-                "y": y,
-                "z": z,
+                "omega": np.degrees(omega) % 360,
+                "y": radius * np.cos(azimuth),
+                "z": radius * np.sin(azimuth),
                 "intensity": sums[0, made] * np.prod(material.spacing),
-                "y_width": np.sqrt(np.maximum(yy - y**2, 0)),
-                "z_width": np.sqrt(np.maximum(zz - z**2, 0)),
-                "omega_width": np.degrees(
-                    np.sqrt(-2 * np.log(np.clip(np.hypot(cosine, sine), 1e-12, 1)))
-                ),
+                "radius_width": np.sqrt(np.maximum(square - radius**2, 0)),
+                "azimuth_width": azimuth_width,
+                "omega_width": omega_width,
                 self.region_label: regions[grain],
                 "reflection": reflection,
             }

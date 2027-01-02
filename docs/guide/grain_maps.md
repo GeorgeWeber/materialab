@@ -211,4 +211,4 @@ Then use it in `GrainMaps(table, site_density=site_density)`.
 
 `help(GrainMaps)` says which formulas it can use, how it picks one and how it was checked.
 
-Next: [Which model do I use?](which_model.md)
+Next: [Every grain in a small part](every_grain.md)

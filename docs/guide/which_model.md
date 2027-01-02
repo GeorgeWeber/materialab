@@ -96,6 +96,7 @@ from a few small boxes in which they are simulated.
 | Which places in a part freeze differently | Core Sample: `ThermalMap` |
 | Where a part may have columnar or equiaxed grains, and how fine the dendrites are | Core Sample's grain estimates: `GrainEstimates` |
 | Width, shape and texture of the grains all over a part | Core Sample's [grain boxes and maps](grain_maps.md): `simulate_heat`, `measure_grains` and `GrainMaps` |
+| Every grain in a part of about a cubic millimeter | Core Sample's [`grow_part`](every_grain.md) |
 | What a flat-top, ring-shaped or measured beam changes | [`BeamShape`](#beam-shapes) with `FiniteDifferenceTemperature` or `ThermalMap` |
 | Where the front may not be dendritic | `FrontMorphology` |
 | How grains coarsen in a furnace, over a time and a temperature | `HotSwap` with `UniformTemperature` and `PottsCoarsening` |
@@ -335,6 +336,18 @@ places where new grains can start. It has to be calibrated: `GrainMaps.find_site
 finds the one that fits a grain width that you measured. The maps are for conditions like
 those in the boxes, and the field `is_like_boxes` marks where that is so. Growing the grains
 in several boxes takes minutes to an hour.
+
+#### Every grain
+
+`from materialite.core_sample import grow_part, GrownPart`
+
+`grow_part` grows all grains of a small part with the same heat and the same growth model as the
+boxes. It works on a fine grid that moves up with the build, and keeps the grains in files.
+`GrownPart.cut` reads any block of them as a Material. [This example](every_grain.md) goes
+through the steps.
+
+*What to know.* It is for parts of about a cubic millimeter, which take hours with points 2.5 um
+apart. For larger parts, use the maps. The same numbers have to be calibrated as for the boxes.
 
 ### Keyholes
 

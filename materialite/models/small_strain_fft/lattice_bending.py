@@ -25,6 +25,8 @@ answer settle as the points get finer. Metal that never slipped holds no disloca
 
 A density of dislocations has no meaning over less than the distance between them.
 Where the points are closer than that, the differences are taken over that distance.
+The value at exactly that distance is interpolated between the two points around it,
+so that a jump keeps its Burgers vector however many points lie across the distance.
 """
 
 import numpy as np
@@ -64,22 +66,27 @@ def lattice_bending(distortion, dimensions, spacing, shortest=0.0, empty=None):
     for i in range(3):
         if dimensions[i] == 1:
             continue
-        # no further than where the two directions would meet round the grid
-        reach = int(np.ceil(shortest.max() / spacing[i]))
-        reach = max(min(reach, (dimensions[i] - 1) // 2), 1)
-        # How far each component exceeds the points behind it and before it
-        back, fore = 0.0, 0.0
-        open_back, open_fore = metal, metal
-        for k in range(1, reach + 1):
-            distance = np.maximum(k * spacing[i], shortest)
-            # The neighbour, and any further point that is within the shortest distance
-            near = (k == 1) | ((k - 1) * spacing[i] < shortest)
-            open_back = open_back & np.roll(metal, k, i)
-            open_fore = open_fore & np.roll(metal, -k, i)
-            lead = (field - np.roll(field, k, i)) * way / distance
-            back = np.maximum(back, lead * (open_back & near))
-            lead = (field - np.roll(field, -k, i)) * way / distance
-            fore = np.maximum(fore, lead * (open_fore & near))
+        # The distance differenced over: the shortest, and at least one point
+        distance = np.maximum(shortest, spacing[i])
+        # The same in points, no further than where the directions meet round the grid
+        span = np.minimum(distance / spacing[i], max((dimensions[i] - 1) // 2, 1))
+        whole = np.floor(span)
+        part = span - whole
+        # How far each component exceeds the values behind it and before it
+        excess = []
+        for side in (1, -1):
+            largest, is_open, last = 0.0, metal, field
+            for k in range(1, int(np.ceil(span.max())) + 1):
+                is_open = is_open & np.roll(metal, side * k, i)
+                here = np.roll(field, side * k, i)
+                # The points within the distance, and the value at exactly that distance
+                end = (k == whole + 1) & (part > 0)
+                value = np.where(end, last + part * (here - last), here)
+                compared = is_open & ((k <= whole) | end)
+                largest = np.maximum(largest, (field - value) * way * compared)
+                last = here
+            excess.append(largest / distance)
+        back, fore = excess
         derivatives[i] = np.where(back >= fore, back, -fore) * way
 
     x, y, z = derivatives

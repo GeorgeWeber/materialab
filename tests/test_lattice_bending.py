@@ -61,13 +61,18 @@ def test_only_slip_varying_in_the_slip_plane_bends_the_lattice(varying_along, be
     assert errors[1] < 0.6 * errors[0]
 
 
-def test_a_jump_keeps_its_burgers_vector_on_any_grid():
-    for points in (10, 40):
+@pytest.mark.parametrize("points_across", [0.0, 0.5, 1.1, 1.5, 2.4, 4.0, 9.46])
+def test_a_jump_keeps_its_burgers_vector_on_any_grid(points_across):
+    # points_across: the shortest distance, in units of the spacing. The two jumps are
+    # more than twice that apart.
+    for points in (40, 64):
         spacing = [10.0 / points, 1.0, 1.0]
         slip = (np.arange(points) < points // 2).astype(float)
         distortion = single_slip_distortion(slip)
 
-        bending = lattice_bending(distortion, [points, 1, 1], spacing)
+        bending = lattice_bending(
+            distortion, [points, 1, 1], spacing, points_across * spacing[0]
+        )
 
         # two jumps of one, so the line across them collects two
         assert_allclose(bending.sum() * spacing[0], 2.0)
@@ -83,7 +88,7 @@ def test_no_difference_is_taken_over_less_than_the_shortest_distance():
         bending = lattice_bending(distortion, [points, 1, 1], spacing, shortest=1.0)
 
         assert_allclose(bending.max(), 1.0)
-        assert_allclose(bending.sum() * spacing[0], 2.0, rtol=0.11)
+        assert_allclose(bending.sum() * spacing[0], 2.0)
 
 
 def test_the_curl_of_any_distortion_on_any_grid():

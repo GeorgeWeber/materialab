@@ -263,8 +263,9 @@ class LoadSchedule:
         ):
             return Order2SymmetricTensor(np.stack([end.components for end in ends]))
         raise ValueError(
-            "give a ramp its value at both times, each one tensor, such as the average "
-            'material.extract("stress").mean()'
+            "give a ramp its value at both times, each one tensor. The average stress "
+            'of a run is material.extract("stress").mean("p"), with [-1] after it if '
+            "the run had output_times"
         )
 
     @classmethod

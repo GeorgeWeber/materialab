@@ -121,7 +121,9 @@ again = GrownPart(folder)
 - **Start with a few layers.** The time goes with the volume, and steeply with the spacing. A
   cubic millimeter took 13 minutes with points 5 um apart and over an hour with 2.5 um, on a
   laptop with 24 cores of which it used 8.
-- **Keep the spacing small.** The default is 2.5 um. This page uses 5 um only to save time.
+- **Keep the spacing small, and try two of them.** The default is 2.5 um. This page uses 5 um only
+  to save time. In the cubic millimeter the grains were as wide with both, but longer and with
+  more <100> along z with 2.5 um.
 - **Use the maps for a larger part.** They need grains in a few boxes only.
 - **Give the thermal map more `layers_above`** if an error says that the laser melts deeper than
   the grid. That number of layers is how far down the grid goes.

@@ -41,7 +41,7 @@ wide, how long and how textured the grains are at all other points::
     part = part.run(GrainMaps(grains, site_density=2.65e14))
 
 In a part of about a cubic millimeter, ``grow_part`` grows every grain, with the heat of the
-same map. That takes hours, and the grains go to a folder on disk::
+same map. That can take hours, and the grains go to a folder on disk::
 
     grown = grow_part(part, thermal_map, SolidificationModel(...), "grains")
     block = grown.cut(low=[0, 0, 2e-4], high=[2e-4, 2e-4, 4e-4])

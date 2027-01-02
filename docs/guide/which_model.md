@@ -346,8 +346,8 @@ boxes. It works on a fine grid that moves up with the build, and keeps the grain
 `GrownPart.cut` reads any block of them as a Material. [This example](every_grain.md) goes
 through the steps.
 
-*What to know.* It is for parts of about a cubic millimeter, which take hours with points 2.5 um
-apart. For larger parts, use the maps. The same numbers have to be calibrated as for the boxes.
+*What to know.* It is for parts of up to about a cubic millimeter, which takes over an hour with
+points 2.5 um apart. For larger parts, use the maps. The same numbers have to be calibrated as for the boxes.
 
 ### Keyholes
 

@@ -69,10 +69,11 @@ def grow_part(
 
     Notes
     -----
-    The files take 6 bytes for each point, or 0.4 GB for a cubic millimeter with points
-    2.5 um apart. The time goes with the number of points and with one over the spacing. At
-    that spacing it is hours for a cubic millimeter, nearly all of it for the grains, so
-    try a few layers first.
+    The files take 6 bytes for each point, or 0.5 GB for a cubic millimeter with points
+    2.5 um apart and the base plate under it. Nearly all of the time is for the grains, and
+    it goes with the volume and steeply with the spacing. A cubic millimeter took 13 minutes
+    with points 5 um apart and over an hour with 2.5 um, on 8 threads. Try a few layers
+    first.
 
     No grain grows in from the sides. Metal that never melted, and powder, has no grain.
     """

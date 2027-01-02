@@ -118,13 +118,14 @@ again = GrownPart(folder)
 - **Calibrate first**, as for [the maps](grain_maps.md). The laser, the site density and the
   undercooling at which new grains start are assumed here, and the growth law is that of a
   stand-in alloy.
-- **Start with a few layers.** The time goes with the volume, and steeply with the spacing:
-  half the spacing takes about ten times as long. A millimeter cubed takes TIME.
+- **Start with a few layers.** The time goes with the volume, and steeply with the spacing. A
+  cubic millimeter took 13 minutes with points 5 um apart and over an hour with 2.5 um, on a
+  laptop with 24 cores of which it used 8.
 - **Keep the spacing small.** The default is 2.5 um. This page uses 5 um only to save time.
 - **Use the maps for a larger part.** They need grains in a few boxes only.
 - **Give the thermal map more `layers_above`** if an error says that the laser melts deeper than
   the grid. That number of layers is how far down the grid goes.
-- **Leave out the outer 50 um** when you measure grains. None grow in from the sides of the
-  part, where there is powder.
+- **Look at the sides of the part on their own.** The laser lines end there and no grain grows
+  in from the powder, so the grains differ from those in the middle.
 
 Next: [Which model do I use?](which_model.md)

@@ -125,6 +125,7 @@ class Damageable(Wrapper):
             stiffness + empty * Order4SymmetricTensor.identity()
         ).inv
         self._volume = self._compliance @ IDENTITY  # S : I
+        self._modulus = stiffness.norm / 3.0  # about Young's modulus, for Damage
         self._bulk = IDENTITY * self._volume + empty  # I : S : I
 
     def get_own_memory(self):
@@ -201,7 +202,11 @@ class Damageable(Wrapper):
         history = self._kept["history"]
         if self._anchor is not None:
             history = self._history()[0]
-        return {**getattr(self.model, "send", dict)(), "driving_energy": history}
+        return {
+            **getattr(self.model, "send", dict)(),
+            "driving_energy": history,
+            "_modulus": self._modulus,
+        }
 
     @property
     def softened(self):

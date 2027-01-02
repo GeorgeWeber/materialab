@@ -159,6 +159,7 @@ class Damage(FieldModel):
             raise ValueError("length must be positive")
         # damage that the Material already has stays
         self.initial = damage_of(material)
+        self._check_units = True
         return super().start(material)
 
     def change(self, fields, kept):
@@ -181,6 +182,9 @@ class Damage(FieldModel):
         if callable(self.toughness):
             toughness = self._ask_toughness(fields, liquid)
         self._toughness = np.where(liquid, 0.0, toughness)
+        if self._check_units and "_modulus" in fields:
+            self._check_units = False
+            self._warn_of_units(fields["_modulus"].components)
         self.bounds = (np.where(liquid, 0.0, self._kept), 1.0)
         result = super().iterate(fields, settled)
         if result:  # exactly none in empty points, where the solver's remainder shows
@@ -201,6 +205,24 @@ class Damage(FieldModel):
                 "(and list Damage after the stress solver)"
             )
         return np.where(self._pore, 0.0, values)
+
+    def _warn_of_units(self, modulus):
+        """A crack starts at about 9/16 sqrt(modulus * toughness / (3 * length)). Over
+        a tenth of the modulus, the numbers are not in one system of units."""
+        modulus = np.broadcast_to(modulus, self._toughness.shape)
+        solid = (self._toughness > 0) & (modulus > 0)
+        if not np.any(solid):
+            return
+        energy = np.median(self._toughness[solid]) / self.length
+        modulus = np.median(modulus[solid])
+        if energy > 0.1 * modulus:
+            strength = 9 / 16 * np.sqrt(modulus * energy / 3)
+            warnings.warn(
+                f"No crack would start below a stress of about {strength:.2g}, with a "
+                f"stiffness of {modulus:.2g}: no solid is that strong. Check the units "
+                "of toughness and length (N/mm with mm, MPa m with m, stresses in MPa; "
+                "1 N/mm is 0.001 MPa m)."
+            )
 
     def _growth(self, fields):
         """Damage made per volume. Empty points have only a pull to zero."""

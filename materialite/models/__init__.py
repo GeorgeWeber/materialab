@@ -25,6 +25,7 @@ from .cycle_jump import CycleJump
 from .nucleation_model import NucleationModel
 from .recovery_model import RecoveryModel
 from .rosenthal_solidification_model import RosenthalSolidificationModel
+from .place_orientations import PlaceOrientations
 from .taylor_model import TaylorModel
 from .registration import Registration, SolidStrain
 from .crop import Crop

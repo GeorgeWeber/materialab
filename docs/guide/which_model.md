@@ -237,9 +237,9 @@ plate = plate.assign_random_orientations("grain", rng=np.random.default_rng(2))
 plate = plate.create_fields({"solid": 1.0 * (plate.extract("z") < 130e-6)})  # 0 is powder
 
 path = LaserPath.single_line_scan(
-    start=[-4e-5, 16e-5, 16e-5], end=[24e-5, 16e-5, 16e-5], velocity=0.5, power=150.0
+    start=[-4e-5, 16e-5, 16e-5], end=[24e-5, 16e-5, 16e-5], velocity=1.0, power=150.0
 )
-heat = FiniteDifferenceTemperature(path, 2e-5, metal=metal, beam=beam, cooling_time=1.5e-3)
+heat = FiniteDifferenceTemperature(path, 2e-5, metal=metal, beam=beam, cooling_time=5e-3)
 printed = plate.run(HotSwap(heat, solidification=grains, melt_powder=True))
 
 no_load = Order2SymmetricTensor.zero()
@@ -264,7 +264,7 @@ stressed = printed.run(
                 constitutive_model=Meltable(model, metal.solidus_temperature),
             ),
         ],
-        end_time=path.end_times[-1] + 1.5e-3,
+        end_time=path.end_times[-1] + 5e-3,
         initial_time_increment=2e-5,
         max_time_increment=2e-4,
     ),
@@ -274,10 +274,13 @@ stressed = printed.run(
 melted = np.isfinite(stressed.extract("capture_time"))
 along_x = stressed.extract("stress").components[melted, 0].mean()
 print(f"along the track: {along_x / 1000:.1f} GPa")
+hottest = stressed.extract("temperature").components.max()
+print(f"hottest point at the end: {hottest:.0f} K")
 ```
 
 ```text
 along the track: 0.6 GPa
+hottest point at the end: 335 K
 ```
 
 `RecordedTemperature` plays the heat to the solver, and `Meltable` makes metal that freezes new
@@ -286,6 +289,14 @@ of powder or a later layer carries nothing until then. It needs the block from `
 run for that. Metal of a later layer that never melts is there from the start. With
 `largest_change` the solver skips times at which no point has changed by more than that many
 kelvin, which saves steps while the metal cools.
+
+For the stress that is left in cold metal, look at the last temperature, as above. If it is
+still too warm, raise `cooling_time` and `end_time` together. A slower or stronger laser needs
+longer.
+
+`held_in_plane` holds the block at its own sides, so the stress across the track depends on how
+wide the block is. Make it as wide as the plate that you mean. If the plate is free to shrink
+across the track, write `np.array([0, 1, 1, 1, 1, 0])`, which leaves no mean stress that way.
 
 *What to know.* The stress run has the final grains from its start. It takes much longer than
 the heat and the grains, so begin with a small block. For crystals, take `ElasticViscoplastic`
@@ -511,6 +522,7 @@ The other two are in `materialite.models.convolution_gpu_model` and
 
 ## What is not included
 
-- No melt flow and no vapor. Where the laser makes a keyhole, turn on
-  [the option for it](deep_end.md).
+- No melt flow and no vapor. So the metal right under the laser can get hotter than its boiling
+  point. Work out [the keyhole number](deep_end.md#1-ask-whether-there-is-a-keyhole) then. Where
+  the laser makes a keyhole, turn on [the option for it](deep_end.md).
 - The grains do not change the temperature.

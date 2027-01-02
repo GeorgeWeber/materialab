@@ -128,6 +128,13 @@ class FiniteDifferenceTemperature:
     measured (38), and when a ``margin`` is too small for the column. With the default of
     0 there is no column, and a warning says when there should be one.
 
+    Nothing boils here, so without a column the metal right under the laser gets hotter
+    than its boiling point well before there is a full keyhole. On In718, with an
+    absorptivity of 0.4 and the depth as the radius, the peak is about 1000 K times the
+    keyhole number: near 3000 K at 3 and 5200 to 5900 K at 5.7. There is no warning from
+    1.4 to 6, where Gan et al. speak of a transition. ``get_keyhole_number`` in
+    ``materialite.models.keyhole`` gives the number of a track.
+
     The share and the absorptivity have to be found from measured melt pools. For the
     seven single tracks on bare In718 of NIST's AM Bench 2022 (AMB2022-03: 245 to 325 W,
     0.8 to 1.2 m/s, beam radii of 25 to 41 um), an absorptivity of 0.7 and a share of 0.6

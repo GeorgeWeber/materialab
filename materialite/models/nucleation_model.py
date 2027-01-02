@@ -249,6 +249,7 @@ class NucleationModel(Model):
         chance = np.zeros(grain.size)
         stores = solid & (energy > 0)
         radii = subgrain_radii(material, energy, self.subgrain_radius)
+        _warn_of_large_subgrains(radii[stores], grain[solid], shape, a)
         ratio = self.boundary_energy / (energy[stores] * radii[stores])
         chance[stores] = np.exp(-np.pi * ratio**2)
         return (
@@ -259,6 +260,24 @@ class NucleationModel(Model):
             energy,
             radii,
             self.sites_per_area * area * chance,
+        )
+
+
+def _warn_of_large_subgrains(radii, grain, shape, spacing):
+    """A subgrain is part of a grain. One that recovery grew past it is a sign of
+    wrong numbers, and NucleationModel would count new grains from it all the same."""
+    if radii.size == 0:
+        return
+    directions = max(sum(n > 1 for n in shape), 1)
+    unit_ball = {1: 2.0, 2: np.pi, 3: 4.0 * np.pi / 3.0}[directions]
+    points = grain.size / np.unique(grain).size
+    of_grain = spacing * (points / unit_ball) ** (1.0 / directions)
+    of_subgrain = np.median(radii)
+    if of_subgrain > of_grain:
+        warnings.warn(
+            f"The subgrains (radius {of_subgrain:.3g}) are larger than the grains "
+            f"(radius {of_grain:.3g}), so the number of new grains means nothing. Check "
+            "subgrain_radius, or the mobility and time of RecoveryModel, and their units."
         )
 
 

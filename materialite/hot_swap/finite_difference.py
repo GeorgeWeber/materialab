@@ -462,7 +462,7 @@ class _Body:
         shape = tuple(len(x) for x in nodes)
         self.initial_heat = float(self._get_heat(source.initial_temperature))
         self.heat = xp.full(shape, self.initial_heat)
-        # On the CPU a step uses this as room for its work
+        # On the GPU the temperature of each point, on the CPU room for the work of a step
         self._temperature = xp.zeros(shape)
         self._set_height(0)
 
@@ -553,6 +553,12 @@ class _Body:
     def get_temperature(self):
         """Temperature of the points of the Material, NaN where there is none yet."""
         x, y, z = self._inside
+        if self.xp is np:
+            new = np.empty(self._num_points)
+            args = self.num_layers, *self._get_latent_heat()
+            with threads_for(new.size):
+                _get_temperature_of(self.heat, new, x.start, y.start, z.start, *args)
+            return new.reshape(-1)
         temperature = self._update_temperature()[x, y, z.start :]
         new = self.xp.full(self._num_points, np.nan)
         new[:, :, : temperature.shape[2]] = temperature
@@ -573,12 +579,9 @@ class _Body:
         )
 
     def _update_temperature(self):
-        args = self.heat, self._temperature, self.num_layers, *self._get_latent_heat()
-        if self.xp is np:
-            with threads_for(self.heat.size):
-                _get_temperature_of(*args)
-        else:
-            _run_on_gpu("_get_temperature_of", *args)
+        """The temperature of the whole body, on the GPU."""
+        args = self.num_layers, *self._get_latent_heat()
+        _run_on_gpu("_get_temperature_of", self.heat, self._temperature, *args)
         return self._temperature[:, :, : self.num_layers]
 
     def take_step(self, duration, position=None, power=0.0, column=None):
@@ -652,28 +655,54 @@ class _Body:
 
 @nb.njit(cache=True, parallel=True)
 def _get_temperature_of(
-    heat, temperature, num_layers, solidus_heat, share, heat_of_fusion, heat_capacity
+    heat,
+    temperature,
+    start_x,
+    start_y,
+    start_z,
+    num_layers,
+    solidus_heat,
+    share,
+    heat_of_fusion,
+    heat_capacity,
+):
+    """Fill in the temperature of the points of the Material, NaN above the body.
+
+    The Material starts at these three numbers in the body, which ends at num_layers.
+    """
+    latent = solidus_heat, share, heat_of_fusion, heat_capacity
+    num_x, num_y, num_z = temperature.shape
+    num_there = max(num_layers - start_z, 0)
+    for i in nb.prange(num_x):
+        for j in range(num_y):
+            total = heat[start_x + i, start_y + j, start_z:num_layers]
+            result = temperature[i, j]
+            _fill_in_line(total, result[:num_there], *latent)
+            result[num_there:] = np.nan
+
+
+@nb.njit(cache=True)
+def _fill_in_line(
+    heat, temperature, solidus_heat, share, heat_of_fusion, heat_capacity
 ):
     """Fill in the temperature for each heat content, with latent heat.
 
     A point has taken up the part ``share`` of its heat above that at the solidus, up to
     the whole heat of fusion.
     """
-    latent = solidus_heat, share, heat_of_fusion, heat_capacity
-    for i in nb.prange(len(heat)):
-        _fill_in_slice(heat[i], temperature[i], num_layers, *latent)
+    for k in range(len(temperature)):
+        latent = (heat[k] - solidus_heat) * share
+        latent = min(max(latent, 0.0), heat_of_fusion)
+        temperature[k] = (heat[k] - latent) / heat_capacity
 
 
 @nb.njit(cache=True)
 def _fill_in_slice(
     heat, temperature, num_layers, solidus_heat, share, heat_of_fusion, heat_capacity
 ):
+    latent = solidus_heat, share, heat_of_fusion, heat_capacity
     for j in range(len(heat)):
-        total, result = heat[j, :num_layers], temperature[j, :num_layers]
-        for k in range(num_layers):
-            latent = (total[k] - solidus_heat) * share
-            latent = min(max(latent, 0.0), heat_of_fusion)
-            result[k] = (total[k] - latent) / heat_capacity
+        _fill_in_line(heat[j, :num_layers], temperature[j, :num_layers], *latent)
 
 
 @nb.njit(cache=True)

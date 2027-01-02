@@ -440,6 +440,26 @@ def test_latent_heat_that_is_not_a_number_shows_in_the_temperature(device):
     assert np.all(np.isnan(to_host(body._update_temperature())))
 
 
+@pytest.mark.parametrize("num_x", [1, 2, 7, 12])
+def test_cutting_the_body_into_parts_does_not_change_the_heat(num_x, monkeypatch):
+    """Parts of 1 to 12 slices, with some that have no slice in between their ends."""
+    source = FiniteDifferenceTemperature(
+        line([0, 0, 0], [3e-5, 0, 0]), 1e-6, 2e-5, margin=0.0, **LATENT_HEAT
+    )
+    body = source._make_body(Material([num_x, 5, 6], spacing=[5e-6, 4e-6, 3e-6]))
+    body.add_layers_up_to(9e-6)
+    heat = np.random.default_rng(0).uniform(1e9, 5.2e9, body.heat.shape)
+    duration = 0.7 * body.longest_step
+    expected = let_heat_flow_in_arrays(body, heat, duration)
+    for num_parts in range(1, num_x + 3):
+        monkeypatch.setattr(nb, "get_num_threads", lambda number=num_parts: number)
+        body.heat[:] = heat
+        # What is left from the last step must not matter
+        body._temperature[:] = np.nan
+        body.take_step(duration)
+        np.testing.assert_array_equal(body.heat, expected)
+
+
 @pytest.mark.parametrize("latent", [{}, LATENT_HEAT])
 def test_threads_do_not_change_the_heat(latent, monkeypatch):
     material = Material([30, 20, 6], spacing=[5e-6] * 3)

@@ -462,6 +462,7 @@ class _Body:
         shape = tuple(len(x) for x in nodes)
         self.initial_heat = float(self._get_heat(source.initial_temperature))
         self.heat = xp.full(shape, self.initial_heat)
+        # On the CPU a step uses this as room for its work
         self._temperature = xp.zeros(shape)
         self._set_height(0)
 
@@ -557,33 +558,43 @@ class _Body:
         new[:, :, : temperature.shape[2]] = temperature
         return new.reshape(-1)
 
-    def _update_temperature(self):
+    def _get_latent_heat(self):
+        """What the loops need to get a temperature from a heat content."""
         source = self.source
         low, high = 0.0, np.inf
         if source.heat_of_fusion > 0:
             low = self._get_heat(source.solidus_temperature)
             high = self._get_heat(source.liquidus_temperature)
-        run = _share_out if self.xp is np else _run_on_gpu
-        run(
-            _get_temperature_of,
-            self.heat,
-            self._temperature,
-            self.num_layers,
+        return (
             float(low),
             float(source.heat_of_fusion / (high - low)),
             float(source.heat_of_fusion),
             float(source.volumetric_specific_heat),
         )
+
+    def _update_temperature(self):
+        args = self.heat, self._temperature, self.num_layers, *self._get_latent_heat()
+        if self.xp is np:
+            with threads_for(self.heat.size):
+                _get_temperature_of(*args)
+        else:
+            _run_on_gpu("_get_temperature_of", *args)
         return self._temperature[:, :, : self.num_layers]
 
     def take_step(self, duration, position=None, power=0.0, column=None):
         """Let heat flow for a time, and add that of a laser at a position, a share of
         it in a column of some depth."""
-        self._update_temperature()
         across = [duration * each.ravel() for each in self._conductances]
         per_width = [each.ravel() for each in self._per_width]
-        run = _share_out if self.xp is np else _run_on_gpu
-        run(_let_heat_flow, self.heat, self._temperature, *across, *per_width)
+        args = self.heat, self._temperature
+        if self.xp is np:
+            # The results do not depend on the number of threads
+            with threads_for(self.heat.size):
+                latent = nb.get_num_threads(), *self._get_latent_heat()
+                _let_heat_flow(*args, *latent, *across, *per_width)
+        else:
+            self._update_temperature()
+            _run_on_gpu("_let_heat_flow", *args, *across, *per_width)
         if position is not None and power != 0:
             source = self.source
             energy = duration * power * source.absorptivity
@@ -639,13 +650,6 @@ class _Body:
         self.heat[(*places, layers)] += self.xp.asarray(shares)[:, :, None] * z
 
 
-def _share_out(loop, heat, *args):
-    """Run a loop over the body on as many threads as pay for its number of points. The
-    results do not depend on how many."""
-    with threads_for(heat.size):
-        loop(heat, *args)
-
-
 @nb.njit(cache=True, parallel=True)
 def _get_temperature_of(
     heat, temperature, num_layers, solidus_heat, share, heat_of_fusion, heat_capacity
@@ -655,61 +659,111 @@ def _get_temperature_of(
     A point has taken up the part ``share`` of its heat above that at the solidus, up to
     the whole heat of fusion.
     """
-    num_x, num_y, _ = heat.shape
-    for i in nb.prange(num_x):
-        for j in range(num_y):
-            total, result = heat[i, j, :num_layers], temperature[i, j, :num_layers]
-            for k in range(num_layers):
-                latent = (total[k] - solidus_heat) * share
-                latent = min(max(latent, 0.0), heat_of_fusion)
-                result[k] = (total[k] - latent) / heat_capacity
+    latent = solidus_heat, share, heat_of_fusion, heat_capacity
+    for i in nb.prange(len(heat)):
+        _fill_in_slice(heat[i], temperature[i], num_layers, *latent)
+
+
+@nb.njit(cache=True)
+def _fill_in_slice(
+    heat, temperature, num_layers, solidus_heat, share, heat_of_fusion, heat_capacity
+):
+    for j in range(len(heat)):
+        total, result = heat[j, :num_layers], temperature[j, :num_layers]
+        for k in range(num_layers):
+            latent = (total[k] - solidus_heat) * share
+            latent = min(max(latent, 0.0), heat_of_fusion)
+            result[k] = (total[k] - latent) / heat_capacity
+
+
+@nb.njit(cache=True)
+def _find_room(i, start, end):
+    """Where the temperature of slice i is kept, in a part of the body from start to end.
+
+    The first and the last slice of a part have a place of their own, as the parts beside
+    it read them. Those in between take turns in three places, which is as many as are
+    needed at once.
+    """
+    if i <= start or i >= end - 1:
+        return i
+    return start + 1 + (i - start - 1) % 3
 
 
 @nb.njit(cache=True, parallel=True)
 def _let_heat_flow(
-    heat, temperature, over_x, over_y, over_z, per_width_x, per_width_y, per_width_z
+    heat,
+    room,
+    num_parts,
+    solidus_heat,
+    share,
+    heat_of_fusion,
+    heat_capacity,
+    over_x,
+    over_y,
+    over_z,
+    per_width_x,
+    per_width_y,
+    per_width_z,
 ):
     """Change the heat of each point by what flows to and from its six neighbors.
 
     over_x, over_y and over_z are what flows over each gap for 1 K between its two
     points, in J/m^2. There are as many layers as there are widths along z. The terms
     are added in the order x, y, z, as on the GPU, so rounding is the same.
+
+    The body is cut along x into parts, one for each thread. A thread gets the temperature
+    of a slice just before it is needed, so that it is still in the cache, and goes
+    through the memory once. ``room`` has the shape of heat, and what was in it is lost.
     """
     num_x, num_y, num_z = len(per_width_x), len(per_width_y), len(per_width_z)
-    for i in nb.prange(num_x):
-        for j in range(num_y):
-            # One line of points along z. Each loop over it is simple enough for the
-            # compiler to do several points at once
-            here = temperature[i, j, :num_z]
-            total = heat[i, j, :num_z]
-            if i < num_x - 1:
-                there, over = temperature[i + 1, j], over_x[i]
-                per_width = per_width_x[i]
-                for k in range(num_z):
-                    total[k] += (there[k] - here[k]) * over * per_width
-            if i > 0:
-                there, over = temperature[i - 1, j], over_x[i - 1]
-                per_width = per_width_x[i]
-                for k in range(num_z):
-                    total[k] -= (here[k] - there[k]) * over * per_width
-            if j < num_y - 1:
-                there, over = temperature[i, j + 1], over_y[j]
-                per_width = per_width_y[j]
-                for k in range(num_z):
-                    total[k] += (there[k] - here[k]) * over * per_width
-            if j > 0:
-                there, over = temperature[i, j - 1], over_y[j - 1]
-                per_width = per_width_y[j]
-                for k in range(num_z):
-                    total[k] -= (here[k] - there[k]) * over * per_width
-            for k in range(num_z - 1):
-                total[k] += (here[k + 1] - here[k]) * over_z[k] * per_width_z[k]
-            for k in range(1, num_z):
-                total[k] -= (here[k] - here[k - 1]) * over_z[k - 1] * per_width_z[k]
+    latent = solidus_heat, share, heat_of_fusion, heat_capacity
+    num_parts = min(num_parts, num_x)
+    # What the parts need of each other, before any heat changes
+    for part in nb.prange(num_parts):
+        start, end = part * num_x // num_parts, (part + 1) * num_x // num_parts
+        _fill_in_slice(heat[start], room[start], num_z, *latent)
+        if end - 1 > start:
+            _fill_in_slice(heat[end - 1], room[end - 1], num_z, *latent)
+    for part in nb.prange(num_parts):
+        start, end = part * num_x // num_parts, (part + 1) * num_x // num_parts
+        for i in range(start, end):
+            # Past the ends of the body these are not used
+            before = room[max(_find_room(i - 1, start, end), 0)]
+            middle = room[_find_room(i, start, end)]
+            after = room[min(_find_room(i + 1, start, end), num_x - 1)]
+            if i + 1 < end - 1:
+                _fill_in_slice(heat[i + 1], after, num_z, *latent)
+            for j in range(num_y):
+                # One line of points along z. Each loop over it is simple enough for the
+                # compiler to do several points at once
+                here = middle[j, :num_z]
+                total = heat[i, j, :num_z]
+                if i < num_x - 1:
+                    there, over, per_width = after[j], over_x[i], per_width_x[i]
+                    for k in range(num_z):
+                        total[k] += (there[k] - here[k]) * over * per_width
+                if i > 0:
+                    there, over, per_width = before[j], over_x[i - 1], per_width_x[i]
+                    for k in range(num_z):
+                        total[k] -= (here[k] - there[k]) * over * per_width
+                if j < num_y - 1:
+                    there, over, per_width = middle[j + 1], over_y[j], per_width_y[j]
+                    for k in range(num_z):
+                        total[k] += (there[k] - here[k]) * over * per_width
+                if j > 0:
+                    there, over = middle[j - 1], over_y[j - 1]
+                    per_width = per_width_y[j]
+                    for k in range(num_z):
+                        total[k] -= (here[k] - there[k]) * over * per_width
+                for k in range(num_z - 1):
+                    total[k] += (here[k + 1] - here[k]) * over_z[k] * per_width_z[k]
+                for k in range(1, num_z):
+                    flow = (here[k] - here[k - 1]) * over_z[k - 1]
+                    total[k] -= flow * per_width_z[k]
 
 
-# The two loops above for a GPU, one thread for each point. They do the same operations in
-# the same order, without fused multiply-add, so the numbers are the same
+# The same for a GPU, one thread for each point and one loop after the other. They do the
+# same operations in the same order, without fused multiply-add, so the numbers are the same
 _GPU_CODE = r"""
 #define POINT(num_z) \
     const long long at = (long long)blockIdx.x * blockDim.x + threadIdx.x; \
@@ -754,10 +808,9 @@ _GPU_BLOCK = 256
 _compiled = {}
 
 
-def _run_on_gpu(loop, heat, temperature, *args):
+def _run_on_gpu(name, heat, temperature, *args):
     """Run one of the two loops on the GPU that the heat is on."""
     cp = get_cupy()
-    name = loop.__name__
     if name not in _compiled:
         module = cp.RawModule(code=_GPU_CODE, options=("--fmad=false",))
         _compiled[name] = module.get_function(name)

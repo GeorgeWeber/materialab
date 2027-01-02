@@ -14,6 +14,7 @@ from materialite.models.model import Model
 
 from .decoupled_crystal_elasticity import DecoupledCrystalElasticity
 from .far_field import FarFieldDiffraction, FindGrains, PlaceGrains, Reflections
+from .place_orientations import PlaceOrientations
 from .grain_coarsening_model import GrainCoarseningModel
 from .laser_path import LaserPath
 from .rosenthal_solidification_model import RosenthalSolidificationModel

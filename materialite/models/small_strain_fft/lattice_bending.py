@@ -17,11 +17,17 @@ into account, has dislocations through it. Their Burgers vector per unit area is
 Nye's tensor, curl H. Its norm, divided by the length of one Burgers vector, is the
 density of dislocations that the bending requires.
 
-The grid differences are upwind: each component of H is compared with the neighbour
-that it exceeds most, in size with its own sign, and with none if it exceeds neither
-(Godunov's rule for fronts). A point is hardened for having slipped more than its
-neighbours, never for having slipped less, which keeps the fields smooth and lets the
-answer settle as the points get finer. Metal that never slipped holds no dislocations.
+The grid differences are upwind (Godunov's rule for fronts). Between a point and a
+neighbour, H is taken to run in a straight line, and the difference is divided where
+that line comes closest to zero: each of the two takes the part on its own side. Where H
+only grows from the neighbour to the point, the point takes all of it and the neighbour
+none. Along each direction a point keeps the larger of its two parts. So a point is
+hardened for holding more plastic distortion than its neighbours, which keeps the
+fields smooth and lets the answer settle as the points get finer, and metal that never
+slipped holds no dislocations. All nine components are divided at the same place, so a
+jump is counted once, also where a component changes sign, and a compatible jump
+across a plane that the grid holds without jags has no dislocations. A jagged
+interface shows some that are not there, as it does with central differences.
 
 A density of dislocations has no meaning over less than the distance between them.
 Where the points are closer than that, the differences are taken over that distance.
@@ -55,12 +61,12 @@ def lattice_bending(distortion, dimensions, spacing, shortest=0.0, empty=None):
         One number per point, in units of 1 / length.
     """
     field = distortion.components.reshape(*dimensions, 3, 3)
-    way = np.sign(field)
-    num_points = int(np.prod(dimensions))
-    shortest = np.broadcast_to(shortest, (num_points,)).reshape(*dimensions, 1, 1)
-    metal = np.ones((*dimensions, 1, 1), dtype=bool)
+    shortest = np.broadcast_to(shortest, (int(np.prod(dimensions)),)).reshape(
+        *dimensions
+    )
+    metal = np.ones(dimensions, dtype=bool)
     if empty is not None:
-        metal = ~empty.reshape(*dimensions, 1, 1)
+        metal = ~empty.reshape(*dimensions)
 
     derivatives = [np.zeros_like(field)] * 3
     for i in range(3):
@@ -72,22 +78,31 @@ def lattice_bending(distortion, dimensions, spacing, shortest=0.0, empty=None):
         span = np.minimum(distance / spacing[i], max((dimensions[i] - 1) // 2, 1))
         whole = np.floor(span)
         part = span - whole
-        # How far each component exceeds the values behind it and before it
-        excess = []
-        for side in (1, -1):
-            largest, is_open, last = 0.0, metal, field
+        # The largest part of a difference on this point's side, and its size
+        derivative = np.zeros_like(field)
+        most = np.zeros(dimensions)
+        for side in (1, -1):  # behind, then ahead
+            is_open, last = metal, np.zeros_like(field)
             for k in range(1, int(np.ceil(span.max())) + 1):
                 is_open = is_open & np.roll(metal, side * k, i)
-                here = np.roll(field, side * k, i)
+                jump = field - np.roll(field, side * k, i)
+                squared = np.einsum("...ij,...ij", jump, jump)
+                share = np.einsum("...ij,...ij", field, jump)
+                share = np.clip(share / np.where(squared > 0, squared, 1.0), 0.0, 1.0)
+                here = share[..., None, None] * jump
                 # The points within the distance, and the value at exactly that distance
                 end = (k == whole + 1) & (part > 0)
-                value = np.where(end, last + part * (here - last), here)
-                compared = is_open & ((k <= whole) | end)
-                largest = np.maximum(largest, (field - value) * way * compared)
+                value = np.where(
+                    end[..., None, None],
+                    last + part[..., None, None] * (here - last),
+                    here,
+                )
+                size = np.linalg.norm(value, axis=(-2, -1))
+                take = is_open & ((k <= whole) | end) & (size > most)
+                most = np.where(take, size, most)
+                derivative = np.where(take[..., None, None], side * value, derivative)
                 last = here
-            excess.append(largest / distance)
-        back, fore = excess
-        derivatives[i] = np.where(back >= fore, back, -fore) * way
+        derivatives[i] = derivative / distance[..., None, None]
 
     x, y, z = derivatives
     nye = np.stack(

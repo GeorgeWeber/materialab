@@ -78,6 +78,63 @@ def test_a_jump_keeps_its_burgers_vector_on_any_grid(points_across):
         assert_allclose(bending.sum() * spacing[0], 2.0)
 
 
+@pytest.mark.parametrize("points_across", [0.0, 1.5, 4.0])
+@pytest.mark.parametrize("low, high", [(-1.0, 1.0), (-0.3, 1.0), (0.2, 1.0)])
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_a_jump_is_counted_once_whatever_its_sign(axis, low, high, points_across):
+    dimensions = [1, 1, 1]
+    dimensions[axis] = 40
+    values = np.where(np.arange(40) < 20, low, high)
+    for profile in (values, values[::-1]):
+        distortion = single_slip_distortion(profile.copy(), normal=(axis + 1) % 3)
+
+        bending = lattice_bending(distortion, dimensions, [1, 1, 1], points_across)
+
+        assert_allclose(bending.sum(), 2 * (high - low))
+
+
+# Normals of interfaces that the grid holds without jags
+PLANES = [(1, 0, 0), (1, 1, 0), (0, 1, -1), (1, 1, 1), (1, -1, 1)]
+
+
+@pytest.mark.parametrize("points_across", [0.0, 2.4])
+@pytest.mark.parametrize("plane", PLANES)
+def test_a_compatible_jump_holds_no_dislocations(plane, points_across):
+    n = 16
+    x = np.indices((n, n, n))
+    beyond = np.tensordot(plane, x, 1) % n < n // 2
+    normal = np.array(plane) / np.linalg.norm(plane)
+    rng = np.random.default_rng(0)
+    for _ in range(3):
+        background = rng.uniform(-1, 1, (3, 3))
+        jump = np.outer(rng.uniform(-1, 1, 3), normal)
+        distortion = Order2Tensor(background + beyond.reshape(-1, 1, 1) * jump, "p")
+
+        bending = lattice_bending(distortion, [n, n, n], [1, 1, 1], points_across)
+
+        assert_allclose(bending, 0.0, atol=1e-12)
+
+
+@pytest.mark.parametrize("plane", PLANES)
+def test_an_incompatible_jump_has_its_burgers_vector_on_any_background(plane):
+    n = 16
+    x = np.indices((n, n, n))
+    beyond = np.tensordot(plane, x, 1) % n < n // 2
+    normal = np.array(plane) / np.linalg.norm(plane)
+    across = np.cross(normal, [0.3, 0.5, 0.7])
+    across /= np.linalg.norm(across)
+    rng = np.random.default_rng(1)
+    for _ in range(3):
+        background = rng.uniform(-1, 1, (3, 3))
+        jump = np.outer([1.0, 0.0, 0.0], across)
+        distortion = Order2Tensor(background + beyond.reshape(-1, 1, 1) * jump, "p")
+
+        bending = lattice_bending(distortion, [n, n, n], [1, 1, 1])
+
+        # two planes up and down, each of area |plane| n**2 in the periodic box
+        assert_allclose(bending.sum(), 2 * np.linalg.norm(plane) * n**2)
+
+
 def test_no_difference_is_taken_over_less_than_the_shortest_distance():
     # a jump of one is spread over that distance, on any grid
     for points in (100, 400):
@@ -96,7 +153,8 @@ def test_the_curl_of_any_distortion_on_any_grid():
     wave = 2 * np.pi / sides * [1, 1, 1]
     amplitude = np.random.default_rng(0).standard_normal((3, 3))
 
-    def error(points):
+    def errors(points):
+        """The mean error over the points, and the error of the total."""
         dimensions = [points, points + 4, points + 8]
         spacing = sides / dimensions
         x = np.stack(np.indices(dimensions), axis=-1) * spacing
@@ -105,10 +163,20 @@ def test_the_curl_of_any_distortion_on_any_grid():
         # curl of H sin(k.x) is the cross product of k with each row of H, times cos
         exact = np.linalg.norm(np.cross(wave, amplitude)) * np.abs(np.cos(phase))
         bending = lattice_bending(distortion, dimensions, spacing)
-        return np.abs(bending - exact).mean() / exact.mean()
+        return (
+            np.abs(bending - exact).mean() / exact.mean(),
+            abs(bending.mean() / exact.mean() - 1),
+        )
 
-    assert error(16) < 0.2
-    assert error(32) < 0.6 * error(16)
+    coarse, coarse_total = errors(16)
+    fine, fine_total = errors(32)
+
+    # first order point by point, and close in total, also where the distortion
+    # changes sign
+    assert fine < 0.2
+    assert fine < 0.65 * coarse
+    assert coarse_total < 0.02
+    assert fine_total < 0.01
 
 
 def test_nothing_is_bent_against_a_pore_or_a_liquid():

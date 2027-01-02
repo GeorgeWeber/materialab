@@ -260,6 +260,9 @@ class SmallStrainFFT(Model):
 
         # Initialize
         tangent = model.initialize(orientations) * self._solid
+        # Points without stiffness are pores, whether the Material or the model says
+        # so: nothing is bent against a free surface
+        self._no_stiffness = ~np.any(tangent.components, axis=(1, 2))
         self._reference_stress = (
             tangent.mean("p") @ Order2SymmetricTensor([1.0e-10, 0, 0, 0, 0, 0])
         ).components[0]
@@ -602,7 +605,7 @@ class SmallStrainFFT(Model):
             return
         distortion, rate = self._bent
         model = unwrap(self._constitutive_model)
-        empty = self._empty.components > 0
+        empty = self._no_stiffness
         # Liquid has no lattice to bend, or to bend against
         new_material = getattr(self._constitutive_model, "new_material", None)
         if new_material is not None and self._temperature is not None:
